@@ -2,9 +2,10 @@
 //! visual key selected by [`PresentationView`]. Side Headwear Crown uses the
 //! compile-embedded Lab sprite instead of a Cap placeholder.
 
+use purgatory_common::ContentId;
 use purgatory_content::{AnchorPoint, BoneTarget, CoverageMode};
 use purgatory_simulation::EquipmentSlot;
-use purgatory_skeleton::ROOT;
+use purgatory_skeleton::{BoneTransform, ROOT};
 
 use std::time::Instant;
 
@@ -19,8 +20,9 @@ use super::resolve::BoundAttachment;
 use super::state::Facing;
 use super::state::PresentationView;
 use super::weighted_mesh::{
-    ArmPrototypeParams, ArmSkinMetrics, FrontArmDraw, SkinOptions, SkinnedArm, SkinnedSample,
-    apply_arm_diagnostic, front_arm_draw_kind, near_arm_mesh, near_arm_segments, skin_reused,
+    ArmEquipment, ArmPrototypeMode, ArmPrototypeParams, ArmSkinMetrics, BRACER_LOCAL, FrontArmDraw,
+    PAULDRON_LOCAL, SkinOptions, SkinnedArm, SkinnedSample, apply_arm_diagnostic,
+    front_arm_draw_kind, near_arm_mesh, near_arm_segments, skin_reused,
 };
 use crate::asset_runtime::{AssetRuntime, ResolvedVisual};
 use crate::character_assets::CharacterVisualPack;
@@ -198,7 +200,14 @@ pub(crate) fn presentation_draw_with_assets(
     let prepared = entry.prepared();
     let owned = overridden_world(entry, params);
     let world = owned.as_ref().unwrap_or(prepared.world);
-    let plan = plan_character_draw(entry.hidden_base(), entry.bound(), view);
+    let extras = if params.mode == ArmPrototypeMode::Weighted {
+        prototype_attachments(bone_map, params.equipment)
+    } else {
+        Vec::new()
+    };
+    let mut bound = entry.bound().to_vec();
+    bound.extend(extras);
+    let plan = plan_character_draw(entry.hidden_base(), &bound, view);
     let upper_visible = plan
         .iter()
         .any(|kind| matches!(kind, PlannedKind::Base(BasePiece::UpperArmFront)));
@@ -221,7 +230,7 @@ pub(crate) fn presentation_draw_with_assets(
             preview_scale,
             entry.state().facing == Facing::Left,
             SkinOptions {
-                correct_elbow: params.correct_elbow,
+                correction: params.correction,
                 pose_shading: params.pose_shading,
             },
         );
@@ -270,23 +279,27 @@ pub(crate) fn presentation_draw_with_assets(
                 }
             }
             PlannedKind::Attachment(i) => {
-                let Some(bound) = entry.bound().get(i) else {
+                let Some(bound_attachment) = bound.get(i) else {
                     continue;
                 };
-                if let Some(quad) = attachment_debug_quad(
-                    assets,
-                    bound,
-                    world,
-                    preview_scale,
-                    view,
-                    if headwear_cell == 0 {
-                        None
-                    } else {
-                        crate::headwear_proof::VISUAL_KEYS
-                            .get(usize::from(headwear_cell))
-                            .copied()
-                    },
-                ) {
+                let quad = prototype_equipment_quad(assets, bound_attachment, world, preview_scale)
+                    .or_else(|| {
+                        attachment_debug_quad(
+                            assets,
+                            bound_attachment,
+                            world,
+                            preview_scale,
+                            view,
+                            if headwear_cell == 0 {
+                                None
+                            } else {
+                                crate::headwear_proof::VISUAL_KEYS
+                                    .get(usize::from(headwear_cell))
+                                    .copied()
+                            },
+                        )
+                    });
+                if let Some(quad) = quad {
                     quads.push(if entry.state().facing == Facing::Left {
                         let root = world.get(ROOT).map(|t| t.translation).unwrap_or([0.0, 0.0]);
                         quad.mirror_x_about(root)
@@ -437,7 +450,7 @@ fn push_landmarks(
         ),
         (
             samples
-                .get(layout[4])
+                .get(layout[super::weighted_mesh::ARM_ROW_WRIST])
                 .map(|sample| sample.position)
                 .unwrap_or([0.0, 0.0]),
             [0.2, 0.85, 0.35, 1.0],
@@ -695,6 +708,90 @@ fn attachment_debug_quad(
         xf.rotation,
         color,
     ))
+}
+
+fn prototype_attachments(bone_map: BoneTargetMap, equipment: ArmEquipment) -> Vec<BoundAttachment> {
+    let mut attachments = Vec::new();
+    if equipment.draws_pauldron() {
+        attachments.push(diagnostic_rigid(
+            bone_map,
+            "dev.arm.pauldron",
+            super::weighted_mesh::PAULDRON_KEY,
+            BoneTarget::UpperArmFront,
+            EquipmentSlot::Bodywear,
+        ));
+    }
+    if equipment.draws_bracer() {
+        attachments.push(diagnostic_rigid(
+            bone_map,
+            "dev.arm.bracer",
+            super::weighted_mesh::BRACER_KEY,
+            BoneTarget::LowerArmFront,
+            EquipmentSlot::Gloves,
+        ));
+    }
+    attachments
+}
+
+fn diagnostic_rigid(
+    bone_map: BoneTargetMap,
+    id: &str,
+    visual_key: &str,
+    target: BoneTarget,
+    slot: EquipmentSlot,
+) -> BoundAttachment {
+    BoundAttachment {
+        slot,
+        content_id: ContentId::from_raw(0),
+        attachment_id: id.to_owned(),
+        visual_key_side: visual_key.to_owned(),
+        visual_key_back: None,
+        bone: bone_map.bone(target),
+        bone_target: target,
+        anchor: AnchorPoint::BoneOrigin,
+        coverage: CoverageMode::Overlay,
+        hide_base: 0,
+        correction: BoneTransform::IDENTITY,
+    }
+}
+
+/// Rigid diagnostic plate. `None` leaves the normal attachment quad in charge.
+fn prototype_equipment_quad(
+    assets: &AssetRuntime,
+    bound: &BoundAttachment,
+    world: &purgatory_skeleton::WorldPose,
+    preview_scale: f32,
+) -> Option<DrawQuad> {
+    let corners = match bound.attachment_id.as_str() {
+        "dev.arm.bracer" => BRACER_LOCAL,
+        "dev.arm.pauldron" => PAULDRON_LOCAL,
+        _ => return None,
+    };
+    let xf = compose_attachment(bound, world)?;
+    let scale = crate::skeleton_debug::sanitize_preview_scale(preview_scale);
+    let root = world
+        .get(ROOT)
+        .map(|bone| bone.translation)
+        .unwrap_or([0.0, 0.0]);
+    let pivot = scale_about_root(xf.translation, root, scale);
+    let local = corners.map(|point| [point[0] * scale, point[1] * scale]);
+    let uvs = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
+    if let Some(texture) = assets.texture_for_key(bound.visual_key_side.as_str()) {
+        Some(DrawQuad::textured_sprite(
+            texture,
+            pivot,
+            local,
+            uvs,
+            xf.rotation,
+        ))
+    } else {
+        Some(DrawQuad::convex(
+            pivot,
+            local,
+            xf.rotation,
+            [0.55, 0.42, 0.32, 1.0],
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -1092,8 +1189,8 @@ mod tests {
         assert!(original.mesh.is_none());
         assert_eq!(weighted.quads.len() + 2, original.quads.len());
         assert_eq!(rigid.quads.len(), original.quads.len());
-        assert_eq!(weighted.mesh_vertices, 15);
-        assert_eq!(weighted.mesh_indices, 48);
+        assert_eq!(weighted.mesh_vertices, 21);
+        assert_eq!(weighted.mesh_indices, 72);
         let again = presentation_draw_with_assets(
             set.bone_map(),
             entry,
@@ -1107,5 +1204,67 @@ mod tests {
         );
         assert!(again.mesh.is_none());
         assert_eq!(again.quads.len(), original.quads.len());
+        let equipped = presentation_draw_with_assets(
+            set.bone_map(),
+            entry,
+            &assets,
+            &pack,
+            scale,
+            true,
+            PresentationView::Side,
+            0,
+            ArmPrototypeParams {
+                mode: ArmPrototypeMode::Weighted,
+                diagnostic: Some(texture),
+                equipment: ArmEquipment::Full,
+                ..ArmPrototypeParams::default()
+            },
+        );
+        assert!(equipped.mesh.is_some());
+        assert_eq!(equipped.mesh_vertices, weighted.mesh_vertices);
+        assert_eq!(equipped.quads.len(), weighted.quads.len() + 2);
+        let rigid_equipped = presentation_draw_with_assets(
+            set.bone_map(),
+            entry,
+            &assets,
+            &pack,
+            scale,
+            true,
+            PresentationView::Side,
+            0,
+            ArmPrototypeParams {
+                equipment: ArmEquipment::Full,
+                ..ArmPrototypeParams::default()
+            },
+        );
+        assert!(rigid_equipped.mesh.is_none());
+        assert_eq!(rigid_equipped.quads.len(), original.quads.len());
+    }
+
+    #[test]
+    fn diagnostic_equipment_overlays_after_the_hand() {
+        let map = super::super::bone_map::BoneTargetMap::bind_humanoid_v0().unwrap();
+        assert!(prototype_attachments(map, ArmEquipment::Base).is_empty());
+        assert!(prototype_attachments(map, ArmEquipment::Sleeve).is_empty());
+        assert_eq!(
+            prototype_attachments(map, ArmEquipment::SleeveBracer).len(),
+            1
+        );
+        let attachments = prototype_attachments(map, ArmEquipment::Full);
+        assert!(
+            attachments
+                .iter()
+                .all(|attachment| attachment.coverage == CoverageMode::Overlay)
+        );
+        let plan = plan_character_draw(0, &attachments, PresentationView::Side);
+        let hand = plan
+            .iter()
+            .position(|kind| matches!(kind, PlannedKind::Base(BasePiece::HandFront)))
+            .unwrap();
+        let first_attachment = plan
+            .iter()
+            .position(|kind| matches!(kind, PlannedKind::Attachment(_)))
+            .unwrap();
+        assert!(first_attachment > hand);
     }
 }

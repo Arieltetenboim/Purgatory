@@ -1532,17 +1532,51 @@ fn draw_skeleton_tab(ui: &mut egui::Ui, frame: &DiagnosticsFrame, ui_state: &mut
                 &mut ui_state.arm_depth_sample,
                 "Depth sample (upper arm 60°)",
             );
-            ui.checkbox(&mut ui_state.arm_joint_correction, "Joint correction");
+            ui.horizontal(|ui| {
+                ui.label("Joint correction:");
+                egui::ComboBox::from_id_salt("skeleton.arm.correction")
+                    .selected_text(ui_state.arm_elbow_correction.as_str())
+                    .show_ui(ui, |ui| {
+                        for mode in crate::character_presentation::ElbowCorrection::ALL {
+                            ui.selectable_value(
+                                &mut ui_state.arm_elbow_correction,
+                                mode,
+                                mode.as_str(),
+                            );
+                        }
+                    });
+            });
             ui.checkbox(&mut ui_state.arm_pose_shading, "Pose shading");
-            ui.checkbox(&mut ui_state.arm_neutral_texture, "Neutral texture");
+            ui.horizontal(|ui| {
+                ui.label("Texture:");
+                egui::ComboBox::from_id_salt("skeleton.arm.surface")
+                    .selected_text(ui_state.arm_surface.as_str())
+                    .show_ui(ui, |ui| {
+                        for mode in crate::character_presentation::ArmSurface::ALL {
+                            ui.selectable_value(&mut ui_state.arm_surface, mode, mode.as_str());
+                        }
+                    });
+            });
+            ui.horizontal(|ui| {
+                ui.label("Equipment:");
+                egui::ComboBox::from_id_salt("skeleton.arm.equipment")
+                    .selected_text(ui_state.arm_equipment.as_str())
+                    .show_ui(ui, |ui| {
+                        for mode in crate::character_presentation::ArmEquipment::ALL {
+                            ui.selectable_value(&mut ui_state.arm_equipment, mode, mode.as_str());
+                        }
+                    });
+            });
             ui.checkbox(&mut ui_state.arm_landmarks, "Anatomical landmarks");
             ui.small(
-                "Local character only. Original is the default. Other characters stay rigid. The forearm loop sweeps 0° to 120° and back over 2.5s, and the hand follows that bone. Depth is off while the loop plays. Pause keeps the clock. Random hand motion adds local rotation and translation. Joint correction, pose shading, texture, and landmarks do not reset that clock.",
+                "Local character only. Original is the default. Other characters stay rigid. The forearm loop sweeps 0° to 120° and back over 2.5s, and the hand follows that bone. Depth is off while the loop plays. Pause keeps the clock. Correction, shading, texture, equipment, and landmarks do not reset that clock. Legacy width is the previous full-span correction. Anatomical keeps the outer mass and lets the inner side compress. The sleeve reuses this mesh. The bracer and shoulder piece are rigid. Those three are a technical proof, not production art. Judge the silhouette at 1×. Use 4× for gaps, inversions, and alignment.",
             );
             if ui_state.prototype_mesh_vertices > 0 {
                 ui.label(format!(
-                    "Elbow width {:.0}%   wrist {:.4} wu   new inversions {}",
+                    "Elbow width {:.0}%   outer {:.0}%   inner {:.0}%   wrist {:.4} wu   new inversions {}",
                     ui_state.prototype_elbow_retention * 100.0,
+                    ui_state.prototype_outer_ratio * 100.0,
+                    ui_state.prototype_inner_ratio * 100.0,
                     ui_state.prototype_wrist_error,
                     ui_state.prototype_new_inversions
                 ));
@@ -1571,7 +1605,7 @@ fn draw_skeleton_tab(ui: &mut egui::Ui, frame: &DiagnosticsFrame, ui_state: &mut
                     ""
                 }
             ));
-            ui.small("1× keeps the 1.15 baseline about planted feet. 2×, 3×, and 4× are diagnostic presentation scales. They do not change the camera, collision, feet, bind, evaluate, simulation AABB, or animation time.");
+            ui.small("1× keeps the 1.15 baseline about planted feet and is the artistic scale. 2× refines the read. 3× and 4× diagnose structural deformation and alignment. They do not change the camera, collision, feet, bind, evaluate, simulation AABB, or animation time.");
             ui.small("Joints are small opaque circular dots under the placeholders.");
             ui.small("Player collision AABBs use red outlines and are off by default.");
             ui.small("P4.2 placeholders and 8E attachment debug quads come from CharacterPresentationSet (local and remote share one path). Stage D joints remain the local S2 overlay.");

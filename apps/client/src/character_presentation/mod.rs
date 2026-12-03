@@ -15,6 +15,7 @@
 
 mod adapters;
 mod anchors;
+mod arm_authoring;
 mod bone_map;
 mod collection;
 mod compose;
@@ -44,9 +45,10 @@ pub(crate) use skeleton_input::CHARACTER_COLLISION_FOOT_OVERLAP;
 pub(crate) use skeleton_input::skeleton_root;
 pub(crate) use state::{Facing, PresentationActivity, PresentationView, immunity_flash_visible};
 pub(crate) use weighted_mesh::{
-    ArmPrototypeMode, ArmPrototypeParams, ElbowInspect, advance_arm_diagnostic,
-    diagnostic_depth_enabled, forearm_proof_radians, hand_wander, register_diagnostic_arm_texture,
-    register_neutral_arm_texture,
+    ArmEquipment, ArmPrototypeMode, ArmPrototypeParams, ArmSurface, ElbowCorrection, ElbowInspect,
+    advance_arm_diagnostic, diagnostic_depth_enabled, forearm_proof_radians, hand_wander,
+    register_anatomical_arm_texture, register_diagnostic_arm_texture, register_equipment_textures,
+    register_neutral_arm_texture, register_sleeve_arm_texture,
 };
 
 #[cfg(test)]

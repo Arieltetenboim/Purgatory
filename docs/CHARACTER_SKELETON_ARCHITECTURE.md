@@ -178,6 +178,20 @@ Animation/rig policy (not a `purgatory-skeleton` math restriction): rigid cutout
 
 S3 generalizes to remotes/NPCs and lifecycle. Player collision AABBs use one red-outline Debug toggle and are off by default; NPC/Mob debug bounds have a separate off-by-default toggle.
 
+## Approved presentation reference
+
+The owner-approved artistic reference for character presentation is `Graphic/character/reference/approved_clothed_chibi_beside_mannequin.png`. It is the clothed chibi beside the base mannequin. The environment, interface, and diagnostic numbers in that image are not runtime requirements.
+
+Durable read of that reference:
+
+- Stylized chibi proportions: a large head, a compact body, and short substantial limbs.
+- A clean readable silhouette with controlled dark contours and rounded anatomical forms.
+- Elbows and knees carry a little extra mass. A joint is a rounded form with a local color change, not only a mathematical pivot.
+- Shading stays restrained and mostly matte. Volume comes from the form, a local authored color, and a subtle pose-dependent shade. Those three stay distinct.
+- Clothing follows the anatomy. Cloth, leather, and rigid armor stay visually distinct. Rigid armor does not deform like skin.
+
+This note does not move mesh deformation into `purgatory-skeleton`. The near-arm experiment lives in the client presentation prototype.
+
 ## Explicitly out of scope (all current roadmap stages)
 
 Sprites, textures, atlases, Character Lab, Hub editors, IK, mesh deformation, physics bones, socket gameplay, inventory, recolor, protocol facing, server-side animation.

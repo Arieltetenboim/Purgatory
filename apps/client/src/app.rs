@@ -263,6 +263,8 @@ struct ClientApp {
     character_visual_pack: crate::character_assets::CharacterVisualPack,
     diagnostic_arm_texture: crate::renderer::SpriteTextureId,
     neutral_arm_texture: crate::renderer::SpriteTextureId,
+    anatomical_arm_texture: crate::renderer::SpriteTextureId,
+    sleeve_arm_texture: crate::renderer::SpriteTextureId,
     frontend_base_preview: crate::character_presentation::FrontendCharacterPreview,
     #[cfg(feature = "dev-diagnostics")]
     debug: Option<DebugOverlay>,
@@ -419,6 +421,11 @@ impl ClientApp {
             crate::character_presentation::register_diagnostic_arm_texture(&mut asset_runtime)?;
         let neutral_arm_texture =
             crate::character_presentation::register_neutral_arm_texture(&mut asset_runtime)?;
+        let anatomical_arm_texture =
+            crate::character_presentation::register_anatomical_arm_texture(&mut asset_runtime)?;
+        let sleeve_arm_texture =
+            crate::character_presentation::register_sleeve_arm_texture(&mut asset_runtime)?;
+        crate::character_presentation::register_equipment_textures(&mut asset_runtime)?;
         let mut monster_sheets = HashMap::new();
         for presentation in registry.iter_monster_presentations() {
             match SpriteSheet::from_sprite_id(&mut asset_runtime, &presentation.sprite_id) {
@@ -474,6 +481,8 @@ impl ClientApp {
             character_visual_pack,
             diagnostic_arm_texture,
             neutral_arm_texture,
+            anatomical_arm_texture,
+            sleeve_arm_texture,
             #[cfg(feature = "dev-diagnostics")]
             debug: None,
             clock: SimulationClock::new(),
@@ -3271,13 +3280,26 @@ impl ClientApp {
                                             debug.ui.arm_depth_sample,
                                             debug.ui.forearm_proof_playing,
                                         ),
-                                    correct_elbow: debug.ui.arm_joint_correction,
+                                    correction: debug.ui.arm_elbow_correction,
                                     pose_shading: debug.ui.arm_pose_shading,
                                     landmarks: debug.ui.arm_landmarks,
-                                    diagnostic: Some(if debug.ui.arm_neutral_texture {
-                                        self.neutral_arm_texture
-                                    } else {
-                                        self.diagnostic_arm_texture
+                                    surface: debug.ui.arm_surface,
+                                    equipment: debug.ui.arm_equipment,
+                                    diagnostic: Some(match debug.ui.arm_surface {
+                                        crate::character_presentation::ArmSurface::Checker => {
+                                            self.diagnostic_arm_texture
+                                        }
+                                        crate::character_presentation::ArmSurface::Neutral => {
+                                            self.neutral_arm_texture
+                                        }
+                                        crate::character_presentation::ArmSurface::Anatomical
+                                            if debug.ui.arm_equipment.uses_sleeve() =>
+                                        {
+                                            self.sleeve_arm_texture
+                                        }
+                                        crate::character_presentation::ArmSurface::Anatomical => {
+                                            self.anatomical_arm_texture
+                                        }
                                     }),
                                     quad_budget: crate::renderer::MAX_QUADS
                                         .saturating_sub(quads.len()),
@@ -3309,6 +3331,8 @@ impl ClientApp {
                                 debug.ui.prototype_correct_us = draw.correct_us;
                                 debug.ui.prototype_shade_us = draw.shade_us;
                                 debug.ui.prototype_elbow_retention = draw.metrics.elbow_width_ratio;
+                                debug.ui.prototype_outer_ratio = draw.metrics.outer_offset_ratio;
+                                debug.ui.prototype_inner_ratio = draw.metrics.inner_offset_ratio;
                                 debug.ui.prototype_wrist_error = draw.metrics.wrist_error;
                                 debug.ui.prototype_new_inversions = draw.metrics.new_inversions;
                                 debug.ui.prototype_prepare_us = draw.prepare_us;
