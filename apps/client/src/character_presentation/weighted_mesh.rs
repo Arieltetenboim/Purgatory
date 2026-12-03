@@ -102,11 +102,17 @@ impl ElbowInspect {
     }
 }
 
+/// One full 0° → 120° → 0° forearm sweep.
+pub(crate) const FOREARM_PROOF_PERIOD: f32 = 2.5;
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ArmPrototypeParams {
     pub mode: ArmPrototypeMode,
     pub wireframe: bool,
     pub elbow: ElbowInspect,
+    /// Playing forearm-loop angle. `None` leaves the manual elbow inspect in charge.
+    pub forearm_radians: Option<f32>,
+    pub hand_wander: Option<([f32; 2], f32)>,
     pub depth_sample: bool,
     pub diagnostic: Option<SpriteTextureId>,
     pub quad_budget: usize,
@@ -118,6 +124,8 @@ impl Default for ArmPrototypeParams {
             mode: ArmPrototypeMode::Original,
             wireframe: false,
             elbow: ElbowInspect::Off,
+            forearm_radians: None,
+            hand_wander: None,
             depth_sample: false,
             diagnostic: None,
             quad_budget: usize::MAX,
@@ -130,7 +138,81 @@ impl ArmPrototypeParams {
     pub(crate) fn is_passthrough(self) -> bool {
         self.mode == ArmPrototypeMode::Original
             && self.elbow == ElbowInspect::Off
+            && self.forearm_radians.is_none()
+            && self.hand_wander.is_none()
             && !self.depth_sample
+    }
+}
+
+/// Cosine sweep: 0° at the start, 120° at the midpoint, 0° at the period.
+#[must_use]
+pub(crate) fn forearm_proof_radians(elapsed: f32) -> f32 {
+    let wrapped = if elapsed.is_finite() {
+        elapsed.rem_euclid(FOREARM_PROOF_PERIOD)
+    } else {
+        0.0
+    };
+    let phase = (wrapped / FOREARM_PROOF_PERIOD) * std::f32::consts::TAU;
+    60.0_f32.to_radians() * (1.0 - phase.cos())
+}
+
+/// Depth projection is off for the whole time the forearm loop is playing.
+#[must_use]
+pub(crate) fn diagnostic_depth_enabled(requested: bool, forearm_playing: bool) -> bool {
+    requested && !forearm_playing
+}
+
+/// Deterministic wander so pause freezes the hand and mode changes do not reseed it.
+#[must_use]
+pub(crate) fn hand_wander(elapsed: f32) -> ([f32; 2], f32) {
+    let t = if elapsed.is_finite() { elapsed } else { 0.0 };
+    (
+        [
+            0.04 * (t * 2.1).sin() + 0.02 * (t * 5.3).sin(),
+            0.035 * (t * 1.7).cos() + 0.015 * (t * 4.4).sin(),
+        ],
+        0.45 * (t * 1.3).sin() + 0.25 * (t * 3.7).cos(),
+    )
+}
+
+pub(crate) fn advance_arm_diagnostic(
+    playing: bool,
+    elapsed: &mut f32,
+    wander: bool,
+    wander_elapsed: &mut f32,
+    dt: f32,
+) {
+    let step = if dt.is_finite() && dt > 0.0 {
+        dt.min(0.1)
+    } else {
+        0.0
+    };
+    if playing {
+        *elapsed += step;
+    }
+    if wander {
+        *wander_elapsed += step;
+    }
+}
+
+/// Draw-only. Sets the near forearm rotation and, when requested, a hand-local offset.
+/// Other bones, including the upper arm and torso, are left as they were.
+pub(crate) fn apply_arm_diagnostic(
+    local: &mut LocalPose,
+    forearm_radians: Option<f32>,
+    hand_wander: Option<([f32; 2], f32)>,
+) {
+    if let Some(radians) = forearm_radians
+        && let Some(forearm) = local.get_mut(LOWER_ARM_FRONT)
+    {
+        forearm.rotation = radians;
+    }
+    if let Some((delta, rotation)) = hand_wander
+        && let Some(hand) = local.get_mut(HAND_FRONT)
+    {
+        hand.translation[0] += delta[0];
+        hand.translation[1] += delta[1];
+        hand.rotation += rotation;
     }
 }
 
@@ -764,5 +846,95 @@ mod tests {
             front_arm_draw_kind(true, true, ArmPrototypeMode::Original, true),
             FrontArmDraw::Rigid
         );
+    }
+
+    #[test]
+    fn forearm_loop_sweeps_zero_to_one_twenty_and_back() {
+        let degrees = |elapsed| forearm_proof_radians(elapsed).to_degrees();
+        assert!(degrees(0.0).abs() < 1e-3);
+        assert!((degrees(FOREARM_PROOF_PERIOD * 0.5) - 120.0).abs() < 1e-3);
+        assert!(degrees(FOREARM_PROOF_PERIOD).abs() < 1e-3);
+        assert!((degrees(FOREARM_PROOF_PERIOD + 1.25) - 120.0).abs() < 1e-3);
+        let mut previous = 0.0_f32;
+        for step in 1..8 {
+            let angle = degrees(1.25 * step as f32 / 8.0);
+            assert!(angle > previous);
+            previous = angle;
+        }
+    }
+
+    #[test]
+    fn forearm_clock_pauses_without_clearing_and_depth_stays_off_while_playing() {
+        let mut elapsed = 1.1;
+        let mut wander = 0.4;
+        advance_arm_diagnostic(true, &mut elapsed, true, &mut wander, 0.05);
+        assert!((elapsed - 1.15).abs() < EPS);
+        assert!((wander - 0.45).abs() < EPS);
+        advance_arm_diagnostic(false, &mut elapsed, false, &mut wander, 0.05);
+        assert!((elapsed - 1.15).abs() < EPS);
+        assert!((wander - 0.45).abs() < EPS);
+        advance_arm_diagnostic(false, &mut elapsed, true, &mut wander, f32::NAN);
+        assert!((wander - 0.45).abs() < EPS);
+        assert!(!diagnostic_depth_enabled(true, true));
+        assert!(diagnostic_depth_enabled(true, false));
+        assert!(!diagnostic_depth_enabled(false, false));
+    }
+
+    #[test]
+    fn forearm_proof_holds_the_upper_body_and_the_hand_inherits_it() {
+        use purgatory_skeleton::TORSO;
+        let def = humanoid_v0();
+        let bind = LocalPose::from_bind(def);
+        let mut posed = LocalPose::from_bind(def);
+        let angle = 90.0_f32.to_radians();
+        apply_arm_diagnostic(&mut posed, Some(angle), None);
+        for bone in [UPPER_ARM_FRONT, TORSO, purgatory_skeleton::ROOT] {
+            let before = bind.get(bone).unwrap();
+            let after = posed.get(bone).unwrap();
+            assert_near(after.translation, before.translation);
+            assert!((after.rotation - before.rotation).abs() < EPS);
+        }
+        assert!((posed.get(LOWER_ARM_FRONT).unwrap().rotation - angle).abs() < EPS);
+        assert_near(
+            posed.get(HAND_FRONT).unwrap().translation,
+            bind.get(HAND_FRONT).unwrap().translation,
+        );
+        let mut world = WorldPose::new(def);
+        evaluate(def, &posed, &mut world).unwrap();
+        let forearm = world.get(LOWER_ARM_FRONT).unwrap();
+        let hand_local = posed.get(HAND_FRONT).unwrap();
+        assert_near(
+            world.get(HAND_FRONT).unwrap().translation,
+            forearm.transform_point(hand_local.translation),
+        );
+        assert!(
+            (world.get(HAND_FRONT).unwrap().rotation - (forearm.rotation + hand_local.rotation))
+                .abs()
+                < EPS
+        );
+        let mut bind_world = WorldPose::new(def);
+        evaluate(def, &bind, &mut bind_world).unwrap();
+        assert_near(
+            world.get(UPPER_ARM_FRONT).unwrap().translation,
+            bind_world.get(UPPER_ARM_FRONT).unwrap().translation,
+        );
+        assert_near(
+            world.get(TORSO).unwrap().translation,
+            bind_world.get(TORSO).unwrap().translation,
+        );
+        let (delta, spin) = hand_wander(0.3);
+        apply_arm_diagnostic(&mut posed, None, Some((delta, spin)));
+        let hand = posed.get(HAND_FRONT).unwrap();
+        let bind_hand = bind.get(HAND_FRONT).unwrap();
+        assert_near(
+            hand.translation,
+            [
+                bind_hand.translation[0] + delta[0],
+                bind_hand.translation[1] + delta[1],
+            ],
+        );
+        assert!((hand.rotation - (bind_hand.rotation + spin)).abs() < EPS);
+        assert_eq!(near_arm_mesh().vertices().len(), 15);
+        assert_eq!(near_arm_mesh().indices().len(), 48);
     }
 }

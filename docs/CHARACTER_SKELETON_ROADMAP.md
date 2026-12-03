@@ -43,7 +43,7 @@ Full 16-bone pose is still **evaluated** every presented frame. Stage D draws ev
 
 **P4.2** (directional read / depth cues): back hip pulled inward to `+0.04` (still `front.x < back.x`). Front shoulder `+0.08`, back shoulder `−0.10`. Head lead `+0.07` with a 3/4 convex head silhouette. Torso far-half is a darker geometric split; front limbs brighter than back. Back forearm has a mild `+0.50` rad (~29°) elbow bend so the far hand peeks toward +X (RIGHT), still behind the torso. Neutral hang; no Idle pose. Awaits owner visual confirmation.
 
-Client debug overlay has a dedicated **Skeleton** tab (View / Inspect / Proof). **1.15×** is the baseline character presentation size about the skeleton root / feet. 2× Debug Preview does not write bind data, Local/World pose, or the simulation AABB.
+Client debug overlay has a dedicated **Skeleton** tab (View / Inspect / Proof). **1.15×** is the baseline character presentation size about the skeleton root / feet. The Skeleton tab preview selector (1× / 2× / 3× / 4×) does not write bind data, Local/World pose, animation time, or the simulation AABB. 1× keeps 1.15.
 
 **Do not start S3** until instructed.
 

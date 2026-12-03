@@ -44,7 +44,8 @@ pub(crate) use skeleton_input::CHARACTER_COLLISION_FOOT_OVERLAP;
 pub(crate) use skeleton_input::skeleton_root;
 pub(crate) use state::{Facing, PresentationActivity, PresentationView, immunity_flash_visible};
 pub(crate) use weighted_mesh::{
-    ArmPrototypeMode, ArmPrototypeParams, ElbowInspect, register_diagnostic_arm_texture,
+    ArmPrototypeMode, ArmPrototypeParams, ElbowInspect, advance_arm_diagnostic,
+    diagnostic_depth_enabled, forearm_proof_radians, hand_wander, register_diagnostic_arm_texture,
 };
 
 #[cfg(test)]

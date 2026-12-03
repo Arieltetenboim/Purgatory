@@ -1465,10 +1465,20 @@ fn draw_skeleton_tab(ui: &mut egui::Ui, frame: &DiagnosticsFrame, ui_state: &mut
                 &mut ui_state.show_player_aabbs,
                 "Show Player AABBs",
             );
-            ui.checkbox(
-                &mut ui_state.skeleton_debug_preview_2x,
-                "2× Debug Preview",
-            );
+            ui.horizontal(|ui| {
+                ui.label("Debug preview:");
+                egui::ComboBox::from_id_salt("skeleton.preview.scale")
+                    .selected_text(ui_state.skeleton_debug_preview_scale.as_str())
+                    .show_ui(ui, |ui| {
+                        for scale in crate::skeleton_debug::DebugPreviewScale::ALL {
+                            ui.selectable_value(
+                                &mut ui_state.skeleton_debug_preview_scale,
+                                scale,
+                                scale.as_str(),
+                            );
+                        }
+                    });
+            });
             ui.separator();
             ui.label("Weighted arm prototype");
             egui::ComboBox::from_id_salt("skeleton.arm.prototype")
@@ -1497,12 +1507,33 @@ fn draw_skeleton_tab(ui: &mut egui::Ui, frame: &DiagnosticsFrame, ui_state: &mut
                         }
                     });
             });
+            ui.horizontal(|ui| {
+                if ui.button("Play").clicked() {
+                    ui_state.forearm_proof_playing = true;
+                }
+                if ui.button("Pause").clicked() {
+                    ui_state.forearm_proof_playing = false;
+                }
+                ui.label(format!(
+                    "Forearm loop {}  {:.0}°",
+                    if ui_state.forearm_proof_playing {
+                        "playing"
+                    } else {
+                        "paused"
+                    },
+                    crate::character_presentation::forearm_proof_radians(
+                        ui_state.forearm_proof_elapsed,
+                    )
+                    .to_degrees()
+                ));
+            });
+            ui.checkbox(&mut ui_state.arm_hand_wander, "Random hand motion");
             ui.checkbox(
                 &mut ui_state.arm_depth_sample,
                 "Depth sample (upper arm 60°)",
             );
             ui.small(
-                "Local character only. Original is the default. Other characters stay rigid. Depth sample is a prototype limitation, not a new depth model.",
+                "Local character only. Original is the default. Other characters stay rigid. The forearm loop sweeps 0° to 120° and back over 2.5s, and the hand follows that bone. Depth is off while the loop plays. Pause keeps the clock. Random hand motion adds local rotation and translation.",
             );
             ui.label(format!(
                 "Skin {} µs   Prepare {} µs   Submit {} µs (previous frame)",
@@ -1526,7 +1557,7 @@ fn draw_skeleton_tab(ui: &mut egui::Ui, frame: &DiagnosticsFrame, ui_state: &mut
                     ""
                 }
             ));
-            ui.small("Base presentation: 1.15× about planted feet. 2× Debug Preview is diagnostic only; it does not change the 1.15 baseline, bind, evaluate, or simulation AABB.");
+            ui.small("1× keeps the 1.15 baseline about planted feet. 2×, 3×, and 4× are diagnostic presentation scales. They do not change the camera, collision, feet, bind, evaluate, simulation AABB, or animation time.");
             ui.small("Joints are small opaque circular dots under the placeholders.");
             ui.small("Player collision AABBs use red outlines and are off by default.");
             ui.small("P4.2 placeholders and 8E attachment debug quads come from CharacterPresentationSet (local and remote share one path). Stage D joints remain the local S2 overlay.");

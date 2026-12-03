@@ -117,9 +117,9 @@ pub struct DebugUiState {
     pub selected_animation_sample_t: f32,
     /// Last known playing flag mirrored from App for Proof UI.
     pub animation_player_playing: bool,
-    /// Diagnostic 2× presentation preview about planted feet. Off = 1.15× baseline.
-    /// Does not write bind / Local / World pose / AABB.
-    pub skeleton_debug_preview_2x: bool,
+    /// Diagnostic presentation preview about planted feet. `X1` is the 1.15 baseline.
+    /// Does not write bind / Local / World pose / AABB, and does not own animation time.
+    pub skeleton_debug_preview_scale: crate::skeleton_debug::DebugPreviewScale,
     /// RF0 isolated rotated/translating quads (existing world pass).
     pub show_rf_scene: bool,
     /// RF1.5/RF2 simultaneous compositor (does not use gameplay Render Scale).
@@ -169,6 +169,12 @@ pub struct DebugUiState {
     pub arm_prototype_wireframe: bool,
     pub arm_elbow_inspect: crate::character_presentation::ElbowInspect,
     pub arm_depth_sample: bool,
+    /// Forearm loop clock. Play and pause do not clear it. Mode and scale changes do not either.
+    pub forearm_proof_playing: bool,
+    pub forearm_proof_elapsed: f32,
+    /// Extra hand-local rotation and translation. Its clock is independent of the forearm loop.
+    pub arm_hand_wander: bool,
+    pub arm_hand_wander_elapsed: f32,
     pub prototype_skin_us: u32,
     pub prototype_prepare_us: u32,
     pub prototype_submit_us: u32,
@@ -236,7 +242,7 @@ impl Default for DebugUiState {
             request_animation_reset: false,
             selected_animation_sample_t: 0.0,
             animation_player_playing: false,
-            skeleton_debug_preview_2x: false,
+            skeleton_debug_preview_scale: crate::skeleton_debug::DebugPreviewScale::X1,
             show_rf_scene: false,
             show_rf_ab: false,
             rf_freeze_camera: false,
@@ -270,6 +276,10 @@ impl Default for DebugUiState {
             arm_prototype_wireframe: false,
             arm_elbow_inspect: crate::character_presentation::ElbowInspect::Off,
             arm_depth_sample: false,
+            forearm_proof_playing: false,
+            forearm_proof_elapsed: 0.0,
+            arm_hand_wander: false,
+            arm_hand_wander_elapsed: 0.0,
             prototype_skin_us: 0,
             prototype_prepare_us: 0,
             prototype_submit_us: 0,
@@ -488,6 +498,43 @@ mod tests {
                 .abs()
                 < f32::EPSILON
         );
+    }
+
+    #[test]
+    fn debug_preview_scale_defaults_to_baseline_and_leaves_animation_time() {
+        use crate::skeleton_debug::{
+            CHARACTER_VISUAL_SCALE_115, DebugPreviewScale, character_visual_scale,
+        };
+        let mut ui = DebugUiState::default();
+        assert_eq!(ui.skeleton_debug_preview_scale, DebugPreviewScale::X1);
+        assert!(
+            (character_visual_scale(ui.skeleton_debug_preview_scale) - CHARACTER_VISUAL_SCALE_115)
+                .abs()
+                < 1e-4
+        );
+        ui.selected_animation_sample_t = 0.37;
+        ui.skeleton_a1_sample_t = 0.37;
+        ui.request_animation_reset = false;
+        for scale in [
+            DebugPreviewScale::X2,
+            DebugPreviewScale::X3,
+            DebugPreviewScale::X4,
+            DebugPreviewScale::X1,
+        ] {
+            ui.skeleton_debug_preview_scale = scale;
+            assert!((ui.selected_animation_sample_t - 0.37).abs() < 1e-6);
+            assert!((ui.skeleton_a1_sample_t - 0.37).abs() < 1e-6);
+            assert!(!ui.request_animation_reset);
+        }
+        ui.forearm_proof_elapsed = 1.2;
+        ui.arm_hand_wander_elapsed = 0.4;
+        ui.forearm_proof_playing = true;
+        ui.arm_prototype_mode = crate::character_presentation::ArmPrototypeMode::Weighted;
+        ui.arm_elbow_inspect = crate::character_presentation::ElbowInspect::Deg90;
+        ui.forearm_proof_playing = false;
+        assert!((ui.forearm_proof_elapsed - 1.2).abs() < 1e-6);
+        assert!((ui.arm_hand_wander_elapsed - 0.4).abs() < 1e-6);
+        assert!((ui.selected_animation_sample_t - 0.37).abs() < 1e-6);
     }
 
     #[test]

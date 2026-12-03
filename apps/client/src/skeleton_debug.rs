@@ -67,6 +67,45 @@ pub const CHARACTER_VISUAL_SCALE_1: f32 = 1.0;
 pub const CHARACTER_VISUAL_SCALE_115: f32 = 1.15;
 /// Diagnostic inspection scale. Does not change the 1.15 baseline or skeleton data.
 pub const CHARACTER_VISUAL_SCALE_2: f32 = 2.0;
+/// Diagnostic inspection scale. Presentation only.
+pub const CHARACTER_VISUAL_SCALE_3: f32 = 3.0;
+/// Diagnostic inspection scale. Presentation only.
+pub const CHARACTER_VISUAL_SCALE_4: f32 = 4.0;
+
+/// Skeleton-tab preview size. `X1` is the current 1.15 baseline.
+/// Larger steps are draw-only and do not change camera, collision, or pose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum DebugPreviewScale {
+    #[default]
+    X1,
+    X2,
+    X3,
+    X4,
+}
+
+impl DebugPreviewScale {
+    pub const ALL: [Self; 4] = [Self::X1, Self::X2, Self::X3, Self::X4];
+
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::X1 => "1×",
+            Self::X2 => "2×",
+            Self::X3 => "3×",
+            Self::X4 => "4×",
+        }
+    }
+
+    #[must_use]
+    pub fn presentation_scale(self) -> f32 {
+        match self {
+            Self::X1 => CHARACTER_VISUAL_SCALE_115,
+            Self::X2 => CHARACTER_VISUAL_SCALE_2,
+            Self::X3 => CHARACTER_VISUAL_SCALE_3,
+            Self::X4 => CHARACTER_VISUAL_SCALE_4,
+        }
+    }
+}
 const P1_PLACEHOLDERS: usize = 3;
 const P1_BACK_PLACEHOLDERS: usize = 3;
 const P2_PLACEHOLDERS: usize = 3;
@@ -282,7 +321,7 @@ fn apply_front_arm_proof(local: &mut LocalPose, proof: FrontArmProof) {
 /// Stage D joints/connections plus P4 placeholder body.
 /// Draw order (placeholders, back → front): back arm, back leg, torso far shade,
 /// torso, front leg, head, front arm.
-/// `preview_scale` is presentation-only (1.15 baseline, or 2.0 debug preview).
+/// `preview_scale` is presentation-only (1.15 baseline, or 2.0 / 3.0 / 4.0 debug preview).
 /// Joint markers are small opaque circular dots; connection bars get thinner as the figure grows.
 /// Placeholders and joints are **world units** and draw in the scaled world pass
 /// with platforms and parallax. Render Scale changes sampling, not authored size.
@@ -882,23 +921,25 @@ pub fn scale_about_root(point: [f32; 2], root: [f32; 2], scale: f32) -> [f32; 2]
 }
 
 #[must_use]
-pub fn character_visual_scale(debug_preview_2x: bool) -> f32 {
-    if debug_preview_2x {
-        CHARACTER_VISUAL_SCALE_2
-    } else {
-        CHARACTER_VISUAL_SCALE_115
-    }
+pub fn character_visual_scale(preview: DebugPreviewScale) -> f32 {
+    preview.presentation_scale()
 }
 
 #[must_use]
 pub fn sanitize_preview_scale(scale: f32) -> f32 {
-    if (scale - CHARACTER_VISUAL_SCALE_2).abs() < 1e-4 {
-        CHARACTER_VISUAL_SCALE_2
-    } else if (scale - CHARACTER_VISUAL_SCALE_1).abs() < 1e-4 {
-        CHARACTER_VISUAL_SCALE_1
-    } else {
-        CHARACTER_VISUAL_SCALE_115
+    const KNOWN: [f32; 5] = [
+        CHARACTER_VISUAL_SCALE_1,
+        CHARACTER_VISUAL_SCALE_2,
+        CHARACTER_VISUAL_SCALE_3,
+        CHARACTER_VISUAL_SCALE_4,
+        CHARACTER_VISUAL_SCALE_115,
+    ];
+    for known in KNOWN {
+        if (scale - known).abs() < 1e-4 {
+            return known;
+        }
     }
+    CHARACTER_VISUAL_SCALE_115
 }
 
 /// Local-player presentation AABB center. Simulation AABB is not scaled; feet stay at `presented_root`.
@@ -2281,8 +2322,19 @@ mod tests {
             assert!((world.rotation - worlds_before[i as usize].1).abs() < EPS);
         }
         assert!((CHARACTER_VISUAL_SCALE_115 - 1.15).abs() < EPS);
-        assert!((character_visual_scale(false) - CHARACTER_VISUAL_SCALE_115).abs() < EPS);
-        assert!((character_visual_scale(true) - CHARACTER_VISUAL_SCALE_2).abs() < EPS);
+        assert!(
+            (character_visual_scale(DebugPreviewScale::X1) - CHARACTER_VISUAL_SCALE_115).abs()
+                < EPS
+        );
+        assert!(
+            (character_visual_scale(DebugPreviewScale::X2) - CHARACTER_VISUAL_SCALE_2).abs() < EPS
+        );
+        assert!(
+            (character_visual_scale(DebugPreviewScale::X3) - CHARACTER_VISUAL_SCALE_3).abs() < EPS
+        );
+        assert!(
+            (character_visual_scale(DebugPreviewScale::X4) - CHARACTER_VISUAL_SCALE_4).abs() < EPS
+        );
         assert!(
             (sanitize_preview_scale(CHARACTER_VISUAL_SCALE_2) - CHARACTER_VISUAL_SCALE_2).abs()
                 < EPS
@@ -2494,7 +2546,13 @@ mod tests {
                 (xf.translation, xf.rotation)
             })
             .collect();
-        let _ = skeleton_debug_quads(humanoid_v0(), rig.world(), CHARACTER_VISUAL_SCALE_2);
+        for scale in [
+            CHARACTER_VISUAL_SCALE_2,
+            CHARACTER_VISUAL_SCALE_3,
+            CHARACTER_VISUAL_SCALE_4,
+        ] {
+            let _ = skeleton_debug_quads(humanoid_v0(), rig.world(), scale);
+        }
         for i in 0u8..16 {
             let local = rig.local().get(BoneIndex::from_u8(i)).unwrap();
             assert!(tr_eq(local.translation, locals_before[i as usize].0));
@@ -2502,10 +2560,30 @@ mod tests {
         }
         let size_1 = preview_local_player_size(CHARACTER_VISUAL_SCALE_1);
         let size_2 = preview_local_player_size(CHARACTER_VISUAL_SCALE_2);
+        let size_3 = preview_local_player_size(CHARACTER_VISUAL_SCALE_3);
+        let size_4 = preview_local_player_size(CHARACTER_VISUAL_SCALE_4);
         assert_eq!(size_1, [HALF[0] * 2.0, HALF[1] * 2.0]);
         assert!((size_2[0] - HALF[0] * 2.0 * CHARACTER_VISUAL_SCALE_2).abs() < EPS);
+        assert!((size_3[0] - HALF[0] * 2.0 * CHARACTER_VISUAL_SCALE_3).abs() < EPS);
+        assert!((size_4[0] - HALF[0] * 2.0 * CHARACTER_VISUAL_SCALE_4).abs() < EPS);
         assert_ne!(size_1, size_2);
+        assert_ne!(size_2, size_3);
+        assert_ne!(size_3, size_4);
         assert!((CHARACTER_VISUAL_SCALE_115 - 1.15).abs() < EPS);
+        let root = [4.0, 1.0];
+        for scale in [
+            CHARACTER_VISUAL_SCALE_115,
+            CHARACTER_VISUAL_SCALE_2,
+            CHARACTER_VISUAL_SCALE_3,
+            CHARACTER_VISUAL_SCALE_4,
+        ] {
+            assert!(tr_eq(scale_about_root(root, root, scale), root));
+        }
+        let raised = scale_about_root([4.0, 2.0], root, CHARACTER_VISUAL_SCALE_4);
+        assert!((raised[0] - root[0]).abs() < EPS);
+        assert!((raised[1] - 5.0).abs() < EPS);
+        let fallback = scale_about_root([4.0, 2.0], root, 9.0);
+        assert!((fallback[1] - (root[1] + CHARACTER_VISUAL_SCALE_115)).abs() < EPS);
     }
 
     #[test]
@@ -2516,6 +2594,8 @@ mod tests {
             CHARACTER_VISUAL_SCALE_1,
             CHARACTER_VISUAL_SCALE_115,
             CHARACTER_VISUAL_SCALE_2,
+            CHARACTER_VISUAL_SCALE_3,
+            CHARACTER_VISUAL_SCALE_4,
         ] {
             let quads = skeleton_debug_quads(humanoid_v0(), rig.world(), scale);
             assert_eq!(quads[quads.len() - PLACEHOLDERS..].len(), PLACEHOLDERS);

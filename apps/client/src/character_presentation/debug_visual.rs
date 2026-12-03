@@ -19,8 +19,8 @@ use super::resolve::BoundAttachment;
 use super::state::Facing;
 use super::state::PresentationView;
 use super::weighted_mesh::{
-    ArmPrototypeParams, FrontArmDraw, SkinnedSample, front_arm_draw_kind, near_arm_mesh,
-    near_arm_segments, skin_reused,
+    ArmPrototypeParams, FrontArmDraw, SkinnedSample, apply_arm_diagnostic, front_arm_draw_kind,
+    near_arm_mesh, near_arm_segments, skin_reused,
 };
 use crate::asset_runtime::{AssetRuntime, ResolvedVisual};
 use crate::character_assets::CharacterVisualPack;
@@ -369,17 +369,13 @@ fn overridden_world(
     entry: &CharacterPresentationEntry,
     params: ArmPrototypeParams,
 ) -> Option<purgatory_skeleton::WorldPose> {
-    let elbow = params.elbow.radians();
-    if elbow.is_none() && !params.depth_sample {
+    let forearm = params.forearm_radians.or_else(|| params.elbow.radians());
+    if forearm.is_none() && params.hand_wander.is_none() && !params.depth_sample {
         return None;
     }
     let def = purgatory_skeleton::humanoid_v0();
     let mut local = entry.prepared().local.clone();
-    if let Some(radians) = elbow
-        && let Some(forearm) = local.get_mut(purgatory_skeleton::LOWER_ARM_FRONT)
-    {
-        forearm.rotation = radians;
-    }
+    apply_arm_diagnostic(&mut local, forearm, params.hand_wander);
     if params.depth_sample {
         let mut depth = purgatory_animation::DepthPose::zeros(def.bone_count());
         depth.set(purgatory_skeleton::UPPER_ARM_FRONT, 60.0_f32.to_radians());

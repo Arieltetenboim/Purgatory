@@ -1096,6 +1096,19 @@ impl ClientApp {
         }
     }
 
+    #[cfg(feature = "dev-diagnostics")]
+    fn advance_arm_diagnostic(&mut self, frame_dt: f32) {
+        if let Some(debug) = self.debug.as_mut() {
+            crate::character_presentation::advance_arm_diagnostic(
+                debug.ui.forearm_proof_playing,
+                &mut debug.ui.forearm_proof_elapsed,
+                debug.ui.arm_hand_wander,
+                &mut debug.ui.arm_hand_wander_elapsed,
+                frame_dt,
+            );
+        }
+    }
+
     fn next_equipment_seq(&mut self) -> u32 {
         self.equipment_seq = self.equipment_seq.saturating_add(1);
         self.equipment_seq
@@ -2941,6 +2954,8 @@ impl ClientApp {
         let fade_dt = frame_dt;
         #[cfg(feature = "dev-diagnostics")]
         self.resolve_selected_animation_sample_t(frame_dt);
+        #[cfg(feature = "dev-diagnostics")]
+        self.advance_arm_diagnostic(frame_dt);
         if simulation_should_advance(self.lifecycle.screen())
             && !self.frontend_runtime.gameplay_input_locked()
         {
@@ -3127,7 +3142,7 @@ impl ClientApp {
                                 .as_ref()
                                 .map(|d| {
                                     crate::skeleton_debug::character_visual_scale(
-                                        d.ui.skeleton_debug_preview_2x,
+                                        d.ui.skeleton_debug_preview_scale,
                                     )
                                 })
                                 .unwrap_or(crate::skeleton_debug::CHARACTER_VISUAL_SCALE_115)
@@ -3167,7 +3182,7 @@ impl ClientApp {
                             .as_ref()
                             .map(|d| {
                                 crate::skeleton_debug::character_visual_scale(
-                                    d.ui.skeleton_debug_preview_2x,
+                                    d.ui.skeleton_debug_preview_scale,
                                 )
                             })
                             .unwrap_or(crate::skeleton_debug::CHARACTER_VISUAL_SCALE_115)
@@ -3237,7 +3252,21 @@ impl ClientApp {
                                     mode: debug.ui.arm_prototype_mode,
                                     wireframe: debug.ui.arm_prototype_wireframe,
                                     elbow: debug.ui.arm_elbow_inspect,
-                                    depth_sample: debug.ui.arm_depth_sample,
+                                    forearm_radians: debug.ui.forearm_proof_playing.then(|| {
+                                        crate::character_presentation::forearm_proof_radians(
+                                            debug.ui.forearm_proof_elapsed,
+                                        )
+                                    }),
+                                    hand_wander: debug.ui.arm_hand_wander.then(|| {
+                                        crate::character_presentation::hand_wander(
+                                            debug.ui.arm_hand_wander_elapsed,
+                                        )
+                                    }),
+                                    depth_sample:
+                                        crate::character_presentation::diagnostic_depth_enabled(
+                                            debug.ui.arm_depth_sample,
+                                            debug.ui.forearm_proof_playing,
+                                        ),
                                     diagnostic: Some(self.diagnostic_arm_texture),
                                     quad_budget: crate::renderer::MAX_QUADS
                                         .saturating_sub(quads.len()),
@@ -4131,7 +4160,7 @@ impl ClientApp {
                     .as_ref()
                     .map(|d| {
                         crate::skeleton_debug::character_visual_scale(
-                            d.ui.skeleton_debug_preview_2x,
+                            d.ui.skeleton_debug_preview_scale,
                         )
                     })
                     .unwrap_or(crate::skeleton_debug::CHARACTER_VISUAL_SCALE_115);
