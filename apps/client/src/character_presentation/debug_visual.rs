@@ -6,7 +6,9 @@ use purgatory_content::{AnchorPoint, BoneTarget, CoverageMode};
 use purgatory_simulation::EquipmentSlot;
 use purgatory_skeleton::ROOT;
 
-use crate::renderer::DrawQuad;
+use std::time::Instant;
+
+use crate::renderer::{DrawQuad, MeshSplice, MeshVertex};
 use crate::skeleton_debug::{character_placeholder_quad, scale_about_root};
 
 use super::bone_map::BoneTargetMap;
@@ -16,6 +18,10 @@ use super::draw_order::{BasePiece, PlannedKind, plan_character_draw};
 use super::resolve::BoundAttachment;
 use super::state::Facing;
 use super::state::PresentationView;
+use super::weighted_mesh::{
+    ArmPrototypeParams, FrontArmDraw, SkinnedSample, front_arm_draw_kind, near_arm_mesh,
+    near_arm_segments, skin_reused,
+};
 use crate::asset_runtime::{AssetRuntime, ResolvedVisual};
 use crate::character_assets::CharacterVisualPack;
 
@@ -134,6 +140,17 @@ pub fn presentation_debug_quads_with_headwear(
     )
 }
 
+pub(crate) struct CharacterDraw {
+    pub quads: Vec<DrawQuad>,
+    pub mesh: Option<MeshSplice>,
+    pub skin_us: u32,
+    pub prepare_us: u32,
+    pub mesh_skipped: bool,
+    pub wireframe_skipped: bool,
+    pub mesh_vertices: u32,
+    pub mesh_indices: u32,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn presentation_debug_quads_with_assets(
     bone_map: BoneTargetMap,
@@ -145,15 +162,87 @@ pub fn presentation_debug_quads_with_assets(
     view: PresentationView,
     headwear_cell: u8,
 ) -> Vec<DrawQuad> {
+    presentation_draw_with_assets(
+        bone_map,
+        entry,
+        assets,
+        visual_pack,
+        preview_scale,
+        draw_body,
+        view,
+        headwear_cell,
+        ArmPrototypeParams::default(),
+    )
+    .quads
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn presentation_draw_with_assets(
+    bone_map: BoneTargetMap,
+    entry: &CharacterPresentationEntry,
+    assets: &AssetRuntime,
+    visual_pack: &CharacterVisualPack,
+    preview_scale: f32,
+    draw_body: bool,
+    view: PresentationView,
+    headwear_cell: u8,
+    params: ArmPrototypeParams,
+) -> CharacterDraw {
+    let started = Instant::now();
     if !draw_body {
-        return Vec::new();
+        return empty_draw(started, 0);
     }
     let prepared = entry.prepared();
-    let world = prepared.world;
+    let owned = overridden_world(entry, params);
+    let world = owned.as_ref().unwrap_or(prepared.world);
     let plan = plan_character_draw(entry.hidden_base(), entry.bound(), view);
+    let upper_visible = plan
+        .iter()
+        .any(|kind| matches!(kind, PlannedKind::Base(BasePiece::UpperArmFront)));
+    let lower_visible = plan
+        .iter()
+        .any(|kind| matches!(kind, PlannedKind::Base(BasePiece::LowerArmFront)));
+    let mut arm_draw = front_arm_draw_kind(
+        upper_visible,
+        lower_visible,
+        params.mode,
+        params.diagnostic.is_some(),
+    );
+    let mut skin_us = 0;
+    let mut skinned: Option<Vec<SkinnedSample>> = None;
+    if arm_draw == FrontArmDraw::WeightedMesh {
+        let skin_started = Instant::now();
+        skinned = skin_reused(
+            near_arm_mesh(),
+            world,
+            preview_scale,
+            entry.state().facing == Facing::Left,
+        );
+        skin_us = elapsed_us(skin_started);
+        if skinned.is_none() {
+            arm_draw = FrontArmDraw::Rigid;
+        }
+    }
     let mut quads = Vec::with_capacity(plan.len());
+    let mut mesh_at = None;
     for kind in plan {
         match kind {
+            PlannedKind::Base(piece)
+                if arm_draw == FrontArmDraw::WeightedMesh
+                    && matches!(piece, BasePiece::UpperArmFront | BasePiece::LowerArmFront) =>
+            {
+                if piece == BasePiece::UpperArmFront {
+                    mesh_at = Some(quads.len());
+                }
+            }
+            PlannedKind::Base(piece)
+                if arm_draw == FrontArmDraw::DiagnosticSegments
+                    && matches!(piece, BasePiece::UpperArmFront | BasePiece::LowerArmFront) =>
+            {
+                if let Some(quad) = diagnostic_arm_quad(world, preview_scale, piece, params) {
+                    quads.push(mirrored_quad(quad, entry, world, view));
+                }
+            }
             PlannedKind::Base(piece) => {
                 let bone = bone_map.bone(piece.hide_target());
                 let quad = if view == PresentationView::Side {
@@ -170,18 +259,14 @@ pub fn presentation_debug_quads_with_assets(
                     character_placeholder_quad(world, preview_scale, bone, piece.torso_far())
                 };
                 if let Some(quad) = quad {
-                    quads.push(if view == PresentationView::Side {
-                        mirror_for_facing(quad, entry.state().facing, world)
-                    } else {
-                        quad
-                    });
+                    quads.push(mirrored_quad(quad, entry, world, view));
                 }
             }
             PlannedKind::Attachment(i) => {
                 let Some(bound) = entry.bound().get(i) else {
                     continue;
                 };
-                if let Some(mut quad) = attachment_debug_quad(
+                if let Some(quad) = attachment_debug_quad(
                     assets,
                     bound,
                     world,
@@ -195,14 +280,191 @@ pub fn presentation_debug_quads_with_assets(
                             .copied()
                     },
                 ) {
-                    if entry.state().facing == Facing::Left {
+                    quads.push(if entry.state().facing == Facing::Left {
                         let root = world.get(ROOT).map(|t| t.translation).unwrap_or([0.0, 0.0]);
-                        quad = quad.mirror_x_about(root);
-                    }
-                    quads.push(quad);
+                        quad.mirror_x_about(root)
+                    } else {
+                        quad
+                    });
                 }
             }
         }
+    }
+    let mut mesh = None;
+    let mut mesh_vertices = 0;
+    let mut mesh_indices = 0;
+    let mut wireframe_skipped = false;
+    if let (Some(at), Some(samples), Some(texture)) = (mesh_at, skinned, params.diagnostic) {
+        let indices = near_arm_mesh().indices().to_vec();
+        mesh_vertices = samples.len() as u32;
+        mesh_indices = indices.len() as u32;
+        if params.wireframe {
+            let edges = wireframe_quads(&samples, &indices);
+            let room = params.quad_budget.saturating_sub(quads.len());
+            if edges.len() <= room {
+                quads.splice(at..at, edges);
+            } else {
+                wireframe_skipped = true;
+            }
+        }
+        mesh = Some(MeshSplice {
+            before_quad: at,
+            texture,
+            vertices: samples
+                .iter()
+                .map(|sample| MeshVertex {
+                    position: sample.position,
+                    color: [1.0, 1.0, 1.0, 1.0],
+                    uv: sample.uv,
+                })
+                .collect(),
+            indices,
+        });
+    }
+    let mesh_skipped = arm_draw == FrontArmDraw::WeightedMesh && mesh.is_none();
+    let prepare_us = elapsed_us(started).saturating_sub(skin_us);
+    CharacterDraw {
+        quads,
+        mesh,
+        skin_us,
+        prepare_us,
+        mesh_skipped,
+        wireframe_skipped,
+        mesh_vertices,
+        mesh_indices,
+    }
+}
+
+fn empty_draw(started: Instant, skin_us: u32) -> CharacterDraw {
+    CharacterDraw {
+        quads: Vec::new(),
+        mesh: None,
+        skin_us,
+        prepare_us: elapsed_us(started).saturating_sub(skin_us),
+        mesh_skipped: false,
+        wireframe_skipped: false,
+        mesh_vertices: 0,
+        mesh_indices: 0,
+    }
+}
+
+fn elapsed_us(started: Instant) -> u32 {
+    u32::try_from(started.elapsed().as_micros()).unwrap_or(u32::MAX)
+}
+
+fn mirrored_quad(
+    quad: DrawQuad,
+    entry: &CharacterPresentationEntry,
+    world: &purgatory_skeleton::WorldPose,
+    view: PresentationView,
+) -> DrawQuad {
+    if view == PresentationView::Side {
+        mirror_for_facing(quad, entry.state().facing, world)
+    } else {
+        quad
+    }
+}
+
+fn overridden_world(
+    entry: &CharacterPresentationEntry,
+    params: ArmPrototypeParams,
+) -> Option<purgatory_skeleton::WorldPose> {
+    let elbow = params.elbow.radians();
+    if elbow.is_none() && !params.depth_sample {
+        return None;
+    }
+    let def = purgatory_skeleton::humanoid_v0();
+    let mut local = entry.prepared().local.clone();
+    if let Some(radians) = elbow
+        && let Some(forearm) = local.get_mut(purgatory_skeleton::LOWER_ARM_FRONT)
+    {
+        forearm.rotation = radians;
+    }
+    if params.depth_sample {
+        let mut depth = purgatory_animation::DepthPose::zeros(def.bone_count());
+        depth.set(purgatory_skeleton::UPPER_ARM_FRONT, 60.0_f32.to_radians());
+        let _ = purgatory_animation::apply_depth_projection(def, &depth, &mut local);
+    }
+    let mut world = purgatory_skeleton::WorldPose::new(def);
+    evaluate_pose(def, &local, &mut world);
+    Some(world)
+}
+
+fn evaluate_pose(
+    def: &purgatory_skeleton::SkeletonDef,
+    local: &purgatory_skeleton::LocalPose,
+    world: &mut purgatory_skeleton::WorldPose,
+) {
+    let _ = purgatory_skeleton::evaluate(def, local, world);
+}
+
+fn diagnostic_arm_quad(
+    world: &purgatory_skeleton::WorldPose,
+    preview_scale: f32,
+    piece: BasePiece,
+    params: ArmPrototypeParams,
+) -> Option<DrawQuad> {
+    let texture = params.diagnostic?;
+    let segment = match piece {
+        BasePiece::UpperArmFront => near_arm_segments()[0],
+        BasePiece::LowerArmFront => near_arm_segments()[1],
+        _ => return None,
+    };
+    let xf = world.get(segment.bone)?;
+    let scale = crate::skeleton_debug::sanitize_preview_scale(preview_scale);
+    let root = world.get(ROOT).map(|t| t.translation).unwrap_or([0.0, 0.0]);
+    let corners = segment
+        .local_corners
+        .map(|corner| [corner[0] * scale, corner[1] * scale]);
+    Some(DrawQuad::textured_sprite(
+        texture,
+        scale_about_root(xf.translation, root, scale),
+        corners,
+        segment.uvs,
+        xf.rotation,
+    ))
+}
+
+fn wireframe_quads(samples: &[SkinnedSample], indices: &[u16]) -> Vec<DrawQuad> {
+    let mut edges = Vec::new();
+    for triangle in indices.chunks(3) {
+        if triangle.len() < 3 {
+            continue;
+        }
+        for pair in [(0, 1), (1, 2), (2, 0)] {
+            let mut edge = (triangle[pair.0], triangle[pair.1]);
+            if edge.0 > edge.1 {
+                std::mem::swap(&mut edge.0, &mut edge.1);
+            }
+            if !edges.contains(&edge) {
+                edges.push(edge);
+            }
+        }
+    }
+    let mut quads = Vec::with_capacity(edges.len());
+    for (a, b) in edges {
+        let Some(from) = samples.get(usize::from(a)) else {
+            continue;
+        };
+        let Some(to) = samples.get(usize::from(b)) else {
+            continue;
+        };
+        let dx = to.position[0] - from.position[0];
+        let dy = to.position[1] - from.position[1];
+        let len = dx.hypot(dy);
+        if len <= f32::EPSILON {
+            continue;
+        }
+        quads.push(DrawQuad::oriented(
+            [
+                (from.position[0] + to.position[0]) * 0.5,
+                (from.position[1] + to.position[1]) * 0.5,
+            ],
+            [len, 0.008],
+            [0.0, 0.0],
+            dy.atan2(dx),
+            [0.05, 1.0, 0.35, 1.0],
+        ));
     }
     quads
 }
@@ -567,5 +829,184 @@ mod tests {
                 assert!((left[1] - right[1]).abs() < 1e-6);
             }
         }
+    }
+
+    #[test]
+    fn baseline_bind_character_bounds_and_prototype_toggle() {
+        use purgatory_content::{LoadMode, default_content_root, load_registry};
+
+        use super::super::adapters::{LocalMotion, from_local};
+        use super::super::collection::CharacterPresentationSet;
+        use super::super::state::EquipmentView;
+        use super::super::weighted_mesh::{
+            ArmPrototypeMode, ArmPrototypeParams, register_diagnostic_arm_texture,
+        };
+        use super::super::{Facing, PresentationEntityKey};
+        use crate::renderer::{FOOTNOTE_LOGICAL_HEIGHT, MAX_QUADS};
+        use crate::skeleton_debug::CHARACTER_VISUAL_SCALE_115;
+
+        let registry = load_registry(&default_content_root(), LoadMode::Shared).expect("content");
+        let mut set = CharacterPresentationSet::new();
+        let key = PresentationEntityKey {
+            index: 1,
+            generation: 1,
+        };
+        let state = from_local(
+            LocalMotion {
+                pose: [0.0, 1.0],
+                velocity: [0.0, 0.0],
+                grounded: true,
+                equipment: EquipmentView::empty_present(),
+            },
+            Facing::Right,
+        );
+        set.sync([(key, state)], &registry, 0.0);
+        let entry = set.get(key).expect("entry");
+        let (mut assets, pack) = pack();
+        let scale = CHARACTER_VISUAL_SCALE_115;
+        let quads = presentation_debug_quads_with_assets(
+            set.bone_map(),
+            entry,
+            &assets,
+            &pack,
+            scale,
+            true,
+            PresentationView::Side,
+            0,
+        );
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for quad in &quads {
+            for corner in quad.world_corners() {
+                min_y = min_y.min(corner[1]);
+                max_y = max_y.max(corner[1]);
+            }
+        }
+        let geometry_height = max_y - min_y;
+        let screen_px = geometry_height / FOOTNOTE_LOGICAL_HEIGHT * 720.0;
+        let mut opaque_min = f32::INFINITY;
+        let mut opaque_max = f32::NEG_INFINITY;
+        let world = entry.prepared().world;
+        let root = world.get(purgatory_skeleton::ROOT).unwrap().translation;
+        for piece in BasePiece::ALL {
+            let bone = set.bone_map().bone(piece.hide_target());
+            if textured_base_quad(&pack, world, scale, piece, bone).is_none() {
+                continue;
+            }
+            let Some(key) = (match piece {
+                BasePiece::UpperArmFront => Some("character.base.dev_01.upper_arm_front.side"),
+                BasePiece::LowerArmFront => Some("character.base.dev_01.lower_arm_front.side"),
+                BasePiece::HandFront => Some("character.base.dev_01.hand_front.side"),
+                BasePiece::Head => Some("character.base.dev_01.head.side"),
+                BasePiece::TorsoNear => Some("character.base.dev_01.torso.side"),
+                BasePiece::UpperLegFront => Some("character.base.dev_01.upper_leg_front.side"),
+                BasePiece::LowerLegFront => Some("character.base.dev_01.lower_leg_front.side"),
+                BasePiece::FootFront => Some("character.base.dev_01.foot_front.side"),
+                BasePiece::UpperArmBack => Some("character.base.dev_01.upper_arm_back.side"),
+                BasePiece::LowerArmBack => Some("character.base.dev_01.lower_arm_back.side"),
+                BasePiece::HandBack => Some("character.base.dev_01.hand_back.side"),
+                BasePiece::UpperLegBack => Some("character.base.dev_01.upper_leg_back.side"),
+                BasePiece::LowerLegBack => Some("character.base.dev_01.lower_leg_back.side"),
+                BasePiece::FootBack => Some("character.base.dev_01.foot_back.side"),
+                BasePiece::TorsoFar => None,
+            }) else {
+                continue;
+            };
+            let Some(visual) = pack.visual(key).copied() else {
+                continue;
+            };
+            let image = &assets.resource(visual.texture).unwrap().image;
+            let xf = world.get(bone).unwrap();
+            let (sin, cos) = xf.rotation.sin_cos();
+            let pivot = crate::skeleton_debug::scale_about_root(xf.translation, root, scale);
+            let sx = scale / visual.pixels_per_unit;
+            let [x, y, width, height] = visual.rect_px;
+            for py in 0..height {
+                for px in 0..width {
+                    let pixel = image.get_pixel(x + px, y + py);
+                    if pixel[3] == 0 {
+                        continue;
+                    }
+                    let local = [
+                        (px as f32 - visual.pivot_px[0]) * sx,
+                        (visual.pivot_px[1] - py as f32) * sx,
+                    ];
+                    let world_y = pivot[1] + sin * local[0] + cos * local[1];
+                    opaque_min = opaque_min.min(world_y);
+                    opaque_max = opaque_max.max(world_y);
+                }
+            }
+        }
+        let opaque_height = opaque_max - opaque_min;
+        eprintln!(
+            "BASELINE quads={} geometry_h={geometry_height:.3} opaque_h={opaque_height:.3} screen_px={screen_px:.1} max_quads={MAX_QUADS}",
+            quads.len()
+        );
+        assert!(quads.len() < MAX_QUADS);
+        assert!(geometry_height > 0.8 && geometry_height < 3.0);
+        assert!(opaque_height > 0.5 && opaque_height <= geometry_height + 0.05);
+
+        let texture = register_diagnostic_arm_texture(&mut assets).unwrap();
+        let weighted = presentation_draw_with_assets(
+            set.bone_map(),
+            entry,
+            &assets,
+            &pack,
+            scale,
+            true,
+            PresentationView::Side,
+            0,
+            ArmPrototypeParams {
+                mode: ArmPrototypeMode::Weighted,
+                diagnostic: Some(texture),
+                ..ArmPrototypeParams::default()
+            },
+        );
+        let rigid = presentation_draw_with_assets(
+            set.bone_map(),
+            entry,
+            &assets,
+            &pack,
+            scale,
+            true,
+            PresentationView::Side,
+            0,
+            ArmPrototypeParams {
+                mode: ArmPrototypeMode::DiagnosticRigid,
+                diagnostic: Some(texture),
+                ..ArmPrototypeParams::default()
+            },
+        );
+        let original = presentation_draw_with_assets(
+            set.bone_map(),
+            entry,
+            &assets,
+            &pack,
+            scale,
+            true,
+            PresentationView::Side,
+            0,
+            ArmPrototypeParams::default(),
+        );
+        assert!(weighted.mesh.is_some());
+        assert!(rigid.mesh.is_none());
+        assert!(original.mesh.is_none());
+        assert_eq!(weighted.quads.len() + 2, original.quads.len());
+        assert_eq!(rigid.quads.len(), original.quads.len());
+        assert_eq!(weighted.mesh_vertices, 15);
+        assert_eq!(weighted.mesh_indices, 48);
+        let again = presentation_draw_with_assets(
+            set.bone_map(),
+            entry,
+            &assets,
+            &pack,
+            scale,
+            true,
+            PresentationView::Side,
+            0,
+            ArmPrototypeParams::default(),
+        );
+        assert!(again.mesh.is_none());
+        assert_eq!(again.quads.len(), original.quads.len());
     }
 }

@@ -1469,6 +1469,63 @@ fn draw_skeleton_tab(ui: &mut egui::Ui, frame: &DiagnosticsFrame, ui_state: &mut
                 &mut ui_state.skeleton_debug_preview_2x,
                 "2× Debug Preview",
             );
+            ui.separator();
+            ui.label("Weighted arm prototype");
+            egui::ComboBox::from_id_salt("skeleton.arm.prototype")
+                .selected_text(ui_state.arm_prototype_mode.as_str())
+                .show_ui(ui, |ui| {
+                    for mode in crate::character_presentation::ArmPrototypeMode::ALL {
+                        ui.selectable_value(
+                            &mut ui_state.arm_prototype_mode,
+                            mode,
+                            mode.as_str(),
+                        );
+                    }
+                });
+            ui.checkbox(&mut ui_state.arm_prototype_wireframe, "Mesh wireframe");
+            ui.horizontal(|ui| {
+                ui.label("Elbow inspect:");
+                egui::ComboBox::from_id_salt("skeleton.arm.elbow")
+                    .selected_text(ui_state.arm_elbow_inspect.as_str())
+                    .show_ui(ui, |ui| {
+                        for mode in crate::character_presentation::ElbowInspect::ALL {
+                            ui.selectable_value(
+                                &mut ui_state.arm_elbow_inspect,
+                                mode,
+                                mode.as_str(),
+                            );
+                        }
+                    });
+            });
+            ui.checkbox(
+                &mut ui_state.arm_depth_sample,
+                "Depth sample (upper arm 60°)",
+            );
+            ui.small(
+                "Local character only. Original is the default. Other characters stay rigid. Depth sample is a prototype limitation, not a new depth model.",
+            );
+            ui.label(format!(
+                "Skin {} µs   Prepare {} µs   Submit {} µs (previous frame)",
+                ui_state.prototype_skin_us,
+                ui_state.prototype_prepare_us,
+                ui_state.prototype_submit_us
+            ));
+            ui.label(format!(
+                "Character quads {}   mesh verts {}   indices {}{}{}",
+                ui_state.prototype_quads,
+                ui_state.prototype_mesh_vertices,
+                ui_state.prototype_mesh_indices,
+                if ui_state.prototype_mesh_skipped {
+                    "   mesh skipped"
+                } else {
+                    ""
+                },
+                if ui_state.prototype_wireframe_skipped {
+                    "   wireframe skipped"
+                } else {
+                    ""
+                }
+            ));
             ui.small("Base presentation: 1.15× about planted feet. 2× Debug Preview is diagnostic only; it does not change the 1.15 baseline, bind, evaluate, or simulation AABB.");
             ui.small("Joints are small opaque circular dots under the placeholders.");
             ui.small("Player collision AABBs use red outlines and are off by default.");

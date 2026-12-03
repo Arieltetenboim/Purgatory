@@ -595,3 +595,16 @@ fn skeleton_manifest_has_no_gameplay_or_network_deps() {
         );
     }
 }
+
+#[test]
+fn inverse_round_trips_translation_and_nonzero_rotation() {
+    let xf = BoneTransform::from_translation_rotation([1.5, -0.4], 0.5);
+    let identity = xf.compose(xf.inverse());
+    assert!(identity.translation[0].abs() < 1e-5);
+    assert!(identity.translation[1].abs() < 1e-5);
+    assert!(identity.rotation.abs() < 1e-5);
+    let point = [0.2, -0.7];
+    let round = xf.inverse().transform_point(xf.transform_point(point));
+    assert!((round[0] - point[0]).abs() < 1e-5);
+    assert!((round[1] - point[1]).abs() < 1e-5);
+}

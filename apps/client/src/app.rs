@@ -32,6 +32,7 @@ use crate::character_presentation::{
     SocialNpcMotion, apply_climb_back_overlay, apply_local_dialogue_facing,
     equipment_view_from_replica, from_local_with_presentation, from_remote_with_presentation,
     from_social_npc, immunity_flash_visible, presentation_debug_quads_with_assets,
+    presentation_draw_with_assets,
 };
 use crate::choice_bubble::layout_choice_bubble_in_column;
 #[cfg(feature = "dev-diagnostics")]
@@ -260,6 +261,7 @@ struct ClientApp {
     frontend_scene: crate::frontend_scene::FrontendScene,
     frontend_scene_texture: crate::renderer::SpriteTextureId,
     character_visual_pack: crate::character_assets::CharacterVisualPack,
+    diagnostic_arm_texture: crate::renderer::SpriteTextureId,
     frontend_base_preview: crate::character_presentation::FrontendCharacterPreview,
     #[cfg(feature = "dev-diagnostics")]
     debug: Option<DebugOverlay>,
@@ -412,6 +414,8 @@ impl ClientApp {
         let character_visual_pack =
             crate::character_assets::embedded_character_visual_pack(&mut asset_runtime)
                 .map_err(|error| format!("PURGATORY character visual pack error: {error}"))?;
+        let diagnostic_arm_texture =
+            crate::character_presentation::register_diagnostic_arm_texture(&mut asset_runtime)?;
         let mut monster_sheets = HashMap::new();
         for presentation in registry.iter_monster_presentations() {
             match SpriteSheet::from_sprite_id(&mut asset_runtime, &presentation.sprite_id) {
@@ -465,6 +469,7 @@ impl ClientApp {
             frontend_scene_texture,
             frontend_base_preview: crate::character_presentation::FrontendCharacterPreview::new(),
             character_visual_pack,
+            diagnostic_arm_texture,
             #[cfg(feature = "dev-diagnostics")]
             debug: None,
             clock: SimulationClock::new(),
@@ -3002,6 +3007,7 @@ impl ClientApp {
         };
 
         let mut quads = Vec::new();
+        let mut mesh_splice: Option<crate::renderer::MeshSplice> = None;
         if !on_connection {
             self.interp.sample(Instant::now());
             self.refresh_character_presentation(frame_dt);
@@ -3216,6 +3222,61 @@ impl ClientApp {
                     } else {
                         entry.state().view
                     };
+                    let is_local = self
+                        .replica
+                        .local_player()
+                        .is_some_and(|id| id.index == key.index && id.generation == key.generation);
+                    #[cfg(not(feature = "dev-diagnostics"))]
+                    let _ = is_local;
+                    #[cfg(feature = "dev-diagnostics")]
+                    {
+                        let params = if is_local {
+                            self.debug
+                                .as_ref()
+                                .map(|debug| crate::character_presentation::ArmPrototypeParams {
+                                    mode: debug.ui.arm_prototype_mode,
+                                    wireframe: debug.ui.arm_prototype_wireframe,
+                                    elbow: debug.ui.arm_elbow_inspect,
+                                    depth_sample: debug.ui.arm_depth_sample,
+                                    diagnostic: Some(self.diagnostic_arm_texture),
+                                    quad_budget: crate::renderer::MAX_QUADS
+                                        .saturating_sub(quads.len()),
+                                })
+                                .unwrap_or_default()
+                        } else {
+                            crate::character_presentation::ArmPrototypeParams::default()
+                        };
+                        if is_local && !params.is_passthrough() {
+                            let draw = presentation_draw_with_assets(
+                                bone_map,
+                                entry,
+                                &self.asset_runtime,
+                                &self.character_visual_pack,
+                                preview_scale,
+                                true,
+                                view,
+                                headwear_cell,
+                                params,
+                            );
+                            if mesh_splice.is_none()
+                                && let Some(mut mesh) = draw.mesh
+                            {
+                                mesh.before_quad += quads.len();
+                                mesh_splice = Some(mesh);
+                            }
+                            if let Some(debug) = self.debug.as_mut() {
+                                debug.ui.prototype_skin_us = draw.skin_us;
+                                debug.ui.prototype_prepare_us = draw.prepare_us;
+                                debug.ui.prototype_quads = draw.quads.len() as u32;
+                                debug.ui.prototype_mesh_vertices = draw.mesh_vertices;
+                                debug.ui.prototype_mesh_indices = draw.mesh_indices;
+                                debug.ui.prototype_mesh_skipped = draw.mesh_skipped;
+                                debug.ui.prototype_wireframe_skipped = draw.wireframe_skipped;
+                            }
+                            quads.extend(draw.quads);
+                            continue;
+                        }
+                    }
                     quads.extend(presentation_debug_quads_with_assets(
                         bone_map,
                         entry,
@@ -3706,6 +3767,7 @@ impl ClientApp {
                 let overlay = self.debug.as_mut();
                 renderer.render(
                     &quads,
+                    mesh_splice.as_ref(),
                     &ui_compositions,
                     effective_pixels_per_point(
                         window.scale_factor() as f32,
@@ -3731,6 +3793,7 @@ impl ClientApp {
                 let _ = (&window, on_connection);
                 renderer.render(
                     &quads,
+                    mesh_splice.as_ref(),
                     &ui_compositions,
                     effective_pixels_per_point(
                         window.scale_factor() as f32,
@@ -3759,6 +3822,13 @@ impl ClientApp {
                 self.fatal = Some("GPU surface validation failure".to_string());
                 event_loop.exit();
                 return;
+            }
+        }
+        #[cfg(feature = "dev-diagnostics")]
+        if let (Some(renderer), Some(debug)) = (self.renderer.as_ref(), self.debug.as_mut()) {
+            debug.ui.prototype_submit_us = renderer.last_submit_us();
+            if renderer.mesh_overflow_skips() > 0 {
+                debug.ui.prototype_mesh_skipped = true;
             }
         }
         self.update_title();

@@ -85,4 +85,26 @@ impl BoneTransform {
             rotation: self.rotation + local.rotation,
         }
     }
+
+    /// Apply this rigid transform to a point. `local` is in this transform's space.
+    #[must_use]
+    pub fn transform_point(self, point: [f32; 2]) -> [f32; 2] {
+        let (sin, cos) = self.rotation.sin_cos();
+        [
+            self.translation[0] + cos * point[0] - sin * point[1],
+            self.translation[1] + sin * point[0] + cos * point[1],
+        ]
+    }
+
+    /// Inverse rigid transform. `self.compose(self.inverse())` is identity.
+    #[must_use]
+    pub fn inverse(self) -> Self {
+        let (sin, cos) = (-self.rotation).sin_cos();
+        let x = self.translation[0];
+        let y = self.translation[1];
+        Self {
+            translation: [-(cos * x - sin * y), -(sin * x + cos * y)],
+            rotation: -self.rotation,
+        }
+    }
 }

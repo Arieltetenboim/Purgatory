@@ -1,6 +1,7 @@
 //! Phase-2 primitive renderer built directly on wgpu.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
 use winit::window::Window;
@@ -97,6 +98,12 @@ const VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 4] = [
 const DUMMY_UVS: [[f32; 2]; 4] = [[0.0, 0.0]; 4];
 /// Hard cap on world quads uploaded this frame. Excess is truncated.
 pub const MAX_QUADS: usize = 192;
+/// Prototype mesh budget. One near-arm fixture is 15 vertices and 48 indices.
+pub const MAX_MESH_VERTICES: usize = 64;
+/// Triangle-list indices for the prototype mesh, not quad indices.
+pub const MAX_MESH_INDICES: usize = 192;
+pub(crate) const WORLD_VERTEX_CAPACITY: usize = MAX_QUADS * 4 + MAX_MESH_VERTICES;
+pub(crate) const WORLD_INDEX_CAPACITY: usize = MAX_QUADS * 6 + MAX_MESH_INDICES;
 
 /// Renderer/client identity for a texture used by a world sprite.
 ///
@@ -365,6 +372,23 @@ impl DrawQuad {
     }
 }
 
+/// Already-deformed textured triangle list. The renderer does not see bones.
+#[derive(Clone, Copy, Debug)]
+pub struct MeshVertex {
+    pub position: [f32; 2],
+    pub color: [f32; 4],
+    pub uv: [f32; 2],
+}
+
+#[derive(Clone, Debug)]
+pub struct MeshSplice {
+    /// Insert the mesh before this quad in the same frame's quad slice.
+    pub before_quad: usize,
+    pub texture: SpriteTextureId,
+    pub vertices: Vec<MeshVertex>,
+    pub indices: Vec<u16>,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 struct Vertex {
@@ -377,8 +401,8 @@ struct Vertex {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct DrawRun {
     texture: Option<SpriteTextureId>,
-    first_quad: usize,
-    quad_count: usize,
+    first_index: u32,
+    index_count: u32,
 }
 
 fn build_draw_runs(world_quads: &[DrawQuad]) -> Vec<DrawRun> {
@@ -389,16 +413,168 @@ fn build_draw_runs(world_quads: &[DrawQuad]) -> Vec<DrawRun> {
         if let Some(run) = runs.last_mut()
             && run.texture == texture
         {
-            run.quad_count += 1;
+            run.index_count += 6;
         } else {
             runs.push(DrawRun {
                 texture,
-                first_quad: quad_index,
-                quad_count: 1,
+                first_index: (quad_index * 6) as u32,
+                index_count: 6,
             });
         }
     }
     runs
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum IndexWrite {
+    KeepQuadPattern,
+    RestoreQuadPattern,
+    WriteDynamic,
+}
+
+#[must_use]
+pub(crate) fn index_write(quad_pattern_resident: bool, dynamic_mesh: bool) -> IndexWrite {
+    if dynamic_mesh {
+        IndexWrite::WriteDynamic
+    } else if quad_pattern_resident {
+        IndexWrite::KeepQuadPattern
+    } else {
+        IndexWrite::RestoreQuadPattern
+    }
+}
+
+#[must_use]
+pub(crate) fn quad_index_pattern() -> Vec<u16> {
+    let mut indices = Vec::with_capacity(MAX_QUADS * 6);
+    for quad in 0..MAX_QUADS {
+        let base = (quad * 4) as u16;
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+    indices
+}
+
+struct PackedWorld {
+    vertices: Vec<Vertex>,
+    indices: Vec<u16>,
+    runs: Vec<DrawRun>,
+    dynamic_mesh: bool,
+    mesh_skipped: bool,
+}
+
+fn mesh_accepted(mesh: &MeshSplice, quad_count: usize) -> bool {
+    let verts = mesh.vertices.len();
+    let index_count = mesh.indices.len();
+    verts > 0
+        && verts <= MAX_MESH_VERTICES
+        && index_count > 0
+        && index_count <= MAX_MESH_INDICES
+        && index_count.is_multiple_of(3)
+        && mesh.before_quad <= quad_count
+        && mesh.indices.iter().all(|index| usize::from(*index) < verts)
+        && quad_count * 4 + verts <= WORLD_VERTEX_CAPACITY
+        && quad_count * 6 + index_count <= WORLD_INDEX_CAPACITY
+}
+
+fn pack_world(quads: &[DrawQuad], mesh: Option<&MeshSplice>) -> PackedWorld {
+    let quad_count = quads.len().min(MAX_QUADS);
+    let accepted = mesh.filter(|mesh| mesh_accepted(mesh, quad_count));
+    let mesh_skipped = mesh.is_some() && accepted.is_none();
+    let Some(mesh) = accepted else {
+        return PackedWorld {
+            vertices: quads
+                .iter()
+                .take(quad_count)
+                .flat_map(|quad| quad_vertices(*quad))
+                .collect(),
+            indices: quad_index_pattern(),
+            runs: build_draw_runs(quads),
+            dynamic_mesh: false,
+            mesh_skipped,
+        };
+    };
+    let before = mesh.before_quad.min(quad_count);
+    let mut vertices = Vec::with_capacity(quad_count * 4 + mesh.vertices.len());
+    for quad in quads.iter().take(before) {
+        vertices.extend_from_slice(&quad_vertices(*quad));
+    }
+    let mesh_base = vertices.len();
+    for vertex in &mesh.vertices {
+        vertices.push(Vertex {
+            position: vertex.position,
+            color: vertex.color,
+            uv: vertex.uv,
+            textured: 1.0,
+        });
+    }
+    for quad in quads.iter().take(quad_count).skip(before) {
+        vertices.extend_from_slice(&quad_vertices(*quad));
+    }
+    let mut indices = Vec::with_capacity(quad_count * 6 + mesh.indices.len());
+    for quad in 0..before {
+        push_quad_indices(&mut indices, quad * 4);
+    }
+    for index in &mesh.indices {
+        indices.push(mesh_base as u16 + index);
+    }
+    let after_base = mesh_base + mesh.vertices.len();
+    for quad in 0..(quad_count - before) {
+        push_quad_indices(&mut indices, after_base + quad * 4);
+    }
+    let mut runs = Vec::new();
+    let mut cursor = 0u32;
+    push_quad_runs(&mut runs, &quads[..before], &mut cursor);
+    push_run(
+        &mut runs,
+        Some(mesh.texture),
+        &mut cursor,
+        mesh.indices.len() as u32,
+    );
+    push_quad_runs(&mut runs, &quads[before..quad_count], &mut cursor);
+    PackedWorld {
+        vertices,
+        indices,
+        runs,
+        dynamic_mesh: true,
+        mesh_skipped: false,
+    }
+}
+
+fn elapsed_us(started: Instant) -> u32 {
+    u32::try_from(started.elapsed().as_micros()).unwrap_or(u32::MAX)
+}
+
+fn push_quad_indices(indices: &mut Vec<u16>, base: usize) {
+    let base = base as u16;
+    indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+}
+
+fn push_quad_runs(runs: &mut Vec<DrawRun>, quads: &[DrawQuad], cursor: &mut u32) {
+    for quad in quads {
+        push_run(runs, quad.sprite_texture_id(), cursor, 6);
+    }
+}
+
+fn push_run(
+    runs: &mut Vec<DrawRun>,
+    texture: Option<SpriteTextureId>,
+    cursor: &mut u32,
+    count: u32,
+) {
+    if count == 0 {
+        return;
+    }
+    if let Some(run) = runs.last_mut()
+        && run.texture == texture
+    {
+        run.index_count += count;
+    } else {
+        runs.push(DrawRun {
+            texture,
+            first_index: *cursor,
+            index_count: count,
+        });
+    }
+    *cursor += count;
 }
 
 #[repr(C)]
@@ -451,6 +627,7 @@ struct RfAbGpu {
     _camera_buffer: wgpu::Buffer,
     camera_bind_group: wgpu::BindGroup,
     vertex_buffer: wgpu::Buffer,
+    index_buffer: wgpu::Buffer,
     target_1x: WorldTarget,
     target_4x: WorldTarget,
     target_200: WorldTarget,
@@ -469,6 +646,9 @@ pub struct Renderer {
     pipeline_4x: Option<wgpu::RenderPipeline>,
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
+    quad_indices_resident: bool,
+    mesh_overflow_skips: u64,
+    last_submit_us: u32,
     draw_runs: Vec<DrawRun>,
     camera_buffer: wgpu::Buffer,
     camera_bind_group: wgpu::BindGroup,
@@ -619,19 +799,15 @@ impl Renderer {
 
         let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("purgatory-vertices"),
-            size: (MAX_QUADS * 4 * std::mem::size_of::<Vertex>()) as wgpu::BufferAddress,
+            size: (WORLD_VERTEX_CAPACITY * std::mem::size_of::<Vertex>()) as wgpu::BufferAddress,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
 
-        let mut indices = Vec::with_capacity(MAX_QUADS * 6);
-        for quad in 0..MAX_QUADS {
-            let base = (quad * 4) as u16;
-            indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
-        }
+        let indices = quad_index_pattern();
         let index_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("purgatory-indices"),
-            size: std::mem::size_of_val(indices.as_slice()) as wgpu::BufferAddress,
+            size: (WORLD_INDEX_CAPACITY * std::mem::size_of::<u16>()) as wgpu::BufferAddress,
             usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -793,6 +969,9 @@ impl Renderer {
             pipeline_4x,
             vertex_buffer,
             index_buffer,
+            quad_indices_resident: true,
+            mesh_overflow_skips: 0,
+            last_submit_us: 0,
             draw_runs: Vec::new(),
             camera_buffer,
             camera_bind_group,
@@ -979,6 +1158,7 @@ impl Renderer {
     pub fn render(
         &mut self,
         world_quads: &[DrawQuad],
+        mesh: Option<&MeshSplice>,
         ui_compositions: &[super::ui::UiComposition<'_>],
         pixels_per_unit: f32,
         overlay: impl FnOnce(OverlayPass<'_>) -> Vec<wgpu::CommandBuffer>,
@@ -986,7 +1166,7 @@ impl Renderer {
         if !is_usable_surface(self.config.width, self.config.height) {
             return FrameStatus::Skipped;
         }
-        self.upload_quads(world_quads);
+        self.upload_quads(world_quads, mesh);
 
         let surface_texture = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(texture) => texture,
@@ -1087,9 +1267,7 @@ impl Renderer {
                     continue;
                 };
                 pass.set_bind_group(1, &sprite.bind_group, &[]);
-                let first_index = (run.first_quad * 6) as u32;
-                let index_count = (run.quad_count * 6) as u32;
-                pass.draw_indexed(first_index..first_index + index_count, 0, 0..1);
+                pass.draw_indexed(run.first_index..run.first_index + run.index_count, 0, 0..1);
             }
         }
 
@@ -1240,17 +1418,58 @@ impl Renderer {
             .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&uniform));
     }
 
-    fn upload_quads(&mut self, world_quads: &[DrawQuad]) {
-        let n = world_quads.len().min(MAX_QUADS);
-        let mut vertices = Vec::with_capacity(n * 4);
-        for quad in world_quads.iter().take(n) {
-            vertices.extend_from_slice(&quad_vertices(*quad));
+    fn upload_quads(&mut self, world_quads: &[DrawQuad], mesh: Option<&MeshSplice>) {
+        let started = Instant::now();
+        let packed = pack_world(world_quads, mesh);
+        let vertex_bytes = bytemuck::cast_slice(&packed.vertices);
+        let vertex_capacity = self.vertex_buffer.size() as usize;
+        let index_capacity = self.index_buffer.size() as usize;
+        if vertex_bytes.len() > vertex_capacity {
+            self.mesh_overflow_skips = self.mesh_overflow_skips.saturating_add(1);
+            self.last_submit_us = elapsed_us(started);
+            return;
         }
-        if !vertices.is_empty() {
+        if !packed.vertices.is_empty() {
             self.queue
-                .write_buffer(&self.vertex_buffer, 0, bytemuck::cast_slice(&vertices));
+                .write_buffer(&self.vertex_buffer, 0, vertex_bytes);
         }
-        self.draw_runs = build_draw_runs(world_quads);
+        match index_write(self.quad_indices_resident, packed.dynamic_mesh) {
+            IndexWrite::KeepQuadPattern => {}
+            IndexWrite::RestoreQuadPattern => {
+                let pattern = quad_index_pattern();
+                let bytes = bytemuck::cast_slice(&pattern);
+                if bytes.len() <= index_capacity {
+                    self.queue.write_buffer(&self.index_buffer, 0, bytes);
+                    self.quad_indices_resident = true;
+                }
+            }
+            IndexWrite::WriteDynamic => {
+                let bytes = bytemuck::cast_slice(&packed.indices);
+                if bytes.len() <= index_capacity {
+                    self.queue.write_buffer(&self.index_buffer, 0, bytes);
+                    self.quad_indices_resident = false;
+                } else {
+                    self.mesh_overflow_skips = self.mesh_overflow_skips.saturating_add(1);
+                    self.last_submit_us = elapsed_us(started);
+                    return;
+                }
+            }
+        }
+        if packed.mesh_skipped {
+            self.mesh_overflow_skips = self.mesh_overflow_skips.saturating_add(1);
+        }
+        self.draw_runs = packed.runs;
+        self.last_submit_us = elapsed_us(started);
+    }
+
+    #[must_use]
+    pub fn last_submit_us(&self) -> u32 {
+        self.last_submit_us
+    }
+
+    #[must_use]
+    pub fn mesh_overflow_skips(&self) -> u64 {
+        self.mesh_overflow_skips
     }
 
     #[cfg(feature = "dev-diagnostics")]
@@ -1326,10 +1545,23 @@ impl Renderer {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let mut rf_indices = Vec::with_capacity(4 * 6);
+        for quad in 0..4 {
+            push_quad_indices(&mut rf_indices, quad * 4);
+        }
+        let index_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("purgatory-rf-ab-indices"),
+            size: (rf_indices.len() * std::mem::size_of::<u16>()) as wgpu::BufferAddress,
+            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue
+            .write_buffer(&index_buffer, 0, bytemuck::cast_slice(&rf_indices));
         self.rf_ab = Some(RfAbGpu {
             _camera_buffer: camera_buffer,
             camera_bind_group,
             vertex_buffer,
+            index_buffer,
             target_1x,
             target_4x,
             target_200,
@@ -1355,7 +1587,7 @@ impl Renderer {
             .write_buffer(&rf.vertex_buffer, 0, bytemuck::cast_slice(&vertices));
         let index_count = (quads.len() * 6) as u32;
         let sprite_bind_group = &self.sprite_textures[0].bind_group;
-        let index_buffer = &self.index_buffer;
+        let index_buffer = &rf.index_buffer;
         let draw_1x = ColoredPassDraw {
             pipeline: &self.pipeline_1x,
             camera_bind_group: &rf.camera_bind_group,
@@ -1908,18 +2140,18 @@ mod tests {
             [
                 DrawRun {
                     texture: Some(a),
-                    first_quad: 0,
-                    quad_count: 1
+                    first_index: 0,
+                    index_count: 6
                 },
                 DrawRun {
                     texture: Some(b),
-                    first_quad: 1,
-                    quad_count: 1
+                    first_index: 6,
+                    index_count: 6
                 },
                 DrawRun {
                     texture: Some(a),
-                    first_quad: 2,
-                    quad_count: 1
+                    first_index: 12,
+                    index_count: 6
                 }
             ]
         );
@@ -1938,8 +2170,8 @@ mod tests {
             vec![Some(a), None, Some(a)]
         );
         assert_eq!(
-            runs.iter().map(|run| run.first_quad).collect::<Vec<_>>(),
-            vec![0, 1, 2]
+            runs.iter().map(|run| run.first_index).collect::<Vec<_>>(),
+            vec![0, 6, 12]
         );
     }
 
@@ -1951,8 +2183,8 @@ mod tests {
             runs,
             [DrawRun {
                 texture: Some(a),
-                first_quad: 0,
-                quad_count: 3
+                first_index: 0,
+                index_count: 18
             }]
         );
     }
@@ -1965,8 +2197,121 @@ mod tests {
         quads.push(test_sprite(b));
         let runs = build_draw_runs(&quads);
         assert_eq!(runs.len(), 1);
-        assert_eq!(runs[0].first_quad, 0);
-        assert_eq!(runs[0].quad_count, MAX_QUADS);
+        assert_eq!(runs[0].first_index, 0);
+        assert_eq!(runs[0].index_count, (MAX_QUADS * 6) as u32);
+    }
+
+    #[test]
+    fn mesh_splice_preserves_painter_order_and_uvs() {
+        let a = SpriteTextureId::from_raw(1);
+        let mesh_texture = SpriteTextureId::from_raw(7);
+        let quads = [test_sprite(a), test_sprite(a)];
+        let mesh = MeshSplice {
+            before_quad: 1,
+            texture: mesh_texture,
+            vertices: vec![
+                MeshVertex {
+                    position: [1.0, 2.0],
+                    color: [1.0, 1.0, 1.0, 1.0],
+                    uv: [0.1, 0.2],
+                },
+                MeshVertex {
+                    position: [3.0, 2.0],
+                    color: [1.0, 1.0, 1.0, 1.0],
+                    uv: [0.3, 0.2],
+                },
+                MeshVertex {
+                    position: [2.0, 4.0],
+                    color: [1.0, 1.0, 1.0, 1.0],
+                    uv: [0.2, 0.4],
+                },
+            ],
+            indices: vec![0, 1, 2],
+        };
+        let packed = pack_world(&quads, Some(&mesh));
+        assert!(packed.dynamic_mesh);
+        assert!(!packed.mesh_skipped);
+        assert_eq!(packed.vertices[4].uv, [0.1, 0.2]);
+        assert_eq!(packed.vertices[5].uv, [0.3, 0.2]);
+        assert_eq!(packed.vertices[6].uv, [0.2, 0.4]);
+        assert_eq!(
+            packed
+                .runs
+                .iter()
+                .map(|run| run.texture)
+                .collect::<Vec<_>>(),
+            vec![Some(a), Some(mesh_texture), Some(a)]
+        );
+        assert_eq!(packed.runs[0].first_index, 0);
+        assert_eq!(packed.runs[1].first_index, 6);
+        assert_eq!(packed.runs[1].index_count, 3);
+        assert_eq!(packed.runs[2].first_index, 9);
+        assert_eq!(&packed.indices[6..9], &[4, 5, 6]);
+    }
+
+    #[test]
+    fn disabling_the_mesh_restores_the_quad_index_pattern() {
+        let a = SpriteTextureId::from_raw(1);
+        let quads = [test_sprite(a)];
+        let mesh = MeshSplice {
+            before_quad: 0,
+            texture: SpriteTextureId::from_raw(3),
+            vertices: vec![
+                MeshVertex {
+                    position: [0.0, 0.0],
+                    color: [1.0; 4],
+                    uv: [0.0, 0.0],
+                },
+                MeshVertex {
+                    position: [1.0, 0.0],
+                    color: [1.0; 4],
+                    uv: [1.0, 0.0],
+                },
+                MeshVertex {
+                    position: [0.0, 1.0],
+                    color: [1.0; 4],
+                    uv: [0.0, 1.0],
+                },
+            ],
+            indices: vec![0, 1, 2],
+        };
+        let off = pack_world(&quads, None);
+        let on = pack_world(&quads, Some(&mesh));
+        let off_again = pack_world(&quads, None);
+        assert!(!off.dynamic_mesh);
+        assert!(on.dynamic_mesh);
+        assert_ne!(on.indices, off.indices);
+        assert_eq!(off_again.indices, quad_index_pattern());
+        assert_eq!(off.indices, quad_index_pattern());
+        let mut resident = true;
+        assert_eq!(index_write(resident, false), IndexWrite::KeepQuadPattern);
+        assert_eq!(index_write(resident, true), IndexWrite::WriteDynamic);
+        resident = false;
+        assert_eq!(index_write(resident, false), IndexWrite::RestoreQuadPattern);
+        resident = true;
+        assert_eq!(index_write(resident, false), IndexWrite::KeepQuadPattern);
+    }
+
+    #[test]
+    fn mesh_overflow_skips_the_whole_mesh() {
+        let quad = test_sprite(SpriteTextureId::from_raw(1));
+        let mesh = MeshSplice {
+            before_quad: 0,
+            texture: SpriteTextureId::from_raw(2),
+            vertices: vec![
+                MeshVertex {
+                    position: [0.0, 0.0],
+                    color: [1.0; 4],
+                    uv: [0.0, 0.0],
+                };
+                MAX_MESH_VERTICES + 1
+            ],
+            indices: vec![0, 0, 0],
+        };
+        let packed = pack_world(&[quad], Some(&mesh));
+        assert!(packed.mesh_skipped);
+        assert!(!packed.dynamic_mesh);
+        assert_eq!(packed.indices, quad_index_pattern());
     }
 
     #[test]

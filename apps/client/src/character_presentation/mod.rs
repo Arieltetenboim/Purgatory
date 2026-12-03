@@ -25,6 +25,7 @@ mod preview;
 mod resolve;
 mod skeleton_input;
 mod state;
+mod weighted_mesh;
 
 pub(crate) use adapters::{
     LocalMotion, RemoteMotion, SocialNpcMotion, apply_climb_back_overlay,
@@ -34,12 +35,17 @@ pub(crate) use adapters::{
 pub(crate) use collection::{
     CharacterPresentationSet, DialogueAnimationRequest, PresentationEntityKey,
 };
-pub(crate) use debug_visual::presentation_debug_quads_with_assets;
+pub(crate) use debug_visual::{
+    presentation_debug_quads_with_assets, presentation_draw_with_assets,
+};
 pub(crate) use oneshot_table::PresentationOneShotTable;
 #[cfg(test)]
 pub(crate) use skeleton_input::CHARACTER_COLLISION_FOOT_OVERLAP;
 pub(crate) use skeleton_input::skeleton_root;
 pub(crate) use state::{Facing, PresentationActivity, PresentationView, immunity_flash_visible};
+pub(crate) use weighted_mesh::{
+    ArmPrototypeMode, ArmPrototypeParams, ElbowInspect, register_diagnostic_arm_texture,
+};
 
 #[cfg(test)]
 mod n10b_tests;
