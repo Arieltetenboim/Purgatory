@@ -10,12 +10,19 @@
 //! - `p' = Σ w_i × (P_i ∘ inverse(B_i)) × p`.
 //! - Presentation scale about the root, then left-facing X mirror, are applied
 //!   once after skinning. UVs are copied through.
+//! - Optional elbow correction rebuilds each elbow side vertex from its own
+//!   bind lateral and axial offset. It runs after skinning and before scale.
+//! - Optional pose shading writes a linear vertex color after correction.
+//!   Sprite textures are `Rgba8UnormSrgb`, so sampling returns linear RGB.
+//!   The fragment shader multiplies that by this color. The world target is
+//!   the same sRGB format and clamps the encoded result to `[0, 1]`.
 //!
 //! Depth projection can change a child joint distance without a bone scale.
 //! A depth-enabled pose can compress this mesh. That is a prototype limitation.
 
 use std::cell::RefCell;
 use std::sync::OnceLock;
+use std::time::Instant;
 
 use image::{Rgba, RgbaImage};
 use purgatory_skeleton::{
@@ -29,10 +36,18 @@ use crate::skeleton_debug::scale_about_root;
 
 pub(crate) const MAX_INFLUENCES: usize = 4;
 const WEIGHT_EPSILON: f32 = 1.0e-3;
-const ARM_HALF_WIDTH: f32 = 0.05;
 pub(crate) const DIAGNOSTIC_ARM_KEY: &str = "dev.weighted_arm.diagnostic";
+pub(crate) const NEUTRAL_ARM_KEY: &str = "dev.weighted_arm.neutral";
 const DIAGNOSTIC_WIDTH: u32 = 64;
 const DIAGNOSTIC_HEIGHT: u32 = 160;
+/// Linear RGB of the neutral body. sRGB sampling decodes the stored byte.
+/// `0.55×` and `1.35×` modulation both stay inside `(0, 1)` before target clamp.
+const NEUTRAL_BODY_LINEAR: f32 = 0.62;
+const NEUTRAL_EDGE_LINEAR: f32 = 0.48;
+const SHADE_DARK: f32 = 0.45;
+const SHADE_LIGHT: f32 = 0.35;
+const SHADE_MIN: f32 = 0.55;
+const SHADE_MAX: f32 = 1.35;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum ArmPrototypeMode {
@@ -114,6 +129,9 @@ pub(crate) struct ArmPrototypeParams {
     pub forearm_radians: Option<f32>,
     pub hand_wander: Option<([f32; 2], f32)>,
     pub depth_sample: bool,
+    pub correct_elbow: bool,
+    pub pose_shading: bool,
+    pub landmarks: bool,
     pub diagnostic: Option<SpriteTextureId>,
     pub quad_budget: usize,
 }
@@ -127,6 +145,9 @@ impl Default for ArmPrototypeParams {
             forearm_radians: None,
             hand_wander: None,
             depth_sample: false,
+            correct_elbow: false,
+            pose_shading: false,
+            landmarks: false,
             diagnostic: None,
             quad_budget: usize::MAX,
         }
@@ -294,6 +315,40 @@ pub(crate) struct ArmSegment {
 pub(crate) struct SkinnedSample {
     pub position: [f32; 2],
     pub uv: [f32; 2],
+    pub color: [f32; 4],
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SkinOptions {
+    pub correct_elbow: bool,
+    pub pose_shading: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ArmSkinMetrics {
+    pub elbow_width_ratio: f32,
+    pub wrist_error: f32,
+    pub baseline_inversions: u32,
+    pub new_inversions: u32,
+}
+
+impl Default for ArmSkinMetrics {
+    fn default() -> Self {
+        Self {
+            elbow_width_ratio: 1.0,
+            wrist_error: 0.0,
+            baseline_inversions: 0,
+            new_inversions: 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SkinnedArm {
+    pub samples: Vec<SkinnedSample>,
+    pub correct_us: u32,
+    pub shade_us: u32,
+    pub metrics: ArmSkinMetrics,
 }
 
 impl WeightedMesh {
@@ -381,11 +436,31 @@ fn vertex(position: [f32; 2], uv: [f32; 2], influences: &[(BoneIndex, f32)]) -> 
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ArmLayout {
+    joint_index: [usize; 5],
+    elbow_sides: [usize; 2],
+    distal_sides: [usize; 2],
+    elbow_offset: [(f32, f32); 2],
+    bind_axis: [f32; 2],
+    bind_lateral: [f32; 2],
+    bind_elbow_width: f32,
+}
+
 #[must_use]
 pub(crate) fn near_arm_mesh() -> &'static WeightedMesh {
-    static MESH: OnceLock<WeightedMesh> = OnceLock::new();
-    MESH.get_or_init(|| {
-        build_near_arm_mesh().expect("near-arm prototype fixture is valid geometry")
+    &arm_layout().0
+}
+
+#[must_use]
+pub(crate) fn arm_joint_indices() -> [usize; 5] {
+    arm_layout().1.joint_index
+}
+
+fn arm_layout() -> &'static (WeightedMesh, ArmLayout) {
+    static LAYOUT: OnceLock<(WeightedMesh, ArmLayout)> = OnceLock::new();
+    LAYOUT.get_or_init(|| {
+        build_near_arm_layout().expect("near-arm prototype fixture is valid geometry")
     })
 }
 
@@ -408,19 +483,30 @@ fn arm_lengths() -> (f32, f32, f32) {
 }
 
 fn build_near_arm_segments() -> [ArmSegment; 2] {
-    let (upper, lower, v_elbow) = arm_lengths();
-    let w = ARM_HALF_WIDTH;
+    let v_elbow = arm_lengths().2;
+    // Opaque alpha>=128 bounds in each bone's local frame. Not the texture rectangle.
+    let upper = opaque_rect(-0.0889, 0.0189, -0.2339, -0.0788);
+    let lower = opaque_rect(-0.1040, -0.0109, -0.1512, -0.0094);
     [
         ArmSegment {
             bone: UPPER_ARM_FRONT,
-            local_corners: [[-w, -upper], [w, -upper], [w, 0.0], [-w, 0.0]],
+            local_corners: upper,
             uvs: [[0.0, v_elbow], [1.0, v_elbow], [1.0, 0.0], [0.0, 0.0]],
         },
         ArmSegment {
             bone: LOWER_ARM_FRONT,
-            local_corners: [[-w, -lower], [w, -lower], [w, 0.0], [-w, 0.0]],
+            local_corners: lower,
             uvs: [[0.0, 1.0], [1.0, 1.0], [1.0, v_elbow], [0.0, v_elbow]],
         },
+    ]
+}
+
+fn opaque_rect(min_x: f32, max_x: f32, min_y: f32, max_y: f32) -> [[f32; 2]; 4] {
+    [
+        [min_x, min_y],
+        [max_x, min_y],
+        [max_x, max_y],
+        [min_x, max_y],
     ]
 }
 
@@ -432,33 +518,77 @@ fn bind_world() -> WorldPose {
     world
 }
 
-fn build_near_arm_mesh() -> Result<WeightedMesh, MeshError> {
+fn build_near_arm_layout() -> Result<(WeightedMesh, ArmLayout), MeshError> {
     let world = bind_world();
-    let shoulder = world.get(UPPER_ARM_FRONT).expect("upper arm").translation;
-    let elbow = world.get(LOWER_ARM_FRONT).expect("forearm").translation;
-    let wrist = world.get(HAND_FRONT).expect("hand").translation;
+    let shoulder = world.get(UPPER_ARM_FRONT).expect("upper arm");
+    let elbow = world.get(LOWER_ARM_FRONT).expect("forearm");
+    let wrist = world.get(HAND_FRONT).expect("hand");
+    let (upper, lower, _) = arm_lengths();
+    let total = (upper + lower).max(f32::EPSILON);
+    // Opaque scanlines of the dev_01 front arm, alpha >= 128. Each triple is
+    // (side, side, joint). The joint stays on the bone. Sides follow the art.
     let rows = [
-        shoulder,
-        midpoint(shoulder, elbow),
-        elbow,
-        midpoint(elbow, wrist),
-        wrist,
+        (
+            [
+                shoulder.transform_point([-0.0431, -0.0788]),
+                shoulder.transform_point([-0.0121, -0.0788]),
+                shoulder.translation,
+            ],
+            [1.0, 0.0],
+            0.0,
+        ),
+        (
+            [
+                shoulder.transform_point([-0.0712, -0.110]),
+                shoulder.transform_point([0.0175, -0.110]),
+                shoulder.transform_point([0.0, -upper * 0.5]),
+            ],
+            [1.0, 0.0],
+            upper * 0.5 / total,
+        ),
+        (
+            [
+                elbow.transform_point([-0.0730, -0.0094]),
+                elbow.transform_point([-0.0434, -0.0094]),
+                elbow.translation,
+            ],
+            [0.5, 0.5],
+            upper / total,
+        ),
+        (
+            [
+                elbow.transform_point([-0.0981, -0.050]),
+                elbow.transform_point([-0.0109, -0.050]),
+                elbow.transform_point([0.0, -lower * 0.5]),
+            ],
+            [0.0, 1.0],
+            (upper + lower * 0.5) / total,
+        ),
+        (
+            [
+                elbow.transform_point(BIND_HAND_FRONT.transform_point([-0.0851, -0.0498])),
+                elbow.transform_point(BIND_HAND_FRONT.transform_point([-0.0437, -0.0498])),
+                wrist.translation,
+            ],
+            [0.0, 1.0],
+            1.0,
+        ),
     ];
-    let weights: [[f32; 2]; 5] = [[1.0, 0.0], [1.0, 0.0], [0.5, 0.5], [0.0, 1.0], [0.0, 1.0]];
-    let axis = normalize(sub(wrist, shoulder));
-    let lateral = [-axis[1], axis[0]];
-    let span = distance(shoulder, wrist).max(f32::EPSILON);
     let mut vertices = Vec::with_capacity(15);
-    for (row, center) in rows.into_iter().enumerate() {
-        let v = distance(shoulder, center) / span;
-        for (offset, u) in [(-1.0_f32, 0.0_f32), (0.0, 0.5), (1.0, 1.0)] {
-            let position = add(center, scale(lateral, offset * ARM_HALF_WIDTH));
-            let (upper_w, lower_w) = (weights[row][0], weights[row][1]);
+    let mut joint_index = [0; 5];
+    for (points, weights, v) in rows {
+        let mut order = [0usize, 1, 2];
+        order.sort_by(|a, b| points[*a][0].total_cmp(&points[*b][0]));
+        let base = vertices.len();
+        for (column, source) in order.into_iter().enumerate() {
             vertices.push(vertex(
-                position,
-                [u, v],
-                &[(UPPER_ARM_FRONT, upper_w), (LOWER_ARM_FRONT, lower_w)],
+                points[source],
+                [column as f32 * 0.5, v],
+                &[(UPPER_ARM_FRONT, weights[0]), (LOWER_ARM_FRONT, weights[1])],
             ));
+            if source == 2 {
+                joint_index[base / 3] = base + column;
+            }
         }
     }
     let mut indices = Vec::with_capacity(48);
@@ -471,7 +601,48 @@ fn build_near_arm_mesh() -> Result<WeightedMesh, MeshError> {
             indices.extend_from_slice(&[bl, br, tr, bl, tr, tl]);
         }
     }
-    WeightedMesh::try_new(vertices, indices, usize::from(BONE_COUNT))
+    let mesh = WeightedMesh::try_new(vertices, indices, usize::from(BONE_COUNT))?;
+    let elbow_joint = joint_index[2];
+    let mut elbow_sides = [0; 2];
+    let mut side_count = 0;
+    for index in (elbow_joint / 3 * 3)..(elbow_joint / 3 * 3 + 3) {
+        if index != elbow_joint {
+            elbow_sides[side_count] = index;
+            side_count += 1;
+        }
+    }
+    let wrist_joint = joint_index[4];
+    let mut distal_sides = [0; 2];
+    let mut distal_count = 0;
+    for index in 12..15 {
+        if index != wrist_joint {
+            distal_sides[distal_count] = index;
+            distal_count += 1;
+        }
+    }
+    let axis = normalize(sub(wrist.translation, shoulder.translation));
+    let lateral = [-axis[1], axis[0]];
+    let center = mesh.vertices()[elbow_joint].position;
+    let elbow_offset = elbow_sides.map(|index| {
+        let delta = sub(mesh.vertices()[index].position, center);
+        (dot(delta, axis), dot(delta, lateral))
+    });
+    let bind_elbow_width = distance(
+        mesh.vertices()[elbow_sides[0]].position,
+        mesh.vertices()[elbow_sides[1]].position,
+    );
+    Ok((
+        mesh,
+        ArmLayout {
+            joint_index,
+            elbow_sides,
+            distal_sides,
+            elbow_offset,
+            bind_axis: axis,
+            bind_lateral: lateral,
+            bind_elbow_width,
+        },
+    ))
 }
 
 fn bind_inverses() -> &'static [BoneTransform] {
@@ -490,7 +661,7 @@ fn bind_inverses() -> &'static [BoneTransform] {
 }
 
 /// Skin into `out`, which is cleared and reused. Returns false when the pose
-/// cannot drive this rig.
+/// cannot drive this rig. Correction and shading stay off.
 pub(crate) fn skin_into(
     mesh: &WeightedMesh,
     world: &WorldPose,
@@ -498,16 +669,27 @@ pub(crate) fn skin_into(
     facing_left: bool,
     out: &mut Vec<SkinnedSample>,
 ) -> bool {
+    skin_with(mesh, world, scale, facing_left, SkinOptions::default(), out).is_some()
+}
+
+/// Skin, then optional elbow correction and pose shading, then scale and facing.
+/// `None` when the pose cannot drive this rig.
+pub(crate) fn skin_with(
+    mesh: &WeightedMesh,
+    world: &WorldPose,
+    scale: f32,
+    facing_left: bool,
+    options: SkinOptions,
+    out: &mut Vec<SkinnedSample>,
+) -> Option<SkinnedArm> {
     out.clear();
     if world.bone_count() != usize::from(BONE_COUNT) {
-        return false;
+        return None;
     }
     let inverses = bind_inverses();
     let mut skin_xf = [BoneTransform::IDENTITY; BONE_COUNT as usize];
     for index in 0..usize::from(BONE_COUNT) {
-        let Some(current) = world.get(BoneIndex::from_u8(index as u8)) else {
-            return false;
-        };
+        let current = world.get(BoneIndex::from_u8(index as u8))?;
         skin_xf[index] = current.compose(inverses[index]);
     }
     let root = world
@@ -522,16 +704,204 @@ pub(crate) fn skin_into(
             position[0] += influence.weight * transformed[0];
             position[1] += influence.weight * transformed[1];
         }
-        position = scale_about_root(position, root, scale);
-        if facing_left {
-            position[0] = root[0] * 2.0 - position[0];
-        }
         out.push(SkinnedSample {
             position,
             uv: vertex.uv,
+            color: [1.0, 1.0, 1.0, 1.0],
         });
     }
-    true
+    let layout = &arm_layout().1;
+    let baseline: Vec<[f32; 2]> = out.iter().map(|sample| sample.position).collect();
+    let correct_started = Instant::now();
+    if options.correct_elbow {
+        correct_elbow(out, world, layout);
+    }
+    let correct_us = elapsed_us(correct_started);
+    let shade_started = Instant::now();
+    if options.pose_shading {
+        shade_elbow(out, world, layout);
+    }
+    let shade_us = elapsed_us(shade_started);
+    let metrics = arm_metrics(&baseline, out, world, layout, options.correct_elbow);
+    for sample in out.iter_mut() {
+        sample.position = scale_about_root(sample.position, root, scale);
+        if facing_left {
+            sample.position[0] = root[0] * 2.0 - sample.position[0];
+        }
+    }
+    Some(SkinnedArm {
+        samples: out.clone(),
+        correct_us,
+        shade_us,
+        metrics,
+    })
+}
+
+fn elapsed_us(started: Instant) -> u32 {
+    u32::try_from(started.elapsed().as_micros()).unwrap_or(u32::MAX)
+}
+
+fn correct_elbow(samples: &mut [SkinnedSample], world: &WorldPose, layout: &ArmLayout) {
+    let Some(center) = samples
+        .get(layout.joint_index[2])
+        .map(|sample| sample.position)
+    else {
+        return;
+    };
+    let (axis, lateral) = pose_joint_frame(world, layout);
+    for (index, (axial, side)) in layout.elbow_sides.into_iter().zip(layout.elbow_offset) {
+        let Some(sample) = samples.get_mut(index) else {
+            continue;
+        };
+        sample.position = add(center, add(scale(axis, axial), scale(lateral, side)));
+    }
+}
+
+fn pose_joint_frame(world: &WorldPose, layout: &ArmLayout) -> ([f32; 2], [f32; 2]) {
+    let Some(shoulder) = world.get(UPPER_ARM_FRONT) else {
+        return (layout.bind_axis, layout.bind_lateral);
+    };
+    let Some(elbow) = world.get(LOWER_ARM_FRONT) else {
+        return (layout.bind_axis, layout.bind_lateral);
+    };
+    let Some(wrist) = world.get(HAND_FRONT) else {
+        return (layout.bind_axis, layout.bind_lateral);
+    };
+    let upper = normalize(sub(elbow.translation, shoulder.translation));
+    let lower = normalize(sub(wrist.translation, elbow.translation));
+    let mixed = add(upper, lower);
+    let axis = if mixed[0].hypot(mixed[1]) > 1.0e-4 {
+        normalize(mixed)
+    } else {
+        upper
+    };
+    let mut lateral = [-axis[1], axis[0]];
+    if dot(lateral, layout.bind_lateral) < 0.0 {
+        lateral = scale(lateral, -1.0);
+    }
+    (axis, lateral)
+}
+
+fn shade_elbow(samples: &mut [SkinnedSample], world: &WorldPose, layout: &ArmLayout) {
+    let Some(upper) = world.get(UPPER_ARM_FRONT) else {
+        return;
+    };
+    let Some(lower) = world.get(LOWER_ARM_FRONT) else {
+        return;
+    };
+    let Some(center) = samples
+        .get(layout.joint_index[2])
+        .map(|sample| sample.position)
+    else {
+        return;
+    };
+    let bend = wrap_pi(lower.rotation - upper.rotation);
+    let (axis, lateral) = pose_joint_frame(world, layout);
+    let magnitude = (bend.abs() / 120.0_f32.to_radians()).clamp(0.0, 1.0);
+    if magnitude <= 1.0e-4 {
+        return;
+    }
+    let laterals = [layout.elbow_offset[0].1, layout.elbow_offset[1].1];
+    let mid = (laterals[0] + laterals[1]) * 0.5;
+    let span = (laterals[0] - laterals[1]).abs().max(0.01);
+    let inside_sign = if bend >= 0.0 { 1.0 } else { -1.0 };
+    for sample in samples.iter_mut() {
+        let offset = sub(sample.position, center);
+        let falloff = (1.0 - (dot(offset, axis).abs() / 0.16).clamp(0.0, 1.0)).powi(2);
+        let along = dot(offset, lateral);
+        let inside = (0.5 + (along - mid) * inside_sign / span).clamp(0.0, 1.0);
+        let rgb = (1.0 - SHADE_DARK * magnitude * falloff * inside
+            + SHADE_LIGHT * magnitude * falloff * (1.0 - inside))
+            .clamp(SHADE_MIN, SHADE_MAX);
+        sample.color = [rgb, rgb, rgb, 1.0];
+    }
+}
+
+fn arm_metrics(
+    baseline: &[[f32; 2]],
+    samples: &[SkinnedSample],
+    world: &WorldPose,
+    layout: &ArmLayout,
+    corrected: bool,
+) -> ArmSkinMetrics {
+    if samples.len() != near_arm_mesh().vertices().len() || baseline.len() != samples.len() {
+        return ArmSkinMetrics::default();
+    }
+    let current: Vec<[f32; 2]> = samples.iter().map(|sample| sample.position).collect();
+    let width = distance(
+        current[layout.elbow_sides[0]],
+        current[layout.elbow_sides[1]],
+    );
+    let ratio = if layout.bind_elbow_width > f32::EPSILON {
+        width / layout.bind_elbow_width
+    } else {
+        1.0
+    };
+    let wrist = world
+        .get(HAND_FRONT)
+        .map(|bone| bone.translation)
+        .unwrap_or([0.0, 0.0]);
+    let wrist_error = distance(current[layout.joint_index[4]], wrist);
+    let baseline_areas = triangle_areas(baseline, near_arm_mesh().indices());
+    let current_areas = triangle_areas(&current, near_arm_mesh().indices());
+    let baseline_inversions = inversion_count(&baseline_areas);
+    let new_inversions = if corrected {
+        new_inversion_count(&baseline_areas, &current_areas)
+    } else {
+        0
+    };
+    ArmSkinMetrics {
+        elbow_width_ratio: ratio,
+        wrist_error,
+        baseline_inversions,
+        new_inversions,
+    }
+}
+
+fn triangle_areas(points: &[[f32; 2]], indices: &[u16]) -> Vec<f32> {
+    indices
+        .chunks(3)
+        .filter_map(|triangle| {
+            if triangle.len() < 3 {
+                return None;
+            }
+            let a = points.get(usize::from(triangle[0]))?;
+            let b = points.get(usize::from(triangle[1]))?;
+            let c = points.get(usize::from(triangle[2]))?;
+            let ab = sub(*b, *a);
+            let ac = sub(*c, *a);
+            Some(ab[0] * ac[1] - ab[1] * ac[0])
+        })
+        .collect()
+}
+
+fn inversion_count(areas: &[f32]) -> u32 {
+    areas.iter().filter(|area| **area < -1.0e-6).count() as u32
+}
+
+fn new_inversion_count(baseline: &[f32], corrected: &[f32]) -> u32 {
+    baseline
+        .iter()
+        .zip(corrected)
+        .filter(|(before, after)| {
+            let flipped = **before > 1.0e-6 && **after < -1.0e-6;
+            let collapsed = **before > 1.0e-5 && after.abs() < 1.0e-6;
+            flipped || collapsed
+        })
+        .count() as u32
+}
+
+fn wrap_pi(angle: f32) -> f32 {
+    if !angle.is_finite() {
+        return 0.0;
+    }
+    let tau = std::f32::consts::TAU;
+    let wrapped = (angle + std::f32::consts::PI).rem_euclid(tau) - std::f32::consts::PI;
+    if wrapped <= -std::f32::consts::PI {
+        wrapped + tau
+    } else {
+        wrapped
+    }
 }
 
 thread_local! {
@@ -543,14 +913,11 @@ pub(crate) fn skin_reused(
     world: &WorldPose,
     scale: f32,
     facing_left: bool,
-) -> Option<Vec<SkinnedSample>> {
+    options: SkinOptions,
+) -> Option<SkinnedArm> {
     SKIN_BUFFER.with(|buffer| {
         let mut buffer = buffer.borrow_mut();
-        if skin_into(mesh, world, scale, facing_left, &mut buffer) {
-            Some(buffer.clone())
-        } else {
-            None
-        }
+        skin_with(mesh, world, scale, facing_left, options, &mut buffer)
     })
 }
 
@@ -591,6 +958,48 @@ pub(crate) fn register_diagnostic_arm_texture(
     assets.register_image(DIAGNOSTIC_ARM_KEY, diagnostic_arm_image())
 }
 
+/// Flat opaque field. The stored bytes are sRGB; the sampled linear value has
+/// room for both the inner shadow and the outer highlight.
+#[must_use]
+pub(crate) fn neutral_arm_image() -> RgbaImage {
+    let body = linear_to_srgb_u8(NEUTRAL_BODY_LINEAR);
+    let edge = linear_to_srgb_u8(NEUTRAL_EDGE_LINEAR);
+    let mut image = RgbaImage::new(DIAGNOSTIC_WIDTH, DIAGNOSTIC_HEIGHT);
+    for y in 0..DIAGNOSTIC_HEIGHT {
+        for x in 0..DIAGNOSTIC_WIDTH {
+            let border = x < 2 || y < 2 || x + 2 >= DIAGNOSTIC_WIDTH || y + 2 >= DIAGNOSTIC_HEIGHT;
+            let byte = if border { edge } else { body };
+            image.put_pixel(x, y, Rgba([byte, byte, byte, 255]));
+        }
+    }
+    image
+}
+
+pub(crate) fn register_neutral_arm_texture(
+    assets: &mut AssetRuntime,
+) -> Result<SpriteTextureId, String> {
+    assets.register_image(NEUTRAL_ARM_KEY, neutral_arm_image())
+}
+
+fn linear_to_srgb_u8(linear: f32) -> u8 {
+    let x = linear.clamp(0.0, 1.0);
+    let encoded = if x <= 0.0031308 {
+        12.92 * x
+    } else {
+        1.055 * x.powf(1.0 / 2.4) - 0.055
+    };
+    (encoded * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+fn srgb_u8_to_linear(byte: u8) -> f32 {
+    let c = byte as f32 / 255.0;
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
 fn midpoint(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
     [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5]
 }
@@ -605,6 +1014,10 @@ fn add(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
 
 fn scale(a: [f32; 2], factor: f32) -> [f32; 2] {
     [a[0] * factor, a[1] * factor]
+}
+
+fn dot(a: [f32; 2], b: [f32; 2]) -> f32 {
+    a[0] * b[0] + a[1] * b[1]
 }
 
 fn distance(a: [f32; 2], b: [f32; 2]) -> f32 {
@@ -703,7 +1116,12 @@ mod tests {
         }
         let world = bind_world();
         let elbow = world.get(LOWER_ARM_FRONT).unwrap().translation;
-        assert_near(mesh.vertices()[2 * 3 + 1].position, elbow);
+        let wrist = world.get(HAND_FRONT).unwrap().translation;
+        let shoulder = world.get(UPPER_ARM_FRONT).unwrap().translation;
+        let layout = &arm_layout().1;
+        assert_near(mesh.vertices()[layout.joint_index[2]].position, elbow);
+        assert_near(mesh.vertices()[layout.joint_index[0]].position, shoulder);
+        assert_near(mesh.vertices()[layout.joint_index[4]].position, wrist);
     }
 
     #[test]
@@ -715,6 +1133,7 @@ mod tests {
         for (skinned, source) in out.iter().zip(mesh.vertices()) {
             assert_near(skinned.position, source.position);
             assert_eq!(skinned.uv, source.uv);
+            assert_eq!(skinned.color, [1.0, 1.0, 1.0, 1.0]);
         }
     }
 
@@ -821,6 +1240,7 @@ mod tests {
             assert!((left.position[0] - (root[0] * 2.0 - right.position[0])).abs() < EPS);
             assert!((left.position[1] - right.position[1]).abs() < EPS);
             assert_eq!(left.uv, right.uv);
+            assert_eq!(left.color, right.color);
         }
     }
 
@@ -936,5 +1356,239 @@ mod tests {
         assert!((hand.rotation - (bind_hand.rotation + spin)).abs() < EPS);
         assert_eq!(near_arm_mesh().vertices().len(), 15);
         assert_eq!(near_arm_mesh().indices().len(), 48);
+    }
+
+    fn posed_forearm(degrees: f32) -> WorldPose {
+        let def = humanoid_v0();
+        let mut local = LocalPose::from_bind(def);
+        apply_arm_diagnostic(&mut local, Some(degrees.to_radians()), None);
+        let mut world = WorldPose::new(def);
+        evaluate(def, &local, &mut world).unwrap();
+        world
+    }
+
+    #[test]
+    fn distal_joint_reaches_the_wrist_and_sides_meet_the_hand() {
+        let layout = &arm_layout().1;
+        for degrees in [0.0, 30.0, 60.0, 90.0, 120.0] {
+            let world = posed_forearm(degrees);
+            let mut out = Vec::new();
+            let skinned = skin_with(
+                near_arm_mesh(),
+                &world,
+                1.0,
+                false,
+                SkinOptions::default(),
+                &mut out,
+            )
+            .unwrap();
+            assert!(
+                skinned.metrics.wrist_error < 1.0e-4,
+                "{degrees}° wrist error {}",
+                skinned.metrics.wrist_error
+            );
+            let hand = world.get(HAND_FRONT).unwrap();
+            for (index, x) in layout.distal_sides.into_iter().zip([-0.0851, -0.0437]) {
+                let expected = hand.transform_point([x, -0.0498]);
+                assert_near(out[index].position, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn elbow_correction_is_identity_at_bind_and_keeps_the_anchors() {
+        let world = bind_world();
+        let mut plain = Vec::new();
+        let mut corrected = Vec::new();
+        skin_with(
+            near_arm_mesh(),
+            &world,
+            1.0,
+            false,
+            SkinOptions::default(),
+            &mut plain,
+        )
+        .unwrap();
+        let report = skin_with(
+            near_arm_mesh(),
+            &world,
+            1.0,
+            false,
+            SkinOptions {
+                correct_elbow: true,
+                pose_shading: false,
+            },
+            &mut corrected,
+        )
+        .unwrap();
+        for (before, after) in plain.iter().zip(corrected.iter()) {
+            assert_near(after.position, before.position);
+        }
+        assert_eq!(report.metrics.new_inversions, 0);
+        let layout = &arm_layout().1;
+        for degrees in [90.0, 120.0] {
+            let posed = posed_forearm(degrees);
+            let mut lbs = Vec::new();
+            let mut fixed = Vec::new();
+            let lbs_report = skin_with(
+                near_arm_mesh(),
+                &posed,
+                1.0,
+                false,
+                SkinOptions::default(),
+                &mut lbs,
+            )
+            .unwrap();
+            let fixed_report = skin_with(
+                near_arm_mesh(),
+                &posed,
+                1.0,
+                false,
+                SkinOptions {
+                    correct_elbow: true,
+                    pose_shading: false,
+                },
+                &mut fixed,
+            )
+            .unwrap();
+            assert!(
+                fixed_report.metrics.elbow_width_ratio > lbs_report.metrics.elbow_width_ratio + 0.2,
+                "{degrees}° corrected {} lbs {}",
+                fixed_report.metrics.elbow_width_ratio,
+                lbs_report.metrics.elbow_width_ratio
+            );
+            assert!(fixed_report.metrics.elbow_width_ratio > 0.85);
+            assert!(
+                fixed
+                    .iter()
+                    .all(|sample| sample.position.iter().all(|v| v.is_finite()))
+            );
+            assert_eq!(fixed_report.metrics.new_inversions, 0);
+            assert_near(
+                fixed[layout.joint_index[0]].position,
+                lbs[layout.joint_index[0]].position,
+            );
+            assert_near(
+                fixed[layout.joint_index[2]].position,
+                lbs[layout.joint_index[2]].position,
+            );
+            assert_near(
+                fixed[layout.joint_index[4]].position,
+                lbs[layout.joint_index[4]].position,
+            );
+            assert!(fixed_report.metrics.wrist_error < 1.0e-4);
+        }
+    }
+
+    #[test]
+    fn pose_shading_is_neutral_when_straight_and_bounded_when_bent() {
+        let straight = posed_forearm(0.0);
+        let mut out = Vec::new();
+        skin_with(
+            near_arm_mesh(),
+            &straight,
+            1.0,
+            false,
+            SkinOptions {
+                correct_elbow: false,
+                pose_shading: true,
+            },
+            &mut out,
+        )
+        .unwrap();
+        for sample in &out {
+            assert_eq!(sample.color[3], 1.0);
+            assert!((sample.color[0] - 1.0).abs() < 1.0e-3);
+        }
+        let bent = posed_forearm(90.0);
+        let mut right = Vec::new();
+        let mut left = Vec::new();
+        skin_with(
+            near_arm_mesh(),
+            &bent,
+            1.15,
+            false,
+            SkinOptions {
+                correct_elbow: true,
+                pose_shading: true,
+            },
+            &mut right,
+        )
+        .unwrap();
+        skin_with(
+            near_arm_mesh(),
+            &bent,
+            1.15,
+            true,
+            SkinOptions {
+                correct_elbow: true,
+                pose_shading: true,
+            },
+            &mut left,
+        )
+        .unwrap();
+        let mut darkest = 2.0_f32;
+        let mut lightest = 0.0_f32;
+        for (right, left) in right.iter().zip(left.iter()) {
+            assert_eq!(right.color, left.color);
+            assert_eq!(right.color[3], 1.0);
+            for channel in right.color[..3].iter() {
+                assert!(*channel >= SHADE_MIN - 1.0e-4 && *channel <= SHADE_MAX + 1.0e-4);
+                darkest = darkest.min(*channel);
+                lightest = lightest.max(*channel);
+            }
+        }
+        assert!(darkest < 0.8);
+        assert!(lightest > 1.1);
+        let unshaded = skin_with(
+            near_arm_mesh(),
+            &bent,
+            1.0,
+            false,
+            SkinOptions {
+                correct_elbow: true,
+                pose_shading: false,
+            },
+            &mut out,
+        )
+        .unwrap();
+        assert!(
+            unshaded
+                .samples
+                .iter()
+                .all(|sample| sample.color == [1.0; 4])
+        );
+    }
+
+    #[test]
+    fn neutral_texture_keeps_linear_headroom_and_opaque_alpha() {
+        let image = neutral_arm_image();
+        let body = image.get_pixel(DIAGNOSTIC_WIDTH / 2, DIAGNOSTIC_HEIGHT / 2);
+        assert_eq!(body[3], 255);
+        let linear = srgb_u8_to_linear(body[0]);
+        assert!((linear - NEUTRAL_BODY_LINEAR).abs() < 0.02);
+        let shadow = linear * SHADE_MIN;
+        let highlight = linear * SHADE_MAX;
+        assert!(shadow > 0.2 && shadow < 1.0);
+        assert!(highlight > shadow && highlight < 1.0);
+        assert!(image.pixels().all(|pixel| pixel[3] == 255));
+    }
+
+    #[test]
+    fn disabling_the_prototype_stays_on_the_rigid_path() {
+        assert!(ArmPrototypeParams::default().is_passthrough());
+        let mut params = ArmPrototypeParams {
+            correct_elbow: true,
+            pose_shading: true,
+            landmarks: true,
+            ..ArmPrototypeParams::default()
+        };
+        assert!(params.is_passthrough());
+        params.mode = ArmPrototypeMode::Weighted;
+        assert!(!params.is_passthrough());
+        assert_eq!(
+            front_arm_draw_kind(true, true, ArmPrototypeMode::Original, true),
+            FrontArmDraw::Rigid
+        );
     }
 }

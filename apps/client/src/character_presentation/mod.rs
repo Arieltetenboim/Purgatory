@@ -46,6 +46,7 @@ pub(crate) use state::{Facing, PresentationActivity, PresentationView, immunity_
 pub(crate) use weighted_mesh::{
     ArmPrototypeMode, ArmPrototypeParams, ElbowInspect, advance_arm_diagnostic,
     diagnostic_depth_enabled, forearm_proof_radians, hand_wander, register_diagnostic_arm_texture,
+    register_neutral_arm_texture,
 };
 
 #[cfg(test)]

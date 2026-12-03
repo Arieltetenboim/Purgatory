@@ -1532,12 +1532,26 @@ fn draw_skeleton_tab(ui: &mut egui::Ui, frame: &DiagnosticsFrame, ui_state: &mut
                 &mut ui_state.arm_depth_sample,
                 "Depth sample (upper arm 60°)",
             );
+            ui.checkbox(&mut ui_state.arm_joint_correction, "Joint correction");
+            ui.checkbox(&mut ui_state.arm_pose_shading, "Pose shading");
+            ui.checkbox(&mut ui_state.arm_neutral_texture, "Neutral texture");
+            ui.checkbox(&mut ui_state.arm_landmarks, "Anatomical landmarks");
             ui.small(
-                "Local character only. Original is the default. Other characters stay rigid. The forearm loop sweeps 0° to 120° and back over 2.5s, and the hand follows that bone. Depth is off while the loop plays. Pause keeps the clock. Random hand motion adds local rotation and translation.",
+                "Local character only. Original is the default. Other characters stay rigid. The forearm loop sweeps 0° to 120° and back over 2.5s, and the hand follows that bone. Depth is off while the loop plays. Pause keeps the clock. Random hand motion adds local rotation and translation. Joint correction, pose shading, texture, and landmarks do not reset that clock.",
             );
+            if ui_state.prototype_mesh_vertices > 0 {
+                ui.label(format!(
+                    "Elbow width {:.0}%   wrist {:.4} wu   new inversions {}",
+                    ui_state.prototype_elbow_retention * 100.0,
+                    ui_state.prototype_wrist_error,
+                    ui_state.prototype_new_inversions
+                ));
+            }
             ui.label(format!(
-                "Skin {} µs   Prepare {} µs   Submit {} µs (previous frame)",
+                "Skin {} µs   Correct {} µs   Shade {} µs   Prepare {} µs   Submit {} µs (previous frame)",
                 ui_state.prototype_skin_us,
+                ui_state.prototype_correct_us,
+                ui_state.prototype_shade_us,
                 ui_state.prototype_prepare_us,
                 ui_state.prototype_submit_us
             ));

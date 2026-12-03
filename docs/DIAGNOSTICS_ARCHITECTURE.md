@@ -152,7 +152,7 @@ Legend:
 | Item | Class |
 |---|---|
 | Placeholder / skeleton / AABB checkboxes; 1×–4× debug preview selector | View |
-| Forearm loop Play/Pause, elbow inspect, random hand motion | Command (local draw-only proof) |
+| Forearm loop Play/Pause, elbow inspect, random hand motion, joint correction, pose shading, neutral texture, landmarks | Command (local draw-only proof) |
 | Force Back / Force ClimbBack | Command (presentation proof; A/8F, not D-track implementation) |
 | Bone inspect Local/World/Screen | Diagnostics |
 | Debug equipment equip/unequip | Command (server-authoritative DEV) |

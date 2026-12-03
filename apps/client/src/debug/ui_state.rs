@@ -175,6 +175,15 @@ pub struct DebugUiState {
     /// Extra hand-local rotation and translation. Its clock is independent of the forearm loop.
     pub arm_hand_wander: bool,
     pub arm_hand_wander_elapsed: f32,
+    pub arm_joint_correction: bool,
+    pub arm_pose_shading: bool,
+    pub arm_neutral_texture: bool,
+    pub arm_landmarks: bool,
+    pub prototype_correct_us: u32,
+    pub prototype_shade_us: u32,
+    pub prototype_elbow_retention: f32,
+    pub prototype_wrist_error: f32,
+    pub prototype_new_inversions: u32,
     pub prototype_skin_us: u32,
     pub prototype_prepare_us: u32,
     pub prototype_submit_us: u32,
@@ -280,6 +289,15 @@ impl Default for DebugUiState {
             forearm_proof_elapsed: 0.0,
             arm_hand_wander: false,
             arm_hand_wander_elapsed: 0.0,
+            arm_joint_correction: false,
+            arm_pose_shading: false,
+            arm_neutral_texture: false,
+            arm_landmarks: false,
+            prototype_correct_us: 0,
+            prototype_shade_us: 0,
+            prototype_elbow_retention: 1.0,
+            prototype_wrist_error: 0.0,
+            prototype_new_inversions: 0,
             prototype_skin_us: 0,
             prototype_prepare_us: 0,
             prototype_submit_us: 0,
@@ -531,6 +549,10 @@ mod tests {
         ui.forearm_proof_playing = true;
         ui.arm_prototype_mode = crate::character_presentation::ArmPrototypeMode::Weighted;
         ui.arm_elbow_inspect = crate::character_presentation::ElbowInspect::Deg90;
+        ui.arm_joint_correction = true;
+        ui.arm_pose_shading = true;
+        ui.arm_neutral_texture = true;
+        ui.arm_landmarks = true;
         ui.forearm_proof_playing = false;
         assert!((ui.forearm_proof_elapsed - 1.2).abs() < 1e-6);
         assert!((ui.arm_hand_wander_elapsed - 0.4).abs() < 1e-6);

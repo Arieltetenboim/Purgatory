@@ -19,8 +19,8 @@ use super::resolve::BoundAttachment;
 use super::state::Facing;
 use super::state::PresentationView;
 use super::weighted_mesh::{
-    ArmPrototypeParams, FrontArmDraw, SkinnedSample, apply_arm_diagnostic, front_arm_draw_kind,
-    near_arm_mesh, near_arm_segments, skin_reused,
+    ArmPrototypeParams, ArmSkinMetrics, FrontArmDraw, SkinOptions, SkinnedArm, SkinnedSample,
+    apply_arm_diagnostic, front_arm_draw_kind, near_arm_mesh, near_arm_segments, skin_reused,
 };
 use crate::asset_runtime::{AssetRuntime, ResolvedVisual};
 use crate::character_assets::CharacterVisualPack;
@@ -149,6 +149,9 @@ pub(crate) struct CharacterDraw {
     pub wireframe_skipped: bool,
     pub mesh_vertices: u32,
     pub mesh_indices: u32,
+    pub correct_us: u32,
+    pub shade_us: u32,
+    pub metrics: ArmSkinMetrics,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -209,7 +212,7 @@ pub(crate) fn presentation_draw_with_assets(
         params.diagnostic.is_some(),
     );
     let mut skin_us = 0;
-    let mut skinned: Option<Vec<SkinnedSample>> = None;
+    let mut skinned: Option<SkinnedArm> = None;
     if arm_draw == FrontArmDraw::WeightedMesh {
         let skin_started = Instant::now();
         skinned = skin_reused(
@@ -217,6 +220,10 @@ pub(crate) fn presentation_draw_with_assets(
             world,
             preview_scale,
             entry.state().facing == Facing::Left,
+            SkinOptions {
+                correct_elbow: params.correct_elbow,
+                pose_shading: params.pose_shading,
+            },
         );
         skin_us = elapsed_us(skin_started);
         if skinned.is_none() {
@@ -294,12 +301,29 @@ pub(crate) fn presentation_draw_with_assets(
     let mut mesh_vertices = 0;
     let mut mesh_indices = 0;
     let mut wireframe_skipped = false;
-    if let (Some(at), Some(samples), Some(texture)) = (mesh_at, skinned, params.diagnostic) {
+    let mut correct_us = 0;
+    let mut shade_us = 0;
+    let mut metrics = ArmSkinMetrics::default();
+    if let (Some(at), Some(skinned_arm), Some(texture)) = (mesh_at, skinned, params.diagnostic) {
+        let samples = &skinned_arm.samples;
+        correct_us = skinned_arm.correct_us;
+        shade_us = skinned_arm.shade_us;
+        metrics = skinned_arm.metrics;
         let indices = near_arm_mesh().indices().to_vec();
         mesh_vertices = samples.len() as u32;
         mesh_indices = indices.len() as u32;
+        if params.landmarks {
+            push_landmarks(
+                &mut quads,
+                world,
+                samples,
+                preview_scale,
+                entry.state().facing == Facing::Left,
+                params.quad_budget,
+            );
+        }
         if params.wireframe {
-            let edges = wireframe_quads(&samples, &indices);
+            let edges = wireframe_quads(samples, &indices);
             let room = params.quad_budget.saturating_sub(quads.len());
             if edges.len() <= room {
                 quads.splice(at..at, edges);
@@ -314,7 +338,7 @@ pub(crate) fn presentation_draw_with_assets(
                 .iter()
                 .map(|sample| MeshVertex {
                     position: sample.position,
-                    color: [1.0, 1.0, 1.0, 1.0],
+                    color: sample.color,
                     uv: sample.uv,
                 })
                 .collect(),
@@ -326,12 +350,15 @@ pub(crate) fn presentation_draw_with_assets(
     CharacterDraw {
         quads,
         mesh,
-        skin_us,
+        skin_us: skin_us.saturating_sub(correct_us.saturating_add(shade_us)),
         prepare_us,
         mesh_skipped,
         wireframe_skipped,
         mesh_vertices,
         mesh_indices,
+        correct_us,
+        shade_us,
+        metrics,
     }
 }
 
@@ -345,6 +372,82 @@ fn empty_draw(started: Instant, skin_us: u32) -> CharacterDraw {
         wireframe_skipped: false,
         mesh_vertices: 0,
         mesh_indices: 0,
+        correct_us: 0,
+        shade_us: 0,
+        metrics: ArmSkinMetrics::default(),
+    }
+}
+
+fn push_landmarks(
+    quads: &mut Vec<DrawQuad>,
+    world: &purgatory_skeleton::WorldPose,
+    samples: &[SkinnedSample],
+    preview_scale: f32,
+    facing_left: bool,
+    quad_budget: usize,
+) {
+    let layout = super::weighted_mesh::arm_joint_indices();
+    let scale = crate::skeleton_debug::sanitize_preview_scale(preview_scale);
+    let root = world
+        .get(ROOT)
+        .map(|bone| bone.translation)
+        .unwrap_or([0.0, 0.0]);
+    let present = |point: [f32; 2]| {
+        let mut presented = scale_about_root(point, root, scale);
+        if facing_left {
+            presented[0] = root[0] * 2.0 - presented[0];
+        }
+        presented
+    };
+    let size = 0.03 * scale;
+    let markers = [
+        (
+            present(
+                world
+                    .get(purgatory_skeleton::UPPER_ARM_FRONT)
+                    .map(|bone| bone.translation)
+                    .unwrap_or([0.0, 0.0]),
+            ),
+            [0.9, 0.15, 0.15, 1.0],
+        ),
+        (
+            present(
+                world
+                    .get(purgatory_skeleton::LOWER_ARM_FRONT)
+                    .map(|bone| bone.translation)
+                    .unwrap_or([0.0, 0.0]),
+            ),
+            [0.95, 0.8, 0.1, 1.0],
+        ),
+        (
+            present(
+                world
+                    .get(purgatory_skeleton::HAND_FRONT)
+                    .map(|bone| bone.translation)
+                    .unwrap_or([0.0, 0.0]),
+            ),
+            [0.2, 0.35, 0.95, 1.0],
+        ),
+        (
+            samples
+                .get(layout[0])
+                .map(|sample| sample.position)
+                .unwrap_or([0.0, 0.0]),
+            [0.95, 0.95, 0.95, 1.0],
+        ),
+        (
+            samples
+                .get(layout[4])
+                .map(|sample| sample.position)
+                .unwrap_or([0.0, 0.0]),
+            [0.2, 0.85, 0.35, 1.0],
+        ),
+    ];
+    for (center, color) in markers {
+        if quads.len() >= quad_budget {
+            break;
+        }
+        quads.push(DrawQuad::rect(center, [size, size], color));
     }
 }
 
