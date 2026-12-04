@@ -265,6 +265,8 @@ struct ClientApp {
     neutral_arm_texture: crate::renderer::SpriteTextureId,
     anatomical_arm_texture: crate::renderer::SpriteTextureId,
     sleeve_arm_texture: crate::renderer::SpriteTextureId,
+    smooth_skin_texture: crate::renderer::SpriteTextureId,
+    smooth_sleeve_texture: crate::renderer::SpriteTextureId,
     frontend_base_preview: crate::character_presentation::FrontendCharacterPreview,
     #[cfg(feature = "dev-diagnostics")]
     debug: Option<DebugOverlay>,
@@ -397,6 +399,25 @@ fn topmost_normal_window(
 }
 
 impl ClientApp {
+    fn arm_texture(
+        &self,
+        mesh: crate::character_presentation::ArmMeshKind,
+        surface: crate::character_presentation::ArmSurface,
+        equipment: crate::character_presentation::ArmEquipment,
+    ) -> crate::renderer::SpriteTextureId {
+        use crate::character_presentation::{ArmMeshKind, ArmSurface};
+        match (mesh, surface) {
+            (ArmMeshKind::Smooth, ArmSurface::Anatomical) if equipment.uses_sleeve() => {
+                self.smooth_sleeve_texture
+            }
+            (ArmMeshKind::Smooth, ArmSurface::Anatomical) => self.smooth_skin_texture,
+            (_, ArmSurface::Checker) => self.diagnostic_arm_texture,
+            (_, ArmSurface::Neutral) => self.neutral_arm_texture,
+            (_, ArmSurface::Anatomical) if equipment.uses_sleeve() => self.sleeve_arm_texture,
+            (_, ArmSurface::Anatomical) => self.anatomical_arm_texture,
+        }
+    }
+
     fn new(
         registry: ContentRegistry,
         dialogue_animations: DialogueAnimationCatalog,
@@ -425,6 +446,10 @@ impl ClientApp {
             crate::character_presentation::register_anatomical_arm_texture(&mut asset_runtime)?;
         let sleeve_arm_texture =
             crate::character_presentation::register_sleeve_arm_texture(&mut asset_runtime)?;
+        let smooth_skin_texture =
+            crate::character_presentation::register_smooth_skin_texture(&mut asset_runtime)?;
+        let smooth_sleeve_texture =
+            crate::character_presentation::register_smooth_sleeve_texture(&mut asset_runtime)?;
         crate::character_presentation::register_equipment_textures(&mut asset_runtime)?;
         crate::practice_sword::register_assets(&mut asset_runtime)?;
         let mut monster_sheets = HashMap::new();
@@ -484,6 +509,8 @@ impl ClientApp {
             neutral_arm_texture,
             anatomical_arm_texture,
             sleeve_arm_texture,
+            smooth_skin_texture,
+            smooth_sleeve_texture,
             #[cfg(feature = "dev-diagnostics")]
             debug: None,
             clock: SimulationClock::new(),
@@ -3286,22 +3313,12 @@ impl ClientApp {
                                     landmarks: debug.ui.arm_landmarks,
                                     surface: debug.ui.arm_surface,
                                     equipment: debug.ui.arm_equipment,
-                                    diagnostic: Some(match debug.ui.arm_surface {
-                                        crate::character_presentation::ArmSurface::Checker => {
-                                            self.diagnostic_arm_texture
-                                        }
-                                        crate::character_presentation::ArmSurface::Neutral => {
-                                            self.neutral_arm_texture
-                                        }
-                                        crate::character_presentation::ArmSurface::Anatomical
-                                            if debug.ui.arm_equipment.uses_sleeve() =>
-                                        {
-                                            self.sleeve_arm_texture
-                                        }
-                                        crate::character_presentation::ArmSurface::Anatomical => {
-                                            self.anatomical_arm_texture
-                                        }
-                                    }),
+                                    mesh: debug.ui.arm_mesh,
+                                    diagnostic: Some(self.arm_texture(
+                                        debug.ui.arm_mesh,
+                                        debug.ui.arm_surface,
+                                        debug.ui.arm_equipment,
+                                    )),
                                     quad_budget: crate::renderer::MAX_QUADS
                                         .saturating_sub(quads.len()),
                                 })

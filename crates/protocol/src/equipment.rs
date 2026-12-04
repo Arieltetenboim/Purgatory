@@ -208,6 +208,7 @@ pub fn encode_equipment_full(state: &ReplicatedEquipment) -> Vec<u8> {
     out
 }
 
+#[allow(clippy::needless_range_loop)] // the index is also the slot presence bit
 pub fn decode_equipment_full(bytes: &[u8]) -> Result<(ReplicatedEquipment, &[u8]), CodecError> {
     let (&mask, rest) = bytes.split_first().ok_or(CodecError::Truncated)?;
     if mask & !VALID_SLOT_BITS != 0 {
@@ -248,6 +249,7 @@ pub fn encode_equipment_delta(delta: &ReplicatedEquipmentDelta) -> Vec<u8> {
     out
 }
 
+#[allow(clippy::needless_range_loop)] // the index is also the slot presence bit
 pub fn decode_equipment_delta(
     bytes: &[u8],
 ) -> Result<(ReplicatedEquipmentDelta, &[u8]), CodecError> {

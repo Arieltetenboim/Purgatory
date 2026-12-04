@@ -1,0 +1,403 @@
+//! In-engine frames of the near-arm prototype. Ignored by the default gate
+//! because it opens a window. Run with `--ignored` when a display is available.
+
+use std::sync::Arc;
+
+use purgatory_content::{LoadMode, default_content_root, load_registry};
+use winit::application::ApplicationHandler;
+use winit::dpi::PhysicalSize;
+use winit::event::WindowEvent;
+use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::platform::x11::EventLoopBuilderExtX11;
+use winit::window::Window;
+
+use crate::character_assets::CharacterVisualPack;
+use crate::character_presentation::{
+    ArmEquipment, ArmMeshKind, ArmPrototypeMode, ArmPrototypeParams, ArmSurface, ElbowInspect,
+    Facing, PresentationActivity, PresentationEntityKey, PresentationView,
+};
+use crate::renderer::{Camera, FrameStatus, Renderer};
+
+use super::adapters::{LocalMotion, from_local};
+use super::collection::CharacterPresentationSet;
+use super::debug_visual::presentation_draw_with_assets;
+use super::state::EquipmentView;
+
+const WIDTH: u32 = 1280;
+const HEIGHT: u32 = 720;
+
+struct Textures {
+    anatomical: crate::renderer::SpriteTextureId,
+    sleeve: crate::renderer::SpriteTextureId,
+    smooth_skin: crate::renderer::SpriteTextureId,
+    smooth_sleeve: crate::renderer::SpriteTextureId,
+}
+
+struct Shot {
+    name: &'static str,
+    mesh: ArmMeshKind,
+    elbow: ElbowInspect,
+    equipment: ArmEquipment,
+    attack: bool,
+}
+
+struct CaptureApp {
+    assets: crate::asset_runtime::AssetRuntime,
+    pack: CharacterVisualPack,
+    registry: purgatory_content::ContentRegistry,
+    textures: Textures,
+    window: Option<Arc<Window>>,
+    renderer: Option<Renderer>,
+    error: Option<String>,
+    saved: bool,
+}
+
+#[test]
+#[ignore = "opens a window and writes in-engine screenshots"]
+fn capture_smooth_arm_frames() {
+    let event_loop = EventLoop::builder()
+        .with_any_thread(true)
+        .build()
+        .expect("event loop");
+    let mut app = CaptureApp::prepare().expect("capture setup");
+    event_loop.run_app(&mut app).expect("event loop run");
+    if let Some(error) = app.error {
+        panic!("{error}");
+    }
+    assert!(app.saved);
+}
+
+impl CaptureApp {
+    fn prepare() -> Result<Self, String> {
+        let registry = load_registry(&default_content_root(), LoadMode::Shared)
+            .map_err(|err| format!("content: {err}"))?;
+        let mut assets = crate::asset_runtime::AssetRuntime::new();
+        let pack = crate::character_assets::embedded_character_visual_pack(&mut assets)
+            .map_err(|err| format!("visual pack: {err}"))?;
+        let _ = super::weighted_mesh::register_diagnostic_arm_texture(&mut assets)?;
+        let _ = super::weighted_mesh::register_neutral_arm_texture(&mut assets)?;
+        let textures = Textures {
+            anatomical: super::weighted_mesh::register_anatomical_arm_texture(&mut assets)?,
+            sleeve: super::weighted_mesh::register_sleeve_arm_texture(&mut assets)?,
+            smooth_skin: super::smooth_arm::register_smooth_skin_texture(&mut assets)?,
+            smooth_sleeve: super::smooth_arm::register_smooth_sleeve_texture(&mut assets)?,
+        };
+        super::weighted_mesh::register_equipment_textures(&mut assets)?;
+        Ok(Self {
+            assets,
+            pack,
+            registry,
+            textures,
+            window: None,
+            renderer: None,
+            error: None,
+            saved: false,
+        })
+    }
+
+    fn texture(
+        &self,
+        mesh: ArmMeshKind,
+        equipment: ArmEquipment,
+    ) -> crate::renderer::SpriteTextureId {
+        match mesh {
+            ArmMeshKind::Smooth if equipment.uses_sleeve() => self.textures.smooth_sleeve,
+            ArmMeshKind::Smooth => self.textures.smooth_skin,
+            ArmMeshKind::Diagnostic if equipment.uses_sleeve() => self.textures.sleeve,
+            ArmMeshKind::Diagnostic => self.textures.anatomical,
+        }
+    }
+
+    fn save_shots(&self, renderer: &mut Renderer) -> Result<(), String> {
+        let shots = [
+            Shot {
+                name: "smooth_rest",
+                mesh: ArmMeshKind::Smooth,
+                elbow: ElbowInspect::Off,
+                equipment: ArmEquipment::Base,
+                attack: false,
+            },
+            Shot {
+                name: "smooth_elbow_60",
+                mesh: ArmMeshKind::Smooth,
+                elbow: ElbowInspect::Deg60,
+                equipment: ArmEquipment::Base,
+                attack: false,
+            },
+            Shot {
+                name: "smooth_elbow_90",
+                mesh: ArmMeshKind::Smooth,
+                elbow: ElbowInspect::Deg90,
+                equipment: ArmEquipment::Base,
+                attack: false,
+            },
+            Shot {
+                name: "smooth_attack",
+                mesh: ArmMeshKind::Smooth,
+                elbow: ElbowInspect::Off,
+                equipment: ArmEquipment::Base,
+                attack: true,
+            },
+            Shot {
+                name: "smooth_rest_equipment",
+                mesh: ArmMeshKind::Smooth,
+                elbow: ElbowInspect::Off,
+                equipment: ArmEquipment::Full,
+                attack: false,
+            },
+            Shot {
+                name: "smooth_elbow_60_equipment",
+                mesh: ArmMeshKind::Smooth,
+                elbow: ElbowInspect::Deg60,
+                equipment: ArmEquipment::Full,
+                attack: false,
+            },
+            Shot {
+                name: "smooth_elbow_90_equipment",
+                mesh: ArmMeshKind::Smooth,
+                elbow: ElbowInspect::Deg90,
+                equipment: ArmEquipment::Full,
+                attack: false,
+            },
+            Shot {
+                name: "smooth_attack_equipment",
+                mesh: ArmMeshKind::Smooth,
+                elbow: ElbowInspect::Off,
+                equipment: ArmEquipment::Full,
+                attack: true,
+            },
+            Shot {
+                name: "diagnostic_rest",
+                mesh: ArmMeshKind::Diagnostic,
+                elbow: ElbowInspect::Off,
+                equipment: ArmEquipment::Base,
+                attack: false,
+            },
+            Shot {
+                name: "diagnostic_elbow_60",
+                mesh: ArmMeshKind::Diagnostic,
+                elbow: ElbowInspect::Deg60,
+                equipment: ArmEquipment::Base,
+                attack: false,
+            },
+            Shot {
+                name: "diagnostic_elbow_90",
+                mesh: ArmMeshKind::Diagnostic,
+                elbow: ElbowInspect::Deg90,
+                equipment: ArmEquipment::Base,
+                attack: false,
+            },
+            Shot {
+                name: "diagnostic_attack",
+                mesh: ArmMeshKind::Diagnostic,
+                elbow: ElbowInspect::Off,
+                equipment: ArmEquipment::Base,
+                attack: true,
+            },
+            Shot {
+                name: "diagnostic_rest_equipment",
+                mesh: ArmMeshKind::Diagnostic,
+                elbow: ElbowInspect::Off,
+                equipment: ArmEquipment::Full,
+                attack: false,
+            },
+            Shot {
+                name: "diagnostic_elbow_60_equipment",
+                mesh: ArmMeshKind::Diagnostic,
+                elbow: ElbowInspect::Deg60,
+                equipment: ArmEquipment::Full,
+                attack: false,
+            },
+            Shot {
+                name: "diagnostic_elbow_90_equipment",
+                mesh: ArmMeshKind::Diagnostic,
+                elbow: ElbowInspect::Deg90,
+                equipment: ArmEquipment::Full,
+                attack: false,
+            },
+            Shot {
+                name: "diagnostic_attack_equipment",
+                mesh: ArmMeshKind::Diagnostic,
+                elbow: ElbowInspect::Off,
+                equipment: ArmEquipment::Full,
+                attack: true,
+            },
+        ];
+        let directory = std::path::Path::new("/opt/cursor/artifacts");
+        std::fs::create_dir_all(directory).map_err(|err| err.to_string())?;
+        for shot in shots {
+            self.save_shot(renderer, directory, &shot)?;
+        }
+        Ok(())
+    }
+
+    fn save_shot(
+        &self,
+        renderer: &mut Renderer,
+        directory: &std::path::Path,
+        shot: &Shot,
+    ) -> Result<(), String> {
+        let mut set = CharacterPresentationSet::new();
+        let key = PresentationEntityKey {
+            index: 1,
+            generation: 1,
+        };
+        let mut state = from_local(
+            LocalMotion {
+                pose: [0.0, 1.0],
+                velocity: [0.0, 0.0],
+                grounded: true,
+                equipment: EquipmentView::empty_present(),
+            },
+            Facing::Right,
+        );
+        if shot.attack {
+            state.activity = PresentationActivity::Attack;
+        }
+        set.sync(
+            [(key, state)],
+            &self.registry,
+            if shot.attack { 0.18 } else { 0.0 },
+        );
+        let entry = set.get(key).ok_or("presentation entry missing")?;
+        if shot.attack {
+            let sample = entry.selected_sample_t();
+            if (sample - 0.18).abs() > 0.02 {
+                return Err(format!("attack sample {sample} is not the strike"));
+            }
+        }
+        let params = ArmPrototypeParams {
+            mode: ArmPrototypeMode::Weighted,
+            elbow: shot.elbow,
+            surface: ArmSurface::Anatomical,
+            equipment: shot.equipment,
+            mesh: shot.mesh,
+            diagnostic: Some(self.texture(shot.mesh, shot.equipment)),
+            quad_budget: crate::renderer::MAX_QUADS,
+            ..ArmPrototypeParams::default()
+        };
+        let draw = presentation_draw_with_assets(
+            set.bone_map(),
+            entry,
+            &self.assets,
+            &self.pack,
+            crate::skeleton_debug::CHARACTER_VISUAL_SCALE_115,
+            true,
+            PresentationView::Side,
+            0,
+            params,
+        );
+        if draw.mesh_skipped || draw.mesh.is_none() {
+            return Err(format!("{} mesh was not submitted", shot.name));
+        }
+        let camera = Camera::from_physical_pixels_with_height(WIDTH, HEIGHT, 3.0, [0.15, 1.55])
+            .ok_or("camera")?;
+        renderer.set_camera(camera);
+        let status = renderer.render(draw.quads.as_slice(), draw.mesh.as_ref(), &[], 1.0, |_| {
+            Vec::new()
+        });
+        if !matches!(status, FrameStatus::Drawn | FrameStatus::NeedsReconfigure) {
+            return Err(format!("{} render status {status:?}", shot.name));
+        }
+        let (width, height, pixels) = renderer
+            .read_world_color()
+            .ok_or_else(|| format!("{} readback failed", shot.name))?;
+        let background = [pixels[0], pixels[1], pixels[2]];
+        let content = pixels
+            .chunks(4)
+            .filter(|pixel| {
+                (i16::from(pixel[0]) - i16::from(background[0])).abs()
+                    + (i16::from(pixel[1]) - i16::from(background[1])).abs()
+                    + (i16::from(pixel[2]) - i16::from(background[2])).abs()
+                    > 24
+            })
+            .count();
+        if content < 8_000 {
+            return Err(format!("{} has only {content} content pixels", shot.name));
+        }
+        let image = image::RgbaImage::from_raw(width, height, pixels)
+            .ok_or_else(|| format!("{} image size", shot.name))?;
+        let path = directory.join(format!("{}.png", shot.name));
+        image
+            .save(&path)
+            .map_err(|err| format!("{} save: {err}", shot.name))?;
+        eprintln!(
+            "captured {} {}x{} content={content} verts={} indices={}",
+            path.display(),
+            width,
+            height,
+            draw.mesh_vertices,
+            draw.mesh_indices
+        );
+        Ok(())
+    }
+}
+
+impl ApplicationHandler for CaptureApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let window = match event_loop.create_window(
+            Window::default_attributes()
+                .with_title("PURGATORY smooth arm capture")
+                .with_inner_size(PhysicalSize::new(WIDTH, HEIGHT))
+                .with_resizable(false),
+        ) {
+            Ok(window) => Arc::new(window),
+            Err(err) => {
+                self.error = Some(format!("create window: {err}"));
+                event_loop.exit();
+                return;
+            }
+        };
+        match Renderer::new(window.clone(), self.assets.resources()) {
+            Ok(renderer) => {
+                self.window = Some(window);
+                self.renderer = Some(renderer);
+            }
+            Err(err) => {
+                self.error = Some(err);
+                event_loop.exit();
+            }
+        }
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _id: winit::window::WindowId,
+        event: WindowEvent,
+    ) {
+        if self.saved || self.error.is_some() {
+            return;
+        }
+        if let WindowEvent::RedrawRequested = event {
+            let Some(window) = self.window.clone() else {
+                return;
+            };
+            let Some(mut renderer) = self.renderer.take() else {
+                return;
+            };
+            let size = window.inner_size();
+            renderer.resize(size.width, size.height);
+            if size.width < 16 || size.height < 16 {
+                self.renderer = Some(renderer);
+                window.request_redraw();
+                return;
+            }
+            match self.save_shots(&mut renderer) {
+                Ok(()) => self.saved = true,
+                Err(err) => self.error = Some(err),
+            }
+            self.renderer = Some(renderer);
+            event_loop.exit();
+        }
+    }
+
+    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+}

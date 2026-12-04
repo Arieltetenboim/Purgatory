@@ -190,7 +190,7 @@ Durable read of that reference:
 - Shading stays restrained and mostly matte. Volume comes from the form, a local authored color, and a subtle pose-dependent shade. Those three stay distinct.
 - Clothing follows the anatomy. Cloth, leather, and rigid armor stay visually distinct. Rigid armor does not deform like skin.
 
-This note does not move mesh deformation into `purgatory-skeleton`. The near-arm experiment lives in the client presentation prototype.
+This note does not move mesh deformation into `purgatory-skeleton`. The near-arm experiment lives in the client presentation prototype. The selectable smooth candidate fits the source-pixel art onto the near-arm bones and bends it with a curved centerline. The 7×3 diagnostic mesh remains available for comparison. Neither mesh is a production vertex budget, and neither deformation lives in the skeleton crate.
 
 ## Explicitly out of scope (all current roadmap stages)
 

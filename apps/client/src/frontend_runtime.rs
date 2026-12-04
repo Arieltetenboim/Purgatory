@@ -857,12 +857,9 @@ mod pregame_tests {
         for count in [0, 1, 3] {
             runtime.replace_roster(&roster(count));
             assert_eq!(runtime.character_area.slots.len(), 3);
-            for slot in 0..3 {
+            for (slot, state) in runtime.character_area.slots.iter().enumerate() {
                 assert_eq!(
-                    matches!(
-                        runtime.character_area.slots[slot],
-                        CharacterSlotState::Occupied { .. }
-                    ),
+                    matches!(state, CharacterSlotState::Occupied { .. }),
                     slot < count
                 );
             }

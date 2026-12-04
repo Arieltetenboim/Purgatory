@@ -172,6 +172,26 @@ impl ElbowCorrection {
     }
 }
 
+/// `Diagnostic` is the 7×3 procedural mesh. `Smooth` is the fitted art mesh.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum ArmMeshKind {
+    Diagnostic,
+    #[default]
+    Smooth,
+}
+
+impl ArmMeshKind {
+    pub(crate) const ALL: [Self; 2] = [Self::Smooth, Self::Diagnostic];
+
+    #[must_use]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Smooth => "Smooth art",
+            Self::Diagnostic => "Diagnostic 7×3",
+        }
+    }
+}
+
 /// Albedo for the one weighted arm. Checker and neutral remain diagnostic.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum ArmSurface {
@@ -247,6 +267,7 @@ pub(crate) struct ArmPrototypeParams {
     pub landmarks: bool,
     pub surface: ArmSurface,
     pub equipment: ArmEquipment,
+    pub mesh: ArmMeshKind,
     pub diagnostic: Option<SpriteTextureId>,
     pub quad_budget: usize,
 }
@@ -265,6 +286,7 @@ impl Default for ArmPrototypeParams {
             landmarks: false,
             surface: ArmSurface::Anatomical,
             equipment: ArmEquipment::Base,
+            mesh: ArmMeshKind::Smooth,
             diagnostic: None,
             quad_budget: usize::MAX,
         }
@@ -641,7 +663,7 @@ fn opaque_rect(min_x: f32, max_x: f32, min_y: f32, max_y: f32) -> [[f32; 2]; 4] 
     ]
 }
 
-fn bind_world() -> WorldPose {
+pub(crate) fn bind_world() -> WorldPose {
     let def = humanoid_v0();
     let local = LocalPose::from_bind(def);
     let mut world = WorldPose::new(def);

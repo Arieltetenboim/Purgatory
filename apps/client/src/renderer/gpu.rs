@@ -98,10 +98,12 @@ const VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 4] = [
 const DUMMY_UVS: [[f32; 2]; 4] = [[0.0, 0.0]; 4];
 /// Hard cap on world quads uploaded this frame. Excess is truncated.
 pub const MAX_QUADS: usize = 192;
-/// Prototype mesh budget. One near-arm fixture is 15 vertices and 48 indices.
-pub const MAX_MESH_VERTICES: usize = 64;
+/// Prototype mesh budget. The 7×3 diagnostic arm is 21 vertices. The fitted
+/// art arm is a 17×97 grid (1649 vertices, 9216 indices). This is not a
+/// production character budget.
+pub const MAX_MESH_VERTICES: usize = 2048;
 /// Triangle-list indices for the prototype mesh, not quad indices.
-pub const MAX_MESH_INDICES: usize = 192;
+pub const MAX_MESH_INDICES: usize = 12288;
 pub(crate) const WORLD_VERTEX_CAPACITY: usize = MAX_QUADS * 4 + MAX_MESH_VERTICES;
 pub(crate) const WORLD_INDEX_CAPACITY: usize = MAX_QUADS * 6 + MAX_MESH_INDICES;
 
@@ -606,7 +608,9 @@ pub struct OverlayPass<'a> {
 /// internal size or sample count changes.
 struct WorldTarget {
     _msaa_texture: Option<wgpu::Texture>,
-    _color_texture: wgpu::Texture,
+    /// Kept for test readback of the resolved world image.
+    #[cfg_attr(not(test), allow(dead_code))]
+    color_texture: wgpu::Texture,
     msaa_view: Option<wgpu::TextureView>,
     view: wgpu::TextureView,
     bind_group: wgpu::BindGroup,
@@ -1129,6 +1133,61 @@ impl Renderer {
     pub fn set_camera(&mut self, camera: Camera) {
         self.camera = camera;
         self.write_camera_uniform();
+    }
+
+    /// RGBA8 bytes of the resolved world target, top-left origin.
+    #[cfg(test)]
+    pub fn read_world_color(&self) -> Option<(u32, u32, Vec<u8>)> {
+        let target = self.world_target.as_ref()?;
+        let width = target.size.0;
+        let height = target.size.1;
+        let row_bytes = width.saturating_mul(4);
+        let padded = row_bytes.div_ceil(256) * 256;
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("purgatory-world-readback"),
+            size: u64::from(padded) * u64::from(height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("purgatory-world-readback"),
+            });
+        encoder.copy_texture_to_buffer(
+            target.color_texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit([encoder.finish()]);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = sender.send(result);
+            });
+        self.device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
+        receiver.recv().ok()?.ok()?;
+        let mapped = buffer.slice(..).get_mapped_range().ok()?;
+        let mut pixels = Vec::with_capacity(row_bytes as usize * height as usize);
+        for row in 0..height {
+            let start = row as usize * padded as usize;
+            pixels.extend_from_slice(&mapped[start..start + row_bytes as usize]);
+        }
+        drop(mapped);
+        buffer.unmap();
+        Some((width, height, pixels))
     }
 
     /// Reconfigure the swapchain when the framebuffer size actually changes.
@@ -1820,7 +1879,9 @@ fn create_world_target(
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: WORLD_TARGET_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     let view = color_texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -1856,7 +1917,7 @@ fn create_world_target(
     );
     WorldTarget {
         _msaa_texture: msaa_texture,
-        _color_texture: color_texture,
+        color_texture,
         msaa_view,
         view,
         bind_group,
