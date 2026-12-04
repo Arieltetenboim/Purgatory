@@ -150,6 +150,10 @@ pub(crate) struct CharacterDraw {
     pub extra_meshes: Vec<MeshSplice>,
     pub regions_requested: u32,
     pub regions_built: u32,
+    pub rigid_regions: u32,
+    pub smooth_regions: u32,
+    pub weighted_regions: u32,
+    pub draw_runs_upper_bound: u32,
     pub skin_us: u32,
     pub prepare_us: u32,
     pub mesh_skipped: bool,
@@ -211,6 +215,58 @@ pub(crate) fn presentation_draw_with_assets(
     let prepared = entry.prepared();
     let owned = overridden_world(entry, params);
     let world = owned.as_ref().unwrap_or(prepared.world);
+    if params.full_body != super::full_body::FullBodyAppearance::Legacy {
+        let Some(mut full) = super::full_body::draw(
+            assets,
+            world,
+            preview_scale,
+            entry.state().facing,
+            params.full_body,
+        ) else {
+            return empty_draw(started, 0);
+        };
+        let mut wireframe_skipped = false;
+        let mut wireframe_sampled = false;
+        let mut wireframe_shown = 0u32;
+        let mut wireframe_total = 0u32;
+        if params.wireframe {
+            let room = params.quad_budget.saturating_sub(full.quads.len());
+            let (wire_quads, total, sampled) = mesh_wireframe_quads(&full.meshes, room);
+            wireframe_total = total;
+            wireframe_shown = wire_quads.len() as u32;
+            wireframe_sampled = sampled;
+            wireframe_skipped = wire_quads.is_empty();
+            full.quads.extend(wire_quads);
+        }
+        let mut meshes = full.meshes.into_iter();
+        let mesh = meshes.next();
+        return CharacterDraw {
+            quads: full.quads,
+            mesh,
+            extra_meshes: meshes.collect(),
+            regions_requested: full.smooth_regions + full.rigid_regions,
+            regions_built: full.smooth_regions + full.rigid_regions,
+            rigid_regions: full.rigid_regions,
+            smooth_regions: full.smooth_regions,
+            weighted_regions: 0,
+            draw_runs_upper_bound: full.draw_runs_upper_bound,
+            skin_us: full.deform_us,
+            prepare_us: full.prepare_us,
+            mesh_skipped: false,
+            wireframe_skipped,
+            wireframe_sampled,
+            wireframe_shown,
+            wireframe_total,
+            mesh_vertices: full.vertices,
+            mesh_indices: full.indices,
+            curve_us: 0,
+            vertex_us: full.deform_us,
+            correct_us: 0,
+            shade_us: 0,
+            metrics_us: 0,
+            metrics: ArmSkinMetrics::default(),
+        };
+    }
     let extras = if params.mode == ArmPrototypeMode::Weighted {
         prototype_attachments(bone_map, params.equipment)
     } else {
@@ -474,6 +530,13 @@ pub(crate) fn presentation_draw_with_assets(
         _ => 0,
     };
     let regions_built = u32::from(mesh.is_some()) + extra_meshes.len() as u32;
+    let rigid_regions = quads.len() as u32;
+    let smooth_regions =
+        u32::from(arm_draw == FrontArmDraw::WeightedMesh && params.mesh == ArmMeshKind::Smooth);
+    let weighted_regions =
+        u32::from(arm_draw == FrontArmDraw::WeightedMesh && params.mesh == ArmMeshKind::Diagnostic);
+    let draw_runs_upper_bound =
+        rigid_regions + u32::from(mesh.is_some()) + extra_meshes.len() as u32;
     let prepare_us = elapsed_us(started).saturating_sub(skin_us);
     CharacterDraw {
         quads,
@@ -481,6 +544,10 @@ pub(crate) fn presentation_draw_with_assets(
         extra_meshes,
         regions_requested,
         regions_built,
+        rigid_regions,
+        smooth_regions,
+        weighted_regions,
+        draw_runs_upper_bound,
         skin_us: skin_us.saturating_sub(correct_us.saturating_add(shade_us)),
         prepare_us,
         mesh_skipped,
@@ -506,6 +573,10 @@ fn empty_draw(started: Instant, skin_us: u32) -> CharacterDraw {
         extra_meshes: Vec::new(),
         regions_requested: 0,
         regions_built: 0,
+        rigid_regions: 0,
+        smooth_regions: 0,
+        weighted_regions: 0,
+        draw_runs_upper_bound: 0,
         skin_us,
         prepare_us: elapsed_us(started).saturating_sub(skin_us),
         mesh_skipped: false,
@@ -727,6 +798,48 @@ fn wireframe_quads(samples: &[SkinnedSample], edges: &[(u16, u16)]) -> Vec<DrawQ
         ));
     }
     quads
+}
+
+fn mesh_wireframe_quads(meshes: &[MeshSplice], room: usize) -> (Vec<DrawQuad>, u32, bool) {
+    let segments: Vec<([f32; 2], [f32; 2])> = meshes
+        .iter()
+        .flat_map(|mesh| {
+            indexed_edges(&mesh.indices)
+                .into_iter()
+                .filter_map(|(a, b)| {
+                    Some((
+                        mesh.vertices.get(usize::from(a))?.position,
+                        mesh.vertices.get(usize::from(b))?.position,
+                    ))
+                })
+        })
+        .collect();
+    let total = segments.len() as u32;
+    if room == 0 || segments.is_empty() {
+        return (Vec::new(), total, false);
+    }
+    let sampled = segments.len() > room;
+    let stride = segments.len().div_ceil(room).max(1);
+    let quads = segments
+        .iter()
+        .step_by(stride)
+        .take(room)
+        .filter_map(|(from, to)| {
+            let dx = to[0] - from[0];
+            let dy = to[1] - from[1];
+            let len = dx.hypot(dy);
+            (len > f32::EPSILON).then(|| {
+                DrawQuad::oriented(
+                    [(from[0] + to[0]) * 0.5, (from[1] + to[1]) * 0.5],
+                    [len, 0.008],
+                    [0.0, 0.0],
+                    dy.atan2(dx),
+                    [0.05, 1.0, 0.35, 1.0],
+                )
+            })
+        })
+        .collect();
+    (quads, total, sampled)
 }
 
 fn textured_base_quad(

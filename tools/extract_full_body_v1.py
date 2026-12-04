@@ -9,6 +9,7 @@ are never recolored or eroded.
 from __future__ import annotations
 
 import json
+import hashlib
 from pathlib import Path
 
 from PIL import Image, ImageDraw
@@ -153,8 +154,16 @@ def main() -> None:
         "authored_facing": "right",
         "pixels_per_unit": 600,
         "sources": [
-            {"file": "owner_modular_source.png", "role": "identity_clothing_hair_accessories"},
-            {"file": "full_body_connections_v1.png", "role": "connected_anatomical_supplement"},
+            {
+                "file": "owner_modular_source.png",
+                "sha256": hashlib.sha256((PACKAGE / "owner_modular_source.png").read_bytes()).hexdigest(),
+                "role": "identity_clothing_hair_accessories",
+            },
+            {
+                "file": "full_body_connections_v1.png",
+                "sha256": hashlib.sha256((PACKAGE / "full_body_connections_v1.png").read_bytes()).hexdigest(),
+                "role": "connected_anatomical_supplement",
+            },
         ],
         "appearance": {
             "base": ["base_head", "base_torso", "base_pelvis", "arm_far", "hand_far",

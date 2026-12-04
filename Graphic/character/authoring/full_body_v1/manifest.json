@@ -6,10 +6,12 @@
   "sources": [
     {
       "file": "owner_modular_source.png",
+      "sha256": "d54c666130e4c235581d653276e8cbbe2c89885ba4ac90b5d0bf8ff79c9350ac",
       "role": "identity_clothing_hair_accessories"
     },
     {
       "file": "full_body_connections_v1.png",
+      "sha256": "5523c6e6b1e751552713b2f34efba05544c79b9653ea054a91535b0d42aa9f73",
       "role": "connected_anatomical_supplement"
     }
   ],
