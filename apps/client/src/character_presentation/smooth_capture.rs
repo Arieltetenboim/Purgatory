@@ -305,6 +305,42 @@ impl CaptureApp {
                 attack: false,
                 sample_t: 0.18,
             },
+            FullBodyShot {
+                name: "armored_walk_transition_a",
+                appearance: FullBodyAppearance::Armored,
+                facing: Facing::Right,
+                velocity: [1.0, 0.0],
+                grounded: true,
+                attack: false,
+                sample_t: 0.05,
+            },
+            FullBodyShot {
+                name: "armored_walk_transition_b",
+                appearance: FullBodyAppearance::Armored,
+                facing: Facing::Right,
+                velocity: [1.0, 0.0],
+                grounded: true,
+                attack: false,
+                sample_t: 0.35,
+            },
+            FullBodyShot {
+                name: "base_jump_bare_feet",
+                appearance: FullBodyAppearance::Base,
+                facing: Facing::Right,
+                velocity: [0.0, 2.0],
+                grounded: false,
+                attack: false,
+                sample_t: 0.12,
+            },
+            FullBodyShot {
+                name: "base_depth_right",
+                appearance: FullBodyAppearance::Base,
+                facing: Facing::Right,
+                velocity: [0.0, 0.0],
+                grounded: true,
+                attack: false,
+                sample_t: 0.0,
+            },
         ];
         for shot in full_body_shots {
             self.save_full_body_shot(renderer, &full_body_directory, &shot)?;
