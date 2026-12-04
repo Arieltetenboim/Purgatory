@@ -585,6 +585,11 @@ mod tests {
         assert!((ui.forearm_proof_elapsed - 1.2).abs() < 1e-6);
         assert!((ui.arm_hand_wander_elapsed - 0.4).abs() < 1e-6);
         assert!((ui.selected_animation_sample_t - 0.37).abs() < 1e-6);
+        for appearance in crate::character_presentation::FullBodyAppearance::ALL {
+            ui.full_body_appearance = appearance;
+            assert!((ui.selected_animation_sample_t - 0.37).abs() < 1e-6);
+            assert!((ui.forearm_proof_elapsed - 1.2).abs() < 1e-6);
+        }
     }
 
     #[test]

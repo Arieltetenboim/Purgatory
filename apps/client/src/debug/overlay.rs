@@ -1496,6 +1496,9 @@ fn draw_skeleton_tab(ui: &mut egui::Ui, frame: &DiagnosticsFrame, ui_state: &mut
                 != crate::character_presentation::FullBodyAppearance::Legacy;
             if full_body_active {
                 ui.label("Full-body art active: arm-only controls below are inactive.");
+                ui.label(
+                    "Far sleeve is provisional: depth/shading/elbow wrinkles remain ambiguous and resemble the near sleeve. Mirroring does not fix that artwork.",
+                );
                 ui.checkbox(
                     &mut ui_state.arm_prototype_wireframe,
                     "Full-body mesh wireframe",

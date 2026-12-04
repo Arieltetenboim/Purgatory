@@ -2592,12 +2592,7 @@ mod tests {
             ],
             indices: vec![0; (5 - 1) * (33 - 1) * 6],
         };
-        let character = [
-            region.clone(),
-            region.clone(),
-            region.clone(),
-            region,
-        ];
+        let character = [region.clone(), region.clone(), region.clone(), region];
         let packed = pack_groups(&quads, &[&character]);
         assert_eq!(packed.groups_requested, 1);
         assert_eq!(packed.groups_drawn, 1);

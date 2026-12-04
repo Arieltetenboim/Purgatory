@@ -244,8 +244,8 @@ pub(crate) fn draw(
         facing,
         "hand_far",
         HAND_BACK,
-        [48.0, 12.0],
-        [PPU, PPU],
+        [48.0, 34.0],
+        [480.0, 480.0],
     )?;
     rigid_regions += 1;
     let chain_started = Instant::now();
@@ -254,6 +254,8 @@ pub(crate) fn draw(
     push_foot(&mut quads, assets, world, scale, facing, appearance, false)?;
     rigid_regions += 1;
 
+    // Core fit: stretch torso across Humanoid v0 torso→head and torso→pelvis spans
+    // so neck/waist landmarks meet head and pelvis instead of floating mid-air.
     push_rigid(
         &mut quads,
         assets,
@@ -262,8 +264,8 @@ pub(crate) fn draw(
         facing,
         "base_torso",
         TORSO,
-        [75.0, 133.0],
-        [PPU, 430.0],
+        [75.0, 88.0],
+        [460.0, 360.0],
     )?;
     push_rigid(
         &mut quads,
@@ -273,8 +275,8 @@ pub(crate) fn draw(
         facing,
         "base_pelvis",
         PELVIS,
-        [80.0, 76.0],
-        [PPU, 588.0],
+        [80.0, 55.0],
+        [460.0, 400.0],
     )?;
     rigid_regions += 2;
     if appearance != FullBodyAppearance::Base {
@@ -287,7 +289,7 @@ pub(crate) fn draw(
             "cloth_vest",
             TORSO,
             [56.0, 74.0],
-            [PPU, 389.0],
+            [460.0, 360.0],
         )?;
         push_rigid(
             &mut quads,
@@ -297,8 +299,8 @@ pub(crate) fn draw(
             facing,
             "trousers",
             PELVIS,
-            [69.0, 85.0],
-            [PPU, 711.0],
+            [69.0, 48.0],
+            [460.0, 400.0],
         )?;
         rigid_regions += 2;
     }
@@ -311,8 +313,8 @@ pub(crate) fn draw(
             facing,
             "leather_chest",
             TORSO,
-            [64.0, 67.0],
-            [PPU, 372.0],
+            [64.0, 68.0],
+            [460.0, 360.0],
         )?;
         push_rigid(
             &mut quads,
@@ -322,8 +324,8 @@ pub(crate) fn draw(
             facing,
             "belt_tunic",
             PELVIS,
-            [70.0, 78.0],
-            [PPU, 559.0],
+            [70.0, 48.0],
+            [460.0, 400.0],
         )?;
         rigid_regions += 2;
     }
@@ -333,19 +335,8 @@ pub(crate) fn draw(
     deform_us = deform_us.saturating_add(elapsed_us(chain_started));
     push_foot(&mut quads, assets, world, scale, facing, appearance, true)?;
     rigid_regions += 1;
-    push_rigid(
-        &mut quads,
-        assets,
-        world,
-        scale,
-        facing,
-        "base_head",
-        HEAD,
-        [94.0, 177.0],
-        [500.0, 500.0],
-    )?;
-    rigid_regions += 1;
     if appearance != FullBodyAppearance::Base {
+        // Hair sits behind the head disk; it is secondary and does not gate body fit.
         push_rigid(
             &mut quads,
             assets,
@@ -354,11 +345,23 @@ pub(crate) fn draw(
             facing,
             "hair",
             HEAD,
-            [126.0, 118.0],
-            [PPU, PPU],
+            [126.0, 132.0],
+            [480.0, 480.0],
         )?;
         rigid_regions += 1;
     }
+    push_rigid(
+        &mut quads,
+        assets,
+        world,
+        scale,
+        facing,
+        "base_head",
+        HEAD,
+        [94.0, 138.0],
+        [480.0, 480.0],
+    )?;
+    rigid_regions += 1;
     let chain_started = Instant::now();
     push_chain(&mut meshes, &quads, assets, world, scale, facing, arm_near)?;
     deform_us = deform_us.saturating_add(elapsed_us(chain_started));
@@ -370,9 +373,9 @@ pub(crate) fn draw(
             scale,
             facing,
             "bracer",
-            HAND_FRONT,
-            [34.0, 69.0],
-            [PPU, PPU],
+            LOWER_ARM_FRONT,
+            [33.0, 48.0],
+            [480.0, 480.0],
         )?;
         rigid_regions += 1;
     }
@@ -384,8 +387,8 @@ pub(crate) fn draw(
         facing,
         "hand_near",
         HAND_FRONT,
-        [48.0, 10.0],
-        [PPU, PPU],
+        [48.0, 34.0],
+        [480.0, 480.0],
     )?;
     rigid_regions += 1;
     if appearance == FullBodyAppearance::Armored {
@@ -397,8 +400,8 @@ pub(crate) fn draw(
             facing,
             "pauldron",
             UPPER_ARM_FRONT,
-            [57.0, 55.0],
-            [PPU, PPU],
+            [57.0, 62.0],
+            [480.0, 480.0],
         )?;
         rigid_regions += 1;
     }
@@ -430,10 +433,10 @@ fn push_foot(
     near: bool,
 ) -> Option<()> {
     let (id, bone, pivot) = match (appearance, near) {
-        (FullBodyAppearance::Base, true) => ("foot_near", FOOT_FRONT, [55.0, 10.0]),
-        (FullBodyAppearance::Base, false) => ("foot_far", FOOT_BACK, [55.0, 10.0]),
-        (_, true) => ("boot_near", FOOT_FRONT, [44.0, 10.0]),
-        (_, false) => ("boot_far", FOOT_BACK, [43.0, 9.0]),
+        (FullBodyAppearance::Base, true) => ("foot_near", FOOT_FRONT, [55.0, 36.0]),
+        (FullBodyAppearance::Base, false) => ("foot_far", FOOT_BACK, [55.0, 36.0]),
+        (_, true) => ("boot_near", FOOT_FRONT, [44.0, 34.0]),
+        (_, false) => ("boot_far", FOOT_BACK, [43.0, 32.0]),
     };
     push_rigid(
         quads,
@@ -444,7 +447,7 @@ fn push_foot(
         id,
         bone,
         pivot,
-        [PPU, PPU],
+        [480.0, 480.0],
     )
 }
 
@@ -517,34 +520,56 @@ fn chain_mesh(
     let shoulder = scale_about_root(shoulder, root, scale);
     let elbow = scale_about_root(elbow, root, scale);
     let end = scale_about_root(end, root, scale);
-    let upper_tangent = normalize(sub(elbow, shoulder));
-    let lower_tangent = normalize(sub(end, elbow));
+
+    // Authored landmarks are an illustrated reference bend. Unwrap that bend into
+    // arc-length samples, then place them on the live bone polyline so the pose
+    // bend is applied once.
     let [source_shoulder, source_elbow, source_end] = spec.landmarks;
+    let authored = [
+        [source_shoulder[0], 0.0],
+        source_shoulder,
+        source_elbow,
+        source_end,
+        [source_end[0], spec.dimensions[1]],
+    ];
+    let authored_s = polyline_lengths(&authored);
+    let authored_total = *authored_s.last()?;
+    let upper_len = distance(shoulder, elbow).max(1.0e-4);
+    let lower_len = distance(elbow, end).max(1.0e-4);
+    let authored_upper = (authored_s[2] - authored_s[1]).max(1.0e-4);
+    let authored_lower = (authored_s[3] - authored_s[2]).max(1.0e-4);
+    let tip = (authored_s[1] - authored_s[0]) * (upper_len / authored_upper);
+    // Keep most of the cuff on the hand/foot rigid so hollow openings overlap.
+    let cuff = (authored_s[4] - authored_s[3]) * (lower_len / authored_lower) * 0.35;
+    let upper_dir = normalize(sub(elbow, shoulder));
+    let lower_dir = normalize(sub(end, elbow));
+    let posed = [
+        sub(shoulder, mul(upper_dir, tip)),
+        shoulder,
+        elbow,
+        end,
+        add(end, mul(lower_dir, cuff)),
+    ];
+    let posed_s = polyline_lengths(&posed);
+    let posed_total = *posed_s.last()?;
+
     let mut vertices = Vec::with_capacity(COLS * ROWS);
     for row in 0..ROWS {
         let v = row as f32 / (ROWS - 1) as f32;
         let source_y = v * spec.dimensions[1];
-        let (center, tangent, source_x) = if source_y <= source_elbow[1] {
-            let t = ratio(source_y, source_shoulder[1], source_elbow[1]);
-            (
-                lerp(shoulder, elbow, t),
-                blended_tangent(upper_tangent, lower_tangent, t, true),
-                lerp_scalar(source_shoulder[0], source_elbow[0], t),
-            )
+        let sample = sample_polyline_at_y(&authored, &authored_s, source_y);
+        let along = if authored_total > 1.0e-4 {
+            sample.s / authored_total * posed_total
         } else {
-            let t = ratio(source_y, source_elbow[1], source_end[1]);
-            (
-                lerp(elbow, end, t),
-                blended_tangent(upper_tangent, lower_tangent, t, false),
-                lerp_scalar(source_elbow[0], source_end[0], t),
-            )
+            0.0
         };
-        let normal = [-tangent[1], tangent[0]];
+        let posed_sample = sample_polyline_at_s(&posed, &posed_s, along);
+        let normal = [-posed_sample.tangent[1], posed_sample.tangent[0]];
         for col in 0..COLS {
             let u = col as f32 / (COLS - 1) as f32;
             let source_x_vertex = u * spec.dimensions[0];
-            let lateral = (source_x_vertex - source_x) / PPU * scale;
-            let mut position = add(center, mul(normal, lateral));
+            let lateral = (source_x_vertex - sample.center[0]) / PPU * scale;
+            let mut position = add(posed_sample.center, mul(normal, lateral));
             if facing == Facing::Left {
                 position[0] = root[0] * 2.0 - position[0];
             }
@@ -563,6 +588,63 @@ fn chain_mesh(
     })
 }
 
+#[derive(Clone, Copy)]
+struct PolySample {
+    center: [f32; 2],
+    tangent: [f32; 2],
+    s: f32,
+}
+
+fn polyline_lengths(points: &[[f32; 2]]) -> Vec<f32> {
+    let mut lengths = Vec::with_capacity(points.len());
+    lengths.push(0.0);
+    for index in 1..points.len() {
+        lengths.push(lengths[index - 1] + distance(points[index - 1], points[index]));
+    }
+    lengths
+}
+
+fn sample_polyline_at_s(points: &[[f32; 2]], lengths: &[f32], s: f32) -> PolySample {
+    let s = s.clamp(0.0, *lengths.last().unwrap_or(&0.0));
+    for index in 1..points.len() {
+        if s <= lengths[index] || index + 1 == points.len() {
+            let span = (lengths[index] - lengths[index - 1]).max(1.0e-4);
+            let t = ((s - lengths[index - 1]) / span).clamp(0.0, 1.0);
+            let tangent = normalize(sub(points[index], points[index - 1]));
+            return PolySample {
+                center: lerp(points[index - 1], points[index], t),
+                tangent,
+                s,
+            };
+        }
+    }
+    PolySample {
+        center: *points.last().unwrap_or(&[0.0, 0.0]),
+        tangent: [0.0, -1.0],
+        s,
+    }
+}
+
+fn sample_polyline_at_y(points: &[[f32; 2]], lengths: &[f32], y: f32) -> PolySample {
+    for index in 1..points.len() {
+        let y0 = points[index - 1][1];
+        let y1 = points[index][1];
+        if (y0 <= y && y <= y1) || (y1 <= y && y <= y0) || index + 1 == points.len() {
+            let t = ((y - y0) / (y1 - y0)).clamp(0.0, 1.0);
+            let tangent = normalize(sub(points[index], points[index - 1]));
+            let center = lerp(points[index - 1], points[index], t);
+            let s = lengths[index - 1] + t * (lengths[index] - lengths[index - 1]);
+            return PolySample { center, tangent, s };
+        }
+    }
+    sample_polyline_at_s(points, lengths, *lengths.last().unwrap_or(&0.0))
+}
+
+fn distance(a: [f32; 2], b: [f32; 2]) -> f32 {
+    let delta = sub(a, b);
+    delta[0].hypot(delta[1])
+}
+
 fn grid_indices() -> Vec<u16> {
     let mut indices = Vec::with_capacity((COLS - 1) * (ROWS - 1) * 6);
     for row in 0..ROWS - 1 {
@@ -577,30 +659,8 @@ fn grid_indices() -> Vec<u16> {
     indices
 }
 
-fn blended_tangent(upper: [f32; 2], lower: [f32; 2], t: f32, upper_half: bool) -> [f32; 2] {
-    let blend = if upper_half {
-        smoothstep((t - 0.72) / 0.28)
-    } else {
-        smoothstep(t / 0.28)
-    };
-    normalize(if upper_half {
-        lerp(upper, normalize(add(upper, lower)), blend)
-    } else {
-        lerp(normalize(add(upper, lower)), lower, blend)
-    })
-}
-
 fn texture(assets: &AssetRuntime, id: &str) -> Option<SpriteTextureId> {
     assets.texture_for_key(&format!("{PREFIX}{id}"))
-}
-
-fn ratio(value: f32, from: f32, to: f32) -> f32 {
-    ((value - from) / (to - from).max(1.0e-4)).clamp(0.0, 1.0)
-}
-
-fn smoothstep(value: f32) -> f32 {
-    let value = value.clamp(0.0, 1.0);
-    value * value * (3.0 - 2.0 * value)
 }
 
 fn normalize(value: [f32; 2]) -> [f32; 2] {
@@ -775,6 +835,82 @@ mod tests {
                 "{id}"
             );
         }
+    }
+
+    #[test]
+    fn base_core_regions_overlap_at_neck_and_waist() {
+        let assets = assets();
+        let world = world();
+        let draw = draw(
+            &assets,
+            &world,
+            1.15,
+            Facing::Right,
+            FullBodyAppearance::Base,
+        )
+        .unwrap();
+        let torso = aabb_of_named(&assets, &draw.quads, "base_torso");
+        let pelvis = aabb_of_named(&assets, &draw.quads, "base_pelvis");
+        let head = aabb_of_named(&assets, &draw.quads, "base_head");
+        assert!(
+            torso.max_y > pelvis.min_y + 0.05,
+            "torso/pelvis gap: torso_max_y={} pelvis_min_y={}",
+            torso.max_y,
+            pelvis.min_y
+        );
+        assert!(
+            head.min_y < torso.max_y - 0.02,
+            "head/torso neck gap: head_min_y={} torso_max_y={}",
+            head.min_y,
+            torso.max_y
+        );
+    }
+
+    #[derive(Clone, Copy)]
+    struct Aabb {
+        min_y: f32,
+        max_y: f32,
+    }
+
+    fn aabb_of_named(assets: &AssetRuntime, quads: &[DrawQuad], id: &str) -> Aabb {
+        let want = texture(assets, id).unwrap();
+        let quad = quads
+            .iter()
+            .find(|quad| quad.sprite_texture_id() == Some(want))
+            .unwrap_or_else(|| panic!("{id} quad missing"));
+        let half = quad.size[1] * 0.5;
+        Aabb {
+            min_y: quad.center[1] - half,
+            max_y: quad.center[1] + half,
+        }
+    }
+
+    #[test]
+    fn chain_preserves_cap_extent_beyond_joint_landmarks() {
+        let assets = assets();
+        let world = world();
+        let draw = draw(
+            &assets,
+            &world,
+            1.0,
+            Facing::Right,
+            FullBodyAppearance::Base,
+        )
+        .unwrap();
+        // Near arm is the last SmoothChain. Cap rows must not collapse onto one point.
+        let near = &draw.meshes[3];
+        let top = near.vertices[COLS / 2].position;
+        let shoulder = near.vertices[(ROWS / 5) * COLS + COLS / 2].position;
+        let wrist = near.vertices[((ROWS * 4) / 5) * COLS + COLS / 2].position;
+        let tip = near.vertices[(ROWS - 1) * COLS + COLS / 2].position;
+        assert!(
+            distance(top, shoulder) > 0.01,
+            "shoulder cap collapsed onto the joint"
+        );
+        assert!(
+            distance(wrist, tip) > 0.01,
+            "wrist cuff collapsed onto the joint"
+        );
     }
 
     #[test]
