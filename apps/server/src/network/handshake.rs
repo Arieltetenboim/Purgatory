@@ -867,7 +867,10 @@ async fn serve_connection(live: LiveSession) {
                                 protocol_version: PROTOCOL_VERSION,
                                 connection_id: id,
                                 server_tick_rate: purgatory_simulation::TICK_RATE_HZ,
-                                server_label: "PURGATORY".into(),
+                                server_label: format!(
+                                    "PURGATORY {}",
+                                    purgatory_common::version()
+                                ),
                             }),
                             Err(reason) => ServerControl::EnterCharacterRejected(reason),
                         };

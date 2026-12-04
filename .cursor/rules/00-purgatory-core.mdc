@@ -51,6 +51,8 @@ Consult, do not duplicate volatile numbers from:
 - `docs/PERFORMANCE_BUDGETS.md` — living performance budgets
 - `docs/CONTENT_PIPELINE.md` — content authoring boundary
 - `docs/DIAGNOSTICS_ARCHITECTURE.md` — client debug/diagnostics split (D-track)
+- `docs/VERSIONING.md` — DEV/PROD branches and human-facing `VERSION` bumps
+- root `VERSION` — human-facing `MAJOR.MINOR.PATCH` release label
 - root `PHASE` — current phase marker
 
 `.cursor/rules/` constrain agent behavior. They do not replace the documents above.

@@ -3718,6 +3718,8 @@ impl ClientApp {
                     runtime: &self.frontend_runtime,
                     login: &self.dev_login,
                     status: self.lifecycle.view().frontend_status(),
+                    client_version: purgatory_common::version(),
+                    server_version: purgatory_common::version(),
                 },
                 viewport,
                 effective_pixels_per_point(

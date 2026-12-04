@@ -8,15 +8,17 @@ This README is intentionally small. It is the project entry point, not the proje
 
 ## Current
 
-- **Master version:** `0.12.A`
+- **Version:** `12.0.0` (root [`VERSION`](VERSION); see [`docs/VERSIONING.md`](docs/VERSIONING.md))
+- **Branches:** `DEV` = newest development; `master` = PROD stable cut (currently same tip as `DEV`)
 - **Phase:** `12.12C` — 12A, 12B, and 12C are accepted; the separate Phase 12 exit remains open
-- **FORGE M:** M4 implementation is merged to `master`; GitHub Issue #75 remains open for the recorded manual two-Monster visual smoke and final M4/M5 closeout evidence
+- **FORGE M:** M4 implementation is merged; GitHub Issue #75 remains open for the recorded manual two-Monster visual smoke and final M4/M5 closeout evidence
 - **FORGE N:** NPC authoring/runtime N10a-N10f complete and merged
-- **Character Lab:** integrated on `master`; Hub launch, Humanoid v0 contract export, Template V1 (2048×2048) import/validation/conversion, and the current visual-pack/atlas path are present
+- **Character Lab:** Hub launch, Humanoid v0 contract export, Template V1 (2048×2048) import/validation/conversion, and the current visual-pack/atlas path are present
+- **Character presentation:** smooth near-arm + full-body V1 owner-art path integrated on `DEV`
 - **Production client UI:** Inventory foundation, player-facing Settings, and the Glyphon production-text foundation are merged
 - **Main gameplay:** Phase 12 — Character Continuity; accepted [lifecycle](docs/PHASE_12B_LIFECYCLE.md) and [gameplay commands](docs/PHASE_12C_GAMEPLAY.md), under the [PostgreSQL contract](docs/PHASE_12_POSTGRESQL_CONTINUITY_CONTRACT.md). Continuity, isolation, recovery, and measured-load exit gates remain open.
 - **Item Lab V1:** merged with Mob Lab drop authoring and runtime loot. The owner's practice-sword smoke works after icon import. PR #127 isolated the editable-content test fixtures; both the canonical Quality and PostgreSQL CI jobs passed on the repair. Full Item Lab acceptance remains open only for the remaining recorded manual smoke/chooser evidence. See [the current audit](docs/ITEM_LAB_CLOSEOUT_2026-10-03.md).
-- **Dash / learned ability:** authoritative Dash + NPC `GrantAbility` integration restored on `master`; Shift activates Dash after it has been granted
+- **Dash / learned ability:** authoritative Dash + NPC `GrantAbility` integration restored; Shift activates Dash after it has been granted
 - **Protocol:** v34
 - **Simulation:** server authoritative
 - **Client:** native `winit` + `wgpu`
@@ -123,11 +125,15 @@ does not parse TMX/TSX at runtime.
 
 ## Branch & version policy
 
-- `master` is the canonical current development/release branch.
-- Root `VERSION` is the human-facing master version label (currently `0.12.A`).
-- `DEVELOPMENT` is a deliberate stable checkpoint/rollback branch. It is **not** a parallel development line and is advanced only after selected stable master versions.
-- Feature/fix/salvage branches are temporary. Once their useful work is integrated or explicitly superseded, delete them instead of keeping long-lived stale branches.
-- Cargo package versioning remains valid Semantic Versioning (SemVer); the master label may use the project's `0.12.A` scheme independently.
+Authoritative detail: [`docs/VERSIONING.md`](docs/VERSIONING.md) and ADR-0074.
+
+- `DEV` is the active development branch. Start feature/fix work from `DEV` and merge back into `DEV`.
+- `master` is PROD: the latest stable cut, advanced only by merging from `DEV` when accepted.
+- Until the first distinct stable cut, `master` matches `DEV`.
+- Root `VERSION` is the human-facing `MAJOR.MINOR.PATCH` label (currently `12.0.0`), shared by client and server builds.
+- Bump `VERSION` for capability merges, contract changes, important observable fixes, and PROD cuts — not for docs-only, formatting-only, or one-line mechanical edits.
+- Feature/fix/salvage branches are temporary. Delete them after useful work is on `DEV` or explicitly rejected.
+- Cargo package `version` fields remain technical SemVer and stay independent of the human-facing label. Wire `PROTOCOL_VERSION` is independent of both.
 
 
 Main local quality gate:

@@ -1,0 +1,35 @@
+---
+description: DEV vs PROD branches and when to bump root VERSION.
+alwaysApply: true
+---
+
+# Versioning and branches
+
+Authoritative detail: `docs/VERSIONING.md`, ADR-0074. Do not copy volatile version numbers into this rule.
+
+## Branches
+
+- `DEV` — active development. Newest integrated work. Feature/fix branches start from `DEV` and merge back into `DEV`.
+- `master` — PROD stable checkpoint. Advance only by merging from `DEV` when the owner accepts a stable cut.
+- Until a distinct stable cut exists, `master` may match `DEV`.
+- Temporary feature/fix/salvage branches are deleted after their useful work is on `DEV` or explicitly rejected.
+- Do not treat the retired `DEVELOPMENT` checkpoint name as a live development line.
+
+Default checkout for implementation work is `DEV`.
+
+## `VERSION` bumps
+
+Root `VERSION` is human-facing `MAJOR.MINOR.PATCH`, shared by client and server builds (`purgatory_common::version()`).
+
+**Bump** when landing on `DEV` (or cutting PROD) work that:
+
+- adds a player/operator-visible capability,
+- changes protocol, persistence, identity, or authority contracts,
+- lands an important observable bug fix,
+- or promotes a stable `master` cut that needs a distinct label.
+
+**Do not bump** for docs-only wording, comments, formatting, tests-only with no product change, or tiny one-line mechanical edits that do not change observable behavior.
+
+Default: PATCH for small accepted increments/fixes; MINOR for a capability bundle; MAJOR only with an explicit owner decision.
+
+Cargo package SemVer and wire `PROTOCOL_VERSION` stay independent. Do not scatter duplicate release numbers into Cursor rules.

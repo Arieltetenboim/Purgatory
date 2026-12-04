@@ -22,6 +22,8 @@ pub(crate) struct FrontendView<'a> {
     pub(crate) runtime: &'a FrontendRuntime,
     pub(crate) login: &'a str,
     pub(crate) status: &'a str,
+    pub(crate) client_version: &'a str,
+    pub(crate) server_version: &'a str,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -169,6 +171,8 @@ impl FrontendUi {
             runtime,
             login,
             status,
+            client_version,
+            server_version,
         } = view;
         let mut frame = FrontendFrame::default();
         let Some(stage) = runtime.visible_stage() else {
@@ -191,6 +195,20 @@ impl FrontendUi {
         label(status, 640.0, 655.0, 340.0, 13.0);
         match stage {
             FrontendStage::Login => {
+                label(
+                    &format!("Client v{client_version}"),
+                    640.0,
+                    678.0,
+                    420.0,
+                    12.0,
+                );
+                label(
+                    &format!("Server v{server_version}"),
+                    640.0,
+                    696.0,
+                    420.0,
+                    12.0,
+                );
                 let width = 460.0_f32.min(170.0 * assets.logo_aspect);
                 let bounds =
                     layout.rect([640.0 - width / 2.0, 85.0, width, width / assets.logo_aspect]);
@@ -1155,6 +1173,8 @@ mod tests {
                                 runtime: &runtime,
                                 login: "dev.local",
                                 status: "Disconnected",
+                                client_version: "12.0.0",
+                                server_version: "12.0.0",
                             },
                             viewport,
                             ppp,
@@ -1196,6 +1216,18 @@ mod tests {
                                     .rects
                                     .iter()
                                     .any(|rect| rect.min == button.min && rect.max == button.max)
+                            );
+                            assert!(
+                                frame
+                                    .texts
+                                    .iter()
+                                    .any(|text| text.content.0 == "Client v12.0.0")
+                            );
+                            assert!(
+                                frame
+                                    .texts
+                                    .iter()
+                                    .any(|text| text.content.0 == "Server v12.0.0")
                             );
                         }
                         for (min, max) in frame

@@ -21,6 +21,7 @@ Do not treat every old Phase report as a statement about current `master`.
 1. Root [`PHASE`](../PHASE) — exact gameplay-phase marker.
 2. Root [`README.md`](../README.md) — short current project entry point.
 3. [`ROADMAP.md`](ROADMAP.md) — current development sequence and open gates.
+3b. [`VERSIONING.md`](VERSIONING.md) — `DEV` / `master` (PROD) branches and human-facing `VERSION` bumps.
 4. [`ARCHITECTURE.md`](ARCHITECTURE.md) — current architecture.
 5. [`DECISIONS.md`](DECISIONS.md) — accepted Architecture Decision Records (ADRs).
 6. [`QUALITY.md`](QUALITY.md) — repository quality, testing, ownership, and refactoring policy.

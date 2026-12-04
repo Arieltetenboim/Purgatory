@@ -13,6 +13,7 @@ Repository documentation is part of the implementation contract. Update a docume
 - `docs/DECISIONS.md` — Architecture Decision Records
 - `docs/PROTOCOL.md` — wire protocol, trust, versioning
 - `docs/ROADMAP.md` — phase order, status, per-phase notes
+- `docs/VERSIONING.md` — DEV/PROD branches and human-facing `VERSION` bump policy
 - `docs/TEST_GATES.md` — recorded gates and how they were verified
 - `docs/PERFORMANCE_BUDGETS.md` — living budgets and measurements (values may be TBD)
 - `docs/CONTENT_PIPELINE.md` — authoring, IDs, validation

@@ -9,13 +9,14 @@ The root [`PHASE`](../PHASE) file is the exact gameplay-phase marker. Parallel t
 - **ERA II — Combat & First Playable Loop**
 - **Phase 12 — Character Continuity: 12A–12C accepted; Phase 12 exit open**
 - **Root `PHASE`: `12.12C`**
-- **Master version:** `0.12.A`
-- **FORGE M:** M4 implementation merged to `master`; #75 remains open for manual two-Monster visual/runtime acceptance evidence before final M4/M5 closeout
-- **Character Lab:** current Hub-launched Template V1 / visual-pack authoring path is integrated on `master`
+- **Version:** `12.0.0` (`DEV` development line; `master` PROD currently matches — see [`VERSIONING.md`](VERSIONING.md))
+- **FORGE M:** M4 implementation merged; #75 remains open for manual two-Monster visual/runtime acceptance evidence before final M4/M5 closeout
+- **Character Lab:** current Hub-launched Template V1 / visual-pack authoring path is integrated
+- **Character presentation:** smooth arm + full-body V1 owner-art path on `DEV`
 - **Production client UI:** Inventory foundation + player-facing Settings + production Glyphon text foundation are merged
 - **Item Lab / loot:** Item Lab V1, Mob Lab drop authoring, and runtime monster loot are integrated; PR #127 isolates two CI fixtures that had coupled runtime tests to editable sword/drop content. The dated Item Lab closeout audit owns the remaining acceptance evidence.
 - **Main gameplay:** 12A–12C are accepted; PR #121 merged at `19f19c2`; Phase 12 exit remains open; the superseded file-writer PR #116 is archived and unmerged
-- **Dash / learned abilities:** authoritative Dash + NPC `GrantAbility` restored to current `master`; presentation polish remains tracked separately
+- **Dash / learned abilities:** authoritative Dash + NPC `GrantAbility` restored; presentation polish continues on `DEV`
 - **Protocol: v34**
 
 ---

@@ -61,7 +61,10 @@ pub use memory::{
 };
 pub use world_address::{ChannelId, InstanceId, MapId, WorldAddress};
 
-/// Human-facing PURGATORY master version. Source of truth: repo-root `VERSION`.
+/// Human-facing PURGATORY release version. Source of truth: repo-root `VERSION`.
+///
+/// Scheme is `MAJOR.MINOR.PATCH` (see `docs/VERSIONING.md`). Shared by client and
+/// server builds from this workspace.
 pub fn version() -> &'static str {
     include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../VERSION")).trim()
 }
@@ -90,6 +93,18 @@ mod tests {
     fn version_is_nonempty() {
         assert!(!version().is_empty());
         assert!(!cargo_version().is_empty());
+    }
+
+    #[test]
+    fn version_is_major_minor_patch() {
+        let parts: Vec<_> = version().split('.').collect();
+        assert_eq!(parts.len(), 3, "VERSION must be MAJOR.MINOR.PATCH");
+        for part in parts {
+            assert!(
+                !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()),
+                "VERSION segment {part:?} must be decimal digits"
+            );
+        }
     }
 
     #[test]

@@ -24,6 +24,7 @@ Scoped workflows: [`.cursor/skills/`](.cursor/skills/) (`purgatory-implement`, `
 - `docs/PERSISTENCE_AND_AUTHORING_CONTRACT.md` — saving rules for authored content and durable gameplay state
 - `docs/DIAGNOSTICS_ARCHITECTURE.md` — client debug/diagnostics split (D-track)
 - root `PHASE` — current phase marker
+- root `VERSION` / `docs/VERSIONING.md` — human-facing version and DEV/PROD branch policy
 
 ## Working expectations
 
@@ -36,8 +37,9 @@ Scoped workflows: [`.cursor/skills/`](.cursor/skills/) (`purgatory-implement`, `
 
 ## Branch policy
 
-- Work from current `master` unless a task explicitly requires a temporary branch.
-- `master` is canonical; root `VERSION` carries the human-facing master version.
-- `DEVELOPMENT` is a periodic stable checkpoint only. Do not develop independently on it or automatically fast-forward it after every master commit.
-- Delete temporary feature/fix/salvage branches after their useful work is merged, salvaged, or proven superseded.
-- Before deleting a divergent branch, prove its unique semantic changes are either present on `master` or intentionally rejected/superseded.
+- Work from current `DEV` unless a task explicitly requires a temporary branch.
+- `DEV` is the newest development line; feature/fix branches start from `DEV` and merge back into `DEV`.
+- `master` is PROD: stable cuts merged from `DEV` only. Until a distinct stable cut exists, `master` matches `DEV`.
+- Root `VERSION` is human-facing `MAJOR.MINOR.PATCH` (see `docs/VERSIONING.md`). Bump it for meaningful code capability or observable fixes, not for trivial one-line or docs-only edits.
+- Delete temporary feature/fix/salvage branches after their useful work is on `DEV` or intentionally rejected/superseded.
+- Before deleting a divergent branch, prove its unique semantic changes are either present on `DEV` or intentionally rejected/superseded.

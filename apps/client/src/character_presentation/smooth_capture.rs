@@ -8,8 +8,12 @@ use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, EventLoop};
-use winit::platform::x11::EventLoopBuilderExtX11;
 use winit::window::Window;
+
+#[cfg(target_os = "windows")]
+use winit::platform::windows::EventLoopBuilderExtWindows;
+#[cfg(all(unix, not(target_os = "macos")))]
+use winit::platform::x11::EventLoopBuilderExtX11;
 
 use crate::character_assets::CharacterVisualPack;
 use crate::character_presentation::{
