@@ -238,8 +238,14 @@ impl CaptureApp {
                 attack: true,
             },
         ];
-        let directory = std::path::Path::new("/opt/cursor/artifacts");
-        std::fs::create_dir_all(directory).map_err(|err| err.to_string())?;
+        let directory = std::env::var_os("PURGATORY_CAPTURE_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../target/anatomy_captures")
+            });
+        std::fs::create_dir_all(&directory).map_err(|err| err.to_string())?;
+        let directory = directory.as_path();
         for shot in shots {
             self.save_shot(renderer, directory, &shot)?;
         }

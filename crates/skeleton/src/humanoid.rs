@@ -51,38 +51,38 @@ const fn tr(x: f32, y: f32) -> BoneTransform {
     BoneTransform::from_translation_rotation([x, y], 0.0)
 }
 
-/// Temporary bind locals (presentation units). Tests lock these values; they may change
-/// before art integration without changing bone topology.
+/// Art-first bind locals (presentation units). Tuned to
+/// `Graphic/character/authoring/full_body_v1` landmarks at 600 px/wu.
+/// Topology is frozen; rest translations may change with approved art.
 pub const BIND_ROOT: BoneTransform = tr(0.0, 0.0);
-pub const BIND_PELVIS: BoneTransform = tr(0.0, 0.42);
-/// Rescue V1: pelvis→torso is 0.23 wu. With `BIND_HEAD` that is a 0.43 wu
-/// pelvis→head span, about 20% shorter than the previous 0.54 wu chain.
-/// Pelvis and leg binds are unchanged so the feet stay planted.
-pub const BIND_TORSO: BoneTransform = tr(0.0, 0.23);
-/// Neck is vertical on the torso axis. Y matches the shortened torso sprite
-/// (same neck gap above the chest art).
-pub const BIND_HEAD: BoneTransform = tr(0.0, 0.20);
-/// Near arm chain (Front). Bind X is the former Back shoulder X; Front identity is unchanged.
-/// Y sits on the shortened chest (same fraction of the torso sprite as before).
-pub const BIND_UPPER_ARM_FRONT: BoneTransform = tr(-0.10, 0.11);
-pub const BIND_LOWER_ARM_FRONT: BoneTransform = tr(0.0, -0.22);
-pub const BIND_HAND_FRONT: BoneTransform = tr(0.0, -0.10);
-/// Far arm chain (Back). Bind X is the former Front shoulder X; Back identity is unchanged.
-pub const BIND_UPPER_ARM_BACK: BoneTransform = tr(0.08, 0.11);
-/// Mild +CCW elbow bend (~29°) so the far forearm peeks toward +X (RIGHT). Length unchanged.
+/// Plant height: hip offset 0.04 + thigh 0.140 + shin 0.167 ≈ 0.347 → 0.35.
+pub const BIND_PELVIS: BoneTransform = tr(0.0, 0.35);
+/// Pelvis→torso. Authored torso neck→waist is 0.258 wu; bone origin sits in the chest.
+pub const BIND_TORSO: BoneTransform = tr(0.0, 0.22);
+/// Short neck under the large chibi head (torso neck landmark → head joint).
+pub const BIND_HEAD: BoneTransform = tr(0.0, 0.10);
+/// Near arm chain (Front). Shoulder width matches authored 0.178 wu (±0.09).
+pub const BIND_UPPER_ARM_FRONT: BoneTransform = tr(-0.09, 0.10);
+/// Upper-arm span (shoulder→elbow) from `arm_near` landmarks.
+pub const BIND_LOWER_ARM_FRONT: BoneTransform = tr(0.0, -0.123);
+/// Forearm span (elbow→wrist) from `arm_near` landmarks.
+pub const BIND_HAND_FRONT: BoneTransform = tr(0.0, -0.132);
+/// Far arm chain (Back). Shoulder X mirrors the near chain for 3/4 read.
+pub const BIND_UPPER_ARM_BACK: BoneTransform = tr(0.09, 0.10);
+/// Mild +CCW elbow bend (~29°) so the far forearm peeks toward +X (RIGHT).
 pub const BIND_LOWER_ARM_BACK: BoneTransform =
-    BoneTransform::from_translation_rotation([0.0, -0.22], 0.50);
-pub const BIND_HAND_BACK: BoneTransform = tr(0.0, -0.10);
-/// Near hip. X only: farther toward −X than the far hip. Length/rotation unchanged.
-pub const BIND_UPPER_LEG_FRONT: BoneTransform = tr(-0.06, -0.04);
-/// Hip→knee thigh span. `upper_leg_front` world origin is the hip.
-pub const BIND_LOWER_LEG_FRONT: BoneTransform = tr(0.0, -0.20);
+    BoneTransform::from_translation_rotation([0.0, -0.123], 0.50);
+pub const BIND_HAND_BACK: BoneTransform = tr(0.0, -0.132);
+/// Near hip. X only: farther toward −X than the far hip.
+pub const BIND_UPPER_LEG_FRONT: BoneTransform = tr(-0.05, -0.04);
+/// Hip→knee thigh span from `leg_near` landmarks.
+pub const BIND_LOWER_LEG_FRONT: BoneTransform = tr(0.0, -0.140);
 /// Knee→ankle shin span (vertical in bind). Forward foot length is a visual, not this T.
-pub const BIND_FOOT_FRONT: BoneTransform = tr(0.0, -0.18);
-/// Far hip. Inward vs prior +0.09 so the chain stays inside the pelvis mass. Rotation 0.
-pub const BIND_UPPER_LEG_BACK: BoneTransform = tr(0.04, -0.04);
-pub const BIND_LOWER_LEG_BACK: BoneTransform = tr(0.0, -0.20);
-pub const BIND_FOOT_BACK: BoneTransform = tr(0.0, -0.18);
+pub const BIND_FOOT_FRONT: BoneTransform = tr(0.0, -0.167);
+/// Far hip. Width matches authored 0.102 wu.
+pub const BIND_UPPER_LEG_BACK: BoneTransform = tr(0.05, -0.04);
+pub const BIND_LOWER_LEG_BACK: BoneTransform = tr(0.0, -0.140);
+pub const BIND_FOOT_BACK: BoneTransform = tr(0.0, -0.167);
 
 /// Shoe rest: slight forward offset + small rotation so slot TR compose is observable.
 pub const SLOT_REST_SHOE_FRONT: BoneTransform =

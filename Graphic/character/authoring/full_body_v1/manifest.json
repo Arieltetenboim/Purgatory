@@ -31,7 +31,8 @@
     ],
     "cloth": [
       "base_head",
-      "hair",
+      "hair_back",
+      "hair_front",
       "base_torso",
       "cloth_vest",
       "trousers",
@@ -46,7 +47,8 @@
     ],
     "armored": [
       "base_head",
-      "hair",
+      "hair_back",
+      "hair_front",
       "cloth_vest",
       "leather_chest",
       "belt_tunic",
@@ -522,7 +524,7 @@
       "coverage_relationships": [
         "head"
       ],
-      "note": "Secondary layer; does not gate anatomical assembly."
+      "note": "Source combined hair; runtime uses hair_back + hair_front."
     },
     {
       "id": "cloth_vest",
@@ -972,6 +974,72 @@
         "hand_near"
       ],
       "note": "Illustrated forearm bracer."
+    },
+    {
+      "id": "hair_back",
+      "file": "extracted/hair_back.png",
+      "source": "owner_modular_source.png",
+      "source_crop_px": [
+        536,
+        8,
+        253,
+        193
+      ],
+      "original_dimensions_px": [
+        253,
+        193
+      ],
+      "cleaned_dimensions_px": [
+        253,
+        193
+      ],
+      "landmarks_px": {
+        "head": [
+          126,
+          118
+        ]
+      },
+      "region": "hair",
+      "side": "shared",
+      "bind_orientation": "authored_right_three_quarter",
+      "deformation": "rigid",
+      "coverage_relationships": [
+        "head"
+      ],
+      "note": "SLOT_HAIR_BACK rear volume (split from hair.png)."
+    },
+    {
+      "id": "hair_front",
+      "file": "extracted/hair_front.png",
+      "source": "owner_modular_source.png",
+      "source_crop_px": [
+        536,
+        8,
+        253,
+        193
+      ],
+      "original_dimensions_px": [
+        253,
+        193
+      ],
+      "cleaned_dimensions_px": [
+        253,
+        193
+      ],
+      "landmarks_px": {
+        "head": [
+          126,
+          118
+        ]
+      },
+      "region": "hair",
+      "side": "shared",
+      "bind_orientation": "authored_right_three_quarter",
+      "deformation": "rigid",
+      "coverage_relationships": [
+        "head"
+      ],
+      "note": "SLOT_HAIR_FRONT fringe (split from hair.png)."
     }
   ]
 }

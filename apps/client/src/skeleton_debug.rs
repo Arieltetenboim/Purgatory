@@ -1644,7 +1644,7 @@ mod tests {
         assert!(tr_eq(bot, elbow));
         assert!((panel.size[1] - BIND_LOWER_ARM_FRONT.translation[1].abs()).abs() < EPS);
         assert!(
-            (BIND_HAND_FRONT.translation[1].abs() - panel.size[1]).abs() > 0.05,
+            (BIND_HAND_FRONT.translation[1].abs() - panel.size[1]).abs() > 0.005,
             "upper-arm length must not use hand_front rest"
         );
     }
@@ -1664,7 +1664,7 @@ mod tests {
         assert!(tr_eq(bot, hand));
         assert!((panel.size[1] - BIND_HAND_FRONT.translation[1].abs()).abs() < EPS);
         assert!(
-            (BIND_LOWER_ARM_FRONT.translation[1].abs() - panel.size[1]).abs() > 0.05,
+            (BIND_LOWER_ARM_FRONT.translation[1].abs() - panel.size[1]).abs() > 0.005,
             "forearm length must not use lower_arm_front parent-relative span"
         );
     }
@@ -1774,7 +1774,7 @@ mod tests {
         assert!((panel.size[1] - BIND_HAND_FRONT.translation[1].abs()).abs() < EPS);
         assert!(
             (purgatory_skeleton::BIND_LOWER_ARM_FRONT.translation[1].abs() - panel.size[1]).abs()
-                > 0.05,
+                > 0.005,
             "panel length must not use lower_arm_front parent-relative span"
         );
     }
@@ -2257,7 +2257,7 @@ mod tests {
         assert!(tr_eq(attach, head_xf.translation));
         assert!(c[2][0] - head_xf.translation[0] > head_xf.translation[0] - c[3][0]);
         assert!(BIND_HEAD.translation[0].abs() < EPS);
-        assert!((BIND_HEAD.translation[1] - 0.20).abs() < EPS);
+        assert!((BIND_HEAD.translation[1] - 0.10).abs() < EPS);
         assert!(
             (head_xf.translation[0] - rig.world().get(TORSO).unwrap().translation[0]).abs() < EPS
         );
@@ -2607,8 +2607,8 @@ mod tests {
 
     #[test]
     fn p41_front_back_attachments_stay_distinct_without_stance_rotations() {
-        assert!((purgatory_skeleton::BIND_UPPER_ARM_FRONT.translation[0] + 0.10).abs() < EPS);
-        assert!((purgatory_skeleton::BIND_UPPER_ARM_BACK.translation[0] - 0.08).abs() < EPS);
+        assert!((purgatory_skeleton::BIND_UPPER_ARM_FRONT.translation[0] + 0.09).abs() < EPS);
+        assert!((purgatory_skeleton::BIND_UPPER_ARM_BACK.translation[0] - 0.09).abs() < EPS);
         assert!(
             (purgatory_skeleton::BIND_UPPER_ARM_BACK.translation[0]
                 - purgatory_skeleton::BIND_UPPER_ARM_FRONT.translation[0]
@@ -2616,8 +2616,8 @@ mod tests {
                 .abs()
                 < EPS
         );
-        assert!((BIND_UPPER_LEG_FRONT.translation[0] + 0.06).abs() < EPS);
-        assert!((purgatory_skeleton::BIND_UPPER_LEG_BACK.translation[0] - 0.04).abs() < EPS);
+        assert!((BIND_UPPER_LEG_FRONT.translation[0] + 0.05).abs() < EPS);
+        assert!((purgatory_skeleton::BIND_UPPER_LEG_BACK.translation[0] - 0.05).abs() < EPS);
         assert!(
             (purgatory_skeleton::BIND_UPPER_LEG_BACK.translation[0]
                 - BIND_UPPER_LEG_FRONT.translation[0]

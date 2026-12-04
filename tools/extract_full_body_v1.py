@@ -66,7 +66,7 @@ ASSETS = [
     # Clothing and equipment source.
     ("hair", "owner_modular_source.png", (536, 8, 253, 193),
      "hair", "shared", "rigid", {"head": [126, 118]},
-     ["head"], "Secondary layer; does not gate anatomical assembly."),
+     ["head"], "Source combined hair; runtime uses hair_back + hair_front."),
     ("cloth_vest", "owner_modular_source.png", (497, 210, 112, 140),
      "torso", "shared", "rigid", {"neck": [56, 6], "waist": [56, 134]},
      ["torso", "belt"], "Flexible cloth represented rigidly in V1."),
@@ -148,6 +148,24 @@ def main() -> None:
             "note": note,
         })
 
+    # SLOT_HAIR_BACK / SLOT_HAIR_FRONT from the combined hair crop (no new paint).
+    from split_hair_layers_v1 import main as split_hair
+
+    split_hair()
+    hair_meta = next(asset for asset in manifest_assets if asset["id"] == "hair")
+    for layer_id, note in (
+        ("hair_back", "SLOT_HAIR_BACK rear volume (split from hair.png)."),
+        ("hair_front", "SLOT_HAIR_FRONT fringe (split from hair.png)."),
+    ):
+        layer = dict(hair_meta)
+        layer["id"] = layer_id
+        layer["file"] = f"extracted/{layer_id}.png"
+        layer["note"] = note
+        layer["cleaned_dimensions_px"] = list(
+            Image.open(EXTRACTED / f"{layer_id}.png").size
+        )
+        manifest_assets.append(layer)
+
     manifest = {
         "schema_version": 1,
         "kind": "purgatory_full_body_art_first_v1",
@@ -168,12 +186,12 @@ def main() -> None:
         "appearance": {
             "base": ["base_head", "base_torso", "base_pelvis", "arm_far", "hand_far",
                      "leg_far", "foot_far", "leg_near", "foot_near", "arm_near", "hand_near"],
-            "cloth": ["base_head", "hair", "base_torso", "cloth_vest", "trousers",
-                      "sleeve_far", "hand_far", "trouser_leg_far", "boot_far",
+            "cloth": ["base_head", "hair_back", "hair_front", "base_torso", "cloth_vest",
+                      "trousers", "sleeve_far", "hand_far", "trouser_leg_far", "boot_far",
                       "trouser_leg_near", "boot_near", "sleeve_near", "hand_near"],
-            "armored": ["base_head", "hair", "cloth_vest", "leather_chest", "belt_tunic",
-                        "trousers", "sleeve_far", "hand_far", "trouser_leg_far", "boot_far",
-                        "trouser_leg_near", "boot_near", "sleeve_near", "bracer",
+            "armored": ["base_head", "hair_back", "hair_front", "cloth_vest", "leather_chest",
+                        "belt_tunic", "trousers", "sleeve_far", "hand_far", "trouser_leg_far",
+                        "boot_far", "trouser_leg_near", "boot_near", "sleeve_near", "bracer",
                         "hand_near", "pauldron"],
         },
         "assets": manifest_assets,

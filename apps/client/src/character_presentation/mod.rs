@@ -29,6 +29,7 @@ mod skeleton_input;
 mod smooth_arm;
 #[cfg(test)]
 mod smooth_capture;
+mod smooth_chain;
 mod state;
 mod weighted_mesh;
 

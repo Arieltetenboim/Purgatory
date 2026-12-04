@@ -7,15 +7,15 @@ loop Loop
 # The stance knee straightens under the body; deep flexion is reserved for swing.
 
 track pelvis
-ty 0.00 0.405 Linear
-ty 0.06 0.390 Linear
-ty 0.15 0.414 Linear
-ty 0.24 0.423 Linear
-ty 0.30 0.405 Linear
-ty 0.36 0.390 Linear
-ty 0.45 0.414 Linear
-ty 0.54 0.423 Linear
-ty 0.60 0.405 Linear
+ty 0.00 0.354 Linear
+ty 0.06 0.341 Linear
+ty 0.15 0.362 Linear
+ty 0.24 0.370 Linear
+ty 0.30 0.354 Linear
+ty 0.36 0.341 Linear
+ty 0.45 0.362 Linear
+ty 0.54 0.370 Linear
+ty 0.60 0.354 Linear
 rot 0.00  0.016 Linear
 rot 0.075  0.006 Linear
 rot 0.150 -0.014 Linear
