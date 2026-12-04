@@ -98,9 +98,10 @@ const VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 4] = [
 const DUMMY_UVS: [[f32; 2]; 4] = [[0.0, 0.0]; 4];
 /// Hard cap on world quads uploaded this frame. Excess is truncated.
 pub const MAX_QUADS: usize = 192;
-/// Prototype mesh budget. The 7×3 diagnostic arm is 21 vertices. The fitted
-/// art arm is a 17×97 grid (1649 vertices, 9216 indices). This is not a
-/// production character budget.
+/// Prototype mesh budget shared by every deformable slice in the frame.
+/// The authored smooth arm is 17×97 (1649 vertices, 9216 indices). The
+/// presentation grid is smaller. This is not a production character budget
+/// and it is not raised to make a benchmark fit.
 pub const MAX_MESH_VERTICES: usize = 2048;
 /// Triangle-list indices for the prototype mesh, not quad indices.
 pub const MAX_MESH_INDICES: usize = 12288;

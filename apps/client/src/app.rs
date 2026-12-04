@@ -3313,6 +3313,7 @@ impl ClientApp {
                                     surface: debug.ui.arm_surface,
                                     equipment: debug.ui.arm_equipment,
                                     mesh: debug.ui.arm_mesh,
+                                    validate_geometry: debug.ui.arm_validate_geometry,
                                     diagnostic: Some(self.arm_texture(
                                         debug.ui.arm_mesh,
                                         debug.ui.arm_surface,
@@ -3358,6 +3359,9 @@ impl ClientApp {
                                 debug.ui.prototype_mesh_indices = draw.mesh_indices;
                                 debug.ui.prototype_mesh_skipped = draw.mesh_skipped;
                                 debug.ui.prototype_wireframe_skipped = draw.wireframe_skipped;
+                                debug.ui.prototype_wireframe_sampled = draw.wireframe_sampled;
+                                debug.ui.prototype_wireframe_shown = draw.wireframe_shown;
+                                debug.ui.prototype_wireframe_total = draw.wireframe_total;
                             }
                             quads.extend(draw.quads);
                             continue;

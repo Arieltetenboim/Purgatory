@@ -1493,6 +1493,16 @@ fn draw_skeleton_tab(ui: &mut egui::Ui, frame: &DiagnosticsFrame, ui_state: &mut
                     }
                 });
             ui.checkbox(&mut ui_state.arm_prototype_wireframe, "Mesh wireframe");
+            if ui_state.arm_prototype_wireframe {
+                if ui_state.prototype_wireframe_skipped {
+                    ui.label("Wireframe does not fit in the remaining quad budget.");
+                } else if ui_state.prototype_wireframe_sampled {
+                    ui.label(format!(
+                        "Sampled wireframe {} of {} edges",
+                        ui_state.prototype_wireframe_shown, ui_state.prototype_wireframe_total
+                    ));
+                }
+            }
             ui.horizontal(|ui| {
                 ui.label("Mesh:");
                 egui::ComboBox::from_id_salt("skeleton.arm.mesh")
@@ -1542,31 +1552,42 @@ fn draw_skeleton_tab(ui: &mut egui::Ui, frame: &DiagnosticsFrame, ui_state: &mut
                 &mut ui_state.arm_depth_sample,
                 "Depth sample (upper arm 60°)",
             );
-            ui.horizontal(|ui| {
-                ui.label("Joint correction:");
-                egui::ComboBox::from_id_salt("skeleton.arm.correction")
-                    .selected_text(ui_state.arm_elbow_correction.as_str())
-                    .show_ui(ui, |ui| {
-                        for mode in crate::character_presentation::ElbowCorrection::ALL {
-                            ui.selectable_value(
-                                &mut ui_state.arm_elbow_correction,
-                                mode,
-                                mode.as_str(),
-                            );
-                        }
-                    });
+            let smooth_mesh = ui_state.arm_mesh == crate::character_presentation::ArmMeshKind::Smooth;
+            ui.add_enabled_ui(!smooth_mesh, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Joint correction:");
+                    egui::ComboBox::from_id_salt("skeleton.arm.correction")
+                        .selected_text(ui_state.arm_elbow_correction.as_str())
+                        .show_ui(ui, |ui| {
+                            for mode in crate::character_presentation::ElbowCorrection::ALL {
+                                ui.selectable_value(
+                                    &mut ui_state.arm_elbow_correction,
+                                    mode,
+                                    mode.as_str(),
+                                );
+                            }
+                        });
+                });
             });
+            if smooth_mesh {
+                ui.label("Joint correction does not apply to the smooth centerline.");
+            }
             ui.checkbox(&mut ui_state.arm_pose_shading, "Pose shading");
-            ui.horizontal(|ui| {
-                ui.label("Texture:");
-                egui::ComboBox::from_id_salt("skeleton.arm.surface")
-                    .selected_text(ui_state.arm_surface.as_str())
-                    .show_ui(ui, |ui| {
-                        for mode in crate::character_presentation::ArmSurface::ALL {
-                            ui.selectable_value(&mut ui_state.arm_surface, mode, mode.as_str());
-                        }
-                    });
+            ui.add_enabled_ui(!smooth_mesh, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Texture:");
+                    egui::ComboBox::from_id_salt("skeleton.arm.surface")
+                        .selected_text(ui_state.arm_surface.as_str())
+                        .show_ui(ui, |ui| {
+                            for mode in crate::character_presentation::ArmSurface::ALL {
+                                ui.selectable_value(&mut ui_state.arm_surface, mode, mode.as_str());
+                            }
+                        });
+                });
             });
+            if smooth_mesh {
+                ui.label("Smooth art uses its source texture. Checker and neutral are diagnostic-only.");
+            }
             ui.horizontal(|ui| {
                 ui.label("Equipment:");
                 egui::ComboBox::from_id_salt("skeleton.arm.equipment")
@@ -1578,10 +1599,17 @@ fn draw_skeleton_tab(ui: &mut egui::Ui, frame: &DiagnosticsFrame, ui_state: &mut
                     });
             });
             ui.checkbox(&mut ui_state.arm_landmarks, "Anatomical landmarks");
-            ui.small(
-                "Local character only. Original is the default. Other characters stay rigid. The forearm loop sweeps 0° to 120° and back over 2.5s, and the hand follows that bone. Depth is off while the loop plays. Pause keeps the clock. Correction, shading, texture, equipment, mesh, and landmarks do not reset that clock. Smooth art bends on a curved centerline and ignores the 7×3 joint correction. Diagnostic 7×3 keeps Legacy and Anatomical correction. The sleeve is its own mesh on Smooth art and reuses the diagnostic mesh otherwise. The bracer and shoulder piece are rigid. Those pieces are a technical proof, not production art. A dense mesh skips the wireframe when it does not fit the quad budget. Judge the silhouette at 1×. Use 4× for gaps, inversions, and alignment.",
+            ui.checkbox(
+                &mut ui_state.arm_validate_geometry,
+                "Geometry validation",
             );
-            if ui_state.prototype_mesh_vertices > 0 {
+            ui.small(
+                "Local character only. Original is the default. Other characters stay rigid. The forearm loop sweeps 0° to 120° and back over 2.5s, and the hand follows that bone. Depth is off while the loop plays. Pause keeps the clock. Shading, equipment, mesh, and landmarks do not reset that clock. Smooth art bends on a curved centerline and ignores joint correction and the checker texture. Diagnostic 7×3 keeps Legacy and Anatomical correction. The sleeve is its own mesh on Smooth art. The bracer and shoulder piece are rigid diagnostic plates, not production art. A wireframe that does not fit is labeled sampled, or reports that no quad room remains. Judge the silhouette at 1×. Use 4× for gaps, inversions, and alignment.",
+            );
+            if ui_state.prototype_mesh_vertices > 0 && !ui_state.arm_validate_geometry {
+                ui.label("Geometry validation off");
+            }
+            if ui_state.prototype_mesh_vertices > 0 && ui_state.arm_validate_geometry {
                 ui.label(format!(
                     "Elbow width {:.0}%   outer {:.0}%   inner {:.0}%   wrist {:.4} wu   new inversions {}",
                     ui_state.prototype_elbow_retention * 100.0,
