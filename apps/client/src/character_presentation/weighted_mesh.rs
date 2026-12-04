@@ -192,6 +192,24 @@ impl ArmMeshKind {
     }
 }
 
+/// The three deformation strategies stay distinct inside one presentation path.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DeformStrategy {
+    Rigid,
+    SmoothChain,
+    Weighted,
+}
+
+pub(crate) fn deform_strategy(mode: ArmPrototypeMode, mesh: ArmMeshKind) -> DeformStrategy {
+    match mode {
+        ArmPrototypeMode::Original | ArmPrototypeMode::DiagnosticRigid => DeformStrategy::Rigid,
+        ArmPrototypeMode::Weighted => match mesh {
+            ArmMeshKind::Smooth => DeformStrategy::SmoothChain,
+            ArmMeshKind::Diagnostic => DeformStrategy::Weighted,
+        },
+    }
+}
+
 /// Albedo for the one weighted arm. Checker and neutral remain diagnostic.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum ArmSurface {
@@ -2257,5 +2275,26 @@ mod tests {
         let ab = sub(b, a);
         let ac = sub(c, a);
         ab[0] * ac[1] - ab[1] * ac[0]
+    }
+
+    #[test]
+    fn deformation_strategies_stay_distinct() {
+        use super::{ArmMeshKind, ArmPrototypeMode, DeformStrategy, deform_strategy};
+        assert_eq!(
+            deform_strategy(ArmPrototypeMode::Original, ArmMeshKind::Smooth),
+            DeformStrategy::Rigid
+        );
+        assert_eq!(
+            deform_strategy(ArmPrototypeMode::DiagnosticRigid, ArmMeshKind::Smooth),
+            DeformStrategy::Rigid
+        );
+        assert_eq!(
+            deform_strategy(ArmPrototypeMode::Weighted, ArmMeshKind::Smooth),
+            DeformStrategy::SmoothChain
+        );
+        assert_eq!(
+            deform_strategy(ArmPrototypeMode::Weighted, ArmMeshKind::Diagnostic),
+            DeformStrategy::Weighted
+        );
     }
 }

@@ -6,13 +6,15 @@
 //! a 360-source-pixel window centered on the elbow Y. Candidate weights do not
 //! drive this path.
 //!
-//! Fitting maps that spine onto the near-arm bones without resampling the
-//! silhouette into the 7×3 diagnostic mesh. Lateral scale follows the upper-arm
-//! scale so the shoulder cap stays round. The forearm is shortened onto the
-//! chibi bone, and the image past the wrist covers the gap down to the hand
-//! sprite. After the curve, the wrist spine is translated onto the forearm's
-//! carried wrist so the hand meets the mesh. The whole shape is then carried
-//! by the upper-arm world transform.
+//! Fitting maps that spine onto a two-bone chain without resampling the
+//! silhouette into the 7×3 diagnostic mesh. Lateral scale stays equal to the
+//! upper-arm scale so the shoulder cap stays round; thinning it would oval
+//! the accepted cap. The forearm is shortened onto the chibi bone, and the
+//! image past the wrist covers the gap down to the hand sprite. After the
+//! curve, the wrist spine is translated onto the forearm's carried wrist so
+//! the hand meets the mesh. The whole shape is then carried by the upper-arm
+//! world transform. The far arm reuses this painting on its own bones because
+//! no far-arm source art exists. The bracer and pauldron stay rigid plates.
 
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
@@ -20,8 +22,8 @@ use std::time::Instant;
 
 use image::RgbaImage;
 use purgatory_skeleton::{
-    BIND_HAND_FRONT, BIND_LOWER_ARM_FRONT, BoneTransform, LOWER_ARM_FRONT, UPPER_ARM_FRONT,
-    WorldPose,
+    BIND_HAND_BACK, BIND_HAND_FRONT, BIND_LOWER_ARM_FRONT, BoneIndex, BoneTransform,
+    LOWER_ARM_BACK, LOWER_ARM_FRONT, UPPER_ARM_BACK, UPPER_ARM_FRONT, WorldPose,
 };
 
 use super::weighted_mesh::{ArmSkinMetrics, SkinnedArm, SkinnedSample};
@@ -405,7 +407,35 @@ fn smoothstep(t: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Skin the fitted art. `None` when this pose cannot drive the rig.
+/// One two-bone chain plus the rigid attachment it carries.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ChainDrive {
+    pub upper: BoneIndex,
+    pub lower: BoneIndex,
+    pub attachment: [f32; 2],
+}
+
+impl ChainDrive {
+    pub(crate) const fn near_arm() -> Self {
+        Self {
+            upper: UPPER_ARM_FRONT,
+            lower: LOWER_ARM_FRONT,
+            attachment: BIND_HAND_FRONT.translation,
+        }
+    }
+
+    /// Same lengths as the near arm, with the far-arm bind rotation.
+    /// The painting is the near-arm source, reused until far-arm art exists.
+    pub(crate) const fn far_arm() -> Self {
+        Self {
+            upper: UPPER_ARM_BACK,
+            lower: LOWER_ARM_BACK,
+            attachment: BIND_HAND_BACK.translation,
+        }
+    }
+}
+
+/// Skin the fitted art on the near arm. `None` when this pose cannot drive the rig.
 pub(crate) fn skin_smooth(
     surface: SmoothSurface,
     world: &WorldPose,
@@ -422,12 +452,14 @@ pub(crate) fn skin_smooth(
         facing_left,
         pose_shading,
         validate,
+        ChainDrive::near_arm(),
         out,
     )
 }
 
-fn skin_fitted(
-    fitted: &FittedArm,
+/// Far arm. Reuses the near-arm painting on the far-arm chain.
+pub(crate) fn skin_far(
+    surface: SmoothSurface,
     world: &WorldPose,
     scale: f32,
     facing_left: bool,
@@ -435,9 +467,32 @@ fn skin_fitted(
     validate: bool,
     out: &mut Vec<SkinnedSample>,
 ) -> Option<SkinnedArm> {
-    let upper = world.get(UPPER_ARM_FRONT)?;
-    let forearm = world.get(LOWER_ARM_FRONT)?;
-    let carried_wrist = forearm.transform_point(BIND_HAND_FRONT.translation);
+    skin_fitted(
+        active_arm(surface),
+        world,
+        scale,
+        facing_left,
+        pose_shading,
+        validate,
+        ChainDrive::far_arm(),
+        out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn skin_fitted(
+    fitted: &FittedArm,
+    world: &WorldPose,
+    scale: f32,
+    facing_left: bool,
+    pose_shading: bool,
+    validate: bool,
+    chain: ChainDrive,
+    out: &mut Vec<SkinnedSample>,
+) -> Option<SkinnedArm> {
+    let upper = world.get(chain.upper)?;
+    let forearm = world.get(chain.lower)?;
+    let carried_wrist = forearm.transform_point(chain.attachment);
     let elbow_local = upper.inverse().transform_point(forearm.translation);
     let wrist_local = upper.inverse().transform_point(carried_wrist);
     let upper_len = length(elbow_local).max(1.0e-4);
@@ -478,7 +533,7 @@ fn skin_fitted(
         };
         let metrics_started = Instant::now();
         let metrics = if validate {
-            smooth_metrics(fitted, world, &fitted.local_rest, theta)
+            smooth_metrics(fitted, world, &fitted.local_rest, theta, chain)
         } else {
             ArmSkinMetrics::default()
         };
@@ -564,7 +619,7 @@ fn skin_fitted(
     };
     let metrics_started = Instant::now();
     let metrics = if validate {
-        smooth_metrics(fitted, world, &posed_local, theta)
+        smooth_metrics(fitted, world, &posed_local, theta, chain)
     } else {
         ArmSkinMetrics::default()
     };
@@ -699,14 +754,15 @@ fn smooth_metrics(
     world: &WorldPose,
     posed_local: &[[f32; 2]],
     theta: f32,
+    chain: ChainDrive,
 ) -> ArmSkinMetrics {
-    let Some(upper) = world.get(UPPER_ARM_FRONT) else {
+    let Some(upper) = world.get(chain.upper) else {
         return ArmSkinMetrics::default();
     };
-    let Some(forearm) = world.get(LOWER_ARM_FRONT) else {
+    let Some(forearm) = world.get(chain.lower) else {
         return ArmSkinMetrics::default();
     };
-    let carried = forearm.transform_point(BIND_HAND_FRONT.translation);
+    let carried = forearm.transform_point(chain.attachment);
     let wrist_world = upper.transform_point(posed_local[fitted.wrist_vertex]);
     let wrist_error = distance(wrist_world, carried);
     let row = fitted.elbow_row;
@@ -1196,7 +1252,7 @@ fn normalize(v: [f32; 2]) -> [f32; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use purgatory_skeleton::{HAND_FRONT, LocalPose, evaluate, humanoid_v0};
+    use purgatory_skeleton::{HAND_BACK, HAND_FRONT, LocalPose, evaluate, humanoid_v0};
 
     fn posed(degrees: f32) -> WorldPose {
         let def = humanoid_v0();
@@ -1288,6 +1344,77 @@ mod tests {
             skinned.metrics.wrist_error
         );
         assert_eq!(skinned.metrics.new_inversions, 0);
+    }
+
+    #[test]
+    fn far_arm_reuses_the_painting_on_its_own_chain() {
+        let world = super::super::weighted_mesh::bind_world();
+        let mut near_out = Vec::new();
+        let mut far_out = Vec::new();
+        let near = skin_smooth(
+            SmoothSurface::Skin,
+            &world,
+            1.0,
+            false,
+            false,
+            true,
+            &mut near_out,
+        )
+        .unwrap();
+        let far = skin_far(
+            SmoothSurface::Skin,
+            &world,
+            1.0,
+            false,
+            false,
+            true,
+            &mut far_out,
+        )
+        .unwrap();
+        let landmarks = smooth_landmark_indices(SmoothSurface::Skin);
+        let wrist = far.samples[landmarks[2]].position;
+        let carried = world.get(HAND_BACK).unwrap().translation;
+        let err = (wrist[0] - carried[0]).hypot(wrist[1] - carried[1]);
+        assert!(err < 6.0e-3, "far wrist {err}");
+        assert_eq!(far.metrics.new_inversions, 0);
+        let near_elbow = near.samples[landmarks[1]].position;
+        let far_elbow = far.samples[landmarks[1]].position;
+        let separated = (near_elbow[0] - far_elbow[0]).hypot(near_elbow[1] - far_elbow[1]);
+        assert!(separated > 0.05, "far elbow collapsed onto the near elbow");
+        let started = std::time::Instant::now();
+        for _ in 0..10 {
+            let mut near_buf = Vec::new();
+            let mut far_buf = Vec::new();
+            skin_smooth(
+                SmoothSurface::Skin,
+                &world,
+                1.15,
+                false,
+                false,
+                false,
+                &mut near_buf,
+            )
+            .unwrap();
+            skin_far(
+                SmoothSurface::Skin,
+                &world,
+                1.15,
+                false,
+                false,
+                false,
+                &mut far_buf,
+            )
+            .unwrap();
+        }
+        let skin_us = started.elapsed().as_micros();
+        println!(
+            "SKIN synthetic=true requested_characters=10 skinned_characters=10 regions_each=2 cpu_us={skin_us} frame_budget_fully_rendered=6 budget_vertices=2048 gpu=not_submitted vm=software_raster_not_native note=CPU skinning is not a rendered frame and not native GPU performance"
+        );
+        assert!(
+            far.samples
+                .iter()
+                .all(|sample| sample.position[0].is_finite() && sample.uv[0].is_finite())
+        );
     }
 
     #[test]
@@ -1390,13 +1517,22 @@ mod tests {
                     false,
                     false,
                     true,
+                    ChainDrive::near_arm(),
                     &mut coarse_out,
                 )
                 .unwrap();
                 skin_us.push(u32::try_from(started.elapsed().as_micros()).unwrap_or(u32::MAX));
-                let dense_skin =
-                    super::skin_fitted(dense, &world, 1.15, false, false, true, &mut dense_out)
-                        .unwrap();
+                let dense_skin = super::skin_fitted(
+                    dense,
+                    &world,
+                    1.15,
+                    false,
+                    false,
+                    true,
+                    ChainDrive::near_arm(),
+                    &mut dense_out,
+                )
+                .unwrap();
                 assert!(
                     coarse
                         .samples
@@ -1486,9 +1622,17 @@ mod tests {
             let world = posed(degrees);
             let mut dense_out = Vec::new();
             let mut coarse_out = Vec::new();
-            let dense_skin =
-                super::skin_fitted(dense, &world, preview, false, false, false, &mut dense_out)
-                    .unwrap();
+            let dense_skin = super::skin_fitted(
+                dense,
+                &world,
+                preview,
+                false,
+                false,
+                false,
+                ChainDrive::near_arm(),
+                &mut dense_out,
+            )
+            .unwrap();
             let coarse = super::skin_fitted(
                 &selected.arm,
                 &world,
@@ -1496,6 +1640,7 @@ mod tests {
                 false,
                 false,
                 false,
+                ChainDrive::near_arm(),
                 &mut coarse_out,
             )
             .unwrap();

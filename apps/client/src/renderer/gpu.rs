@@ -100,8 +100,11 @@ const DUMMY_UVS: [[f32; 2]; 4] = [[0.0, 0.0]; 4];
 pub const MAX_QUADS: usize = 192;
 /// Prototype mesh budget shared by every deformable slice in the frame.
 /// The authored smooth arm is 17×97 (1649 vertices, 9216 indices). The
-/// presentation grid is smaller. This is not a production character budget
-/// and it is not raised to make a benchmark fit.
+/// presentation grid is smaller. Characters are admitted as groups: a
+/// character is drawn only when every slice in its group fits. A group that
+/// does not fit is skipped whole. This budget is not raised to make a
+/// benchmark fit. Indices are `u16`, so quad vertices plus mesh vertices
+/// must stay within that address space.
 pub const MAX_MESH_VERTICES: usize = 2048;
 /// Triangle-list indices for the prototype mesh, not quad indices.
 pub const MAX_MESH_INDICES: usize = 12288;
@@ -461,28 +464,79 @@ struct PackedWorld {
     indices: Vec<u16>,
     runs: Vec<DrawRun>,
     dynamic_mesh: bool,
+    #[cfg_attr(not(test), allow(dead_code))]
     mesh_skipped: bool,
+    #[cfg_attr(not(test), allow(dead_code))]
+    groups_requested: u32,
+    #[cfg_attr(not(test), allow(dead_code))]
+    groups_drawn: u32,
+    slices_skipped: u32,
 }
 
-fn mesh_accepted(mesh: &MeshSplice, quad_count: usize) -> bool {
+fn mesh_well_formed(mesh: &MeshSplice, quad_count: usize) -> bool {
     let verts = mesh.vertices.len();
     let index_count = mesh.indices.len();
     verts > 0
-        && verts <= MAX_MESH_VERTICES
         && index_count > 0
-        && index_count <= MAX_MESH_INDICES
         && index_count.is_multiple_of(3)
         && mesh.before_quad <= quad_count
         && mesh.indices.iter().all(|index| usize::from(*index) < verts)
-        && quad_count * 4 + verts <= WORLD_VERTEX_CAPACITY
-        && quad_count * 6 + index_count <= WORLD_INDEX_CAPACITY
 }
 
-fn pack_world(quads: &[DrawQuad], mesh: Option<&MeshSplice>) -> PackedWorld {
+fn group_fits(
+    group: &[MeshSplice],
+    quad_count: usize,
+    used_vertices: usize,
+    used_indices: usize,
+) -> bool {
+    if group.is_empty() {
+        return false;
+    }
+    let mut add_vertices = 0usize;
+    let mut add_indices = 0usize;
+    for mesh in group {
+        if !mesh_well_formed(mesh, quad_count) {
+            return false;
+        }
+        add_vertices += mesh.vertices.len();
+        add_indices += mesh.indices.len();
+    }
+    let vertices = used_vertices + add_vertices;
+    let indices = used_indices + add_indices;
+    vertices <= MAX_MESH_VERTICES
+        && indices <= MAX_MESH_INDICES
+        && quad_count * 4 + vertices <= WORLD_VERTEX_CAPACITY
+        && quad_count * 6 + indices <= WORLD_INDEX_CAPACITY
+        && quad_count * 4 + vertices <= usize::from(u16::MAX)
+}
+
+/// Admit character groups in order. A group is one character's slices.
+/// The group is skipped whole when any slice is invalid or the remainder
+/// of the shared budget cannot hold every slice.
+fn pack_groups(quads: &[DrawQuad], groups: &[&[MeshSplice]]) -> PackedWorld {
     let quad_count = quads.len().min(MAX_QUADS);
-    let accepted = mesh.filter(|mesh| mesh_accepted(mesh, quad_count));
-    let mesh_skipped = mesh.is_some() && accepted.is_none();
-    let Some(mesh) = accepted else {
+    let mut admitted: Vec<&MeshSplice> = Vec::new();
+    let mut used_vertices = 0usize;
+    let mut used_indices = 0usize;
+    let mut groups_drawn = 0u32;
+    let mut slices_skipped = 0u32;
+    let groups_requested = groups.iter().filter(|group| !group.is_empty()).count() as u32;
+    for group in groups {
+        if group.is_empty() {
+            continue;
+        }
+        if group_fits(group, quad_count, used_vertices, used_indices) {
+            for mesh in *group {
+                used_vertices += mesh.vertices.len();
+                used_indices += mesh.indices.len();
+                admitted.push(mesh);
+            }
+            groups_drawn += 1;
+        } else {
+            slices_skipped += group.len() as u32;
+        }
+    }
+    if admitted.is_empty() {
         return PackedWorld {
             vertices: quads
                 .iter()
@@ -492,53 +546,77 @@ fn pack_world(quads: &[DrawQuad], mesh: Option<&MeshSplice>) -> PackedWorld {
             indices: quad_index_pattern(),
             runs: build_draw_runs(quads),
             dynamic_mesh: false,
-            mesh_skipped,
+            mesh_skipped: slices_skipped > 0,
+            groups_requested,
+            groups_drawn,
+            slices_skipped,
         };
-    };
-    let before = mesh.before_quad.min(quad_count);
-    let mut vertices = Vec::with_capacity(quad_count * 4 + mesh.vertices.len());
-    for quad in quads.iter().take(before) {
-        vertices.extend_from_slice(&quad_vertices(*quad));
     }
-    let mesh_base = vertices.len();
-    for vertex in &mesh.vertices {
-        vertices.push(Vertex {
-            position: vertex.position,
-            color: vertex.color,
-            uv: vertex.uv,
-            textured: 1.0,
-        });
-    }
-    for quad in quads.iter().take(quad_count).skip(before) {
-        vertices.extend_from_slice(&quad_vertices(*quad));
-    }
-    let mut indices = Vec::with_capacity(quad_count * 6 + mesh.indices.len());
-    for quad in 0..before {
-        push_quad_indices(&mut indices, quad * 4);
-    }
-    for index in &mesh.indices {
-        indices.push(mesh_base as u16 + index);
-    }
-    let after_base = mesh_base + mesh.vertices.len();
-    for quad in 0..(quad_count - before) {
-        push_quad_indices(&mut indices, after_base + quad * 4);
-    }
+    admitted.sort_by_key(|mesh| mesh.before_quad);
+    let mut vertices = Vec::with_capacity(quad_count * 4 + used_vertices);
+    let mut indices = Vec::with_capacity(quad_count * 6 + used_indices);
     let mut runs = Vec::new();
     let mut cursor = 0u32;
-    push_quad_runs(&mut runs, &quads[..before], &mut cursor);
-    push_run(
-        &mut runs,
-        Some(mesh.texture),
-        &mut cursor,
-        mesh.indices.len() as u32,
-    );
-    push_quad_runs(&mut runs, &quads[before..quad_count], &mut cursor);
+    let mut quad_cursor = 0usize;
+    for mesh in &admitted {
+        let before = mesh.before_quad.min(quad_count);
+        if before > quad_cursor {
+            let start = vertices.len();
+            for quad in quads.iter().take(before).skip(quad_cursor) {
+                vertices.extend_from_slice(&quad_vertices(*quad));
+            }
+            for quad in 0..(before - quad_cursor) {
+                push_quad_indices(&mut indices, start + quad * 4);
+            }
+            push_quad_runs(&mut runs, &quads[quad_cursor..before], &mut cursor);
+            quad_cursor = before;
+        }
+        let mesh_base = vertices.len();
+        for vertex in &mesh.vertices {
+            vertices.push(Vertex {
+                position: vertex.position,
+                color: vertex.color,
+                uv: vertex.uv,
+                textured: 1.0,
+            });
+        }
+        for index in &mesh.indices {
+            indices.push(mesh_base as u16 + index);
+        }
+        push_run(
+            &mut runs,
+            Some(mesh.texture),
+            &mut cursor,
+            mesh.indices.len() as u32,
+        );
+    }
+    if quad_cursor < quad_count {
+        let start = vertices.len();
+        for quad in quads.iter().take(quad_count).skip(quad_cursor) {
+            vertices.extend_from_slice(&quad_vertices(*quad));
+        }
+        for quad in 0..(quad_count - quad_cursor) {
+            push_quad_indices(&mut indices, start + quad * 4);
+        }
+        push_quad_runs(&mut runs, &quads[quad_cursor..quad_count], &mut cursor);
+    }
     PackedWorld {
         vertices,
         indices,
         runs,
         dynamic_mesh: true,
-        mesh_skipped: false,
+        mesh_skipped: slices_skipped > 0,
+        groups_requested,
+        groups_drawn,
+        slices_skipped,
+    }
+}
+
+#[cfg(test)]
+fn pack_world(quads: &[DrawQuad], mesh: Option<&MeshSplice>) -> PackedWorld {
+    match mesh {
+        Some(mesh) => pack_groups(quads, &[std::slice::from_ref(mesh)]),
+        None => pack_groups(quads, &[]),
     }
 }
 
@@ -1243,7 +1321,7 @@ impl Renderer {
     pub fn render(
         &mut self,
         world_quads: &[DrawQuad],
-        mesh: Option<&MeshSplice>,
+        meshes: &[MeshSplice],
         ui_compositions: &[super::ui::UiComposition<'_>],
         pixels_per_unit: f32,
         overlay: impl FnOnce(OverlayPass<'_>) -> Vec<wgpu::CommandBuffer>,
@@ -1251,7 +1329,7 @@ impl Renderer {
         if !is_usable_surface(self.config.width, self.config.height) {
             return FrameStatus::Skipped;
         }
-        self.upload_quads(world_quads, mesh);
+        self.upload_quads(world_quads, meshes);
 
         let surface_texture = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(texture) => texture,
@@ -1503,9 +1581,9 @@ impl Renderer {
             .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&uniform));
     }
 
-    fn upload_quads(&mut self, world_quads: &[DrawQuad], mesh: Option<&MeshSplice>) {
+    fn upload_quads(&mut self, world_quads: &[DrawQuad], meshes: &[MeshSplice]) {
         let started = Instant::now();
-        let packed = pack_world(world_quads, mesh);
+        let packed = pack_groups(world_quads, &[meshes]);
         let vertex_bytes = bytemuck::cast_slice(&packed.vertices);
         let vertex_capacity = self.vertex_buffer.size() as usize;
         let index_capacity = self.index_buffer.size() as usize;
@@ -1540,8 +1618,10 @@ impl Renderer {
                 }
             }
         }
-        if packed.mesh_skipped {
-            self.mesh_overflow_skips = self.mesh_overflow_skips.saturating_add(1);
+        if packed.slices_skipped > 0 {
+            self.mesh_overflow_skips = self
+                .mesh_overflow_skips
+                .saturating_add(u64::from(packed.slices_skipped));
         }
         self.draw_runs = packed.runs;
         self.last_submit_us = elapsed_us(started);
@@ -2399,6 +2479,101 @@ mod tests {
         assert!(packed.mesh_skipped);
         assert!(!packed.dynamic_mesh);
         assert_eq!(packed.indices, quad_index_pattern());
+        assert_eq!(packed.groups_requested, 1);
+        assert_eq!(packed.groups_drawn, 0);
+    }
+
+    fn tiny_triangle(before_quad: usize, texture: u32) -> MeshSplice {
+        MeshSplice {
+            before_quad,
+            texture: SpriteTextureId::from_raw(texture),
+            vertices: vec![
+                MeshVertex {
+                    position: [0.0, 0.0],
+                    color: [1.0; 4],
+                    uv: [0.0, 0.0],
+                },
+                MeshVertex {
+                    position: [1.0, 0.0],
+                    color: [1.0; 4],
+                    uv: [1.0, 0.0],
+                },
+                MeshVertex {
+                    position: [0.0, 1.0],
+                    color: [1.0; 4],
+                    uv: [0.0, 1.0],
+                },
+            ],
+            indices: vec![0, 1, 2],
+        }
+    }
+
+    #[test]
+    fn character_groups_keep_painter_order_and_skip_overflow_whole() {
+        let quads = [
+            test_sprite(SpriteTextureId::from_raw(1)),
+            test_sprite(SpriteTextureId::from_raw(1)),
+        ];
+        let near = tiny_triangle(1, 3);
+        let far = tiny_triangle(0, 4);
+        let character = [far, near];
+        let character_slice: &[MeshSplice] = &character;
+        let packed = pack_groups(&quads, &[character_slice]);
+        assert_eq!(packed.groups_drawn, 1);
+        assert!(!packed.mesh_skipped);
+        assert_eq!(packed.vertices.len(), 2 * 4 + 6);
+        assert_eq!(&packed.indices[..3], &[0, 1, 2]);
+        let mut oversized = tiny_triangle(0, 5);
+        oversized.vertices = vec![
+            MeshVertex {
+                position: [0.0, 0.0],
+                color: [1.0; 4],
+                uv: [0.0, 0.0],
+            };
+            MAX_MESH_VERTICES
+        ];
+        let one = tiny_triangle(0, 6);
+        let second = [one, oversized];
+        let second_slice: &[MeshSplice] = &second;
+        let limited = pack_groups(&quads, &[character_slice, second_slice]);
+        assert_eq!(limited.groups_requested, 2);
+        assert_eq!(limited.groups_drawn, 1);
+        assert_eq!(limited.slices_skipped, 2);
+        assert!(limited.mesh_skipped);
+        assert!(MAX_QUADS * 4 + MAX_MESH_VERTICES <= usize::from(u16::MAX));
+    }
+
+    #[test]
+    fn synthetic_characters_report_requested_against_fully_drawn() {
+        let region = MeshSplice {
+            before_quad: 0,
+            texture: SpriteTextureId::from_raw(7),
+            vertices: vec![
+                MeshVertex {
+                    position: [0.0, 0.0],
+                    color: [1.0; 4],
+                    uv: [0.0, 0.0],
+                };
+                5 * 33
+            ],
+            indices: vec![0, 0, 0],
+        };
+        let mut characters = Vec::new();
+        for _ in 0..50 {
+            characters.push(vec![region.clone(), region.clone()]);
+        }
+        let groups: Vec<&[MeshSplice]> = characters.iter().map(Vec::as_slice).collect();
+        let packed = pack_groups(&[], &groups);
+        let verts_per_character = region.vertices.len() * 2;
+        let fully = (MAX_MESH_VERTICES / verts_per_character) as u32;
+        println!(
+            "CAPACITY synthetic=true kind=geometry_admission gpu=not_submitted vm=software_raster_not_native requested_characters=50 fully_rendered={} groups_drawn={} slices_skipped={} verts_per_character={verts_per_character} budget_vertices={MAX_MESH_VERTICES} note=a run with skipped groups is not a successful full-character render",
+            packed.groups_drawn, packed.groups_drawn, packed.slices_skipped
+        );
+        assert_eq!(packed.groups_requested, 50);
+        assert_eq!(packed.groups_drawn, fully);
+        assert!(packed.groups_drawn < 50);
+        assert_eq!(packed.slices_skipped, (50 - fully) * 2);
     }
 
     #[test]

@@ -190,7 +190,9 @@ Durable read of that reference:
 - Shading stays restrained and mostly matte. Volume comes from the form, a local authored color, and a subtle pose-dependent shade. Those three stay distinct.
 - Clothing follows the anatomy. Cloth, leather, and rigid armor stay visually distinct. Rigid armor does not deform like skin.
 
-This note does not move mesh deformation into `purgatory-skeleton`. The near-arm experiment lives in the client presentation prototype. The selectable smooth candidate fits the source-pixel art onto the near-arm bones and bends it with a curved centerline. The 7×3 diagnostic mesh remains available for comparison. Neither mesh is a production vertex budget, and neither deformation lives in the skeleton crate.
+This note does not move mesh deformation into `purgatory-skeleton`. Character presentation stays in the client. One path keeps three deformation strategies: rigid pieces, a smooth two-bone chain, and weighted linear blend skinning for the 7×3 diagnostic mesh. The smooth chain is the accepted source-pixel arm. Its runtime grid is 5×33, resampled from the authored 17×97 reference while keeping landmark rows, silhouette edges, and the spine. The far arm reuses that painting on the far-arm bones until far-arm art exists. Legs, torso, pelvis, head, hands, and feet stay on the rigid atlas path. The bracer and pauldron are rigid diagnostic plates.
+
+Deformable slices share one frame budget (`MAX_MESH_VERTICES` 2048, `MAX_MESH_INDICES` 12288, `u16` indices). A character is submitted as a group and is fully rendered only when every slice in that group fits. Groups that do not fit are skipped whole and counted. The budget is not raised to make a benchmark succeed. A wireframe that exceeds the remaining quad budget is a labeled sample, not a silent skip. GPU timestamps are not enabled. CPU packing time is not GPU time, and a software-rendered VM frame is not a native GPU measurement.
 
 ## Explicitly out of scope (all current roadmap stages)
 

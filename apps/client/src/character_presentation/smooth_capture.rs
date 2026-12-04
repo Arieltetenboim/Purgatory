@@ -293,9 +293,12 @@ impl CaptureApp {
         let camera = Camera::from_physical_pixels_with_height(WIDTH, HEIGHT, 3.0, [0.15, 1.55])
             .ok_or("camera")?;
         renderer.set_camera(camera);
-        let status = renderer.render(draw.quads.as_slice(), draw.mesh.as_ref(), &[], 1.0, |_| {
-            Vec::new()
-        });
+        let mut meshes = Vec::new();
+        if let Some(mesh) = draw.mesh {
+            meshes.push(mesh);
+        }
+        meshes.extend(draw.extra_meshes);
+        let status = renderer.render(draw.quads.as_slice(), &meshes, &[], 1.0, |_| Vec::new());
         if !matches!(status, FrameStatus::Drawn | FrameStatus::NeedsReconfigure) {
             return Err(format!("{} render status {status:?}", shot.name));
         }
