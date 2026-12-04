@@ -21,19 +21,34 @@ if exist "%MENU_FILE%" del /q "%MENU_FILE%" >nul 2>&1
 
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ^
   "$items=@('PULL','PUSH  (commit + push)','SWITCH BRANCH','COMPARE BRANCHES');" ^
-  "$i=0;" ^
+  "$i=0; $prev=-1; $menuTop=0; $drawn=$false;" ^
+  "$width=[Math]::Max(48, [Console]::WindowWidth-1);" ^
+  "function Write-Row([int]$n,[int]$sel){" ^
+  "  $label= if($n -eq $sel){ '> ' + $items[$n] } else { '  ' + $items[$n] };" ^
+  "  $pad=$label.PadRight($width).Substring(0,$width);" ^
+  "  if($n -eq $sel){ Write-Host $pad -ForegroundColor Black -BackgroundColor Gray }" ^
+  "  else { Write-Host $pad }" ^
+  "};" ^
   "[Console]::CursorVisible=$false;" ^
   "try {" ^
   "  while($true){" ^
-  "    Clear-Host;" ^
-  "    Write-Host 'PURGATORY - GIT HELPER' -ForegroundColor Cyan;" ^
-  "    Write-Host ('Current branch: %BRANCH%');" ^
-  "    Write-Host '';" ^
-  "    Write-Host 'Use Up/Down arrows, Enter to select, Esc to cancel.';" ^
-  "    Write-Host '';" ^
-  "    for($n=0;$n -lt $items.Count;$n++){" ^
-  "      if($n -eq $i){ Write-Host ('> ' + $items[$n]) -ForegroundColor Black -BackgroundColor Gray }" ^
-  "      else { Write-Host ('  ' + $items[$n]) }" ^
+  "    if(-not $drawn){" ^
+  "      Clear-Host;" ^
+  "      Write-Host 'PURGATORY - GIT HELPER' -ForegroundColor Cyan;" ^
+  "      Write-Host ('Current branch: %BRANCH%');" ^
+  "      Write-Host '';" ^
+  "      Write-Host 'Use Up/Down arrows, Enter to select, Esc to cancel.';" ^
+  "      Write-Host '';" ^
+  "      $menuTop=[Console]::CursorTop;" ^
+  "      for($n=0;$n -lt $items.Count;$n++){ Write-Row $n $i };" ^
+  "      $prev=$i; $drawn=$true;" ^
+  "    } elseif($prev -ne $i){" ^
+  "      foreach($n in @($prev,$i)){" ^
+  "        if($n -lt 0){ continue };" ^
+  "        [Console]::SetCursorPosition(0, $menuTop + $n);" ^
+  "        Write-Row $n $i;" ^
+  "      };" ^
+  "      $prev=$i;" ^
   "    }" ^
   "    $k=[Console]::ReadKey($true);" ^
   "    switch($k.Key){" ^
@@ -328,6 +343,8 @@ rem %~1 = title
 rem %~2 = exclude current branch? 1=yes
 rem %~3 = remote branches only? 1=yes
 rem Returns TARGET
+rem Shows local heads plus origin DEV/master (and remotes that still
+rem have a matching local branch). Stale remote-only leftovers are hidden.
 rem =================================================
 :helper_select_branch
 set "TARGET="
@@ -341,23 +358,43 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ^
   "$excludeCurrent='%~2' -eq '1';" ^
   "$remoteOnly='%~3' -eq '1';" ^
   "$current=(git branch --show-current).Trim();" ^
-  "$local=@(git for-each-ref --format='%%(refname:short)' refs/heads);" ^
-  "$remote=@(git for-each-ref --format='%%(refname:short)' refs/remotes/origin | Where-Object { $_ -ne 'origin/HEAD' } | ForEach-Object { $_ -replace '^origin/','' });" ^
-  "if($remoteOnly){ $branches=@($remote | Sort-Object -Unique) } else { $branches=@($local + $remote | Sort-Object -Unique) };" ^
+  "$local=@((git for-each-ref --format='%%(refname:short)' refs/heads) | ForEach-Object { $_.Trim() } | Where-Object { $_ });" ^
+  "$remoteRaw=@(git for-each-ref --format='%%(refname:short)' refs/remotes/origin | Where-Object { $_ -ne 'origin/HEAD' } | ForEach-Object { ($_ -replace '^origin/','').Trim() } | Where-Object { $_ });" ^
+  "$keepRemote=@($remoteRaw | Where-Object { $_ -eq 'DEV' -or $_ -eq 'master' -or $local -contains $_ });" ^
+  "if($remoteOnly){ $branches=@($keepRemote) } else { $branches=@($local + $keepRemote) };" ^
+  "$branches=@($branches | Sort-Object -Unique);" ^
+  "$rank=@{ DEV=0; master=1 };" ^
+  "$branches=@($branches | Sort-Object @{ Expression={ if($rank.ContainsKey($_)){ $rank[$_] } else { 100 } } }, @{ Expression={ $_ } });" ^
   "if($excludeCurrent){ $branches=@($branches | Where-Object { $_ -ne $current }) };" ^
   "if($branches.Count -eq 0){ Write-Host 'No eligible branches found.' -ForegroundColor Red; exit 10 };" ^
-  "$i=0;" ^
+  "$i=0; $prev=-1; $menuTop=0; $drawn=$false;" ^
+  "$width=[Math]::Max(48, [Console]::WindowWidth-1);" ^
+  "function Write-Row([int]$n,[int]$sel){" ^
+  "  $label= if($n -eq $sel){ '> ' + $branches[$n] } else { '  ' + $branches[$n] };" ^
+  "  $pad=$label.PadRight($width).Substring(0,$width);" ^
+  "  if($n -eq $sel){ Write-Host $pad -ForegroundColor Black -BackgroundColor Gray }" ^
+  "  else { Write-Host $pad }" ^
+  "};" ^
   "[Console]::CursorVisible=$false;" ^
   "try {" ^
   "  while($true){" ^
-  "    Clear-Host;" ^
-  "    Write-Host $title -ForegroundColor Cyan;" ^
-  "    Write-Host ('Current: ' + $current);" ^
-  "    Write-Host 'Use Up/Down arrows, Enter to select, Esc to cancel.';" ^
-  "    Write-Host '';" ^
-  "    for($n=0;$n -lt $branches.Count;$n++){" ^
-  "      if($n -eq $i){ Write-Host ('> ' + $branches[$n]) -ForegroundColor Black -BackgroundColor Gray }" ^
-  "      else { Write-Host ('  ' + $branches[$n]) }" ^
+  "    if(-not $drawn){" ^
+  "      Clear-Host;" ^
+  "      Write-Host $title -ForegroundColor Cyan;" ^
+  "      Write-Host ('Current: ' + $current);" ^
+  "      Write-Host 'Showing DEV, master, and local branches. Stale remote-only names are hidden.';" ^
+  "      Write-Host 'Use Up/Down arrows, Enter to select, Esc to cancel.';" ^
+  "      Write-Host '';" ^
+  "      $menuTop=[Console]::CursorTop;" ^
+  "      for($n=0;$n -lt $branches.Count;$n++){ Write-Row $n $i };" ^
+  "      $prev=$i; $drawn=$true;" ^
+  "    } elseif($prev -ne $i){" ^
+  "      foreach($n in @($prev,$i)){" ^
+  "        if($n -lt 0){ continue };" ^
+  "        [Console]::SetCursorPosition(0, $menuTop + $n);" ^
+  "        Write-Row $n $i;" ^
+  "      };" ^
+  "      $prev=$i;" ^
   "    }" ^
   "    $k=[Console]::ReadKey($true);" ^
   "    switch($k.Key){" ^
