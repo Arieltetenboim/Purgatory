@@ -46,6 +46,7 @@ Rules:
 | `30013` | `item.welcome.road_marker_cloth_bundle` | active |
 | `30014` | `item.welcome.watch_signal_lantern` | active |
 | `30015` | `item.dev.sample_scrap` | active |
+| `30000` | `item.debug.bandana.red` | active |
 
 The matching equipment gameplay and equipment-presentation facets use the same Item ID as the item row above.
 

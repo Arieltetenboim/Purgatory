@@ -130,7 +130,7 @@ Current S1 bind locals (parent-relative, rotation 0 unless noted):
 - `root` `(0, 0)`
 - `pelvis` `(0, 0.42)`
 - `torso` `(0, 0.23)` — rescue V1 central-chain shortening; pelvis and legs unchanged
-- `head` `(0.07, 0.20)` — P4.2 +X lead (RIGHT-facing 3/4); Y follows the shortened torso sprite
+- `head` `(0.00, 0.20)` — vertical on the torso axis; Y follows the shortened torso sprite
 - `upper_arm_front` `(-0.10, 0.11)` / `lower_arm_front` `(0, -0.22)` / `hand_front` `(0, -0.10)` — Front chain at the former Back shoulder X; shoulder Y sits on the shortened chest; Front identity unchanged
 - `upper_arm_back` `(0.08, 0.11)` / `lower_arm_back` `(0, -0.22)` rotation `+0.50` (~29°, peeks +X) / `hand_back` `(0, -0.10)` — Back chain at the former Front shoulder X; shoulder Y matches the front; Back identity unchanged
 - `upper_leg_front` `(-0.06, -0.04)` / `lower_leg_front` `(0, -0.20)` / `foot_front` `(0, -0.18)`
@@ -256,7 +256,7 @@ A second Hub export, [`Graphic/character/HUMANOID_V0_AI_MODULAR_REFERENCE_V1.svg
 | Scale | **256 px = 1 wu** (same as the technical template) |
 | Assembled origin | canvas **(280, 800)** = world **(0, 0)** |
 | Mapping | `x = 280 + world_x × 256` · `y = 800 − world_y × 256` |
-| Crown | world **(0.07, 1.20)** → assembled canvas **(297.92, 492.80)** |
+| Crown | world **(0.00, 1.05)** → assembled canvas **(280.00, 531.20)** |
 
 Same regen env as the technical template (`PURGATORY_WRITE_AUTHORING_TEMPLATE=1` writes both files). Hub → Content → **Export AI modular reference**.
 

@@ -6,7 +6,7 @@ window.PURGATORY_HUMANOID_V0_CONTRACT = {
     'root': { parent: null, t: [0.00, 0.00], r: 0.00 },
     'pelvis': { parent: 'root', t: [0.00, 0.42], r: 0.00 },
     'torso': { parent: 'pelvis', t: [0.00, 0.23], r: 0.00 },
-    'head': { parent: 'torso', t: [0.07, 0.20], r: 0.00 },
+    'head': { parent: 'torso', t: [0.00, 0.20], r: 0.00 },
     'upper_arm_front': { parent: 'torso', t: [-0.10, 0.11], r: 0.00 },
     'lower_arm_front': { parent: 'upper_arm_front', t: [0.00, -0.22], r: 0.00 },
     'hand_front': { parent: 'lower_arm_front', t: [0.00, -0.10], r: 0.00 },

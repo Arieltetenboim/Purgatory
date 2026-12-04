@@ -39,6 +39,7 @@ pub const ITEM_PACKAGE: ContentId = ContentId::from_raw(30_012);
 pub const ITEM_ROAD_MARKER_CLOTH_BUNDLE: ContentId = ContentId::from_raw(30_013);
 pub const ITEM_WATCH_SIGNAL_LANTERN: ContentId = ContentId::from_raw(30_014);
 pub const ITEM_DEV_SAMPLE_SCRAP: ContentId = ContentId::from_raw(30_015);
+pub const ITEM_DEBUG_BANDANA_RED: ContentId = ContentId::from_raw(30_000);
 
 pub const WORLD_OBJECT_CHEST: ContentId = ContentId::from_raw(60_001);
 pub const WORLD_OBJECT_MAP_B_SWITCH: ContentId = ContentId::from_raw(60_002);
@@ -82,6 +83,7 @@ pub fn allocated_id_for_label(label: &str) -> Option<ContentId> {
         "item.welcome.road_marker_cloth_bundle" => ITEM_ROAD_MARKER_CLOTH_BUNDLE,
         "item.welcome.watch_signal_lantern" => ITEM_WATCH_SIGNAL_LANTERN,
         "item.dev.sample_scrap" => ITEM_DEV_SAMPLE_SCRAP,
+        "item.debug.bandana.red" => ITEM_DEBUG_BANDANA_RED,
         "entity.interactable.chest" => WORLD_OBJECT_CHEST,
         "entity.interactable.map_b_switch" => WORLD_OBJECT_MAP_B_SWITCH,
         "entity.interactable.switch" => WORLD_OBJECT_SWITCH,
@@ -124,6 +126,7 @@ pub fn label_for_allocated_id(id: ContentId) -> Option<&'static str> {
         ITEM_ROAD_MARKER_CLOTH_BUNDLE => "item.welcome.road_marker_cloth_bundle",
         ITEM_WATCH_SIGNAL_LANTERN => "item.welcome.watch_signal_lantern",
         ITEM_DEV_SAMPLE_SCRAP => "item.dev.sample_scrap",
+        ITEM_DEBUG_BANDANA_RED => "item.debug.bandana.red",
         WORLD_OBJECT_CHEST => "entity.interactable.chest",
         WORLD_OBJECT_MAP_B_SWITCH => "entity.interactable.map_b_switch",
         WORLD_OBJECT_SWITCH => "entity.interactable.switch",
@@ -156,6 +159,7 @@ mod tests {
             ITEM_ROAD_MARKER_CLOTH_BUNDLE,
             ITEM_WATCH_SIGNAL_LANTERN,
             ITEM_DEV_SAMPLE_SCRAP,
+            ITEM_DEBUG_BANDANA_RED,
         ] {
             assert_eq!(id.kind(), Some(ContentKind::Item));
         }

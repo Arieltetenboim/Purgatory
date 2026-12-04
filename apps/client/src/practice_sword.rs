@@ -19,17 +19,21 @@ const PNG: &[u8] =
 
 /// Grip pixel on the paper-doll, image origin top-left, Y down.
 ///
-/// Measured as the handle midpoint on the sprite axis between the pommel and
-/// the crossguard. This pixel is the visual pivot, so it lands on GripFront.
-pub(crate) const GRIP_PIVOT_PX: [f32; 2] = [290.57, 983.43];
+/// The handle midpoint between the pommel and the crossguard is
+/// `(290.57, 983.43)`. This pivot is 0.07 wu above that midpoint
+/// (`0.07 * PIXELS_PER_UNIT` = 238 px) so the midpoint hangs below GripFront,
+/// into the fist. The fist art hangs below the hand bone; GripFront stays on
+/// the bone. This pixel is the visual pivot, so it lands on GripFront.
+pub(crate) const GRIP_PIVOT_PX: [f32; 2] = [290.57, 745.43];
 
 /// Authored pixels per world unit.
 ///
-/// Chosen on `WEAPON_SIDE_MASTER_V1` (256 px/wu, weapon pivot at (512, 512))
-/// with this grip pixel on the "+". At 1700 the blade tip sits about at the
-/// top of the current character's head and the handle reads as a grip in the
-/// fist. Runtime does not recompute this from the body.
-pub(crate) const PIXELS_PER_UNIT: f32 = 1700.0;
+/// Half of the previous 1700 fit. At 3400 the old handle midpoint is about
+/// 0.29 wu from the top of the sprite, near two hand heights, so the tip
+/// stays around the shoulder instead of the crown. The raised pivot shortens
+/// the span above GripFront further. Runtime does not recompute this from
+/// the body.
+pub(crate) const PIXELS_PER_UNIT: f32 = 2700.0;
 
 pub(crate) fn register_assets(assets: &mut AssetRuntime) -> Result<(), String> {
     let image = image::load_from_memory(PNG)
@@ -66,7 +70,10 @@ mod tests {
         register_assets(&mut assets).unwrap();
         let visual = assets.visual(VISUAL_KEY).unwrap();
         assert_eq!(visual.pivot_px, GRIP_PIVOT_PX);
-        assert_eq!(visual.pivot_px, [290.57, 983.43]);
+        assert_eq!(visual.pivot_px, [290.57, 745.43]);
+        let handle_midpoint_y = 983.43_f32;
+        let dropped = (handle_midpoint_y - GRIP_PIVOT_PX[1]) / PIXELS_PER_UNIT;
+        assert!((dropped - 0.07).abs() < 1e-4, "{dropped}");
         assert!((visual.pixels_per_unit - PIXELS_PER_UNIT).abs() < f32::EPSILON);
         assert_eq!(visual.dimensions_px, [1254, 1254]);
         let err = register_assets(&mut assets).unwrap_err();

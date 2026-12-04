@@ -59,9 +59,9 @@ pub const BIND_PELVIS: BoneTransform = tr(0.0, 0.42);
 /// pelvis→head span, about 20% shorter than the previous 0.54 wu chain.
 /// Pelvis and leg binds are unchanged so the feet stay planted.
 pub const BIND_TORSO: BoneTransform = tr(0.0, 0.23);
-/// P4.2: +X lead so the head reads RIGHT-facing 3/4, not camera-front.
-/// Y matches the shortened torso sprite (same neck gap above the chest art).
-pub const BIND_HEAD: BoneTransform = tr(0.07, 0.20);
+/// Neck is vertical on the torso axis. Y matches the shortened torso sprite
+/// (same neck gap above the chest art).
+pub const BIND_HEAD: BoneTransform = tr(0.0, 0.20);
 /// Near arm chain (Front). Bind X is the former Back shoulder X; Front identity is unchanged.
 /// Y sits on the shortened chest (same fraction of the torso sprite as before).
 pub const BIND_UPPER_ARM_FRONT: BoneTransform = tr(-0.10, 0.11);

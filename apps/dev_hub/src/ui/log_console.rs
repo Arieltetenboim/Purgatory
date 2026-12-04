@@ -1,8 +1,8 @@
 use eframe::egui::text::{LayoutJob, TextFormat};
-use eframe::egui::{self, Align, Layout, Vec2};
+use eframe::egui::{self, Vec2};
 
 use crate::theme;
-use crate::ui::layout::btn_ghost;
+use crate::ui::layout::{btn_ghost, fill_button, table_row};
 
 /// Shared selectable, color-tagged, vertically resizable Hub log console.
 /// Returns true when Clear is clicked.
@@ -19,21 +19,24 @@ pub fn show(
         .ctx()
         .data_mut(|data| data.get_temp::<bool>(auto_scroll_id).unwrap_or(true));
 
-    ui.horizontal(|ui| {
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui.add(btn_ghost("Clear")).clicked() {
-                clear = true;
+    table_row(ui, 8.0, &[1.3, 0.7, 0.7], |row| {
+        row.cell(|ui| {
+            if ui.checkbox(&mut auto_scroll, "Auto-scroll").changed() {
+                ui.ctx()
+                    .data_mut(|data| data.insert_temp(auto_scroll_id, auto_scroll));
             }
-            if ui
-                .add_enabled(!lines.is_empty(), btn_ghost("Copy"))
+        });
+        row.cell(|ui| {
+            if fill_button(ui, !lines.is_empty(), btn_ghost("Copy"))
                 .on_hover_text("Copy the entire visible log to the clipboard.")
                 .clicked()
             {
                 ui.ctx().copy_text(decorate(lines, default_kind));
             }
-            if ui.checkbox(&mut auto_scroll, "Auto-scroll").changed() {
-                ui.ctx()
-                    .data_mut(|data| data.insert_temp(auto_scroll_id, auto_scroll));
+        });
+        row.cell(|ui| {
+            if fill_button(ui, true, btn_ghost("Clear")).clicked() {
+                clear = true;
             }
         });
     });
@@ -76,11 +79,12 @@ pub fn show(
                         .auto_shrink([false, false])
                         .stick_to_bottom(auto_scroll)
                         .show(ui, |ui| {
+                            let text_width = ui.available_width().max(0.0);
                             ui.add_sized(
-                                [ui.available_width(), ui.available_height().max(140.0)],
+                                [text_width, ui.available_height().max(140.0)],
                                 egui::TextEdit::multiline(&mut readonly)
                                     .font(theme::mono_small())
-                                    .desired_width(f32::INFINITY)
+                                    .desired_width(text_width)
                                     .layouter(&mut layouter),
                             );
                         });

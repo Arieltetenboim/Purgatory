@@ -36,21 +36,216 @@ impl PageOutcome {
 }
 
 pub fn page_header(ui: &mut egui::Ui, title: &str, blurb: &str) {
-    ui.label(
-        RichText::new(title)
-            .font(theme::title_font())
-            .strong()
-            .color(theme::body()),
+    ui.add(
+        egui::Label::new(
+            RichText::new(title)
+                .font(theme::title_font())
+                .strong()
+                .color(theme::body()),
+        )
+        .wrap(),
     );
     if !blurb.is_empty() {
         ui.add_space(2.0);
-        ui.label(
-            RichText::new(blurb)
-                .font(theme::subtitle_font())
-                .color(theme::muted()),
+        ui.add(
+            egui::Label::new(
+                RichText::new(blurb)
+                    .font(theme::subtitle_font())
+                    .color(theme::muted()),
+            )
+            .wrap(),
         );
     }
     ui.add_space(theme::SECTION_GAP);
+}
+
+/// One row of a width-locked table.
+///
+/// Column widths are fractions of the current available width. A cell may host
+/// another table. Content is clipped to its cell, and a wide child cannot make
+/// the row wider than the width it was given.
+pub struct TableRow<'a> {
+    ui: &'a mut egui::Ui,
+    gap: f32,
+    widths: Vec<f32>,
+    index: usize,
+    origin: egui::Pos2,
+    max_height: f32,
+}
+
+impl TableRow<'_> {
+    pub fn cell(&mut self, add: impl FnOnce(&mut egui::Ui)) {
+        if self.index >= self.widths.len() {
+            return;
+        }
+        let width = self.widths[self.index];
+        let x = self.origin.x
+            + self.widths[..self.index].iter().sum::<f32>()
+            + self.gap * self.index as f32;
+        let cell_rect = egui::Rect::from_min_max(
+            egui::pos2(x, self.origin.y),
+            egui::pos2(
+                x + width,
+                self.ui.max_rect().bottom().max(self.origin.y + 1.0),
+            ),
+        );
+        let mut child = self.ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(cell_rect)
+                .layout(Layout::top_down(Align::Min)),
+        );
+        child.set_width(width);
+        child.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+        let parent_clip = self.ui.clip_rect();
+        child.set_clip_rect(egui::Rect::from_min_max(
+            egui::pos2(x.max(parent_clip.left()), parent_clip.top()),
+            egui::pos2((x + width).min(parent_clip.right()), parent_clip.bottom()),
+        ));
+        add(&mut child);
+        self.max_height = self.max_height.max(child.min_rect().height());
+        self.index += 1;
+    }
+}
+
+/// Lay out one table row. `weights` are relative column widths and sum with `gap`
+/// to the available width, never more.
+pub fn table_row(
+    ui: &mut egui::Ui,
+    gap: f32,
+    weights: &[f32],
+    add: impl FnOnce(&mut TableRow<'_>),
+) {
+    let available = ui.available_width().max(0.0);
+    let plan = plan_columns(available, gap, weights);
+    let origin = ui.cursor().min;
+    let mut row = TableRow {
+        ui,
+        gap: plan.gap,
+        widths: plan.widths,
+        index: 0,
+        origin,
+        max_height: 0.0,
+    };
+    add(&mut row);
+    let height = row.max_height;
+    ui.advance_cursor_after_rect(egui::Rect::from_min_size(
+        origin,
+        egui::vec2(available, height),
+    ));
+}
+
+/// Keep page content inside the scroll viewport width.
+///
+/// Later siblings keep that same width even if one child asks for more.
+pub fn fit_viewport(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui)) {
+    let width = if width.is_finite() {
+        width.max(0.0)
+    } else {
+        0.0
+    };
+    let top = ui.cursor().min;
+    let max_rect = egui::Rect::from_min_max(
+        top,
+        egui::pos2(top.x + width, ui.max_rect().bottom().max(top.y)),
+    );
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(max_rect)
+            .layout(Layout::top_down(Align::Min)),
+    );
+    child.set_width(width);
+    child.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+    let parent_clip = ui.clip_rect();
+    child.set_clip_rect(egui::Rect::from_min_max(
+        egui::pos2(top.x.max(parent_clip.left()), parent_clip.top()),
+        egui::pos2(
+            (top.x + width).min(parent_clip.right()),
+            parent_clip.bottom(),
+        ),
+    ));
+    add(&mut child);
+    let height = child.min_rect().height();
+    ui.advance_cursor_after_rect(egui::Rect::from_min_size(top, egui::vec2(width, height)));
+}
+
+/// Button that fills its table cell. The label is centered and ellipsizes
+/// instead of growing the cell.
+pub fn fill_button(ui: &mut egui::Ui, enabled: bool, button: egui::Button<'_>) -> egui::Response {
+    let width = ui.available_width().max(0.0);
+    let height = theme::BTN_MIN_H.max(30.0);
+    ui.allocate_ui_with_layout(
+        Vec2::new(width, height),
+        Layout::top_down(Align::Center),
+        |ui| {
+            let width = ui.available_width().max(0.0);
+            ui.add_enabled(
+                enabled,
+                button.truncate().min_size(Vec2::new(width, height)),
+            )
+        },
+    )
+    .inner
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColumnPlan {
+    pub gap: f32,
+    pub widths: Vec<f32>,
+}
+
+pub fn plan_columns(available: f32, gap: f32, weights: &[f32]) -> ColumnPlan {
+    let n = weights.len();
+    if n == 0 {
+        return ColumnPlan {
+            gap: 0.0,
+            widths: Vec::new(),
+        };
+    }
+    let available = finite_nonneg(available);
+    let mut gap = finite_nonneg(gap);
+    if n == 1 {
+        gap = 0.0;
+    }
+    let gaps = n - 1;
+    let mut gap_total = gap * gaps as f32;
+    if gaps > 0 && gap_total > available {
+        gap = available / gaps as f32;
+        gap_total = available;
+    }
+    let budget = (available - gap_total).max(0.0);
+    let raw: Vec<f32> = weights.iter().copied().map(finite_nonneg).collect();
+    let weight_sum = raw.iter().sum::<f32>();
+    let mut widths = Vec::with_capacity(n);
+    let mut used = 0.0;
+    for (i, weight) in raw.iter().enumerate() {
+        if i + 1 == n {
+            widths.push((budget - used).max(0.0));
+        } else {
+            let share = if weight_sum <= f32::EPSILON {
+                budget / n as f32
+            } else {
+                budget * weight / weight_sum
+            };
+            let width = share.floor().clamp(0.0, (budget - used).max(0.0));
+            used += width;
+            widths.push(width);
+        }
+    }
+    ColumnPlan { gap, widths }
+}
+
+fn finite_nonneg(value: f32) -> f32 {
+    if value.is_finite() {
+        value.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+#[cfg(test)]
+fn column_span(plan: &ColumnPlan) -> f32 {
+    let gaps = plan.widths.len().saturating_sub(1) as f32 * plan.gap;
+    plan.widths.iter().sum::<f32>() + gaps
 }
 
 pub fn chip(ui: &mut egui::Ui, text: &str) {
@@ -91,20 +286,26 @@ pub fn kv_row(ui: &mut egui::Ui, key: &str, value: impl AsRef<str>) {
 }
 
 pub fn metric_row(ui: &mut egui::Ui, key: &str, value: &str, mono: bool) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        ui.label(
-            RichText::new(key)
-                .font(theme::subtitle_font())
-                .color(theme::muted()),
-        );
-        let mut text = RichText::new(value).color(theme::body()).strong();
-        if mono {
-            text = text.font(theme::mono_small());
-        } else {
-            text = text.font(theme::subtitle_font());
-        }
-        ui.add(egui::Label::new(text).wrap().selectable(true));
+    table_row(ui, 6.0, &[0.42, 0.58], |row| {
+        row.cell(|ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(key)
+                        .font(theme::subtitle_font())
+                        .color(theme::muted()),
+                )
+                .truncate(),
+            );
+        });
+        row.cell(|ui| {
+            let mut text = RichText::new(value).color(theme::body()).strong();
+            if mono {
+                text = text.font(theme::mono_small());
+            } else {
+                text = text.font(theme::subtitle_font());
+            }
+            ui.add(egui::Label::new(text).wrap().selectable(true));
+        });
     });
 }
 
@@ -662,5 +863,39 @@ mod tests {
     fn format_secs_mmss() {
         assert_eq!(format_secs(65.2), "01:05");
         assert_eq!(format_secs(0.0), "00:00");
+    }
+
+    #[test]
+    fn column_plan_fills_available_width_without_overflow() {
+        let cases = [
+            (1000.0, 12.0, &[1.0, 1.0, 1.0][..]),
+            (640.0, 8.0, &[1.38, 1.0][..]),
+            (320.0, 8.0, &[1.0, 1.0, 1.0][..]),
+            (90.0, 40.0, &[1.0, 1.0, 1.0][..]),
+            (200.0, 0.0, &[1.0][..]),
+            (0.0, 8.0, &[1.0, 2.0][..]),
+        ];
+        for (available, gap, weights) in cases {
+            let plan = plan_columns(available, gap, weights);
+            let span = column_span(&plan);
+            assert!(
+                span <= available + 0.05,
+                "span {span} exceeds {available} for {weights:?}"
+            );
+            assert!(
+                (span - available).abs() < 0.05,
+                "span {span} does not fill {available}"
+            );
+            assert_eq!(plan.widths.len(), weights.len());
+        }
+    }
+
+    #[test]
+    fn nested_columns_stay_inside_the_outer_cell() {
+        let outer = plan_columns(1016.0, 12.0, &[1.0, 1.0, 1.0]);
+        for cell in outer.widths {
+            let inner = plan_columns(cell, 8.0, &[1.0, 1.0, 1.0]);
+            assert!(column_span(&inner) <= cell + 0.05);
+        }
     }
 }

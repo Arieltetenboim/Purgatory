@@ -2,6 +2,7 @@ use eframe::egui::{self, Sense, Vec2};
 use purgatory_dev_runtime::{JobPhase, ServerState};
 
 use crate::theme;
+use crate::ui::layout::table_row;
 
 #[must_use]
 pub fn job_label(job: JobPhase) -> String {
@@ -14,43 +15,60 @@ pub fn job_label(job: JobPhase) -> String {
 
 /// Footer status bar: pid + active job/live context + shortcuts.
 pub fn bar(ui: &mut egui::Ui, snap: &purgatory_dev_runtime::HubSnapshot) {
-    ui.horizontal(|ui| {
-        if let Some(pid) = snap.pid {
-            ui.colored_label(theme::muted(), format!("pid {pid}"));
-        } else {
-            ui.colored_label(theme::muted(), "pid —");
-        }
-        if snap.job != JobPhase::Idle {
-            ui.separator();
-            ui.colored_label(
-                theme::muted(),
-                format!("job {}", job_label(snap.job).to_ascii_lowercase()),
-            );
-        }
-        if snap.validation != purgatory_dev_runtime::ValidationState::Idle {
-            ui.separator();
-            ui.colored_label(theme::muted(), format!("rv {}", snap.validation.as_str()));
-        }
-        if snap.load != purgatory_dev_runtime::LoadState::Idle {
-            ui.separator();
-            ui.colored_label(theme::muted(), format!("load {}", snap.load.as_str()));
-        }
-        if snap.client_count > 0 || snap.pending_clients > 0 {
-            ui.separator();
-            ui.colored_label(
-                theme::muted(),
-                format!("clients {}/+{}", snap.client_count, snap.pending_clients),
-            );
-        }
-        if let Some(fail) = &snap.last_failure {
-            ui.separator();
-            ui.colored_label(theme::destructive(), fail);
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.colored_label(
-                theme::muted(),
-                egui::RichText::new("F5 start/restart    F6 client").font(theme::subtitle_font()),
-            );
+    table_row(ui, 8.0, &[1.0, 0.42], |row| {
+        row.cell(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                if let Some(pid) = snap.pid {
+                    ui.colored_label(theme::muted(), format!("pid {pid}"));
+                } else {
+                    ui.colored_label(theme::muted(), "pid —");
+                }
+                if snap.job != JobPhase::Idle {
+                    ui.separator();
+                    ui.colored_label(
+                        theme::muted(),
+                        format!("job {}", job_label(snap.job).to_ascii_lowercase()),
+                    );
+                }
+                if snap.validation != purgatory_dev_runtime::ValidationState::Idle {
+                    ui.separator();
+                    ui.colored_label(theme::muted(), format!("rv {}", snap.validation.as_str()));
+                }
+                if snap.load != purgatory_dev_runtime::LoadState::Idle {
+                    ui.separator();
+                    ui.colored_label(theme::muted(), format!("load {}", snap.load.as_str()));
+                }
+                if snap.client_count > 0 || snap.pending_clients > 0 {
+                    ui.separator();
+                    ui.colored_label(
+                        theme::muted(),
+                        format!("clients {}/+{}", snap.client_count, snap.pending_clients),
+                    );
+                }
+                if let Some(fail) = &snap.last_failure {
+                    ui.separator();
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(fail)
+                                .color(theme::destructive())
+                                .font(theme::subtitle_font()),
+                        )
+                        .wrap(),
+                    );
+                }
+            });
+        });
+        row.cell(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new("F5 start/restart    F6 client")
+                            .font(theme::subtitle_font())
+                            .color(theme::muted()),
+                    )
+                    .truncate(),
+                );
+            });
         });
     });
 }

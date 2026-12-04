@@ -223,87 +223,88 @@ impl eframe::App for DevHubApp {
                         egui::ScrollArea::vertical()
                             .id_salt("hub_central_scroll")
                             .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                ui.set_min_width(ui.available_width());
-                                ui.set_max_width(ui.available_width());
-                                match self.page {
-                                    HubPage::Dashboard => {
-                                        let outcome = ui::dashboard::show(ui, &snap);
-                                        if let Some(c) = outcome.command {
-                                            cmd = Some(c);
+                            .show_viewport(ui, |ui, viewport| {
+                                ui::layout::fit_viewport(ui, viewport.width(), |ui| {
+                                    match self.page {
+                                        HubPage::Dashboard => {
+                                            let outcome = ui::dashboard::show(ui, &snap);
+                                            if let Some(c) = outcome.command {
+                                                cmd = Some(c);
+                                            }
+                                            if let Some(page) = outcome.navigate {
+                                                self.page = page;
+                                            }
                                         }
-                                        if let Some(page) = outcome.navigate {
-                                            self.page = page;
+                                        HubPage::RuntimeServer => {
+                                            if let Some(c) = ui::runtime_server::show(
+                                                ui,
+                                                &snap,
+                                                &mut self.server_commands,
+                                            ) {
+                                                cmd = Some(c);
+                                            }
                                         }
-                                    }
-                                    HubPage::RuntimeServer => {
-                                        if let Some(c) = ui::runtime_server::show(
-                                            ui,
-                                            &snap,
-                                            &mut self.server_commands,
-                                        ) {
-                                            cmd = Some(c);
+                                        HubPage::RuntimeClients => {
+                                            if let Some(c) = ui::clients::show(ui, &snap) {
+                                                cmd = Some(c);
+                                            }
                                         }
-                                    }
-                                    HubPage::RuntimeClients => {
-                                        if let Some(c) = ui::clients::show(ui, &snap) {
-                                            cmd = Some(c);
+                                        HubPage::Logs => {
+                                            let (open, clear_cmd) = ui::logs::show(ui, &snap);
+                                            open_logs = open;
+                                            if let Some(c) = clear_cmd {
+                                                cmd = Some(c);
+                                            }
                                         }
-                                    }
-                                    HubPage::Logs => {
-                                        let (open, clear_cmd) = ui::logs::show(ui, &snap);
-                                        open_logs = open;
-                                        if let Some(c) = clear_cmd {
-                                            cmd = Some(c);
+                                        HubPage::Validation => {
+                                            let outcome = ui::validation::show(
+                                                ui,
+                                                &snap,
+                                                &mut self.validation_spec,
+                                                &mut self.validation_run,
+                                            );
+                                            if let Some(c) = outcome.command {
+                                                cmd = Some(c);
+                                            }
                                         }
-                                    }
-                                    HubPage::Validation => {
-                                        let outcome = ui::validation::show(
-                                            ui,
-                                            &snap,
-                                            &mut self.validation_spec,
-                                            &mut self.validation_run,
-                                        );
-                                        if let Some(c) = outcome.command {
-                                            cmd = Some(c);
+                                        HubPage::Performance => {
+                                            let outcome = ui::performance::show(
+                                                ui,
+                                                &snap,
+                                                &mut self.load_spec,
+                                                &mut self.load_run,
+                                            );
+                                            if let Some(c) = outcome.command {
+                                                cmd = Some(c);
+                                            }
                                         }
-                                    }
-                                    HubPage::Performance => {
-                                        let outcome = ui::performance::show(
-                                            ui,
-                                            &snap,
-                                            &mut self.load_spec,
-                                            &mut self.load_run,
-                                        );
-                                        if let Some(c) = outcome.command {
-                                            cmd = Some(c);
+                                        HubPage::Phase7Stats => {
+                                            let outcome = ui::phase7_stats::show(ui, &snap);
+                                            if let Some(c) = outcome.command {
+                                                cmd = Some(c);
+                                            }
                                         }
-                                    }
-                                    HubPage::Phase7Stats => {
-                                        let outcome = ui::phase7_stats::show(ui, &snap);
-                                        if let Some(c) = outcome.command {
-                                            cmd = Some(c);
+                                        HubPage::Diagnostics => {
+                                            ui::diagnostics::show(ui, &snap);
                                         }
-                                    }
-                                    HubPage::Diagnostics => {
-                                        ui::diagnostics::show(ui, &snap);
-                                    }
-                                    HubPage::Settings => {
-                                        if let Some(c) =
-                                            ui::settings::show(ui, &snap, &mut self.settings)
-                                        {
-                                            cmd = Some(c);
+                                        HubPage::Settings => {
+                                            if let Some(c) =
+                                                ui::settings::show(ui, &snap, &mut self.settings)
+                                            {
+                                                cmd = Some(c);
+                                            }
                                         }
-                                    }
-                                    HubPage::Content => {
-                                        if let Some(c) =
-                                            ui::content::show(ui, &mut self.authoring_export_status)
-                                        {
-                                            cmd = Some(c);
+                                        HubPage::Content => {
+                                            if let Some(c) = ui::content::show(
+                                                ui,
+                                                &mut self.authoring_export_status,
+                                            ) {
+                                                cmd = Some(c);
+                                            }
                                         }
+                                        other => ui::placeholders::show(ui, other),
                                     }
-                                    other => ui::placeholders::show(ui, other),
-                                }
+                                });
                             });
                     });
 

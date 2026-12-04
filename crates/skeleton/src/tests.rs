@@ -521,8 +521,8 @@ fn torso_placeholder_is_authored_in_torso_bone_local() {
 }
 
 #[test]
-fn humanoid_v0_head_bind_leads_slightly_right() {
-    assert!((BIND_HEAD.translation[0] - 0.07).abs() < EPS);
+fn humanoid_v0_head_bind_is_vertical_on_the_torso() {
+    assert!(BIND_HEAD.translation[0].abs() < EPS);
     assert!((BIND_HEAD.translation[1] - 0.20).abs() < EPS);
     let central = BIND_TORSO.translation[1] + BIND_HEAD.translation[1];
     assert!(

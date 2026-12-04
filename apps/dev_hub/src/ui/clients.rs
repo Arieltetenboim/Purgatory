@@ -2,7 +2,9 @@ use eframe::egui;
 use purgatory_dev_runtime::{HubCommand, HubSnapshot, ServerState};
 
 use crate::theme;
-use crate::ui::layout::{self, btn_destructive, btn_ghost, btn_primary, card, kv_row};
+use crate::ui::layout::{
+    self, btn_destructive, btn_ghost, btn_primary, card, fill_button, kv_row, table_row,
+};
 use crate::ui::log_console;
 
 pub fn show(ui: &mut egui::Ui, snap: &HubSnapshot) -> Option<HubCommand> {
@@ -30,50 +32,55 @@ pub fn show(ui: &mut egui::Ui, snap: &HubSnapshot) -> Option<HubCommand> {
         };
         kv_row(ui, "Queued", queue_label);
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            let response = ui.add_enabled(snap.can_request_clients, btn_primary("+1 Client"));
-            if response
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(
-                    "Queue one native game client. It launches once the server is Ready.",
-                )
-                .clicked()
-            {
-                cmd = Some(HubCommand::RequestClients { count: 1 });
-            }
-
-            let response = ui.add_enabled(snap.can_request_clients, btn_ghost("+2 Clients"));
-            if response
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(
-                    "Queue two native game clients. Launches are staggered after Server Ready.",
-                )
-                .clicked()
-            {
-                cmd = Some(HubCommand::RequestClients { count: 2 });
-            }
-
-            let response = ui.add_enabled(snap.can_request_clients, btn_ghost("+3 Clients"));
-            if response
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(
-                    "Queue three native game clients. Launches are staggered after Server Ready.",
-                )
-                .clicked()
-            {
-                cmd = Some(HubCommand::RequestClients { count: 3 });
-            }
-
-            let response = ui.add_enabled(snap.can_stop_clients, btn_destructive("Stop All"));
-            if response
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(
-                    "Stop all workspace game clients and clear the pending client queue.",
-                )
-                .clicked()
-            {
-                cmd = Some(HubCommand::StopClients);
-            }
+        table_row(ui, 8.0, &[1.0, 1.0, 1.0, 1.0], |row| {
+            row.cell(|ui| {
+                let response = fill_button(ui, snap.can_request_clients, btn_primary("+1 Client"));
+                if response
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(
+                        "Queue one native game client. It launches once the server is Ready.",
+                    )
+                    .clicked()
+                {
+                    cmd = Some(HubCommand::RequestClients { count: 1 });
+                }
+            });
+            row.cell(|ui| {
+                let response = fill_button(ui, snap.can_request_clients, btn_ghost("+2 Clients"));
+                if response
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(
+                        "Queue two native game clients. Launches are staggered after Server Ready.",
+                    )
+                    .clicked()
+                {
+                    cmd = Some(HubCommand::RequestClients { count: 2 });
+                }
+            });
+            row.cell(|ui| {
+                let response = fill_button(ui, snap.can_request_clients, btn_ghost("+3 Clients"));
+                if response
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(
+                        "Queue three native game clients. Launches are staggered after Server Ready.",
+                    )
+                    .clicked()
+                {
+                    cmd = Some(HubCommand::RequestClients { count: 3 });
+                }
+            });
+            row.cell(|ui| {
+                let response = fill_button(ui, snap.can_stop_clients, btn_destructive("Stop All"));
+                if response
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(
+                        "Stop all workspace game clients and clear the pending client queue.",
+                    )
+                    .clicked()
+                {
+                    cmd = Some(HubCommand::StopClients);
+                }
+            });
         });
         ui.colored_label(
             theme::muted(),

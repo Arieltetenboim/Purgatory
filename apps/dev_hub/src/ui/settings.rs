@@ -1,8 +1,8 @@
-use eframe::egui::{self, Align, Layout, RichText};
+use eframe::egui::{self, RichText};
 use purgatory_dev_runtime::{BuildProfile, HubCommand, HubSnapshot, LogLevel};
 
 use crate::theme;
-use crate::ui::layout::{self, card};
+use crate::ui::layout::{self, card, table_row};
 
 #[derive(Debug, Default)]
 pub struct SettingsState;
@@ -31,16 +31,18 @@ pub fn show(
             "Select the build profile used by Hub-managed launches.",
         );
         ui.add_space(5.0);
-        ui.horizontal(|ui| {
-            for profile in BuildProfile::ALL {
-                let selected = snap.build_profile == profile.as_str();
-                if ui.selectable_label(selected, profile.as_str()).clicked() {
-                    cmd = Some(HubCommand::SetBuildProfile { profile });
-                }
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                effect_badge(ui, "NEW PROCESSES");
+        table_row(ui, 8.0, &[1.0, 0.34], |row| {
+            row.cell(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for profile in BuildProfile::ALL {
+                        let selected = snap.build_profile == profile.as_str();
+                        if ui.selectable_label(selected, profile.as_str()).clicked() {
+                            cmd = Some(HubCommand::SetBuildProfile { profile });
+                        }
+                    }
+                });
             });
+            row.cell(|ui| effect_badge(ui, "NEW PROCESSES"));
         });
 
         ui.add_space(12.0);
@@ -58,16 +60,18 @@ pub fn show(
             "Select the default log verbosity injected into Hub-managed launches.",
         );
         ui.add_space(5.0);
-        ui.horizontal(|ui| {
-            for level in LogLevel::ALL {
-                let selected = snap.log_level == level;
-                if ui.selectable_label(selected, level.as_str()).clicked() {
-                    cmd = Some(HubCommand::SetLogLevel { level });
-                }
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                effect_badge(ui, "NEW PROCESSES");
+        table_row(ui, 8.0, &[1.0, 0.34], |row| {
+            row.cell(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for level in LogLevel::ALL {
+                        let selected = snap.log_level == level;
+                        if ui.selectable_label(selected, level.as_str()).clicked() {
+                            cmd = Some(HubCommand::SetLogLevel { level });
+                        }
+                    }
+                });
             });
+            row.cell(|ui| effect_badge(ui, "NEW PROCESSES"));
         });
     });
 

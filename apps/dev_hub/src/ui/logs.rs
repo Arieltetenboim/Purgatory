@@ -4,7 +4,7 @@ use eframe::egui;
 use purgatory_dev_runtime::{HubCommand, HubSnapshot};
 
 use crate::theme;
-use crate::ui::layout::{self, card, kv_row};
+use crate::ui::layout::{self, card, fill_button, kv_row, table_row};
 use crate::ui::log_console;
 
 /// Returns (open_log_dir, optional clear command).
@@ -19,14 +19,24 @@ pub fn show(ui: &mut egui::Ui, snap: &HubSnapshot) -> (bool, Option<HubCommand>)
 
     card(ui, "Activity", |ui| {
         kv_row(ui, "Directory", &snap.log_dir);
-        ui.horizontal(|ui| {
-            if ui.button("OPEN LOGS").clicked() {
-                open = true;
-            }
-            ui.colored_label(
-                theme::muted(),
-                format!("Showing last {} activity lines", snap.log_lines.len()),
-            );
+        table_row(ui, 8.0, &[0.28, 0.72], |row| {
+            row.cell(|ui| {
+                if fill_button(ui, true, egui::Button::new("OPEN LOGS")).clicked() {
+                    open = true;
+                }
+            });
+            row.cell(|ui| {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!(
+                            "Showing last {} activity lines",
+                            snap.log_lines.len()
+                        ))
+                        .color(theme::muted()),
+                    )
+                    .wrap(),
+                );
+            });
         });
         ui.add_space(4.0);
         if log_console::show(ui, "hub_activity_log", &snap.log_lines, "INFO", "(empty)") {

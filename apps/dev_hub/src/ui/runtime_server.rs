@@ -3,7 +3,8 @@ use purgatory_dev_runtime::{HubCommand, HubSnapshot, ProcessOrigin, ServerState}
 
 use crate::theme;
 use crate::ui::layout::{
-    self, btn_destructive, btn_ghost, btn_primary, hub_card, metric_flow, status_badge,
+    self, btn_destructive, btn_ghost, btn_primary, fill_button, hub_card, metric_flow,
+    status_badge, table_row,
 };
 use crate::ui::server_commands::ServerCommandsState;
 use crate::ui::{log_console, status};
@@ -21,29 +22,31 @@ pub fn show(
     );
 
     let _ = hub_card(ui, "▣", "Server", |ui| {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            status_badge(
-                ui,
-                &snap.server_state.as_str().to_ascii_uppercase(),
-                theme::state_color(snap.server_state),
-            );
-            if snap.server_state == ServerState::Stopped {
-                ui.label(
-                    egui::RichText::new("not running")
-                        .font(theme::subtitle_font())
-                        .color(theme::muted()),
-                );
-            } else if snap.server_state == ServerState::Failed {
-                ui.label(
-                    egui::RichText::new("failed")
-                        .font(theme::subtitle_font())
-                        .color(theme::destructive()),
-                );
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                server_actions(ui, snap, &mut cmd);
+        table_row(ui, 8.0, &[1.0, 0.42], |row| {
+            row.cell(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    status_badge(
+                        ui,
+                        &snap.server_state.as_str().to_ascii_uppercase(),
+                        theme::state_color(snap.server_state),
+                    );
+                    if snap.server_state == ServerState::Stopped {
+                        ui.label(
+                            egui::RichText::new("not running")
+                                .font(theme::subtitle_font())
+                                .color(theme::muted()),
+                        );
+                    } else if snap.server_state == ServerState::Failed {
+                        ui.label(
+                            egui::RichText::new("failed")
+                                .font(theme::subtitle_font())
+                                .color(theme::destructive()),
+                        );
+                    }
+                });
             });
+            row.cell(|ui| server_actions(ui, snap, &mut cmd));
         });
 
         ui.add_space(4.0);
@@ -136,10 +139,9 @@ pub fn show(
 }
 
 fn server_actions(ui: &mut egui::Ui, snap: &HubSnapshot, cmd: &mut Option<HubCommand>) {
-    ui.spacing_mut().item_spacing.x = 6.0;
     match snap.server_state {
         ServerState::Stopped | ServerState::Failed => {
-            let response = ui.add_enabled(snap.can_start, btn_primary("Start"));
+            let response = fill_button(ui, snap.can_start, btn_primary("Start"));
             if response
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text(
@@ -151,28 +153,35 @@ fn server_actions(ui: &mut egui::Ui, snap: &HubSnapshot, cmd: &mut Option<HubCom
             }
         }
         ServerState::Ready | ServerState::Degraded => {
-            let response = ui.add_enabled(snap.can_restart, btn_ghost("Restart"));
-            if response
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(
-                    "Stop the current server and start it again through the normal readiness checks.",
-                )
-                .clicked()
-            {
-                *cmd = Some(HubCommand::Restart);
-            }
-
-            let response = ui.add_enabled(snap.can_stop, btn_destructive("Stop"));
-            if response
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text("Stop the dedicated server. Detached clients are not stopped.")
-                .clicked()
-            {
-                *cmd = Some(HubCommand::Stop);
-            }
+            table_row(ui, 6.0, &[1.0, 1.0], |row| {
+                row.cell(|ui| {
+                    let response = fill_button(ui, snap.can_restart, btn_ghost("Restart"));
+                    if response
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(
+                            "Stop the current server and start it again through the normal readiness checks.",
+                        )
+                        .clicked()
+                    {
+                        *cmd = Some(HubCommand::Restart);
+                    }
+                });
+                row.cell(|ui| {
+                    let response = fill_button(ui, snap.can_stop, btn_destructive("Stop"));
+                    if response
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(
+                            "Stop the dedicated server. Detached clients are not stopped.",
+                        )
+                        .clicked()
+                    {
+                        *cmd = Some(HubCommand::Stop);
+                    }
+                });
+            });
         }
         _ => {
-            let response = ui.add_enabled(snap.can_stop, btn_ghost("Stop"));
+            let response = fill_button(ui, snap.can_stop, btn_ghost("Stop"));
             if response
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text("Cancel the current server lifecycle operation and stop the server.")

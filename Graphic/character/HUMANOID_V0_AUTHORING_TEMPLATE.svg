@@ -31,7 +31,7 @@
   <g id="skeleton" fill="none" stroke-linecap="round">
     <line x1="512.00" y1="768.00" x2="512.00" y2="660.48" stroke="#44403c" stroke-width="3"/>
     <line x1="512.00" y1="660.48" x2="512.00" y2="601.60" stroke="#44403c" stroke-width="3"/>
-    <line x1="512.00" y1="601.60" x2="529.92" y2="550.40" stroke="#44403c" stroke-width="3"/>
+    <line x1="512.00" y1="601.60" x2="512.00" y2="550.40" stroke="#44403c" stroke-width="3"/>
     <line x1="512.00" y1="601.60" x2="486.40" y2="573.44" stroke="#b45309" stroke-width="3"/>
     <line x1="486.40" y1="573.44" x2="486.40" y2="629.76" stroke="#b45309" stroke-width="3"/>
     <line x1="486.40" y1="629.76" x2="486.40" y2="655.36" stroke="#b45309" stroke-width="3"/>
@@ -52,8 +52,8 @@
 <text x="519.00" y="653.48" font-family="Consolas,monospace" font-size="10" fill="#111827">pelvis</text>
     <circle cx="512.00" cy="601.60" r="4" fill="#111827"/>
 <text x="519.00" y="594.60" font-family="Consolas,monospace" font-size="10" fill="#111827">torso</text>
-    <circle cx="529.92" cy="550.40" r="4" fill="#111827"/>
-<text x="536.92" y="543.40" font-family="Consolas,monospace" font-size="10" fill="#111827">head</text>
+    <circle cx="512.00" cy="550.40" r="4" fill="#111827"/>
+<text x="519.00" y="543.40" font-family="Consolas,monospace" font-size="10" fill="#111827">head</text>
     <circle cx="486.40" cy="573.44" r="4" fill="#111827"/>
 <text x="493.40" y="566.44" font-family="Consolas,monospace" font-size="10" fill="#111827">upper_arm_front</text>
     <circle cx="486.40" cy="629.76" r="4" fill="#111827"/>
@@ -80,10 +80,10 @@
 <text x="529.24" y="761.00" font-family="Consolas,monospace" font-size="10" fill="#111827">foot_back</text>
   </g>
   <g id="anchors">
-    <polygon points="529.92,492.20 536.92,499.20 529.92,506.20 522.92,499.20" fill="#c2410c" fill-opacity="0.9"/>
-<text x="539.92" y="489.20" font-family="Consolas,monospace" font-size="11" font-weight="700" fill="#c2410c">CROWN</text>
-    <polygon points="520.96,569.00 527.96,576.00 520.96,583.00 513.96,576.00" fill="#c2410c" fill-opacity="0.9"/>
-<text x="530.96" y="566.00" font-family="Consolas,monospace" font-size="11" font-weight="700" fill="#c2410c">CHEST</text>
+    <polygon points="512.00,492.20 519.00,499.20 512.00,506.20 505.00,499.20" fill="#c2410c" fill-opacity="0.9"/>
+<text x="522.00" y="489.20" font-family="Consolas,monospace" font-size="11" font-weight="700" fill="#c2410c">CROWN</text>
+    <polygon points="512.00,569.00 519.00,576.00 512.00,583.00 505.00,576.00" fill="#c2410c" fill-opacity="0.9"/>
+<text x="522.00" y="566.00" font-family="Consolas,monospace" font-size="11" font-weight="700" fill="#c2410c">CHEST</text>
     <polygon points="506.88,648.36 513.88,655.36 506.88,662.36 499.88,655.36" fill="#c2410c" fill-opacity="0.9"/>
 <text x="516.88" y="645.36" font-family="Consolas,monospace" font-size="11" font-weight="700" fill="#c2410c">GRIP</text>
     <polygon points="562.73,635.41 569.73,642.41 562.73,649.41 555.73,642.41" fill="#c2410c" fill-opacity="0.9"/>
@@ -94,12 +94,12 @@
 <text x="547.60" y="758.00" font-family="Consolas,monospace" font-size="11" font-weight="700" fill="#c2410c">FOOT</text>
   </g>
   <g id="slots">
-    <rect x="526.42" y="546.90" width="7" height="7" fill="#2563eb" fill-opacity="0.85"/>
-<text x="537.92" y="564.40" font-family="Consolas,monospace" font-size="9" fill="#1e40af">slot:head</text>
-    <rect x="526.42" y="546.90" width="7" height="7" fill="#2563eb" fill-opacity="0.85"/>
-<text x="537.92" y="564.40" font-family="Consolas,monospace" font-size="9" fill="#1e40af">slot:hair_back</text>
-    <rect x="526.42" y="546.90" width="7" height="7" fill="#2563eb" fill-opacity="0.85"/>
-<text x="537.92" y="564.40" font-family="Consolas,monospace" font-size="9" fill="#1e40af">slot:hair_front</text>
+    <rect x="508.50" y="546.90" width="7" height="7" fill="#2563eb" fill-opacity="0.85"/>
+<text x="520.00" y="564.40" font-family="Consolas,monospace" font-size="9" fill="#1e40af">slot:head</text>
+    <rect x="508.50" y="546.90" width="7" height="7" fill="#2563eb" fill-opacity="0.85"/>
+<text x="520.00" y="564.40" font-family="Consolas,monospace" font-size="9" fill="#1e40af">slot:hair_back</text>
+    <rect x="508.50" y="546.90" width="7" height="7" fill="#2563eb" fill-opacity="0.85"/>
+<text x="520.00" y="564.40" font-family="Consolas,monospace" font-size="9" fill="#1e40af">slot:hair_front</text>
     <rect x="508.50" y="598.10" width="7" height="7" fill="#2563eb" fill-opacity="0.85"/>
 <text x="520.00" y="615.60" font-family="Consolas,monospace" font-size="9" fill="#1e40af">slot:torso</text>
     <rect x="528.98" y="569.94" width="7" height="7" fill="#2563eb" fill-opacity="0.85"/>

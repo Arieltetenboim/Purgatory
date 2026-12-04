@@ -1,0 +1,8 @@
+{
+  "schema_version": 3,
+  "id": 30000,
+  "label": "item.debug.bandana.red",
+  "category": "equipment",
+  "stack_limit": 1,
+  "drop_requires_confirmation": false
+}

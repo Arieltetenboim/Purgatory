@@ -1,0 +1,8 @@
+{
+  "schema_version": 2,
+  "id": 30000,
+  "label": "item.debug.bandana.red",
+  "icon": "item.red_bandana",
+  "display_name": "Red Bandana",
+  "description": "A simple red bandana worn around the head. Lightweight, practical, and easy to recognize."
+}

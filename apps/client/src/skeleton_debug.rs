@@ -1436,8 +1436,7 @@ mod tests {
         for p in [pelvis, torso] {
             assert!((p[0] - root[0]).abs() < EPS);
         }
-        assert!(head[0] > torso[0]);
-        assert!(head[0] - torso[0] < 0.10);
+        assert!((head[0] - torso[0]).abs() < EPS);
         assert!((head[0] - torso[0] - BIND_HEAD.translation[0]).abs() < EPS);
         assert!(pelvis[1] > root[1]);
         assert!(torso[1] > pelvis[1]);
@@ -2257,9 +2256,11 @@ mod tests {
         let attach = [(c[0][0] + c[1][0]) * 0.5, (c[0][1] + c[1][1]) * 0.5];
         assert!(tr_eq(attach, head_xf.translation));
         assert!(c[2][0] - head_xf.translation[0] > head_xf.translation[0] - c[3][0]);
-        assert!((BIND_HEAD.translation[0] - 0.07).abs() < EPS);
+        assert!(BIND_HEAD.translation[0].abs() < EPS);
         assert!((BIND_HEAD.translation[1] - 0.20).abs() < EPS);
-        assert!(head_xf.translation[0] > rig.world().get(TORSO).unwrap().translation[0]);
+        assert!(
+            (head_xf.translation[0] - rig.world().get(TORSO).unwrap().translation[0]).abs() < EPS
+        );
     }
 
     #[test]
