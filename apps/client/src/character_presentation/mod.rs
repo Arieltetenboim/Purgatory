@@ -21,6 +21,7 @@ mod collection;
 mod compose;
 mod debug_visual;
 mod draw_order;
+mod full_body;
 mod oneshot_table;
 mod preview;
 mod resolve;
@@ -42,6 +43,7 @@ pub(crate) use collection::{
 pub(crate) use debug_visual::{
     presentation_debug_quads_with_assets, presentation_draw_with_assets,
 };
+pub(crate) use full_body::{FullBodyAppearance, register_assets as register_full_body_assets};
 pub(crate) use oneshot_table::PresentationOneShotTable;
 #[cfg(test)]
 pub(crate) use skeleton_input::CHARACTER_COLLISION_FOOT_OVERLAP;

@@ -274,6 +274,7 @@ impl ArmEquipment {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ArmPrototypeParams {
     pub mode: ArmPrototypeMode,
+    pub full_body: super::full_body::FullBodyAppearance,
     pub wireframe: bool,
     pub elbow: ElbowInspect,
     /// Playing forearm-loop angle. `None` leaves the manual elbow inspect in charge.
@@ -296,6 +297,7 @@ impl Default for ArmPrototypeParams {
     fn default() -> Self {
         Self {
             mode: ArmPrototypeMode::Original,
+            full_body: super::full_body::FullBodyAppearance::Legacy,
             wireframe: false,
             elbow: ElbowInspect::Off,
             forearm_radians: None,
@@ -317,7 +319,8 @@ impl Default for ArmPrototypeParams {
 impl ArmPrototypeParams {
     #[must_use]
     pub(crate) fn is_passthrough(self) -> bool {
-        self.mode == ArmPrototypeMode::Original
+        self.full_body == super::full_body::FullBodyAppearance::Legacy
+            && self.mode == ArmPrototypeMode::Original
             && self.elbow == ElbowInspect::Off
             && self.forearm_radians.is_none()
             && self.hand_wander.is_none()

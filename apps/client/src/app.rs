@@ -451,6 +451,7 @@ impl ClientApp {
         let smooth_sleeve_texture =
             crate::character_presentation::register_smooth_sleeve_texture(&mut asset_runtime)?;
         crate::character_presentation::register_equipment_textures(&mut asset_runtime)?;
+        crate::character_presentation::register_full_body_assets(&mut asset_runtime)?;
         crate::practice_sword::register_assets(&mut asset_runtime)?;
         let mut monster_sheets = HashMap::new();
         for presentation in registry.iter_monster_presentations() {
@@ -3291,6 +3292,7 @@ impl ClientApp {
                                 .as_ref()
                                 .map(|debug| crate::character_presentation::ArmPrototypeParams {
                                     mode: debug.ui.arm_prototype_mode,
+                                    full_body: debug.ui.full_body_appearance,
                                     wireframe: debug.ui.arm_prototype_wireframe,
                                     elbow: debug.ui.arm_elbow_inspect,
                                     forearm_radians: debug.ui.forearm_proof_playing.then(|| {
@@ -3362,6 +3364,10 @@ impl ClientApp {
                                 debug.ui.prototype_mesh_vertices = draw.mesh_vertices;
                                 debug.ui.prototype_mesh_indices = draw.mesh_indices;
                                 debug.ui.prototype_mesh_skipped = draw.mesh_skipped;
+                                debug.ui.prototype_rigid_regions = draw.rigid_regions;
+                                debug.ui.prototype_smooth_regions = draw.smooth_regions;
+                                debug.ui.prototype_weighted_regions = draw.weighted_regions;
+                                debug.ui.prototype_draw_runs = draw.draw_runs_upper_bound;
                                 debug.ui.prototype_wireframe_skipped = draw.wireframe_skipped;
                                 debug.ui.prototype_wireframe_sampled = draw.wireframe_sampled;
                                 debug.ui.prototype_wireframe_shown = draw.wireframe_shown;

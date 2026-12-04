@@ -379,7 +379,7 @@ impl DrawQuad {
 }
 
 /// Already-deformed textured triangle list. The renderer does not see bones.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MeshVertex {
     pub position: [f32; 2],
     pub color: [f32; 4],
@@ -2574,6 +2574,37 @@ mod tests {
         assert_eq!(packed.groups_drawn, fully);
         assert!(packed.groups_drawn < 50);
         assert_eq!(packed.slices_skipped, (50 - fully) * 2);
+    }
+
+    #[test]
+    fn complete_full_body_group_fits_without_partial_geometry() {
+        let quads = vec![test_sprite(SpriteTextureId::from_raw(1)); 14];
+        let region = MeshSplice {
+            before_quad: 0,
+            texture: SpriteTextureId::from_raw(2),
+            vertices: vec![
+                MeshVertex {
+                    position: [0.0, 0.0],
+                    color: [1.0; 4],
+                    uv: [0.0, 0.0],
+                };
+                5 * 33
+            ],
+            indices: vec![0; (5 - 1) * (33 - 1) * 6],
+        };
+        let character = [
+            region.clone(),
+            region.clone(),
+            region.clone(),
+            region,
+        ];
+        let packed = pack_groups(&quads, &[&character]);
+        assert_eq!(packed.groups_requested, 1);
+        assert_eq!(packed.groups_drawn, 1);
+        assert_eq!(packed.slices_skipped, 0);
+        assert!(!packed.mesh_skipped);
+        assert_eq!(packed.vertices.len(), 14 * 4 + 4 * 5 * 33);
+        assert_eq!(packed.indices.len(), 14 * 6 + 4 * (5 - 1) * (33 - 1) * 6);
     }
 
     #[test]

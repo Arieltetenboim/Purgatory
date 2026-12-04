@@ -1480,7 +1480,29 @@ fn draw_skeleton_tab(ui: &mut egui::Ui, frame: &DiagnosticsFrame, ui_state: &mut
                     });
             });
             ui.separator();
-            ui.label("Weighted arm prototype");
+            ui.label("Character presentation");
+            egui::ComboBox::from_id_salt("skeleton.full_body.appearance")
+                .selected_text(ui_state.full_body_appearance.as_str())
+                .show_ui(ui, |ui| {
+                    for appearance in crate::character_presentation::FullBodyAppearance::ALL {
+                        ui.selectable_value(
+                            &mut ui_state.full_body_appearance,
+                            appearance,
+                            appearance.as_str(),
+                        );
+                    }
+                });
+            let full_body_active = ui_state.full_body_appearance
+                != crate::character_presentation::FullBodyAppearance::Legacy;
+            if full_body_active {
+                ui.label("Full-body art active: arm-only controls below are inactive.");
+                ui.checkbox(
+                    &mut ui_state.arm_prototype_wireframe,
+                    "Full-body mesh wireframe",
+                );
+            }
+            ui.add_enabled_ui(!full_body_active, |ui| {
+                ui.label("Weighted arm prototype");
             egui::ComboBox::from_id_salt("skeleton.arm.prototype")
                 .selected_text(ui_state.arm_prototype_mode.as_str())
                 .show_ui(ui, |ui| {
@@ -1603,8 +1625,9 @@ fn draw_skeleton_tab(ui: &mut egui::Ui, frame: &DiagnosticsFrame, ui_state: &mut
                 &mut ui_state.arm_validate_geometry,
                 "Geometry validation",
             );
+            });
             ui.small(
-                "Local character only. Original is the default. Other characters stay rigid. The forearm loop sweeps 0° to 120° and back over 2.5s, and the hand follows that bone. Depth is off while the loop plays. Pause keeps the clock. Shading, equipment, mesh, and landmarks do not reset that clock. Smooth art bends on a curved centerline and ignores joint correction and the checker texture. The far arm reuses that painting on its own bones. Legs, torso, head, hands, and feet stay rigid until their art exists. Diagnostic 7×3 keeps Legacy and Anatomical correction and does not drive the far arm. The sleeve is its own mesh on Smooth art. The bracer and shoulder piece are rigid diagnostic plates, not production art. A wireframe that does not fit is labeled sampled, or reports that no quad room remains. Judge the silhouette at 1×. Use 4× for gaps, inversions, and alignment.",
+                "Local character only; legacy remains the default. Full-body Base, Cloth, and Armored share the evaluated humanoid skeleton. Arms and legs use calibrated SmoothChain fits; head, chest, pelvis, hands, feet, hair, and rigid equipment use authored pivots. The far sleeve is explicitly provisional: its depth, shading, and elbow wrinkles remain ambiguous in the supplied painting. Appearance changes do not reset the animation clock. Judge at 1×; use 4× for connections.",
             );
             if ui_state.prototype_mesh_vertices > 0 && !ui_state.arm_validate_geometry {
                 ui.label("Geometry validation off");
@@ -1642,6 +1665,13 @@ fn draw_skeleton_tab(ui: &mut egui::Ui, frame: &DiagnosticsFrame, ui_state: &mut
                 } else {
                     ""
                 }
+            ));
+            ui.label(format!(
+                "Regions: rigid {}   SmoothChain {}   weighted {}   draw runs ≤ {}",
+                ui_state.prototype_rigid_regions,
+                ui_state.prototype_smooth_regions,
+                ui_state.prototype_weighted_regions,
+                ui_state.prototype_draw_runs
             ));
             ui.small("1× keeps the 1.15 baseline about planted feet and is the artistic scale. 2× refines the read. 3× and 4× diagnose structural deformation and alignment. They do not change the camera, collision, feet, bind, evaluate, simulation AABB, or animation time.");
             ui.small("Joints are small opaque circular dots under the placeholders.");

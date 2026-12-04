@@ -14,7 +14,7 @@ use winit::window::Window;
 use crate::character_assets::CharacterVisualPack;
 use crate::character_presentation::{
     ArmEquipment, ArmMeshKind, ArmPrototypeMode, ArmPrototypeParams, ArmSurface, ElbowInspect,
-    Facing, PresentationActivity, PresentationEntityKey, PresentationView,
+    Facing, FullBodyAppearance, PresentationActivity, PresentationEntityKey, PresentationView,
 };
 use crate::renderer::{Camera, FrameStatus, Renderer};
 
@@ -39,6 +39,16 @@ struct Shot {
     elbow: ElbowInspect,
     equipment: ArmEquipment,
     attack: bool,
+}
+
+struct FullBodyShot {
+    name: &'static str,
+    appearance: FullBodyAppearance,
+    facing: Facing,
+    velocity: [f32; 2],
+    grounded: bool,
+    attack: bool,
+    sample_t: f32,
 }
 
 struct CaptureApp {
@@ -83,6 +93,7 @@ impl CaptureApp {
             smooth_sleeve: super::smooth_arm::register_smooth_sleeve_texture(&mut assets)?,
         };
         super::weighted_mesh::register_equipment_textures(&mut assets)?;
+        super::full_body::register_assets(&mut assets)?;
         Ok(Self {
             assets,
             pack,
@@ -228,6 +239,160 @@ impl CaptureApp {
         for shot in shots {
             self.save_shot(renderer, directory, &shot)?;
         }
+        let full_body_directory = directory.join("full-body-v1");
+        std::fs::create_dir_all(&full_body_directory).map_err(|err| err.to_string())?;
+        let full_body_shots = [
+            FullBodyShot {
+                name: "base_reference_right",
+                appearance: FullBodyAppearance::Base,
+                facing: Facing::Right,
+                velocity: [0.0, 0.0],
+                grounded: true,
+                attack: false,
+                sample_t: 0.0,
+            },
+            FullBodyShot {
+                name: "cloth_reference_right",
+                appearance: FullBodyAppearance::Cloth,
+                facing: Facing::Right,
+                velocity: [0.0, 0.0],
+                grounded: true,
+                attack: false,
+                sample_t: 0.0,
+            },
+            FullBodyShot {
+                name: "armored_reference_right",
+                appearance: FullBodyAppearance::Armored,
+                facing: Facing::Right,
+                velocity: [0.0, 0.0],
+                grounded: true,
+                attack: false,
+                sample_t: 0.0,
+            },
+            FullBodyShot {
+                name: "armored_walk_right",
+                appearance: FullBodyAppearance::Armored,
+                facing: Facing::Right,
+                velocity: [1.0, 0.0],
+                grounded: true,
+                attack: false,
+                sample_t: 0.18,
+            },
+            FullBodyShot {
+                name: "armored_jump_right",
+                appearance: FullBodyAppearance::Armored,
+                facing: Facing::Right,
+                velocity: [0.0, 2.0],
+                grounded: false,
+                attack: false,
+                sample_t: 0.12,
+            },
+            FullBodyShot {
+                name: "armored_attack_right",
+                appearance: FullBodyAppearance::Armored,
+                facing: Facing::Right,
+                velocity: [0.0, 0.0],
+                grounded: true,
+                attack: true,
+                sample_t: 0.18,
+            },
+            FullBodyShot {
+                name: "armored_walk_left",
+                appearance: FullBodyAppearance::Armored,
+                facing: Facing::Left,
+                velocity: [-1.0, 0.0],
+                grounded: true,
+                attack: false,
+                sample_t: 0.18,
+            },
+        ];
+        for shot in full_body_shots {
+            self.save_full_body_shot(renderer, &full_body_directory, &shot)?;
+        }
+        Ok(())
+    }
+
+    fn save_full_body_shot(
+        &self,
+        renderer: &mut Renderer,
+        directory: &std::path::Path,
+        shot: &FullBodyShot,
+    ) -> Result<(), String> {
+        let mut set = CharacterPresentationSet::new();
+        let key = PresentationEntityKey {
+            index: 1,
+            generation: 1,
+        };
+        let mut state = from_local(
+            LocalMotion {
+                pose: [0.0, 1.0],
+                velocity: shot.velocity,
+                grounded: shot.grounded,
+                equipment: EquipmentView::empty_present(),
+            },
+            shot.facing,
+        );
+        if shot.attack {
+            state.activity = PresentationActivity::Attack;
+        }
+        set.sync([(key, state)], &self.registry, shot.sample_t);
+        let entry = set.get(key).ok_or("presentation entry missing")?;
+        let draw = presentation_draw_with_assets(
+            set.bone_map(),
+            entry,
+            &self.assets,
+            &self.pack,
+            crate::skeleton_debug::CHARACTER_VISUAL_SCALE_115,
+            true,
+            PresentationView::Side,
+            0,
+            ArmPrototypeParams {
+                full_body: shot.appearance,
+                ..ArmPrototypeParams::default()
+            },
+        );
+        if draw.mesh_skipped || draw.regions_built != draw.regions_requested {
+            return Err(format!(
+                "{} incomplete regions {}/{}",
+                shot.name, draw.regions_built, draw.regions_requested
+            ));
+        }
+        let mut meshes = Vec::new();
+        if let Some(mesh) = draw.mesh {
+            meshes.push(mesh);
+        }
+        meshes.extend(draw.extra_meshes);
+        let camera = Camera::from_physical_pixels_with_height(WIDTH, HEIGHT, 2.0, [0.0, 1.22])
+            .ok_or("camera")?;
+        renderer.set_camera(camera);
+        let status = renderer.render(draw.quads.as_slice(), &meshes, &[], 1.0, |_| Vec::new());
+        if !matches!(status, FrameStatus::Drawn | FrameStatus::NeedsReconfigure) {
+            return Err(format!("{} render status {status:?}", shot.name));
+        }
+        let (width, height, pixels) = renderer
+            .read_world_color()
+            .ok_or_else(|| format!("{} readback failed", shot.name))?;
+        let image = image::RgbaImage::from_raw(width, height, pixels)
+            .ok_or_else(|| format!("{} image size", shot.name))?;
+        image
+            .save(directory.join(format!("{}.png", shot.name)))
+            .map_err(|err| format!("{} save: {err}", shot.name))?;
+        eprintln!(
+            "FULL_BODY shot={} appearance={:?} facing={:?} activity={:?} rigid={} smooth={} weighted={} verts={} indices={} runs_upper={} deform_us={} prepare_us={} submit_us={} renderer=software_vm_not_native_gpu",
+            shot.name,
+            shot.appearance,
+            shot.facing,
+            entry.state().activity,
+            draw.rigid_regions,
+            draw.smooth_regions,
+            draw.weighted_regions,
+            draw.mesh_vertices,
+            draw.mesh_indices,
+            draw.draw_runs_upper_bound,
+            draw.skin_us,
+            draw.prepare_us,
+            renderer.last_submit_us(),
+        );
         Ok(())
     }
 
