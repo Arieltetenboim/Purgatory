@@ -426,6 +426,7 @@ impl ClientApp {
         let sleeve_arm_texture =
             crate::character_presentation::register_sleeve_arm_texture(&mut asset_runtime)?;
         crate::character_presentation::register_equipment_textures(&mut asset_runtime)?;
+        crate::practice_sword::register_assets(&mut asset_runtime)?;
         let mut monster_sheets = HashMap::new();
         for presentation in registry.iter_monster_presentations() {
             match SpriteSheet::from_sprite_id(&mut asset_runtime, &presentation.sprite_id) {
