@@ -20,10 +20,11 @@ const PNG: &[u8] =
 /// Grip pixel on the paper-doll, image origin top-left, Y down.
 ///
 /// The handle midpoint between the pommel and the crossguard is
-/// `(290.57, 983.43)`. This pivot is 0.07 wu above that midpoint
-/// (`0.07 * PIXELS_PER_UNIT` = 238 px) so the midpoint hangs below GripFront,
-/// into the fist. The fist art hangs below the hand bone; GripFront stays on
-/// the bone. This pixel is the visual pivot, so it lands on GripFront.
+/// `(290.57, 983.43)`. This pivot is 238 px above that midpoint
+/// (`238 / PIXELS_PER_UNIT` ≈ 0.088 wu at 2700 PPU) so the midpoint hangs
+/// below GripFront, into the fist. The fist art hangs below the hand bone;
+/// GripFront stays on the bone. This pixel is the visual pivot, so it lands
+/// on GripFront.
 pub(crate) const GRIP_PIVOT_PX: [f32; 2] = [290.57, 745.43];
 
 /// Authored pixels per world unit.
@@ -73,7 +74,10 @@ mod tests {
         assert_eq!(visual.pivot_px, [290.57, 745.43]);
         let handle_midpoint_y = 983.43_f32;
         let dropped = (handle_midpoint_y - GRIP_PIVOT_PX[1]) / PIXELS_PER_UNIT;
-        assert!((dropped - 0.07).abs() < 1e-4, "{dropped}");
+        assert!(
+            (dropped - (238.0 / PIXELS_PER_UNIT)).abs() < 1e-4,
+            "{dropped}"
+        );
         assert!((visual.pixels_per_unit - PIXELS_PER_UNIT).abs() < f32::EPSILON);
         assert_eq!(visual.dimensions_px, [1254, 1254]);
         let err = register_assets(&mut assets).unwrap_err();

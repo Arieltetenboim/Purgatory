@@ -265,6 +265,8 @@ struct ClientApp {
     neutral_arm_texture: crate::renderer::SpriteTextureId,
     anatomical_arm_texture: crate::renderer::SpriteTextureId,
     sleeve_arm_texture: crate::renderer::SpriteTextureId,
+    smooth_skin_texture: crate::renderer::SpriteTextureId,
+    smooth_sleeve_texture: crate::renderer::SpriteTextureId,
     frontend_base_preview: crate::character_presentation::FrontendCharacterPreview,
     #[cfg(feature = "dev-diagnostics")]
     debug: Option<DebugOverlay>,
@@ -397,6 +399,25 @@ fn topmost_normal_window(
 }
 
 impl ClientApp {
+    fn arm_texture(
+        &self,
+        mesh: crate::character_presentation::ArmMeshKind,
+        surface: crate::character_presentation::ArmSurface,
+        equipment: crate::character_presentation::ArmEquipment,
+    ) -> crate::renderer::SpriteTextureId {
+        use crate::character_presentation::{ArmMeshKind, ArmSurface};
+        match (mesh, surface) {
+            (ArmMeshKind::Smooth, ArmSurface::Anatomical) if equipment.uses_sleeve() => {
+                self.smooth_sleeve_texture
+            }
+            (ArmMeshKind::Smooth, ArmSurface::Anatomical) => self.smooth_skin_texture,
+            (_, ArmSurface::Checker) => self.diagnostic_arm_texture,
+            (_, ArmSurface::Neutral) => self.neutral_arm_texture,
+            (_, ArmSurface::Anatomical) if equipment.uses_sleeve() => self.sleeve_arm_texture,
+            (_, ArmSurface::Anatomical) => self.anatomical_arm_texture,
+        }
+    }
+
     fn new(
         registry: ContentRegistry,
         dialogue_animations: DialogueAnimationCatalog,
@@ -425,7 +446,12 @@ impl ClientApp {
             crate::character_presentation::register_anatomical_arm_texture(&mut asset_runtime)?;
         let sleeve_arm_texture =
             crate::character_presentation::register_sleeve_arm_texture(&mut asset_runtime)?;
+        let smooth_skin_texture =
+            crate::character_presentation::register_smooth_skin_texture(&mut asset_runtime)?;
+        let smooth_sleeve_texture =
+            crate::character_presentation::register_smooth_sleeve_texture(&mut asset_runtime)?;
         crate::character_presentation::register_equipment_textures(&mut asset_runtime)?;
+        crate::character_presentation::register_full_body_assets(&mut asset_runtime)?;
         crate::practice_sword::register_assets(&mut asset_runtime)?;
         let mut monster_sheets = HashMap::new();
         for presentation in registry.iter_monster_presentations() {
@@ -484,6 +510,8 @@ impl ClientApp {
             neutral_arm_texture,
             anatomical_arm_texture,
             sleeve_arm_texture,
+            smooth_skin_texture,
+            smooth_sleeve_texture,
             #[cfg(feature = "dev-diagnostics")]
             debug: None,
             clock: SimulationClock::new(),
@@ -3036,7 +3064,7 @@ impl ClientApp {
         };
 
         let mut quads = Vec::new();
-        let mut mesh_splice: Option<crate::renderer::MeshSplice> = None;
+        let mut mesh_splices: Vec<crate::renderer::MeshSplice> = Vec::new();
         if !on_connection {
             self.interp.sample(Instant::now());
             self.refresh_character_presentation(frame_dt);
@@ -3264,6 +3292,7 @@ impl ClientApp {
                                 .as_ref()
                                 .map(|debug| crate::character_presentation::ArmPrototypeParams {
                                     mode: debug.ui.arm_prototype_mode,
+                                    full_body: debug.ui.full_body_appearance,
                                     wireframe: debug.ui.arm_prototype_wireframe,
                                     elbow: debug.ui.arm_elbow_inspect,
                                     forearm_radians: debug.ui.forearm_proof_playing.then(|| {
@@ -3286,22 +3315,13 @@ impl ClientApp {
                                     landmarks: debug.ui.arm_landmarks,
                                     surface: debug.ui.arm_surface,
                                     equipment: debug.ui.arm_equipment,
-                                    diagnostic: Some(match debug.ui.arm_surface {
-                                        crate::character_presentation::ArmSurface::Checker => {
-                                            self.diagnostic_arm_texture
-                                        }
-                                        crate::character_presentation::ArmSurface::Neutral => {
-                                            self.neutral_arm_texture
-                                        }
-                                        crate::character_presentation::ArmSurface::Anatomical
-                                            if debug.ui.arm_equipment.uses_sleeve() =>
-                                        {
-                                            self.sleeve_arm_texture
-                                        }
-                                        crate::character_presentation::ArmSurface::Anatomical => {
-                                            self.anatomical_arm_texture
-                                        }
-                                    }),
+                                    mesh: debug.ui.arm_mesh,
+                                    validate_geometry: debug.ui.arm_validate_geometry,
+                                    diagnostic: Some(self.arm_texture(
+                                        debug.ui.arm_mesh,
+                                        debug.ui.arm_surface,
+                                        debug.ui.arm_equipment,
+                                    )),
                                     quad_budget: crate::renderer::MAX_QUADS
                                         .saturating_sub(quads.len()),
                                 })
@@ -3321,11 +3341,14 @@ impl ClientApp {
                                 headwear_cell,
                                 params,
                             );
-                            if mesh_splice.is_none()
-                                && let Some(mut mesh) = draw.mesh
-                            {
-                                mesh.before_quad += quads.len();
-                                mesh_splice = Some(mesh);
+                            let quad_base = quads.len();
+                            if let Some(mut mesh) = draw.mesh {
+                                mesh.before_quad += quad_base;
+                                mesh_splices.push(mesh);
+                            }
+                            for mut mesh in draw.extra_meshes {
+                                mesh.before_quad += quad_base;
+                                mesh_splices.push(mesh);
                             }
                             if let Some(debug) = self.debug.as_mut() {
                                 debug.ui.prototype_skin_us = draw.skin_us;
@@ -3341,7 +3364,14 @@ impl ClientApp {
                                 debug.ui.prototype_mesh_vertices = draw.mesh_vertices;
                                 debug.ui.prototype_mesh_indices = draw.mesh_indices;
                                 debug.ui.prototype_mesh_skipped = draw.mesh_skipped;
+                                debug.ui.prototype_rigid_regions = draw.rigid_regions;
+                                debug.ui.prototype_smooth_regions = draw.smooth_regions;
+                                debug.ui.prototype_weighted_regions = draw.weighted_regions;
+                                debug.ui.prototype_draw_runs = draw.draw_runs_upper_bound;
                                 debug.ui.prototype_wireframe_skipped = draw.wireframe_skipped;
+                                debug.ui.prototype_wireframe_sampled = draw.wireframe_sampled;
+                                debug.ui.prototype_wireframe_shown = draw.wireframe_shown;
+                                debug.ui.prototype_wireframe_total = draw.wireframe_total;
                             }
                             quads.extend(draw.quads);
                             continue;
@@ -3837,7 +3867,7 @@ impl ClientApp {
                 let overlay = self.debug.as_mut();
                 renderer.render(
                     &quads,
-                    mesh_splice.as_ref(),
+                    &mesh_splices,
                     &ui_compositions,
                     effective_pixels_per_point(
                         window.scale_factor() as f32,
@@ -3863,7 +3893,7 @@ impl ClientApp {
                 let _ = (&window, on_connection);
                 renderer.render(
                     &quads,
-                    mesh_splice.as_ref(),
+                    &mesh_splices,
                     &ui_compositions,
                     effective_pixels_per_point(
                         window.scale_factor() as f32,

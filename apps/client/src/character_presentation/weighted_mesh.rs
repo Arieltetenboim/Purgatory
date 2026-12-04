@@ -172,6 +172,44 @@ impl ElbowCorrection {
     }
 }
 
+/// `Diagnostic` is the 7×3 procedural mesh. `Smooth` is the fitted art mesh.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum ArmMeshKind {
+    Diagnostic,
+    #[default]
+    Smooth,
+}
+
+impl ArmMeshKind {
+    pub(crate) const ALL: [Self; 2] = [Self::Smooth, Self::Diagnostic];
+
+    #[must_use]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Smooth => "Smooth art",
+            Self::Diagnostic => "Diagnostic 7×3",
+        }
+    }
+}
+
+/// The three deformation strategies stay distinct inside one presentation path.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DeformStrategy {
+    Rigid,
+    SmoothChain,
+    Weighted,
+}
+
+pub(crate) fn deform_strategy(mode: ArmPrototypeMode, mesh: ArmMeshKind) -> DeformStrategy {
+    match mode {
+        ArmPrototypeMode::Original | ArmPrototypeMode::DiagnosticRigid => DeformStrategy::Rigid,
+        ArmPrototypeMode::Weighted => match mesh {
+            ArmMeshKind::Smooth => DeformStrategy::SmoothChain,
+            ArmMeshKind::Diagnostic => DeformStrategy::Weighted,
+        },
+    }
+}
+
 /// Albedo for the one weighted arm. Checker and neutral remain diagnostic.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum ArmSurface {
@@ -236,6 +274,7 @@ impl ArmEquipment {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ArmPrototypeParams {
     pub mode: ArmPrototypeMode,
+    pub full_body: super::full_body::FullBodyAppearance,
     pub wireframe: bool,
     pub elbow: ElbowInspect,
     /// Playing forearm-loop angle. `None` leaves the manual elbow inspect in charge.
@@ -247,14 +286,18 @@ pub(crate) struct ArmPrototypeParams {
     pub landmarks: bool,
     pub surface: ArmSurface,
     pub equipment: ArmEquipment,
+    pub mesh: ArmMeshKind,
     pub diagnostic: Option<SpriteTextureId>,
     pub quad_budget: usize,
+    /// Triangle-sign and width validation. Off unless the overlay asks for it.
+    pub validate_geometry: bool,
 }
 
 impl Default for ArmPrototypeParams {
     fn default() -> Self {
         Self {
             mode: ArmPrototypeMode::Original,
+            full_body: super::full_body::FullBodyAppearance::Legacy,
             wireframe: false,
             elbow: ElbowInspect::Off,
             forearm_radians: None,
@@ -265,8 +308,10 @@ impl Default for ArmPrototypeParams {
             landmarks: false,
             surface: ArmSurface::Anatomical,
             equipment: ArmEquipment::Base,
+            mesh: ArmMeshKind::Smooth,
             diagnostic: None,
             quad_budget: usize::MAX,
+            validate_geometry: false,
         }
     }
 }
@@ -274,7 +319,8 @@ impl Default for ArmPrototypeParams {
 impl ArmPrototypeParams {
     #[must_use]
     pub(crate) fn is_passthrough(self) -> bool {
-        self.mode == ArmPrototypeMode::Original
+        self.full_body == super::full_body::FullBodyAppearance::Legacy
+            && self.mode == ArmPrototypeMode::Original
             && self.elbow == ElbowInspect::Off
             && self.forearm_radians.is_none()
             && self.hand_wander.is_none()
@@ -467,8 +513,14 @@ impl Default for ArmSkinMetrics {
 #[derive(Clone, Debug)]
 pub(crate) struct SkinnedArm {
     pub samples: Vec<SkinnedSample>,
+    /// Centerline integration. Zero on the linear-blend path, which has no centerline.
+    pub curve_us: u32,
+    /// Vertex write, including the sample-buffer clone this path still performs.
+    pub vertex_us: u32,
     pub correct_us: u32,
     pub shade_us: u32,
+    /// Geometry validation. Zero when that pass was not requested.
+    pub metrics_us: u32,
     pub metrics: ArmSkinMetrics,
 }
 
@@ -641,7 +693,7 @@ fn opaque_rect(min_x: f32, max_x: f32, min_y: f32, max_y: f32) -> [[f32; 2]; 4] 
     ]
 }
 
-fn bind_world() -> WorldPose {
+pub(crate) fn bind_world() -> WorldPose {
     let def = humanoid_v0();
     let local = LocalPose::from_bind(def);
     let mut world = WorldPose::new(def);
@@ -864,6 +916,7 @@ pub(crate) fn skin_with(
         .map(|bone| bone.translation)
         .unwrap_or([0.0, 0.0]);
     out.reserve(mesh.vertices.len());
+    let vertex_started = Instant::now();
     for vertex in &mesh.vertices {
         let mut position = [0.0, 0.0];
         for influence in vertex.influence_slice() {
@@ -877,19 +930,31 @@ pub(crate) fn skin_with(
             color: [1.0, 1.0, 1.0, 1.0],
         });
     }
+    let vertex_us = elapsed_at_least_one(vertex_started);
     let layout = &arm_layout().1;
     let baseline: Vec<[f32; 2]> = out.iter().map(|sample| sample.position).collect();
     let correct_started = Instant::now();
-    if options.correction != ElbowCorrection::Off {
+    let correction_ran = options.correction != ElbowCorrection::Off;
+    if correction_ran {
         correct_elbow(out, world, layout, options.correction);
     }
-    let correct_us = elapsed_us(correct_started);
+    let correct_us = if correction_ran {
+        elapsed_at_least_one(correct_started)
+    } else {
+        0
+    };
     let shade_started = Instant::now();
     if options.pose_shading {
         shade_elbow(out, world, layout);
     }
-    let shade_us = elapsed_us(shade_started);
+    let shade_us = if options.pose_shading {
+        elapsed_at_least_one(shade_started)
+    } else {
+        0
+    };
+    let metrics_started = Instant::now();
     let metrics = arm_metrics(&baseline, out, world, layout, options.correction);
+    let metrics_us = elapsed_at_least_one(metrics_started);
     for sample in out.iter_mut() {
         sample.position = scale_about_root(sample.position, root, scale);
         if facing_left {
@@ -898,14 +963,22 @@ pub(crate) fn skin_with(
     }
     Some(SkinnedArm {
         samples: out.clone(),
+        curve_us: 0,
+        vertex_us,
         correct_us,
         shade_us,
+        metrics_us,
         metrics,
     })
 }
 
 fn elapsed_us(started: Instant) -> u32 {
     u32::try_from(started.elapsed().as_micros()).unwrap_or(u32::MAX)
+}
+
+/// A pass that ran reports at least 1µs so a skipped pass stays distinguishable.
+fn elapsed_at_least_one(started: Instant) -> u32 {
+    elapsed_us(started).max(1)
 }
 
 fn correct_elbow(
@@ -2205,5 +2278,26 @@ mod tests {
         let ab = sub(b, a);
         let ac = sub(c, a);
         ab[0] * ac[1] - ab[1] * ac[0]
+    }
+
+    #[test]
+    fn deformation_strategies_stay_distinct() {
+        use super::{ArmMeshKind, ArmPrototypeMode, DeformStrategy, deform_strategy};
+        assert_eq!(
+            deform_strategy(ArmPrototypeMode::Original, ArmMeshKind::Smooth),
+            DeformStrategy::Rigid
+        );
+        assert_eq!(
+            deform_strategy(ArmPrototypeMode::DiagnosticRigid, ArmMeshKind::Smooth),
+            DeformStrategy::Rigid
+        );
+        assert_eq!(
+            deform_strategy(ArmPrototypeMode::Weighted, ArmMeshKind::Smooth),
+            DeformStrategy::SmoothChain
+        );
+        assert_eq!(
+            deform_strategy(ArmPrototypeMode::Weighted, ArmMeshKind::Diagnostic),
+            DeformStrategy::Weighted
+        );
     }
 }

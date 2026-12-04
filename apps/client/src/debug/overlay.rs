@@ -1480,7 +1480,32 @@ fn draw_skeleton_tab(ui: &mut egui::Ui, frame: &DiagnosticsFrame, ui_state: &mut
                     });
             });
             ui.separator();
-            ui.label("Weighted arm prototype");
+            ui.label("Character presentation");
+            egui::ComboBox::from_id_salt("skeleton.full_body.appearance")
+                .selected_text(ui_state.full_body_appearance.as_str())
+                .show_ui(ui, |ui| {
+                    for appearance in crate::character_presentation::FullBodyAppearance::ALL {
+                        ui.selectable_value(
+                            &mut ui_state.full_body_appearance,
+                            appearance,
+                            appearance.as_str(),
+                        );
+                    }
+                });
+            let full_body_active = ui_state.full_body_appearance
+                != crate::character_presentation::FullBodyAppearance::Legacy;
+            if full_body_active {
+                ui.label("Full-body art active: arm-only controls below are inactive.");
+                ui.label(
+                    "Far sleeve is provisional: depth/shading/elbow wrinkles remain ambiguous and resemble the near sleeve. Mirroring does not fix that artwork.",
+                );
+                ui.checkbox(
+                    &mut ui_state.arm_prototype_wireframe,
+                    "Full-body mesh wireframe",
+                );
+            }
+            ui.add_enabled_ui(!full_body_active, |ui| {
+                ui.label("Weighted arm prototype");
             egui::ComboBox::from_id_salt("skeleton.arm.prototype")
                 .selected_text(ui_state.arm_prototype_mode.as_str())
                 .show_ui(ui, |ui| {
@@ -1493,6 +1518,26 @@ fn draw_skeleton_tab(ui: &mut egui::Ui, frame: &DiagnosticsFrame, ui_state: &mut
                     }
                 });
             ui.checkbox(&mut ui_state.arm_prototype_wireframe, "Mesh wireframe");
+            if ui_state.arm_prototype_wireframe {
+                if ui_state.prototype_wireframe_skipped {
+                    ui.label("Wireframe does not fit in the remaining quad budget.");
+                } else if ui_state.prototype_wireframe_sampled {
+                    ui.label(format!(
+                        "Sampled wireframe {} of {} edges",
+                        ui_state.prototype_wireframe_shown, ui_state.prototype_wireframe_total
+                    ));
+                }
+            }
+            ui.horizontal(|ui| {
+                ui.label("Mesh:");
+                egui::ComboBox::from_id_salt("skeleton.arm.mesh")
+                    .selected_text(ui_state.arm_mesh.as_str())
+                    .show_ui(ui, |ui| {
+                        for kind in crate::character_presentation::ArmMeshKind::ALL {
+                            ui.selectable_value(&mut ui_state.arm_mesh, kind, kind.as_str());
+                        }
+                    });
+            });
             ui.horizontal(|ui| {
                 ui.label("Elbow inspect:");
                 egui::ComboBox::from_id_salt("skeleton.arm.elbow")
@@ -1532,31 +1577,42 @@ fn draw_skeleton_tab(ui: &mut egui::Ui, frame: &DiagnosticsFrame, ui_state: &mut
                 &mut ui_state.arm_depth_sample,
                 "Depth sample (upper arm 60°)",
             );
-            ui.horizontal(|ui| {
-                ui.label("Joint correction:");
-                egui::ComboBox::from_id_salt("skeleton.arm.correction")
-                    .selected_text(ui_state.arm_elbow_correction.as_str())
-                    .show_ui(ui, |ui| {
-                        for mode in crate::character_presentation::ElbowCorrection::ALL {
-                            ui.selectable_value(
-                                &mut ui_state.arm_elbow_correction,
-                                mode,
-                                mode.as_str(),
-                            );
-                        }
-                    });
+            let smooth_mesh = ui_state.arm_mesh == crate::character_presentation::ArmMeshKind::Smooth;
+            ui.add_enabled_ui(!smooth_mesh, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Joint correction:");
+                    egui::ComboBox::from_id_salt("skeleton.arm.correction")
+                        .selected_text(ui_state.arm_elbow_correction.as_str())
+                        .show_ui(ui, |ui| {
+                            for mode in crate::character_presentation::ElbowCorrection::ALL {
+                                ui.selectable_value(
+                                    &mut ui_state.arm_elbow_correction,
+                                    mode,
+                                    mode.as_str(),
+                                );
+                            }
+                        });
+                });
             });
+            if smooth_mesh {
+                ui.label("Joint correction does not apply to the smooth centerline.");
+            }
             ui.checkbox(&mut ui_state.arm_pose_shading, "Pose shading");
-            ui.horizontal(|ui| {
-                ui.label("Texture:");
-                egui::ComboBox::from_id_salt("skeleton.arm.surface")
-                    .selected_text(ui_state.arm_surface.as_str())
-                    .show_ui(ui, |ui| {
-                        for mode in crate::character_presentation::ArmSurface::ALL {
-                            ui.selectable_value(&mut ui_state.arm_surface, mode, mode.as_str());
-                        }
-                    });
+            ui.add_enabled_ui(!smooth_mesh, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Texture:");
+                    egui::ComboBox::from_id_salt("skeleton.arm.surface")
+                        .selected_text(ui_state.arm_surface.as_str())
+                        .show_ui(ui, |ui| {
+                            for mode in crate::character_presentation::ArmSurface::ALL {
+                                ui.selectable_value(&mut ui_state.arm_surface, mode, mode.as_str());
+                            }
+                        });
+                });
             });
+            if smooth_mesh {
+                ui.label("Smooth art uses its source texture. Checker and neutral are diagnostic-only.");
+            }
             ui.horizontal(|ui| {
                 ui.label("Equipment:");
                 egui::ComboBox::from_id_salt("skeleton.arm.equipment")
@@ -1568,10 +1624,18 @@ fn draw_skeleton_tab(ui: &mut egui::Ui, frame: &DiagnosticsFrame, ui_state: &mut
                     });
             });
             ui.checkbox(&mut ui_state.arm_landmarks, "Anatomical landmarks");
-            ui.small(
-                "Local character only. Original is the default. Other characters stay rigid. The forearm loop sweeps 0° to 120° and back over 2.5s, and the hand follows that bone. Depth is off while the loop plays. Pause keeps the clock. Correction, shading, texture, equipment, and landmarks do not reset that clock. Legacy width is the previous full-span correction. Anatomical keeps the outer mass and lets the inner side compress. The sleeve reuses this mesh. The bracer and shoulder piece are rigid. Those three are a technical proof, not production art. Judge the silhouette at 1×. Use 4× for gaps, inversions, and alignment.",
+            ui.checkbox(
+                &mut ui_state.arm_validate_geometry,
+                "Geometry validation",
             );
-            if ui_state.prototype_mesh_vertices > 0 {
+            });
+            ui.small(
+                "Local character only; legacy remains the default. Full-body Base, Cloth, and Armored share the evaluated humanoid skeleton. Arms and legs use calibrated SmoothChain fits; head, chest, pelvis, hands, feet, hair, and rigid equipment use authored pivots. The far sleeve is explicitly provisional: its depth, shading, and elbow wrinkles remain ambiguous in the supplied painting. Appearance changes do not reset the animation clock. Judge at 1×; use 4× for connections.",
+            );
+            if ui_state.prototype_mesh_vertices > 0 && !ui_state.arm_validate_geometry {
+                ui.label("Geometry validation off");
+            }
+            if ui_state.prototype_mesh_vertices > 0 && ui_state.arm_validate_geometry {
                 ui.label(format!(
                     "Elbow width {:.0}%   outer {:.0}%   inner {:.0}%   wrist {:.4} wu   new inversions {}",
                     ui_state.prototype_elbow_retention * 100.0,
@@ -1604,6 +1668,13 @@ fn draw_skeleton_tab(ui: &mut egui::Ui, frame: &DiagnosticsFrame, ui_state: &mut
                 } else {
                     ""
                 }
+            ));
+            ui.label(format!(
+                "Regions: rigid {}   SmoothChain {}   weighted {}   draw runs ≤ {}",
+                ui_state.prototype_rigid_regions,
+                ui_state.prototype_smooth_regions,
+                ui_state.prototype_weighted_regions,
+                ui_state.prototype_draw_runs
             ));
             ui.small("1× keeps the 1.15 baseline about planted feet and is the artistic scale. 2× refines the read. 3× and 4× diagnose structural deformation and alignment. They do not change the camera, collision, feet, bind, evaluate, simulation AABB, or animation time.");
             ui.small("Joints are small opaque circular dots under the placeholders.");

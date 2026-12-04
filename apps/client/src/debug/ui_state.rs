@@ -166,6 +166,7 @@ pub struct DebugUiState {
     pub headwear_side_cell: u8,
     /// DEV-only near-arm prototype. Default keeps the rigid sprites.
     pub arm_prototype_mode: crate::character_presentation::ArmPrototypeMode,
+    pub full_body_appearance: crate::character_presentation::FullBodyAppearance,
     pub arm_prototype_wireframe: bool,
     pub arm_elbow_inspect: crate::character_presentation::ElbowInspect,
     pub arm_depth_sample: bool,
@@ -179,7 +180,10 @@ pub struct DebugUiState {
     pub arm_pose_shading: bool,
     pub arm_surface: crate::character_presentation::ArmSurface,
     pub arm_equipment: crate::character_presentation::ArmEquipment,
+    pub arm_mesh: crate::character_presentation::ArmMeshKind,
     pub arm_landmarks: bool,
+    /// Expensive triangle validation. Off unless requested.
+    pub arm_validate_geometry: bool,
     pub prototype_correct_us: u32,
     pub prototype_shade_us: u32,
     pub prototype_elbow_retention: f32,
@@ -194,7 +198,14 @@ pub struct DebugUiState {
     pub prototype_mesh_vertices: u32,
     pub prototype_mesh_indices: u32,
     pub prototype_mesh_skipped: bool,
+    pub prototype_rigid_regions: u32,
+    pub prototype_smooth_regions: u32,
+    pub prototype_weighted_regions: u32,
+    pub prototype_draw_runs: u32,
     pub prototype_wireframe_skipped: bool,
+    pub prototype_wireframe_sampled: bool,
+    pub prototype_wireframe_shown: u32,
+    pub prototype_wireframe_total: u32,
     pub sections: DebugSectionMap,
     /// Center-screen toast for Reset / Reanchor / Channel. Not drawn in the Debug window.
     pub dev_action_flash_text: String,
@@ -285,6 +296,7 @@ impl Default for DebugUiState {
             debug_tuning_send_speed_next: true,
             headwear_side_cell: 0,
             arm_prototype_mode: crate::character_presentation::ArmPrototypeMode::Original,
+            full_body_appearance: crate::character_presentation::FullBodyAppearance::Legacy,
             arm_prototype_wireframe: false,
             arm_elbow_inspect: crate::character_presentation::ElbowInspect::Off,
             arm_depth_sample: false,
@@ -296,7 +308,9 @@ impl Default for DebugUiState {
             arm_pose_shading: false,
             arm_surface: crate::character_presentation::ArmSurface::Anatomical,
             arm_equipment: crate::character_presentation::ArmEquipment::Base,
+            arm_mesh: crate::character_presentation::ArmMeshKind::Smooth,
             arm_landmarks: false,
+            arm_validate_geometry: false,
             prototype_correct_us: 0,
             prototype_shade_us: 0,
             prototype_elbow_retention: 1.0,
@@ -311,7 +325,14 @@ impl Default for DebugUiState {
             prototype_mesh_vertices: 0,
             prototype_mesh_indices: 0,
             prototype_mesh_skipped: false,
+            prototype_rigid_regions: 0,
+            prototype_smooth_regions: 0,
+            prototype_weighted_regions: 0,
+            prototype_draw_runs: 0,
             prototype_wireframe_skipped: false,
+            prototype_wireframe_sampled: false,
+            prototype_wireframe_shown: 0,
+            prototype_wireframe_total: 0,
             sections: DebugSectionMap::default(),
             dev_action_flash_text: String::new(),
             dev_action_flash_until: None,
@@ -564,6 +585,11 @@ mod tests {
         assert!((ui.forearm_proof_elapsed - 1.2).abs() < 1e-6);
         assert!((ui.arm_hand_wander_elapsed - 0.4).abs() < 1e-6);
         assert!((ui.selected_animation_sample_t - 0.37).abs() < 1e-6);
+        for appearance in crate::character_presentation::FullBodyAppearance::ALL {
+            ui.full_body_appearance = appearance;
+            assert!((ui.selected_animation_sample_t - 0.37).abs() < 1e-6);
+            assert!((ui.forearm_proof_elapsed - 1.2).abs() < 1e-6);
+        }
     }
 
     #[test]

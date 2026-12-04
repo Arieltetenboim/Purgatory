@@ -22,6 +22,9 @@ pub use gpu::{
     DrawQuad, FrameStatus, MAX_MESH_INDICES, MAX_MESH_VERTICES, MAX_QUADS, MeshSplice, MeshVertex,
     Renderer, SpriteTextureId, WorldMsaa,
 };
+#[cfg(test)]
+#[allow(unused_imports)]
+pub(crate) use gpu::{WorldPackStats, pack_world_stats};
 #[allow(unused_imports)] // DEV overlay / diagnostics assemble; shipping may omit consumers
 pub use parallax::{
     PARALLAX_FAR, PARALLAX_MID, PARALLAX_NEAR, parallax_debug_quads, parallax_quads,

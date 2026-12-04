@@ -10,11 +10,10 @@ use purgatory_skeleton::{
     torso_local_corners,
 };
 
-use super::weighted_mesh::{
-    ANATOMICAL_ARM_KEY, ARM_ROW_ELBOW, ARM_ROW_SHOULDER, ARM_ROW_WRIST, BRACER_LOCAL,
-    DIAGNOSTIC_HEIGHT, DIAGNOSTIC_WIDTH, PAULDRON_LOCAL, SLEEVE_ARM_KEY, anatomical_arm_image,
-    arm_joint_indices, near_arm_mesh, sleeve_arm_image,
+use super::smooth_arm::{
+    SmoothSurface, smooth_arm_image, smooth_authoring_view, smooth_manifest_json,
 };
+use super::weighted_mesh::{BRACER_LOCAL, PAULDRON_LOCAL};
 
 pub(crate) struct ArmAuthoringBundle {
     pub clean: RgbaImage,
@@ -32,24 +31,26 @@ pub(crate) struct ArmAuthoringBundle {
 
 #[must_use]
 pub(crate) fn arm_authoring_bundle() -> ArmAuthoringBundle {
-    let mesh = near_arm_mesh();
-    let joints = arm_joint_indices();
-    let (clean, mask, annotated) = raster_arm(mesh, joints);
-    let uv = raster_uv(mesh, joints);
-    let (character_clean, character_annotated) = raster_character(mesh, joints);
-    let manifest = manifest_json(mesh, joints);
+    let view = smooth_authoring_view();
+    let landmarks = [view.shoulder, view.elbow, view.wrist];
+    let (clean, mask, annotated) = raster_arm(&view.positions, &view.indices, landmarks);
+    let texture = smooth_arm_image(SmoothSurface::Skin);
+    let sleeve = smooth_arm_image(SmoothSurface::Sleeve);
+    let uv = raster_uv(&texture, &view.uvs, landmarks);
+    let (character_clean, character_annotated) =
+        raster_character(&view.positions, &view.indices, landmarks);
     ArmAuthoringBundle {
         clean,
         mask,
         annotated,
         uv,
-        texture: anatomical_arm_image(),
-        sleeve: sleeve_arm_image(),
+        texture,
+        sleeve,
         bracer: bracer_local_template(),
         pauldron: pauldron_local_template(),
         character_clean,
         character_annotated,
-        manifest,
+        manifest: smooth_manifest_json(),
     }
 }
 
@@ -76,100 +77,16 @@ pub(crate) fn write_arm_authoring(directory: &std::path::Path) -> Result<(), Str
     std::fs::write(directory.join("manifest.json"), bundle.manifest).map_err(|err| err.to_string())
 }
 
-fn manifest_json(mesh: &super::weighted_mesh::WeightedMesh, joints: [usize; 7]) -> String {
-    let vertices: Vec<serde_json::Value> = mesh
-        .vertices()
-        .iter()
-        .enumerate()
-        .map(|(index, vertex)| {
-            serde_json::json!({
-                "index": index,
-                "position": vertex.position,
-                "uv": vertex.uv,
-                "weights": vertex.influence_slice().iter().map(|influence| {
-                    serde_json::json!({
-                        "bone": influence.bone.as_usize(),
-                        "weight": influence.weight,
-                    })
-                }).collect::<Vec<_>>(),
-            })
-        })
-        .collect();
-    let triangles: Vec<[u16; 3]> = mesh
-        .indices()
-        .chunks(3)
-        .map(|triangle| [triangle[0], triangle[1], triangle[2]])
-        .collect();
-    let shoulder = mesh.vertices()[joints[ARM_ROW_SHOULDER]].position;
-    let elbow = mesh.vertices()[joints[ARM_ROW_ELBOW]].position;
-    let wrist = mesh.vertices()[joints[ARM_ROW_WRIST]].position;
-    let value = serde_json::json!({
-        "kind": "purgatory_arm_v2_authoring",
-        "status": "diagnostic_template",
-        "not_production_art": true,
-        "reference_image": "Graphic/character/reference/approved_clothed_chibi_beside_mannequin.png",
-        "coordinate_space": {
-            "bind_world": "Humanoid v0 bind, root at the origin, +Y up, +X toward screen right, right-facing",
-            "texture": {
-                "width": DIAGNOSTIC_WIDTH,
-                "height": DIAGNOSTIC_HEIGHT,
-                "origin": "pixel (0,0) is U=0 V=0, the outer shoulder",
-                "u": "0 outer side, 0.5 bone column, 1 inner side",
-                "v": "0 shoulder joint, 1 wrist joint, increasing toward the wrist",
-                "row_zero": "top of the PNG"
-            },
-            "attachment": "bone local, +Y up, the child bone lies toward -Y, pivot at the bone origin",
-            "template_png": "+Y is up. Magenta marks an attachment pivot."
-        },
-        "mesh": {
-            "rows": 7,
-            "columns": 3,
-            "note": "Current near-arm fixture, not an engine vertex limit.",
-            "vertices": vertices,
-            "triangles": triangles
-        },
-        "landmarks": {
-            "shoulder": { "vertex": joints[ARM_ROW_SHOULDER], "position": shoulder, "color": "red" },
-            "elbow": { "vertex": joints[ARM_ROW_ELBOW], "position": elbow, "color": "yellow" },
-            "wrist": { "vertex": joints[ARM_ROW_WRIST], "position": wrist, "color": "blue" }
-        },
-        "textures": {
-            "anatomical": ANATOMICAL_ARM_KEY,
-            "sleeve": SLEEVE_ARM_KEY
-        },
-        "attachments": {
-            "bracer": {
-                "bone": "lower_arm_front",
-                "behavior": "rigid",
-                "local_corners": BRACER_LOCAL,
-                "pivot": [0.0, 0.0]
-            },
-            "pauldron": {
-                "bone": "upper_arm_front",
-                "behavior": "rigid",
-                "local_corners": PAULDRON_LOCAL,
-                "pivot": [0.0, 0.0],
-                "note": "Stays on the outer shoulder. +Y extent is 0.006 so a forward upper-arm swing does not enter the head. A large attack swing still carries this rigid plate across the torso; that is a parent-bone limit, not a second shoulder bone."
-            }
-        }
-    });
-    serde_json::to_string_pretty(&value).expect("authoring manifest serializes")
-}
-
 fn raster_arm(
-    mesh: &super::weighted_mesh::WeightedMesh,
-    joints: [usize; 7],
+    points: &[[f32; 2]],
+    indices: &[u16],
+    landmarks: [usize; 3],
 ) -> (RgbaImage, RgbaImage, RgbaImage) {
-    let points: Vec<[f32; 2]> = mesh
-        .vertices()
-        .iter()
-        .map(|vertex| vertex.position)
-        .collect();
-    let (origin, scale, width, height) = frame(&points, 420.0, 28);
+    let (origin, scale, width, height) = frame(points, 420.0, 28);
     let mut clean = RgbaImage::new(width, height);
     let mut mask = RgbaImage::new(width, height);
     let mut annotated = RgbaImage::new(width, height);
-    for triangle in mesh.indices().chunks(3) {
+    for triangle in indices.chunks(3) {
         let a = px(points[usize::from(triangle[0])], origin, scale);
         let b = px(points[usize::from(triangle[1])], origin, scale);
         let c = px(points[usize::from(triangle[2])], origin, scale);
@@ -177,7 +94,7 @@ fn raster_arm(
         fill_triangle(&mut mask, a, b, c, Rgba([255, 255, 255, 255]));
         fill_triangle(&mut annotated, a, b, c, Rgba([210, 186, 164, 255]));
     }
-    for triangle in mesh.indices().chunks(3) {
+    for triangle in indices.chunks(3) {
         let corners = [
             px(points[usize::from(triangle[0])], origin, scale),
             px(points[usize::from(triangle[1])], origin, scale),
@@ -194,57 +111,48 @@ fn raster_arm(
     }
     paint_dot(
         &mut annotated,
-        px(points[joints[ARM_ROW_SHOULDER]], origin, scale),
+        px(points[landmarks[0]], origin, scale),
         Rgba([210, 48, 42, 255]),
     );
     paint_dot(
         &mut annotated,
-        px(points[joints[ARM_ROW_ELBOW]], origin, scale),
+        px(points[landmarks[1]], origin, scale),
         Rgba([230, 190, 40, 255]),
     );
     paint_dot(
         &mut annotated,
-        px(points[joints[ARM_ROW_WRIST]], origin, scale),
+        px(points[landmarks[2]], origin, scale),
         Rgba([40, 90, 210, 255]),
     );
     (clean, mask, annotated)
 }
 
-fn raster_uv(mesh: &super::weighted_mesh::WeightedMesh, joints: [usize; 7]) -> RgbaImage {
-    let scale = 4u32;
-    let mut image = RgbaImage::new(DIAGNOSTIC_WIDTH * scale, DIAGNOSTIC_HEIGHT * scale);
-    let source = anatomical_arm_image();
-    for y in 0..DIAGNOSTIC_HEIGHT {
-        for x in 0..DIAGNOSTIC_WIDTH {
-            let pixel = *source.get_pixel(x, y);
-            for oy in 0..scale {
-                for ox in 0..scale {
-                    image.put_pixel(x * scale + ox, y * scale + oy, pixel);
-                }
-            }
-        }
-    }
-    for vertex in mesh.vertices() {
-        let x = (vertex.uv[0] * (DIAGNOSTIC_WIDTH - 1) as f32 * scale as f32).round() as i32;
-        let y = (vertex.uv[1] * (DIAGNOSTIC_HEIGHT - 1) as f32 * scale as f32).round() as i32;
-        paint_dot(&mut image, (x, y), Rgba([20, 20, 20, 255]));
+fn raster_uv(source: &RgbaImage, uvs: &[[f32; 2]], landmarks: [usize; 3]) -> RgbaImage {
+    let mut image = source.clone();
+    let width = (image.width().saturating_sub(1)) as f32;
+    let height = (image.height().saturating_sub(1)) as f32;
+    for uv in uvs {
+        let x = (uv[0] * width).round() as i32;
+        let y = (uv[1] * height).round() as i32;
+        paint_dot(&mut image, (x, y), Rgba([20, 20, 20, 180]));
     }
     for (index, color) in [
-        (joints[ARM_ROW_SHOULDER], Rgba([210, 48, 42, 255])),
-        (joints[ARM_ROW_ELBOW], Rgba([230, 190, 40, 255])),
-        (joints[ARM_ROW_WRIST], Rgba([40, 90, 210, 255])),
+        (landmarks[0], Rgba([210, 48, 42, 255])),
+        (landmarks[1], Rgba([230, 190, 40, 255])),
+        (landmarks[2], Rgba([40, 90, 210, 255])),
     ] {
-        let vertex = &mesh.vertices()[index];
-        let x = (vertex.uv[0] * (DIAGNOSTIC_WIDTH - 1) as f32 * scale as f32).round() as i32;
-        let y = (vertex.uv[1] * (DIAGNOSTIC_HEIGHT - 1) as f32 * scale as f32).round() as i32;
+        let uv = uvs[index];
+        let x = (uv[0] * width).round() as i32;
+        let y = (uv[1] * height).round() as i32;
         paint_dot(&mut image, (x, y), color);
     }
     image
 }
 
 fn raster_character(
-    mesh: &super::weighted_mesh::WeightedMesh,
-    joints: [usize; 7],
+    positions: &[[f32; 2]],
+    indices: &[u16],
+    landmarks: [usize; 3],
 ) -> (RgbaImage, RgbaImage) {
     let world = bind_pose();
     let mut points = Vec::new();
@@ -268,7 +176,7 @@ fn raster_character(
     for corner in head_local_corners() {
         points.push(world.get(HEAD).unwrap().transform_point(corner));
     }
-    points.extend(mesh.vertices().iter().map(|vertex| vertex.position));
+    points.extend_from_slice(positions);
     let (origin, scale, width, height) = frame(&points, 220.0, 24);
     let mut clean = RgbaImage::new(width, height);
     let mut annotated = RgbaImage::new(width, height);
@@ -301,16 +209,11 @@ fn raster_character(
         draw_line(&mut clean, a, b, Rgba([92, 74, 60, 255]));
         draw_line(&mut annotated, a, b, Rgba([92, 74, 60, 255]));
     }
-    let arm: Vec<[f32; 2]> = mesh
-        .vertices()
-        .iter()
-        .map(|vertex| vertex.position)
-        .collect();
-    for triangle in mesh.indices().chunks(3) {
+    for triangle in indices.chunks(3) {
         let corners = [
-            px(arm[usize::from(triangle[0])], origin, scale),
-            px(arm[usize::from(triangle[1])], origin, scale),
-            px(arm[usize::from(triangle[2])], origin, scale),
+            px(positions[usize::from(triangle[0])], origin, scale),
+            px(positions[usize::from(triangle[1])], origin, scale),
+            px(positions[usize::from(triangle[2])], origin, scale),
         ];
         fill_triangle(
             &mut clean,
@@ -329,17 +232,17 @@ fn raster_character(
     }
     paint_dot(
         &mut annotated,
-        px(arm[joints[ARM_ROW_SHOULDER]], origin, scale),
+        px(positions[landmarks[0]], origin, scale),
         Rgba([210, 48, 42, 255]),
     );
     paint_dot(
         &mut annotated,
-        px(arm[joints[ARM_ROW_ELBOW]], origin, scale),
+        px(positions[landmarks[1]], origin, scale),
         Rgba([230, 190, 40, 255]),
     );
     paint_dot(
         &mut annotated,
-        px(arm[joints[ARM_ROW_WRIST]], origin, scale),
+        px(positions[landmarks[2]], origin, scale),
         Rgba([40, 90, 210, 255]),
     );
     let shoulder = world.get(UPPER_ARM_FRONT).unwrap();
@@ -516,18 +419,23 @@ mod tests {
     fn manifest_matches_the_fixture_and_is_not_production_art() {
         let bundle = arm_authoring_bundle();
         let value: serde_json::Value = serde_json::from_str(&bundle.manifest).unwrap();
-        assert_eq!(value["status"], "diagnostic_template");
+        assert_eq!(value["status"], "smooth_art_candidate");
         assert_eq!(value["not_production_art"], true);
+        assert_eq!(value["mesh"]["rows"], 97);
+        assert_eq!(value["mesh"]["columns"], 17);
+        assert_eq!(value["mesh"]["vertices"].as_array().unwrap().len(), 17 * 97);
+        assert_eq!(value["mesh"]["triangles"].as_array().unwrap().len(), 3072);
         assert_eq!(
-            value["mesh"]["vertices"].as_array().unwrap().len(),
-            near_arm_mesh().vertices().len()
+            value["coordinate_space"]["texture"]["skin"]["width"],
+            bundle.texture.width()
         );
-        assert_eq!(
-            value["mesh"]["triangles"].as_array().unwrap().len() * 3,
-            near_arm_mesh().indices().len()
+        assert!(bundle.texture.width() > 64);
+        assert!(
+            value["deformation"]
+                .as_str()
+                .unwrap()
+                .contains("curved centerline")
         );
-        assert_eq!(value["coordinate_space"]["texture"]["width"], 64);
-        assert_eq!(value["coordinate_space"]["texture"]["height"], 160);
         assert!(bundle.mask.pixels().any(|pixel| pixel[3] == 255));
         assert!(bundle.clean.pixels().any(|pixel| pixel[3] == 0));
         assert!(bundle.bracer.width() > 8);
