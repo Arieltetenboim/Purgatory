@@ -14,6 +14,7 @@
 //! carried wrist so the hand meets the mesh. The whole shape is then carried
 //! by the upper-arm world transform.
 
+use std::collections::BTreeSet;
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -33,6 +34,12 @@ pub(crate) const SMOOTH_SLEEVE_KEY: &str = "dev.weighted_arm.smooth_sleeve";
 
 const COLS: usize = 17;
 const ROWS: usize = 97;
+/// Runtime grid. The authored 17×97 art stays the reference. 5×33 kept the
+/// silhouette edges, the spine, and the landmark rows. At scale 1.15 its
+/// worst pose was about 0.15 screen pixels from the dense mesh, with no new
+/// inversions. Three-column grids missed the wrist tolerance and are not used.
+const PRESENTATION_COLS: usize = 5;
+const PRESENTATION_ROWS: usize = 33;
 const TRANSITION_PX: f32 = 360.0;
 /// Source Y of the shoulder joint inside the rounded cap, not the cap tip.
 const SHOULDER_SOURCE_Y: f32 = 48.0;
@@ -72,6 +79,15 @@ struct FittedArm {
     elbow_vertex: usize,
     wrist_vertex: usize,
     elbow_row: usize,
+    cols: usize,
+    rows: usize,
+    /// Source-pixel step used by the centerline integral. Matches the authored
+    /// grid so a coarser row set follows the same curve.
+    integration_ds: f32,
+    /// Bind-pose triangle areas. Reused so validation does not rebuild them.
+    bind_signs: Vec<f32>,
+    /// Unique triangle edges, ordered `(min, max)`.
+    edges: Vec<(u16, u16)>,
     image: RgbaImage,
 }
 
@@ -148,6 +164,12 @@ fn fit_arm(candidate: &CandidateFile, image: RgbaImage) -> FittedArm {
     let row_s: Vec<f32> = (0..ROWS)
         .map(|row| candidate.vertices[row * COLS][1] - elbow_y)
         .collect();
+    let integration_ds = if row_s.len() >= 2 {
+        (row_s[1] - row_s[0]).abs() / SUBSTEPS as f32
+    } else {
+        1.0
+    }
+    .max(1.0e-4);
     let elbow_row = row_s
         .iter()
         .enumerate()
@@ -176,7 +198,7 @@ fn fit_arm(candidate: &CandidateFile, image: RgbaImage) -> FittedArm {
     for triangle in &candidate.triangles {
         indices.extend_from_slice(triangle);
     }
-    FittedArm {
+    let fitted = FittedArm {
         local_rest,
         uvs: candidate.uv.clone(),
         indices,
@@ -192,8 +214,14 @@ fn fit_arm(candidate: &CandidateFile, image: RgbaImage) -> FittedArm {
         elbow_vertex,
         wrist_vertex,
         elbow_row,
+        cols: COLS,
+        rows: ROWS,
+        integration_ds,
+        bind_signs: Vec::new(),
+        edges: Vec::new(),
         image,
-    }
+    };
+    finish_topology(fitted)
 }
 
 fn nearest(points: &[[f32; 2]], target: [f32; 2]) -> usize {
@@ -259,6 +287,24 @@ fn arm(surface: SmoothSurface) -> &'static FittedArm {
     }
 }
 
+fn active_arms() -> &'static (FittedArm, FittedArm) {
+    static ACTIVE: OnceLock<(FittedArm, FittedArm)> = OnceLock::new();
+    ACTIVE.get_or_init(|| {
+        let (skin, sleeve) = arms();
+        (
+            resample_arm(skin, PRESENTATION_COLS, PRESENTATION_ROWS).arm,
+            resample_arm(sleeve, PRESENTATION_COLS, PRESENTATION_ROWS).arm,
+        )
+    })
+}
+
+fn active_arm(surface: SmoothSurface) -> &'static FittedArm {
+    match surface {
+        SmoothSurface::Skin => &active_arms().0,
+        SmoothSurface::Sleeve => &active_arms().1,
+    }
+}
+
 pub(crate) fn smooth_arm_image(surface: SmoothSurface) -> RgbaImage {
     arm(surface).image.clone()
 }
@@ -276,11 +322,11 @@ pub(crate) fn register_smooth_sleeve_texture(
 }
 
 pub(crate) fn smooth_indices(surface: SmoothSurface) -> &'static [u16] {
-    &arm(surface).indices
+    &active_arm(surface).indices
 }
 
 pub(crate) fn smooth_landmark_indices(surface: SmoothSurface) -> [usize; 3] {
-    let fitted = arm(surface);
+    let fitted = active_arm(surface);
     [
         fitted.shoulder_vertex,
         fitted.elbow_vertex,
@@ -292,13 +338,13 @@ pub(crate) fn smooth_landmark_indices(surface: SmoothSurface) -> [usize; 3] {
 pub(crate) fn source_curve_positions(surface: SmoothSurface, degrees: f32) -> Vec<[f32; 2]> {
     let fitted = arm(surface);
     let theta = degrees.to_radians();
-    let centers = integrate_source(&fitted.row_s, theta);
+    let centers = integrate_source(&fitted.row_s, theta, fitted.integration_ds);
     fitted
         .source
         .iter()
         .enumerate()
         .map(|(index, point)| {
-            let row = index / COLS;
+            let row = index / fitted.cols;
             let beta = heading(fitted.row_s[row], theta);
             let lateral = point[0] - fitted.elbow_x;
             let side = source_lateral(beta);
@@ -310,7 +356,7 @@ pub(crate) fn source_curve_positions(surface: SmoothSurface, degrees: f32) -> Ve
         .collect()
 }
 
-fn integrate_source(row_s: &[f32], theta: f32) -> Vec<[f32; 2]> {
+fn integrate_source(row_s: &[f32], theta: f32, integration_ds: f32) -> Vec<[f32; 2]> {
     // Offsets from (elbow_x, elbow_y). Rest Y equals the source s.
     let mut centers = Vec::with_capacity(row_s.len());
     centers.push([0.0, row_s[0]]);
@@ -320,16 +366,18 @@ fn integrate_source(row_s: &[f32], theta: f32) -> Vec<[f32; 2]> {
             row_s[row - 1],
             row_s[row],
             theta,
+            integration_ds,
         ));
     }
     centers
 }
 
-fn step_source(start: [f32; 2], s0: f32, s1: f32, theta: f32) -> [f32; 2] {
+fn step_source(start: [f32; 2], s0: f32, s1: f32, theta: f32, integration_ds: f32) -> [f32; 2] {
     let mut cursor = start;
     let mut s = s0;
-    let ds = (s1 - s0) / SUBSTEPS as f32;
-    for _ in 0..SUBSTEPS {
+    let steps = substep_count(s0, s1, integration_ds);
+    let ds = (s1 - s0) / steps as f32;
+    for _ in 0..steps {
         let mid = s + ds * 0.5;
         let beta = heading(mid, theta);
         cursor[0] += beta.sin() * ds;
@@ -347,6 +395,11 @@ fn heading(s: f32, theta: f32) -> f32 {
     theta * smoothstep((s + TRANSITION_PX * 0.5) / TRANSITION_PX)
 }
 
+fn substep_count(s0: f32, s1: f32, integration_ds: f32) -> usize {
+    let ds = integration_ds.max(1.0e-4);
+    ((s1 - s0).abs() / ds).ceil().max(1.0) as usize
+}
+
 fn smoothstep(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
@@ -359,11 +412,31 @@ pub(crate) fn skin_smooth(
     scale: f32,
     facing_left: bool,
     pose_shading: bool,
+    validate: bool,
+    out: &mut Vec<SkinnedSample>,
+) -> Option<SkinnedArm> {
+    skin_fitted(
+        active_arm(surface),
+        world,
+        scale,
+        facing_left,
+        pose_shading,
+        validate,
+        out,
+    )
+}
+
+fn skin_fitted(
+    fitted: &FittedArm,
+    world: &WorldPose,
+    scale: f32,
+    facing_left: bool,
+    pose_shading: bool,
+    validate: bool,
     out: &mut Vec<SkinnedSample>,
 ) -> Option<SkinnedArm> {
     let upper = world.get(UPPER_ARM_FRONT)?;
     let forearm = world.get(LOWER_ARM_FRONT)?;
-    let fitted = arm(surface);
     let carried_wrist = forearm.transform_point(BIND_HAND_FRONT.translation);
     let elbow_local = upper.inverse().transform_point(forearm.translation);
     let wrist_local = upper.inverse().transform_point(carried_wrist);
@@ -391,14 +464,29 @@ pub(crate) fn skin_smooth(
         let vertex_us = elapsed_at_least_one(vertex_started);
         let shade_us = if pose_shading {
             let shade_started = Instant::now();
-            shade_smooth(out, &fitted.source, fitted.elbow_x, &fitted.row_s, theta);
+            shade_smooth(
+                out,
+                &fitted.source,
+                fitted.cols,
+                fitted.elbow_x,
+                &fitted.row_s,
+                theta,
+            );
             elapsed_at_least_one(shade_started)
         } else {
             0
         };
         let metrics_started = Instant::now();
-        let metrics = smooth_metrics(fitted, world, &fitted.local_rest, theta);
-        let metrics_us = elapsed_at_least_one(metrics_started);
+        let metrics = if validate {
+            smooth_metrics(fitted, world, &fitted.local_rest, theta)
+        } else {
+            ArmSkinMetrics::default()
+        };
+        let metrics_us = if validate {
+            elapsed_at_least_one(metrics_started)
+        } else {
+            0
+        };
         let root = world
             .get(purgatory_skeleton::ROOT)
             .map(|bone| bone.translation)
@@ -410,7 +498,7 @@ pub(crate) fn skin_smooth(
             }
         }
         return Some(SkinnedArm {
-            samples: out.clone(),
+            samples: std::mem::take(out),
             curve_us: 0,
             vertex_us,
             correct_us: 0,
@@ -426,6 +514,7 @@ pub(crate) fn skin_smooth(
         axis,
         scale_upper,
         scale_lower,
+        integration_ds: fitted.integration_ds,
     };
     let centers = integrate_local(&fitted.row_s, &curve);
     let wrist_center = spine_at(&fitted.row_s, &centers, fitted.wrist_s, &curve);
@@ -434,9 +523,12 @@ pub(crate) fn skin_smooth(
     let vertex_started = Instant::now();
     out.clear();
     out.reserve(fitted.source.len());
-    let mut posed_local = Vec::with_capacity(fitted.source.len());
+    let mut posed_local = Vec::new();
+    if validate {
+        posed_local.reserve(fitted.source.len());
+    }
     for (index, point) in fitted.source.iter().enumerate() {
-        let row = index / COLS;
+        let row = index / fitted.cols;
         let s = fitted.row_s[row];
         let beta = heading(s, theta);
         let lateral = (point[0] - fitted.elbow_x) * fitted.scale_lateral;
@@ -446,7 +538,9 @@ pub(crate) fn skin_smooth(
             position,
             scale_vec(delta, smoothstep((s + TRANSITION_PX * 0.5) / TRANSITION_PX)),
         );
-        posed_local.push(position);
+        if validate {
+            posed_local.push(position);
+        }
         out.push(SkinnedSample {
             position: upper.transform_point(position),
             uv: fitted.uvs[index],
@@ -456,14 +550,29 @@ pub(crate) fn skin_smooth(
     let vertex_us = elapsed_at_least_one(vertex_started);
     let shade_us = if pose_shading {
         let shade_started = Instant::now();
-        shade_smooth(out, &fitted.source, fitted.elbow_x, &fitted.row_s, theta);
+        shade_smooth(
+            out,
+            &fitted.source,
+            fitted.cols,
+            fitted.elbow_x,
+            &fitted.row_s,
+            theta,
+        );
         elapsed_at_least_one(shade_started)
     } else {
         0
     };
     let metrics_started = Instant::now();
-    let metrics = smooth_metrics(fitted, world, &posed_local, theta);
-    let metrics_us = elapsed_at_least_one(metrics_started);
+    let metrics = if validate {
+        smooth_metrics(fitted, world, &posed_local, theta)
+    } else {
+        ArmSkinMetrics::default()
+    };
+    let metrics_us = if validate {
+        elapsed_at_least_one(metrics_started)
+    } else {
+        0
+    };
     let root = world
         .get(purgatory_skeleton::ROOT)
         .map(|bone| bone.translation)
@@ -475,7 +584,7 @@ pub(crate) fn skin_smooth(
         }
     }
     Some(SkinnedArm {
-        samples: out.clone(),
+        samples: std::mem::take(out),
         curve_us,
         vertex_us,
         correct_us: 0,
@@ -499,6 +608,7 @@ struct Curve {
     axis: [f32; 2],
     scale_upper: f32,
     scale_lower: f32,
+    integration_ds: f32,
 }
 
 fn integrate_local(row_s: &[f32], curve: &Curve) -> Vec<[f32; 2]> {
@@ -541,9 +651,9 @@ fn rest_spine(s: f32, curve: &Curve) -> [f32; 2] {
 fn step_local(start: [f32; 2], s0: f32, s1: f32, curve: &Curve) -> [f32; 2] {
     let mut cursor = start;
     let mut s = s0;
-    let steps = SUBSTEPS.max(1) as f32;
-    let ds = (s1 - s0) / steps;
-    for _ in 0..SUBSTEPS {
+    let steps = substep_count(s0, s1, curve.integration_ds);
+    let ds = (s1 - s0) / steps as f32;
+    for _ in 0..steps {
         let mid = s + ds * 0.5;
         let beta = heading(mid, curve.theta);
         let heading_dir = rotate(curve.axis, beta);
@@ -557,6 +667,7 @@ fn step_local(start: [f32; 2], s0: f32, s1: f32, curve: &Curve) -> [f32; 2] {
 fn shade_smooth(
     samples: &mut [SkinnedSample],
     source: &[[f32; 2]],
+    cols: usize,
     elbow_x: f32,
     row_s: &[f32],
     theta: f32,
@@ -565,9 +676,10 @@ fn shade_smooth(
     if magnitude <= 1.0e-4 {
         return;
     }
+    let cols = cols.max(1);
     let inside_sign = if theta >= 0.0 { 1.0 } else { -1.0 };
     for (index, sample) in samples.iter_mut().enumerate() {
-        let s = row_s[index / COLS];
+        let s = row_s[index / cols];
         let lateral = source[index][0] - elbow_x;
         let falloff = (1.0 - (s.abs() / (TRANSITION_PX * 0.5)).clamp(0.0, 1.0)).powi(2);
         let inside = if lateral * inside_sign > 0.0 {
@@ -598,26 +710,21 @@ fn smooth_metrics(
     let wrist_world = upper.transform_point(posed_local[fitted.wrist_vertex]);
     let wrist_error = distance(wrist_world, carried);
     let row = fitted.elbow_row;
-    let bind_width = row_width(&fitted.local_rest, row);
-    let posed_width = row_width(posed_local, row);
+    let bind_width = row_width(&fitted.local_rest, row, fitted.cols);
+    let posed_width = row_width(posed_local, row, fitted.cols);
     let ratio = if bind_width > 1.0e-5 {
         posed_width / bind_width
     } else {
         1.0
     };
-    let bind_world: Vec<[f32; 2]> = fitted
-        .local_rest
-        .iter()
-        .map(|point| upper_bind().transform_point(*point))
-        .collect();
     let posed_world: Vec<[f32; 2]> = posed_local
         .iter()
         .map(|point| upper.transform_point(*point))
         .collect();
     let _ = theta;
-    let baseline = triangle_signs(&bind_world, &fitted.indices);
     let current = triangle_signs(&posed_world, &fitted.indices);
-    let new_inversions = baseline
+    let new_inversions = fitted
+        .bind_signs
         .iter()
         .zip(current)
         .filter(|(before, after)| **before > 1.0e-8 && *after < -1.0e-8)
@@ -632,9 +739,9 @@ fn smooth_metrics(
     }
 }
 
-fn row_width(points: &[[f32; 2]], row: usize) -> f32 {
-    let start = row * COLS;
-    let end = start + COLS;
+fn row_width(points: &[[f32; 2]], row: usize, cols: usize) -> f32 {
+    let start = row * cols;
+    let end = start + cols;
     let mut min_x = f32::MAX;
     let mut max_x = f32::MIN;
     let mut min_y = f32::MAX;
@@ -787,6 +894,258 @@ pub(crate) fn smooth_manifest_json() -> String {
     serde_json::to_string_pretty(&value).expect("smooth authoring manifest serializes")
 }
 
+struct ResampledArm {
+    arm: FittedArm,
+    source_rows: Vec<usize>,
+    source_cols: Vec<usize>,
+}
+
+fn resample_arm(dense: &FittedArm, target_cols: usize, target_rows: usize) -> ResampledArm {
+    let center_col = dense.elbow_vertex % dense.cols;
+    let source_cols = select_largest_gap(
+        dense.cols,
+        target_cols.max(2),
+        &[
+            0,
+            dense.shoulder_vertex % dense.cols,
+            center_col,
+            dense.wrist_vertex % dense.cols,
+            dense.cols.saturating_sub(1),
+        ],
+    );
+    let shoulder_row = dense.shoulder_vertex / dense.cols;
+    let wrist_row = dense.wrist_vertex / dense.cols;
+    let transition_start = nearest_row(&dense.row_s, -TRANSITION_PX * 0.5);
+    let transition_end = nearest_row(&dense.row_s, TRANSITION_PX * 0.5);
+    let source_rows = select_rows_by_shape(
+        dense,
+        target_rows.max(2),
+        &[
+            0,
+            shoulder_row,
+            transition_start,
+            dense.elbow_row,
+            transition_end,
+            wrist_row,
+            dense.rows.saturating_sub(1),
+        ],
+    );
+    let (upper_len, _) = bind_lengths();
+    let mut source = Vec::with_capacity(source_rows.len() * source_cols.len());
+    let mut uvs = Vec::with_capacity(source_rows.len() * source_cols.len());
+    let mut local_rest = Vec::with_capacity(source_rows.len() * source_cols.len());
+    let mut row_s = Vec::with_capacity(source_rows.len());
+    for row in &source_rows {
+        row_s.push(dense.row_s[*row]);
+        for col in &source_cols {
+            let index = row * dense.cols + col;
+            let point = dense.source[index];
+            source.push(point);
+            uvs.push(dense.uvs[index]);
+            local_rest.push(rest_local(
+                point[0],
+                dense.row_s[*row],
+                dense.elbow_x,
+                dense.scale_upper,
+                dense.scale_lower,
+                dense.scale_lateral,
+                upper_len,
+            ));
+        }
+    }
+    let cols = source_cols.len();
+    let rows = source_rows.len();
+    let mut indices = Vec::with_capacity((rows - 1) * (cols - 1) * 6);
+    for row in 0..rows - 1 {
+        for col in 0..cols - 1 {
+            let i00 = (row * cols + col) as u16;
+            let i01 = i00 + 1;
+            let i10 = ((row + 1) * cols + col) as u16;
+            let i11 = i10 + 1;
+            indices.extend_from_slice(&[i00, i01, i11, i00, i11, i10]);
+        }
+    }
+    let elbow_row = source_rows
+        .iter()
+        .position(|row| *row == dense.elbow_row)
+        .unwrap_or(0);
+    let shoulder_vertex = nearest(&source, [dense.elbow_x, SHOULDER_SOURCE_Y]);
+    let elbow_vertex = nearest(&source, [dense.elbow_x, dense.elbow_y]);
+    let wrist_vertex = nearest(&source, [dense.elbow_x, dense.elbow_y + dense.wrist_s]);
+    let arm = FittedArm {
+        local_rest,
+        uvs,
+        indices,
+        row_s,
+        source,
+        elbow_x: dense.elbow_x,
+        elbow_y: dense.elbow_y,
+        wrist_s: dense.wrist_s,
+        scale_upper: dense.scale_upper,
+        scale_lower: dense.scale_lower,
+        scale_lateral: dense.scale_lateral,
+        shoulder_vertex,
+        elbow_vertex,
+        wrist_vertex,
+        elbow_row,
+        cols,
+        rows,
+        integration_ds: dense.integration_ds,
+        bind_signs: Vec::new(),
+        edges: Vec::new(),
+        image: dense.image.clone(),
+    };
+    let arm = finish_topology(arm);
+    ResampledArm {
+        arm,
+        source_rows,
+        source_cols,
+    }
+}
+
+fn finish_topology(mut arm: FittedArm) -> FittedArm {
+    arm.edges = unique_edges(&arm.indices);
+    let bind = upper_bind();
+    let bind_world: Vec<[f32; 2]> = arm
+        .local_rest
+        .iter()
+        .map(|point| bind.transform_point(*point))
+        .collect();
+    arm.bind_signs = triangle_signs(&bind_world, &arm.indices);
+    arm
+}
+
+fn unique_edges(indices: &[u16]) -> Vec<(u16, u16)> {
+    let mut edges = BTreeSet::new();
+    for triangle in indices.chunks(3) {
+        if triangle.len() < 3 {
+            continue;
+        }
+        for pair in [(0, 1), (1, 2), (2, 0)] {
+            let mut edge = (triangle[pair.0], triangle[pair.1]);
+            if edge.0 > edge.1 {
+                std::mem::swap(&mut edge.0, &mut edge.1);
+            }
+            edges.insert(edge);
+        }
+    }
+    edges.into_iter().collect()
+}
+
+pub(crate) fn smooth_edges(surface: SmoothSurface) -> &'static [(u16, u16)] {
+    &active_arm(surface).edges
+}
+
+fn nearest_row(row_s: &[f32], target: f32) -> usize {
+    row_s
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| (*a - target).abs().total_cmp(&(*b - target).abs()))
+        .map(|(index, _)| index)
+        .unwrap_or(0)
+}
+
+fn select_largest_gap(count: usize, target: usize, required: &[usize]) -> Vec<usize> {
+    let mut chosen = BTreeSet::new();
+    if count == 0 {
+        return Vec::new();
+    }
+    chosen.insert(0);
+    chosen.insert(count - 1);
+    for index in required {
+        if *index < count {
+            chosen.insert(*index);
+        }
+    }
+    while chosen.len() < target {
+        let sorted: Vec<usize> = chosen.iter().copied().collect();
+        let mut best_gap = 1usize;
+        let mut insert_at = None;
+        for pair in sorted.windows(2) {
+            let gap = pair[1] - pair[0];
+            if gap > best_gap {
+                best_gap = gap;
+                insert_at = Some(pair[0] + gap / 2);
+            }
+        }
+        let Some(index) = insert_at else {
+            break;
+        };
+        if !chosen.insert(index) {
+            break;
+        }
+    }
+    chosen.into_iter().collect()
+}
+
+fn select_rows_by_shape(dense: &FittedArm, target: usize, required: &[usize]) -> Vec<usize> {
+    let mut chosen = BTreeSet::new();
+    if dense.rows == 0 {
+        return Vec::new();
+    }
+    chosen.insert(0);
+    chosen.insert(dense.rows - 1);
+    for index in required {
+        if *index < dense.rows {
+            chosen.insert(*index);
+        }
+    }
+    let width = dense
+        .source
+        .last()
+        .map(|point| point[0])
+        .unwrap_or(245.0)
+        .max(1.0);
+    while chosen.len() < target {
+        let sorted: Vec<usize> = chosen.iter().copied().collect();
+        let mut best_row = None;
+        let mut best_score = 0.0_f32;
+        for pair in sorted.windows(2) {
+            let (start, end) = (pair[0], pair[1]);
+            if end <= start + 1 {
+                continue;
+            }
+            let y0 = dense.source[start * dense.cols][1];
+            let y1 = dense.source[end * dense.cols][1];
+            for row in (start + 1)..end {
+                let y = dense.source[row * dense.cols][1];
+                let t = if (y1 - y0).abs() > 1.0e-4 {
+                    (y - y0) / (y1 - y0)
+                } else {
+                    (row - start) as f32 / (end - start) as f32
+                };
+                let mut score = 0.0_f32;
+                for col in [0, dense.cols - 1] {
+                    let a = dense.source[start * dense.cols + col][0];
+                    let b = dense.source[end * dense.cols + col][0];
+                    let got = dense.source[row * dense.cols + col][0];
+                    score = score.max((got - (a + (b - a) * t)).abs());
+                }
+                let mut uv_score = 0.0_f32;
+                for col in 0..dense.cols {
+                    let a = dense.uvs[start * dense.cols + col];
+                    let b = dense.uvs[end * dense.cols + col];
+                    let got = dense.uvs[row * dense.cols + col];
+                    let expected = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+                    uv_score = uv_score.max((got[0] - expected[0]).hypot(got[1] - expected[1]));
+                }
+                score += uv_score * width;
+                if score > best_score {
+                    best_score = score;
+                    best_row = Some(row);
+                }
+            }
+        }
+        let Some(row) = best_row else {
+            break;
+        };
+        if !chosen.insert(row) {
+            break;
+        }
+    }
+    chosen.into_iter().collect()
+}
+
 fn rotate(v: [f32; 2], beta: f32) -> [f32; 2] {
     let (sin, cos) = beta.sin_cos();
     [cos * v[0] - sin * v[1], sin * v[0] + cos * v[1]]
@@ -896,8 +1255,16 @@ mod tests {
     fn bind_landmarks_sit_on_the_near_arm_bones() {
         let world = super::super::weighted_mesh::bind_world();
         let mut out = Vec::new();
-        let skinned =
-            skin_smooth(SmoothSurface::Skin, &world, 1.0, false, false, &mut out).unwrap();
+        let skinned = skin_smooth(
+            SmoothSurface::Skin,
+            &world,
+            1.0,
+            false,
+            false,
+            true,
+            &mut out,
+        )
+        .unwrap();
         let landmarks = smooth_landmark_indices(SmoothSurface::Skin);
         let shoulder = world.get(UPPER_ARM_FRONT).unwrap().translation;
         let elbow = world.get(LOWER_ARM_FRONT).unwrap().translation;
@@ -928,8 +1295,16 @@ mod tests {
         for degrees in [0.0, 60.0, 90.0, 120.0] {
             let world = posed(degrees);
             let mut out = Vec::new();
-            let skinned =
-                skin_smooth(SmoothSurface::Skin, &world, 1.0, false, false, &mut out).unwrap();
+            let skinned = skin_smooth(
+                SmoothSurface::Skin,
+                &world,
+                1.0,
+                false,
+                false,
+                true,
+                &mut out,
+            )
+            .unwrap();
             assert!(
                 skinned.metrics.wrist_error < 6.0e-3,
                 "{degrees}° wrist {}",
@@ -941,10 +1316,430 @@ mod tests {
                 "{degrees}° width {}",
                 skinned.metrics.elbow_width_ratio
             );
-            let sleeve =
-                skin_smooth(SmoothSurface::Sleeve, &world, 1.0, false, false, &mut out).unwrap();
-            assert!(sleeve.metrics.wrist_error < 6.0e-3);
+            let sleeve = skin_smooth(
+                SmoothSurface::Sleeve,
+                &world,
+                1.0,
+                false,
+                false,
+                true,
+                &mut out,
+            )
+            .unwrap();
+            assert!(
+                sleeve.metrics.wrist_error < 6.0e-3,
+                "{degrees}° sleeve wrist {}",
+                sleeve.metrics.wrist_error
+            );
             assert_eq!(sleeve.metrics.new_inversions, 0);
         }
+    }
+
+    #[test]
+    fn density_candidates_keep_landmarks_and_report_error() {
+        let dense = super::arm(SmoothSurface::Skin);
+        let grids = [(17, 97), (9, 49), (5, 49), (5, 33), (3, 33), (3, 17)];
+        eprintln!(
+            "DENSITY authored={}x{} integration_ds={:.4} viewport_h=13 screen=720 build={}",
+            dense.cols,
+            dense.rows,
+            dense.integration_ds,
+            if cfg!(debug_assertions) {
+                "debug"
+            } else {
+                "release"
+            }
+        );
+        for (cols, rows) in grids {
+            let resampled = super::resample_arm(dense, cols, rows);
+            assert!(
+                resampled.source_rows.contains(&0)
+                    && resampled.source_rows.contains(&(dense.rows - 1))
+                    && resampled.source_rows.contains(&dense.elbow_row)
+                    && resampled
+                        .source_rows
+                        .contains(&(dense.shoulder_vertex / dense.cols))
+                    && resampled
+                        .source_rows
+                        .contains(&(dense.wrist_vertex / dense.cols)),
+                "{}x{} dropped a landmark row",
+                cols,
+                rows
+            );
+            assert!(
+                resampled.source_cols.contains(&0)
+                    && resampled.source_cols.contains(&(dense.cols - 1))
+                    && resampled
+                        .source_cols
+                        .contains(&(dense.elbow_vertex % dense.cols))
+            );
+            let mut worst_px = 0.0_f32;
+            let mut worst_silhouette_px = 0.0_f32;
+            let mut worst_pose = 0.0_f32;
+            let mut worst_uv = 0.0_f32;
+            let mut skin_us = Vec::new();
+            for degrees in [0.0, 30.0, 60.0, 90.0, 120.0] {
+                let world = posed(degrees);
+                let mut dense_out = Vec::new();
+                let mut coarse_out = Vec::new();
+                let started = std::time::Instant::now();
+                let coarse = super::skin_fitted(
+                    &resampled.arm,
+                    &world,
+                    1.15,
+                    false,
+                    false,
+                    true,
+                    &mut coarse_out,
+                )
+                .unwrap();
+                skin_us.push(u32::try_from(started.elapsed().as_micros()).unwrap_or(u32::MAX));
+                let dense_skin =
+                    super::skin_fitted(dense, &world, 1.15, false, false, true, &mut dense_out)
+                        .unwrap();
+                assert!(
+                    coarse
+                        .samples
+                        .iter()
+                        .all(|sample| sample.position[0].is_finite()
+                            && sample.position[1].is_finite()
+                            && sample.uv[0].is_finite()
+                            && sample.uv[1].is_finite()),
+                    "{degrees}° non-finite"
+                );
+                if cols >= 5 {
+                    assert!(
+                        coarse.metrics.wrist_error < 6.0e-3,
+                        "{}x{} {degrees}° wrist {}",
+                        resampled.arm.cols,
+                        resampled.arm.rows,
+                        coarse.metrics.wrist_error
+                    );
+                    assert_eq!(
+                        coarse.metrics.new_inversions, 0,
+                        "{}x{} {degrees}° inversions",
+                        resampled.arm.cols, resampled.arm.rows
+                    );
+                    assert!(
+                        (coarse.metrics.elbow_width_ratio - 1.0).abs() < 0.08,
+                        "{}x{} {degrees}° width {}",
+                        resampled.arm.cols,
+                        resampled.arm.rows,
+                        coarse.metrics.elbow_width_ratio
+                    );
+                } else {
+                    eprintln!(
+                        "DENSITY rejected={cols}x{rows} pose={degrees} wrist={} inversions={}",
+                        coarse.metrics.wrist_error, coarse.metrics.new_inversions
+                    );
+                }
+                let (max_err, silhouette) =
+                    grid_error(dense, &dense_skin.samples, &resampled, &coarse.samples);
+                let px = max_err / 13.0 * 720.0;
+                let silhouette_px = silhouette / 13.0 * 720.0;
+                if px > worst_px {
+                    worst_px = px;
+                    worst_pose = degrees;
+                    worst_silhouette_px = silhouette_px;
+                }
+                let uv = uv_error(dense, &resampled);
+                worst_uv = worst_uv.max(uv);
+            }
+            skin_us.sort_unstable();
+            let median = skin_us[skin_us.len() / 2];
+            let tris = resampled.arm.indices.len() / 3;
+            eprintln!(
+                "DENSITY requested={cols}x{rows} actual={}x{} verts={} tris={} indices={} worst_pose={worst_pose}° max_screen_px={worst_px:.3} silhouette_px={worst_silhouette_px:.3} max_uv={worst_uv:.5} skin_median_us={median}",
+                resampled.arm.cols,
+                resampled.arm.rows,
+                resampled.arm.source.len(),
+                tris,
+                resampled.arm.indices.len(),
+            );
+            if cols >= 5 {
+                assert!(
+                    worst_px < 0.5,
+                    "{cols}x{rows} moves the art by {worst_px:.3} screen px"
+                );
+                assert!(worst_uv < 0.01, "{cols}x{rows} uv error {worst_uv}");
+            }
+        }
+        let selected = super::active_arm(SmoothSurface::Skin);
+        assert_eq!(selected.cols, super::PRESENTATION_COLS);
+        assert_eq!(selected.rows, super::PRESENTATION_ROWS);
+    }
+
+    #[test]
+    fn selected_density_raster_matches_the_dense_art() {
+        let dense = super::arm(SmoothSurface::Skin);
+        let selected =
+            super::resample_arm(dense, super::PRESENTATION_COLS, super::PRESENTATION_ROWS);
+        let dir = "/opt/cursor/artifacts/character-density";
+        std::fs::create_dir_all(dir).unwrap();
+        for (name, degrees, preview, px_per_wu) in [
+            ("gameplay_bind", 0.0_f32, 1.15_f32, 720.0 / 13.0),
+            ("gameplay_elbow90", 90.0, 1.15, 720.0 / 13.0),
+            ("gameplay_elbow120", 120.0, 1.15, 720.0 / 13.0),
+            ("diag4x_elbow90", 90.0, 4.0, 720.0 / 13.0),
+            ("inspect_elbow90", 90.0, 1.0, 900.0),
+        ] {
+            let world = posed(degrees);
+            let mut dense_out = Vec::new();
+            let mut coarse_out = Vec::new();
+            let dense_skin =
+                super::skin_fitted(dense, &world, preview, false, false, false, &mut dense_out)
+                    .unwrap();
+            let coarse = super::skin_fitted(
+                &selected.arm,
+                &world,
+                preview,
+                false,
+                false,
+                false,
+                &mut coarse_out,
+            )
+            .unwrap();
+            paint_mesh(
+                &dense_skin.samples,
+                &dense.indices,
+                &dense.image,
+                px_per_wu,
+                &format!("{dir}/{name}_dense.png"),
+            );
+            paint_mesh(
+                &coarse.samples,
+                &selected.arm.indices,
+                &dense.image,
+                px_per_wu,
+                &format!("{dir}/{name}_5x33.png"),
+            );
+        }
+    }
+
+    fn paint_mesh(
+        samples: &[SkinnedSample],
+        indices: &[u16],
+        texture: &image::RgbaImage,
+        px_per_wu: f32,
+        path: &str,
+    ) {
+        let mut min_x = f32::MAX;
+        let mut min_y = f32::MAX;
+        let mut max_x = f32::MIN;
+        let mut max_y = f32::MIN;
+        for sample in samples {
+            min_x = min_x.min(sample.position[0]);
+            min_y = min_y.min(sample.position[1]);
+            max_x = max_x.max(sample.position[0]);
+            max_y = max_y.max(sample.position[1]);
+        }
+        let width = ((max_x - min_x) * px_per_wu).ceil().max(1.0) as u32 + 2;
+        let height = ((max_y - min_y) * px_per_wu).ceil().max(1.0) as u32 + 2;
+        let mut image = image::RgbaImage::from_pixel(width, height, image::Rgba([0, 0, 0, 0]));
+        let to_px = |position: [f32; 2]| -> [f32; 2] {
+            [
+                (position[0] - min_x) * px_per_wu + 1.0,
+                (max_y - position[1]) * px_per_wu + 1.0,
+            ]
+        };
+        let tw = (texture.width().saturating_sub(1)) as f32;
+        let th = (texture.height().saturating_sub(1)) as f32;
+        for triangle in indices.chunks(3) {
+            if triangle.len() < 3 {
+                continue;
+            }
+            let ids = [
+                usize::from(triangle[0]),
+                usize::from(triangle[1]),
+                usize::from(triangle[2]),
+            ];
+            let points = [
+                to_px(samples[ids[0]].position),
+                to_px(samples[ids[1]].position),
+                to_px(samples[ids[2]].position),
+            ];
+            let min_px = points[0][0]
+                .min(points[1][0])
+                .min(points[2][0])
+                .floor()
+                .max(0.0) as i32;
+            let max_px = points[0][0]
+                .max(points[1][0])
+                .max(points[2][0])
+                .ceil()
+                .min(width as f32 - 1.0) as i32;
+            let min_py = points[0][1]
+                .min(points[1][1])
+                .min(points[2][1])
+                .floor()
+                .max(0.0) as i32;
+            let max_py = points[0][1]
+                .max(points[1][1])
+                .max(points[2][1])
+                .ceil()
+                .min(height as f32 - 1.0) as i32;
+            for y in min_py..=max_py {
+                for x in min_px..=max_px {
+                    let p = [x as f32 + 0.5, y as f32 + 0.5];
+                    let w0 = edge(points[1], points[2], p);
+                    let w1 = edge(points[2], points[0], p);
+                    let w2 = edge(points[0], points[1], p);
+                    let inside = (w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0)
+                        || (w0 <= 0.0 && w1 <= 0.0 && w2 <= 0.0);
+                    if !inside {
+                        continue;
+                    }
+                    let sum = w0 + w1 + w2;
+                    if sum.abs() < 1.0e-8 {
+                        continue;
+                    }
+                    let (w0, w1, w2) = (w0 / sum, w1 / sum, w2 / sum);
+                    let u = samples[ids[0]].uv[0] * w0
+                        + samples[ids[1]].uv[0] * w1
+                        + samples[ids[2]].uv[0] * w2;
+                    let v = samples[ids[0]].uv[1] * w0
+                        + samples[ids[1]].uv[1] * w1
+                        + samples[ids[2]].uv[1] * w2;
+                    let tx = (u.clamp(0.0, 1.0) * tw).round() as u32;
+                    let ty = (v.clamp(0.0, 1.0) * th).round() as u32;
+                    let pixel = *texture
+                        .get_pixel(tx.min(texture.width() - 1), ty.min(texture.height() - 1));
+                    if pixel[3] == 0 {
+                        continue;
+                    }
+                    image.put_pixel(x as u32, y as u32, pixel);
+                }
+            }
+        }
+        image.save(path).expect("density comparison image");
+    }
+
+    fn edge(a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> f32 {
+        (c[0] - a[0]) * (b[1] - a[1]) - (c[1] - a[1]) * (b[0] - a[0])
+    }
+
+    fn grid_error(
+        dense: &super::FittedArm,
+        dense_samples: &[SkinnedSample],
+        resampled: &super::ResampledArm,
+        coarse_samples: &[SkinnedSample],
+    ) -> (f32, f32) {
+        let mut max_err = 0.0_f32;
+        let mut silhouette = 0.0_f32;
+        for row in 0..dense.rows {
+            let row_span = resampled
+                .source_rows
+                .windows(2)
+                .find(|span| span[0] <= row && row <= span[1]);
+            let Some(span) = row_span else {
+                continue;
+            };
+            let row_t = if span[1] == span[0] {
+                0.0
+            } else {
+                (row - span[0]) as f32 / (span[1] - span[0]) as f32
+            };
+            let row_i = resampled
+                .source_rows
+                .iter()
+                .position(|value| *value == span[0])
+                .unwrap();
+            let row_j = row_i + 1;
+            for col in 0..dense.cols {
+                let col_span = resampled
+                    .source_cols
+                    .windows(2)
+                    .find(|span| span[0] <= col && col <= span[1]);
+                let Some(col_span) = col_span else {
+                    continue;
+                };
+                let col_t = if col_span[1] == col_span[0] {
+                    0.0
+                } else {
+                    (col - col_span[0]) as f32 / (col_span[1] - col_span[0]) as f32
+                };
+                let col_i = resampled
+                    .source_cols
+                    .iter()
+                    .position(|value| *value == col_span[0])
+                    .unwrap();
+                let col_j = col_i + 1;
+                let sample =
+                    |rr: usize, cc: usize| coarse_samples[rr * resampled.arm.cols + cc].position;
+                let a = sample(row_i, col_i);
+                let b = sample(row_i, col_j);
+                let c = sample(row_j, col_i);
+                let d = sample(row_j, col_j);
+                let top = [a[0] + (b[0] - a[0]) * col_t, a[1] + (b[1] - a[1]) * col_t];
+                let bottom = [c[0] + (d[0] - c[0]) * col_t, c[1] + (d[1] - c[1]) * col_t];
+                let expected = [
+                    top[0] + (bottom[0] - top[0]) * row_t,
+                    top[1] + (bottom[1] - top[1]) * row_t,
+                ];
+                let got = dense_samples[row * dense.cols + col].position;
+                let err = (got[0] - expected[0]).hypot(got[1] - expected[1]);
+                max_err = max_err.max(err);
+                if col == 0 || col + 1 == dense.cols {
+                    silhouette = silhouette.max(err);
+                }
+            }
+        }
+        (max_err, silhouette)
+    }
+
+    fn uv_error(dense: &super::FittedArm, resampled: &super::ResampledArm) -> f32 {
+        let mut max_err = 0.0_f32;
+        for row in 0..dense.rows {
+            let Some(span) = resampled
+                .source_rows
+                .windows(2)
+                .find(|span| span[0] <= row && row <= span[1])
+            else {
+                continue;
+            };
+            let row_t = if span[1] == span[0] {
+                0.0
+            } else {
+                (row - span[0]) as f32 / (span[1] - span[0]) as f32
+            };
+            let row_i = resampled
+                .source_rows
+                .iter()
+                .position(|value| *value == span[0])
+                .unwrap();
+            for col in 0..dense.cols {
+                let Some(col_span) = resampled
+                    .source_cols
+                    .windows(2)
+                    .find(|span| span[0] <= col && col <= span[1])
+                else {
+                    continue;
+                };
+                let col_t = if col_span[1] == col_span[0] {
+                    0.0
+                } else {
+                    (col - col_span[0]) as f32 / (col_span[1] - col_span[0]) as f32
+                };
+                let col_i = resampled
+                    .source_cols
+                    .iter()
+                    .position(|value| *value == col_span[0])
+                    .unwrap();
+                let uv = |rr: usize, cc: usize| resampled.arm.uvs[rr * resampled.arm.cols + cc];
+                let a = uv(row_i, col_i);
+                let b = uv(row_i, col_i + 1);
+                let c = uv(row_i + 1, col_i);
+                let d = uv(row_i + 1, col_i + 1);
+                let top = [a[0] + (b[0] - a[0]) * col_t, a[1] + (b[1] - a[1]) * col_t];
+                let bottom = [c[0] + (d[0] - c[0]) * col_t, c[1] + (d[1] - c[1]) * col_t];
+                let expected = [
+                    top[0] + (bottom[0] - top[0]) * row_t,
+                    top[1] + (bottom[1] - top[1]) * row_t,
+                ];
+                let got = dense.uvs[row * dense.cols + col];
+                max_err = max_err.max((got[0] - expected[0]).hypot(got[1] - expected[1]));
+            }
+        }
+        max_err
     }
 }

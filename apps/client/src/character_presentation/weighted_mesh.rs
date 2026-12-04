@@ -270,6 +270,8 @@ pub(crate) struct ArmPrototypeParams {
     pub mesh: ArmMeshKind,
     pub diagnostic: Option<SpriteTextureId>,
     pub quad_budget: usize,
+    /// Triangle-sign and width validation. Off unless the overlay asks for it.
+    pub validate_geometry: bool,
 }
 
 impl Default for ArmPrototypeParams {
@@ -289,6 +291,7 @@ impl Default for ArmPrototypeParams {
             mesh: ArmMeshKind::Smooth,
             diagnostic: None,
             quad_budget: usize::MAX,
+            validate_geometry: false,
         }
     }
 }

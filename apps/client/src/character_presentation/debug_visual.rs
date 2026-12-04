@@ -152,6 +152,9 @@ pub(crate) struct CharacterDraw {
     pub prepare_us: u32,
     pub mesh_skipped: bool,
     pub wireframe_skipped: bool,
+    pub wireframe_sampled: bool,
+    pub wireframe_shown: u32,
+    pub wireframe_total: u32,
     pub mesh_vertices: u32,
     pub mesh_indices: u32,
     pub curve_us: u32,
@@ -229,6 +232,7 @@ pub(crate) fn presentation_draw_with_assets(
     let mut skin_us = 0;
     let mut skinned: Option<SkinnedArm> = None;
     let mut mesh_index_source: Vec<u16> = Vec::new();
+    let mut smooth_edges: Option<&'static [(u16, u16)]> = None;
     let mut landmark_vertices = [0usize; 3];
     if arm_draw == FrontArmDraw::WeightedMesh {
         let skin_started = Instant::now();
@@ -247,9 +251,11 @@ pub(crate) fn presentation_draw_with_assets(
                     preview_scale,
                     facing_left,
                     params.pose_shading,
+                    params.validate_geometry,
                     &mut samples,
                 );
                 mesh_index_source = smooth_arm::smooth_indices(surface).to_vec();
+                smooth_edges = Some(smooth_arm::smooth_edges(surface));
                 landmark_vertices = smooth_arm::smooth_landmark_indices(surface);
             }
             ArmMeshKind::Diagnostic => {
@@ -352,6 +358,9 @@ pub(crate) fn presentation_draw_with_assets(
     let mut mesh_vertices = 0;
     let mut mesh_indices = 0;
     let mut wireframe_skipped = false;
+    let mut wireframe_sampled = false;
+    let mut wireframe_shown = 0u32;
+    let mut wireframe_total = 0u32;
     let mut curve_us = 0;
     let mut vertex_us = 0;
     let mut correct_us = 0;
@@ -381,12 +390,23 @@ pub(crate) fn presentation_draw_with_assets(
             );
         }
         if params.wireframe {
-            let edges = wireframe_quads(samples, &indices);
-            let room = params.quad_budget.saturating_sub(quads.len());
-            if edges.len() <= room {
-                quads.splice(at..at, edges);
+            let owned;
+            let edges: &[(u16, u16)] = if let Some(edges) = smooth_edges {
+                edges
             } else {
+                owned = indexed_edges(&indices);
+                &owned
+            };
+            let room = params.quad_budget.saturating_sub(quads.len());
+            wireframe_total = edges.len() as u32;
+            let (drawn, sampled) = wireframe_edges(edges, room);
+            wireframe_sampled = sampled;
+            wireframe_shown = drawn.len() as u32;
+            if drawn.is_empty() {
                 wireframe_skipped = true;
+            } else {
+                let overlay = wireframe_quads(samples, &drawn);
+                quads.splice(at..at, overlay);
             }
         }
         mesh = Some(MeshSplice {
@@ -412,6 +432,9 @@ pub(crate) fn presentation_draw_with_assets(
         prepare_us,
         mesh_skipped,
         wireframe_skipped,
+        wireframe_sampled,
+        wireframe_shown,
+        wireframe_total,
         mesh_vertices,
         mesh_indices,
         curve_us,
@@ -431,6 +454,9 @@ fn empty_draw(started: Instant, skin_us: u32) -> CharacterDraw {
         prepare_us: elapsed_us(started).saturating_sub(skin_us),
         mesh_skipped: false,
         wireframe_skipped: false,
+        wireframe_sampled: false,
+        wireframe_shown: 0,
+        wireframe_total: 0,
         mesh_vertices: 0,
         mesh_indices: 0,
         curve_us: 0,
@@ -588,8 +614,8 @@ fn diagnostic_arm_quad(
     ))
 }
 
-fn wireframe_quads(samples: &[SkinnedSample], indices: &[u16]) -> Vec<DrawQuad> {
-    let mut edges = Vec::new();
+fn indexed_edges(indices: &[u16]) -> Vec<(u16, u16)> {
+    let mut edges = std::collections::BTreeSet::new();
     for triangle in indices.chunks(3) {
         if triangle.len() < 3 {
             continue;
@@ -599,13 +625,28 @@ fn wireframe_quads(samples: &[SkinnedSample], indices: &[u16]) -> Vec<DrawQuad> 
             if edge.0 > edge.1 {
                 std::mem::swap(&mut edge.0, &mut edge.1);
             }
-            if !edges.contains(&edge) {
-                edges.push(edge);
-            }
+            edges.insert(edge);
         }
     }
+    edges.into_iter().collect()
+}
+
+/// Edges that fit in `room` quads. The second flag is true when the result is a sample.
+fn wireframe_edges(edges: &[(u16, u16)], room: usize) -> (Vec<(u16, u16)>, bool) {
+    if edges.is_empty() || room == 0 {
+        return (Vec::new(), false);
+    }
+    if edges.len() <= room {
+        return (edges.to_vec(), false);
+    }
+    let stride = edges.len().div_ceil(room).max(1);
+    let drawn: Vec<(u16, u16)> = edges.iter().step_by(stride).copied().take(room).collect();
+    (drawn, true)
+}
+
+fn wireframe_quads(samples: &[SkinnedSample], edges: &[(u16, u16)]) -> Vec<DrawQuad> {
     let mut quads = Vec::with_capacity(edges.len());
-    for (a, b) in edges {
+    for &(a, b) in edges {
         let Some(from) = samples.get(usize::from(a)) else {
             continue;
         };
@@ -1308,8 +1349,8 @@ mod tests {
             },
         );
         assert!(smooth.mesh.is_some());
-        assert_eq!(smooth.mesh_vertices, 17 * 97);
-        assert_eq!(smooth.mesh_indices, 3072 * 3);
+        assert_eq!(smooth.mesh_vertices, 5 * 33);
+        assert_eq!(smooth.mesh_indices, (5 - 1) * (33 - 1) * 2 * 3);
         let smooth_equipped = presentation_draw_with_assets(
             set.bone_map(),
             entry,
@@ -1397,6 +1438,7 @@ mod tests {
             mesh: ArmMeshKind::Diagnostic,
             elbow,
             pose_shading: true,
+            validate_geometry: true,
             diagnostic: Some(texture),
             quad_budget: MAX_QUADS,
             ..ArmPrototypeParams::default()
@@ -1406,6 +1448,7 @@ mod tests {
             mesh: ArmMeshKind::Smooth,
             elbow,
             pose_shading: true,
+            validate_geometry: true,
             diagnostic: Some(texture),
             quad_budget: MAX_QUADS,
             ..ArmPrototypeParams::default()
@@ -1418,8 +1461,8 @@ mod tests {
         let cases = [
             ("rigid", rigid),
             ("diagnostic_7x3", diagnostic),
-            ("smooth_17x97", smooth),
-            ("smooth_17x97_wireframe", smooth_wire),
+            ("smooth_5x33", smooth),
+            ("smooth_5x33_wireframe", smooth_wire),
         ];
         const WARMUP: usize = 8;
         const SAMPLES: usize = 31;
@@ -1542,8 +1585,8 @@ mod tests {
             0,
             smooth,
         );
-        assert_eq!(smooth.mesh_vertices, 1649);
-        assert_eq!(smooth.mesh_indices, 9216);
+        assert_eq!(smooth.mesh_vertices, 5 * 33);
+        assert_eq!(smooth.mesh_indices, (5 - 1) * (33 - 1) * 2 * 3);
         assert!(
             smooth.shade_us >= 1,
             "shading pass reported {}",
@@ -1563,10 +1606,12 @@ mod tests {
             0,
             smooth_wire,
         );
+        assert!(wire.wireframe_shown > 0, "wireframe drew nothing");
         assert!(
-            wire.wireframe_skipped,
-            "dense wireframe still exceeds the quad budget at baseline"
+            !wire.wireframe_sampled || wire.wireframe_shown < wire.wireframe_total,
+            "a sampled wireframe must say how many edges were kept"
         );
+        assert!(!wire.wireframe_skipped);
         let diagnostic = presentation_draw_with_assets(
             set.bone_map(),
             entry,
