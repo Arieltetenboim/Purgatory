@@ -545,6 +545,31 @@ fn elapsed_us(started: Instant) -> u32 {
     u32::try_from(started.elapsed().as_micros()).unwrap_or(u32::MAX)
 }
 
+/// CPU cost of packing one world submission. This is not GPU execution time.
+/// Timestamp queries are not enabled on this renderer.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WorldPackStats {
+    pub vertices: usize,
+    pub indices: usize,
+    pub mesh_skipped: bool,
+    pub dynamic_mesh: bool,
+    pub pack_us: u32,
+}
+
+#[cfg(test)]
+pub(crate) fn pack_world_stats(quads: &[DrawQuad], mesh: Option<&MeshSplice>) -> WorldPackStats {
+    let started = Instant::now();
+    let packed = pack_world(quads, mesh);
+    WorldPackStats {
+        vertices: packed.vertices.len(),
+        indices: packed.indices.len(),
+        mesh_skipped: packed.mesh_skipped,
+        dynamic_mesh: packed.dynamic_mesh,
+        pack_us: elapsed_us(started).max(1),
+    }
+}
+
 fn push_quad_indices(indices: &mut Vec<u16>, base: usize) {
     let base = base as u16;
     indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);

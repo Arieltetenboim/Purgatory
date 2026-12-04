@@ -489,8 +489,14 @@ impl Default for ArmSkinMetrics {
 #[derive(Clone, Debug)]
 pub(crate) struct SkinnedArm {
     pub samples: Vec<SkinnedSample>,
+    /// Centerline integration. Zero on the linear-blend path, which has no centerline.
+    pub curve_us: u32,
+    /// Vertex write, including the sample-buffer clone this path still performs.
+    pub vertex_us: u32,
     pub correct_us: u32,
     pub shade_us: u32,
+    /// Geometry validation. Zero when that pass was not requested.
+    pub metrics_us: u32,
     pub metrics: ArmSkinMetrics,
 }
 
@@ -886,6 +892,7 @@ pub(crate) fn skin_with(
         .map(|bone| bone.translation)
         .unwrap_or([0.0, 0.0]);
     out.reserve(mesh.vertices.len());
+    let vertex_started = Instant::now();
     for vertex in &mesh.vertices {
         let mut position = [0.0, 0.0];
         for influence in vertex.influence_slice() {
@@ -899,19 +906,31 @@ pub(crate) fn skin_with(
             color: [1.0, 1.0, 1.0, 1.0],
         });
     }
+    let vertex_us = elapsed_at_least_one(vertex_started);
     let layout = &arm_layout().1;
     let baseline: Vec<[f32; 2]> = out.iter().map(|sample| sample.position).collect();
     let correct_started = Instant::now();
-    if options.correction != ElbowCorrection::Off {
+    let correction_ran = options.correction != ElbowCorrection::Off;
+    if correction_ran {
         correct_elbow(out, world, layout, options.correction);
     }
-    let correct_us = elapsed_us(correct_started);
+    let correct_us = if correction_ran {
+        elapsed_at_least_one(correct_started)
+    } else {
+        0
+    };
     let shade_started = Instant::now();
     if options.pose_shading {
         shade_elbow(out, world, layout);
     }
-    let shade_us = elapsed_us(shade_started);
+    let shade_us = if options.pose_shading {
+        elapsed_at_least_one(shade_started)
+    } else {
+        0
+    };
+    let metrics_started = Instant::now();
     let metrics = arm_metrics(&baseline, out, world, layout, options.correction);
+    let metrics_us = elapsed_at_least_one(metrics_started);
     for sample in out.iter_mut() {
         sample.position = scale_about_root(sample.position, root, scale);
         if facing_left {
@@ -920,14 +939,22 @@ pub(crate) fn skin_with(
     }
     Some(SkinnedArm {
         samples: out.clone(),
+        curve_us: 0,
+        vertex_us,
         correct_us,
         shade_us,
+        metrics_us,
         metrics,
     })
 }
 
 fn elapsed_us(started: Instant) -> u32 {
     u32::try_from(started.elapsed().as_micros()).unwrap_or(u32::MAX)
+}
+
+/// A pass that ran reports at least 1µs so a skipped pass stays distinguishable.
+fn elapsed_at_least_one(started: Instant) -> u32 {
+    elapsed_us(started).max(1)
 }
 
 fn correct_elbow(
