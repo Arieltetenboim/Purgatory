@@ -15,7 +15,7 @@ class CatalogTests(unittest.TestCase):
     def test_next_id_is_after_the_fixture(self):
         catalog = (ROOT / "crates/common/src/content_catalog.rs").read_text(encoding="utf-8")
         ledger = (ROOT / "content/CONTENT_ID_CATALOG.md").read_text(encoding="utf-8")
-        self.assertEqual(server.next_item_id(catalog, ledger), 30000)
+        self.assertEqual(server.next_item_id(catalog, ledger), 30016)
 
     def test_insert_registers_label_and_constant(self):
         catalog = (ROOT / "crates/common/src/content_catalog.rs").read_text(encoding="utf-8")
