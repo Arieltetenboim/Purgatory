@@ -7311,11 +7311,10 @@ mod tests {
                 assert!(right.corners[1][0] - right.corners[0][0] > 0.5);
                 assert!(left.corners[1][0] <= active.min[0] + 0.6);
                 assert!(right.corners[0][0] >= active.max[0] - 0.6);
-                for other in 0..layout.tabs.len() {
+                for (other, tab) in layout.tabs.iter().enumerate() {
                     if other == selected {
                         continue;
                     }
-                    let tab = layout.tabs[other];
                     let overlaps_rail = rails.iter().any(|quad| {
                         quad.corners[1][0].min(tab.max[0]) - quad.corners[0][0].max(tab.min[0])
                             > 0.5

@@ -25,6 +25,9 @@ mod oneshot_table;
 mod preview;
 mod resolve;
 mod skeleton_input;
+mod smooth_arm;
+#[cfg(test)]
+mod smooth_capture;
 mod state;
 mod weighted_mesh;
 
@@ -43,12 +46,13 @@ pub(crate) use oneshot_table::PresentationOneShotTable;
 #[cfg(test)]
 pub(crate) use skeleton_input::CHARACTER_COLLISION_FOOT_OVERLAP;
 pub(crate) use skeleton_input::skeleton_root;
+pub(crate) use smooth_arm::{register_smooth_skin_texture, register_smooth_sleeve_texture};
 pub(crate) use state::{Facing, PresentationActivity, PresentationView, immunity_flash_visible};
 pub(crate) use weighted_mesh::{
-    ArmEquipment, ArmPrototypeMode, ArmPrototypeParams, ArmSurface, ElbowCorrection, ElbowInspect,
-    advance_arm_diagnostic, diagnostic_depth_enabled, forearm_proof_radians, hand_wander,
-    register_anatomical_arm_texture, register_diagnostic_arm_texture, register_equipment_textures,
-    register_neutral_arm_texture, register_sleeve_arm_texture,
+    ArmEquipment, ArmMeshKind, ArmPrototypeMode, ArmPrototypeParams, ArmSurface, ElbowCorrection,
+    ElbowInspect, advance_arm_diagnostic, diagnostic_depth_enabled, forearm_proof_radians,
+    hand_wander, register_anatomical_arm_texture, register_diagnostic_arm_texture,
+    register_equipment_textures, register_neutral_arm_texture, register_sleeve_arm_texture,
 };
 
 #[cfg(test)]

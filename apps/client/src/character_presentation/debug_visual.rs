@@ -17,11 +17,12 @@ use super::collection::CharacterPresentationEntry;
 use super::compose::compose_attachment;
 use super::draw_order::{BasePiece, PlannedKind, plan_character_draw};
 use super::resolve::BoundAttachment;
+use super::smooth_arm::{self, SmoothSurface};
 use super::state::Facing;
 use super::state::PresentationView;
 use super::weighted_mesh::{
-    ArmEquipment, ArmPrototypeMode, ArmPrototypeParams, ArmSkinMetrics, BRACER_LOCAL, FrontArmDraw,
-    PAULDRON_LOCAL, SkinOptions, SkinnedArm, SkinnedSample, apply_arm_diagnostic,
+    ArmEquipment, ArmMeshKind, ArmPrototypeMode, ArmPrototypeParams, ArmSkinMetrics, BRACER_LOCAL,
+    FrontArmDraw, PAULDRON_LOCAL, SkinOptions, SkinnedArm, SkinnedSample, apply_arm_diagnostic,
     front_arm_draw_kind, near_arm_mesh, near_arm_segments, skin_reused,
 };
 use crate::asset_runtime::{AssetRuntime, ResolvedVisual};
@@ -222,18 +223,50 @@ pub(crate) fn presentation_draw_with_assets(
     );
     let mut skin_us = 0;
     let mut skinned: Option<SkinnedArm> = None;
+    let mut mesh_index_source: Vec<u16> = Vec::new();
+    let mut landmark_vertices = [0usize; 3];
     if arm_draw == FrontArmDraw::WeightedMesh {
         let skin_started = Instant::now();
-        skinned = skin_reused(
-            near_arm_mesh(),
-            world,
-            preview_scale,
-            entry.state().facing == Facing::Left,
-            SkinOptions {
-                correction: params.correction,
-                pose_shading: params.pose_shading,
-            },
-        );
+        let facing_left = entry.state().facing == Facing::Left;
+        match params.mesh {
+            ArmMeshKind::Smooth => {
+                let surface = if params.equipment.uses_sleeve() {
+                    SmoothSurface::Sleeve
+                } else {
+                    SmoothSurface::Skin
+                };
+                let mut samples = Vec::new();
+                skinned = smooth_arm::skin_smooth(
+                    surface,
+                    world,
+                    preview_scale,
+                    facing_left,
+                    params.pose_shading,
+                    &mut samples,
+                );
+                mesh_index_source = smooth_arm::smooth_indices(surface).to_vec();
+                landmark_vertices = smooth_arm::smooth_landmark_indices(surface);
+            }
+            ArmMeshKind::Diagnostic => {
+                skinned = skin_reused(
+                    near_arm_mesh(),
+                    world,
+                    preview_scale,
+                    facing_left,
+                    SkinOptions {
+                        correction: params.correction,
+                        pose_shading: params.pose_shading,
+                    },
+                );
+                mesh_index_source = near_arm_mesh().indices().to_vec();
+                let layout = super::weighted_mesh::arm_joint_indices();
+                landmark_vertices = [
+                    layout[super::weighted_mesh::ARM_ROW_SHOULDER],
+                    layout[super::weighted_mesh::ARM_ROW_ELBOW],
+                    layout[super::weighted_mesh::ARM_ROW_WRIST],
+                ];
+            }
+        }
         skin_us = elapsed_us(skin_started);
         if skinned.is_none() {
             arm_draw = FrontArmDraw::Rigid;
@@ -322,7 +355,7 @@ pub(crate) fn presentation_draw_with_assets(
         correct_us = skinned_arm.correct_us;
         shade_us = skinned_arm.shade_us;
         metrics = skinned_arm.metrics;
-        let indices = near_arm_mesh().indices().to_vec();
+        let indices = mesh_index_source;
         mesh_vertices = samples.len() as u32;
         mesh_indices = indices.len() as u32;
         if params.landmarks {
@@ -330,6 +363,7 @@ pub(crate) fn presentation_draw_with_assets(
                 &mut quads,
                 world,
                 samples,
+                landmark_vertices,
                 preview_scale,
                 entry.state().facing == Facing::Left,
                 params.quad_budget,
@@ -395,11 +429,11 @@ fn push_landmarks(
     quads: &mut Vec<DrawQuad>,
     world: &purgatory_skeleton::WorldPose,
     samples: &[SkinnedSample],
+    landmarks: [usize; 3],
     preview_scale: f32,
     facing_left: bool,
     quad_budget: usize,
 ) {
-    let layout = super::weighted_mesh::arm_joint_indices();
     let scale = crate::skeleton_debug::sanitize_preview_scale(preview_scale);
     let root = world
         .get(ROOT)
@@ -443,14 +477,14 @@ fn push_landmarks(
         ),
         (
             samples
-                .get(layout[0])
+                .get(landmarks[0])
                 .map(|sample| sample.position)
                 .unwrap_or([0.0, 0.0]),
             [0.95, 0.95, 0.95, 1.0],
         ),
         (
             samples
-                .get(layout[super::weighted_mesh::ARM_ROW_WRIST])
+                .get(landmarks[2])
                 .map(|sample| sample.position)
                 .unwrap_or([0.0, 0.0]),
             [0.2, 0.85, 0.35, 1.0],
@@ -1154,6 +1188,7 @@ mod tests {
             0,
             ArmPrototypeParams {
                 mode: ArmPrototypeMode::Weighted,
+                mesh: crate::character_presentation::ArmMeshKind::Diagnostic,
                 diagnostic: Some(texture),
                 ..ArmPrototypeParams::default()
             },
@@ -1215,6 +1250,7 @@ mod tests {
             0,
             ArmPrototypeParams {
                 mode: ArmPrototypeMode::Weighted,
+                mesh: crate::character_presentation::ArmMeshKind::Diagnostic,
                 diagnostic: Some(texture),
                 equipment: ArmEquipment::Full,
                 ..ArmPrototypeParams::default()
@@ -1239,6 +1275,42 @@ mod tests {
         );
         assert!(rigid_equipped.mesh.is_none());
         assert_eq!(rigid_equipped.quads.len(), original.quads.len());
+        let smooth = presentation_draw_with_assets(
+            set.bone_map(),
+            entry,
+            &assets,
+            &pack,
+            scale,
+            true,
+            PresentationView::Side,
+            0,
+            ArmPrototypeParams {
+                mode: ArmPrototypeMode::Weighted,
+                diagnostic: Some(texture),
+                ..ArmPrototypeParams::default()
+            },
+        );
+        assert!(smooth.mesh.is_some());
+        assert_eq!(smooth.mesh_vertices, 17 * 97);
+        assert_eq!(smooth.mesh_indices, 3072 * 3);
+        let smooth_equipped = presentation_draw_with_assets(
+            set.bone_map(),
+            entry,
+            &assets,
+            &pack,
+            scale,
+            true,
+            PresentationView::Side,
+            0,
+            ArmPrototypeParams {
+                mode: ArmPrototypeMode::Weighted,
+                diagnostic: Some(texture),
+                equipment: ArmEquipment::Full,
+                ..ArmPrototypeParams::default()
+            },
+        );
+        assert_eq!(smooth_equipped.mesh_vertices, smooth.mesh_vertices);
+        assert_eq!(smooth_equipped.quads.len(), smooth.quads.len() + 2);
     }
 
     #[test]

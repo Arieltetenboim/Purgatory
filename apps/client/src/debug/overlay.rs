@@ -1494,6 +1494,16 @@ fn draw_skeleton_tab(ui: &mut egui::Ui, frame: &DiagnosticsFrame, ui_state: &mut
                 });
             ui.checkbox(&mut ui_state.arm_prototype_wireframe, "Mesh wireframe");
             ui.horizontal(|ui| {
+                ui.label("Mesh:");
+                egui::ComboBox::from_id_salt("skeleton.arm.mesh")
+                    .selected_text(ui_state.arm_mesh.as_str())
+                    .show_ui(ui, |ui| {
+                        for kind in crate::character_presentation::ArmMeshKind::ALL {
+                            ui.selectable_value(&mut ui_state.arm_mesh, kind, kind.as_str());
+                        }
+                    });
+            });
+            ui.horizontal(|ui| {
                 ui.label("Elbow inspect:");
                 egui::ComboBox::from_id_salt("skeleton.arm.elbow")
                     .selected_text(ui_state.arm_elbow_inspect.as_str())
@@ -1569,7 +1579,7 @@ fn draw_skeleton_tab(ui: &mut egui::Ui, frame: &DiagnosticsFrame, ui_state: &mut
             });
             ui.checkbox(&mut ui_state.arm_landmarks, "Anatomical landmarks");
             ui.small(
-                "Local character only. Original is the default. Other characters stay rigid. The forearm loop sweeps 0° to 120° and back over 2.5s, and the hand follows that bone. Depth is off while the loop plays. Pause keeps the clock. Correction, shading, texture, equipment, and landmarks do not reset that clock. Legacy width is the previous full-span correction. Anatomical keeps the outer mass and lets the inner side compress. The sleeve reuses this mesh. The bracer and shoulder piece are rigid. Those three are a technical proof, not production art. Judge the silhouette at 1×. Use 4× for gaps, inversions, and alignment.",
+                "Local character only. Original is the default. Other characters stay rigid. The forearm loop sweeps 0° to 120° and back over 2.5s, and the hand follows that bone. Depth is off while the loop plays. Pause keeps the clock. Correction, shading, texture, equipment, mesh, and landmarks do not reset that clock. Smooth art bends on a curved centerline and ignores the 7×3 joint correction. Diagnostic 7×3 keeps Legacy and Anatomical correction. The sleeve is its own mesh on Smooth art and reuses the diagnostic mesh otherwise. The bracer and shoulder piece are rigid. Those pieces are a technical proof, not production art. A dense mesh skips the wireframe when it does not fit the quad budget. Judge the silhouette at 1×. Use 4× for gaps, inversions, and alignment.",
             );
             if ui_state.prototype_mesh_vertices > 0 {
                 ui.label(format!(
