@@ -154,8 +154,11 @@ pub(crate) struct CharacterDraw {
     pub wireframe_skipped: bool,
     pub mesh_vertices: u32,
     pub mesh_indices: u32,
+    pub curve_us: u32,
+    pub vertex_us: u32,
     pub correct_us: u32,
     pub shade_us: u32,
+    pub metrics_us: u32,
     pub metrics: ArmSkinMetrics,
 }
 
@@ -349,13 +352,19 @@ pub(crate) fn presentation_draw_with_assets(
     let mut mesh_vertices = 0;
     let mut mesh_indices = 0;
     let mut wireframe_skipped = false;
+    let mut curve_us = 0;
+    let mut vertex_us = 0;
     let mut correct_us = 0;
     let mut shade_us = 0;
+    let mut metrics_us = 0;
     let mut metrics = ArmSkinMetrics::default();
     if let (Some(at), Some(skinned_arm), Some(texture)) = (mesh_at, skinned, params.diagnostic) {
         let samples = &skinned_arm.samples;
+        curve_us = skinned_arm.curve_us;
+        vertex_us = skinned_arm.vertex_us;
         correct_us = skinned_arm.correct_us;
         shade_us = skinned_arm.shade_us;
+        metrics_us = skinned_arm.metrics_us;
         metrics = skinned_arm.metrics;
         let indices = mesh_index_source;
         mesh_vertices = samples.len() as u32;
@@ -405,8 +414,11 @@ pub(crate) fn presentation_draw_with_assets(
         wireframe_skipped,
         mesh_vertices,
         mesh_indices,
+        curve_us,
+        vertex_us,
         correct_us,
         shade_us,
+        metrics_us,
         metrics,
     }
 }
@@ -421,8 +433,11 @@ fn empty_draw(started: Instant, skin_us: u32) -> CharacterDraw {
         wireframe_skipped: false,
         mesh_vertices: 0,
         mesh_indices: 0,
+        curve_us: 0,
+        vertex_us: 0,
         correct_us: 0,
         shade_us: 0,
+        metrics_us: 0,
         metrics: ArmSkinMetrics::default(),
     }
 }
@@ -1340,5 +1355,260 @@ mod tests {
             .position(|kind| matches!(kind, PlannedKind::Attachment(_)))
             .unwrap();
         assert!(first_attachment > hand);
+    }
+
+    #[test]
+    fn presentation_baseline_profile_reports_stage_times() {
+        use purgatory_content::{LoadMode, default_content_root, load_registry};
+
+        use super::super::adapters::{LocalMotion, from_local};
+        use super::super::collection::CharacterPresentationSet;
+        use super::super::state::EquipmentView;
+        use super::super::weighted_mesh::register_diagnostic_arm_texture;
+        use super::super::{Facing, PresentationEntityKey};
+        use crate::renderer::{DrawQuad, MAX_QUADS};
+        use crate::skeleton_debug::CHARACTER_VISUAL_SCALE_115;
+
+        let registry = load_registry(&default_content_root(), LoadMode::Shared).expect("content");
+        let mut set = CharacterPresentationSet::new();
+        let key = PresentationEntityKey {
+            index: 1,
+            generation: 1,
+        };
+        let state = from_local(
+            LocalMotion {
+                pose: [0.0, 1.0],
+                velocity: [0.0, 0.0],
+                grounded: true,
+                equipment: EquipmentView::empty_present(),
+            },
+            Facing::Right,
+        );
+        set.sync([(key, state)], &registry, 0.0);
+        let entry = set.get(key).expect("entry");
+        let (mut assets, pack) = pack();
+        let texture = register_diagnostic_arm_texture(&mut assets).unwrap();
+        let scale = CHARACTER_VISUAL_SCALE_115;
+        let elbow = crate::character_presentation::ElbowInspect::Deg90;
+
+        let rigid = ArmPrototypeParams::default();
+        let diagnostic = ArmPrototypeParams {
+            mode: ArmPrototypeMode::Weighted,
+            mesh: ArmMeshKind::Diagnostic,
+            elbow,
+            pose_shading: true,
+            diagnostic: Some(texture),
+            quad_budget: MAX_QUADS,
+            ..ArmPrototypeParams::default()
+        };
+        let smooth = ArmPrototypeParams {
+            mode: ArmPrototypeMode::Weighted,
+            mesh: ArmMeshKind::Smooth,
+            elbow,
+            pose_shading: true,
+            diagnostic: Some(texture),
+            quad_budget: MAX_QUADS,
+            ..ArmPrototypeParams::default()
+        };
+        let smooth_wire = ArmPrototypeParams {
+            wireframe: true,
+            ..smooth
+        };
+
+        let cases = [
+            ("rigid", rigid),
+            ("diagnostic_7x3", diagnostic),
+            ("smooth_17x97", smooth),
+            ("smooth_17x97_wireframe", smooth_wire),
+        ];
+        const WARMUP: usize = 8;
+        const SAMPLES: usize = 31;
+        eprintln!(
+            "BASELINE profile=cpu renderer=not_submitted gpu_timestamps=unavailable build={}",
+            if cfg!(debug_assertions) {
+                "debug"
+            } else {
+                "release"
+            }
+        );
+        eprintln!(
+            "BASELINE note=pack_us is CPU geometry packing, not GPU execution. VM software raster is not native GPU performance."
+        );
+        for (name, params) in cases {
+            for _ in 0..WARMUP {
+                let _ = presentation_draw_with_assets(
+                    set.bone_map(),
+                    entry,
+                    &assets,
+                    &pack,
+                    scale,
+                    true,
+                    PresentationView::Side,
+                    0,
+                    params,
+                );
+            }
+            let mut totals = Vec::with_capacity(SAMPLES);
+            let mut curves = Vec::with_capacity(SAMPLES);
+            let mut vertices = Vec::with_capacity(SAMPLES);
+            let mut shades = Vec::with_capacity(SAMPLES);
+            let mut metrics = Vec::with_capacity(SAMPLES);
+            let mut prepares = Vec::with_capacity(SAMPLES);
+            let mut last = None;
+            for _ in 0..SAMPLES {
+                let started = std::time::Instant::now();
+                let draw = presentation_draw_with_assets(
+                    set.bone_map(),
+                    entry,
+                    &assets,
+                    &pack,
+                    scale,
+                    true,
+                    PresentationView::Side,
+                    0,
+                    params,
+                );
+                totals.push(elapsed_profile_us(started));
+                curves.push(draw.curve_us);
+                vertices.push(draw.vertex_us);
+                shades.push(draw.shade_us);
+                metrics.push(draw.metrics_us);
+                prepares.push(draw.prepare_us);
+                last = Some(draw);
+            }
+            let draw = last.expect("sample");
+            let mesh_verts = draw.mesh_vertices;
+            let mesh_indices = draw.mesh_indices;
+            let quads = draw.quads.len();
+            let pack_stats = if let Some(mesh) = draw.mesh.as_ref() {
+                let fillers: Vec<DrawQuad> = (0..quads)
+                    .map(|index| {
+                        DrawQuad::rect([index as f32, 0.0], [0.1, 0.1], [1.0, 1.0, 1.0, 1.0])
+                    })
+                    .collect();
+                let mut packs = Vec::with_capacity(SAMPLES);
+                for _ in 0..WARMUP {
+                    let _ = crate::renderer::pack_world_stats(&fillers, Some(mesh));
+                }
+                for _ in 0..SAMPLES {
+                    packs.push(crate::renderer::pack_world_stats(&fillers, Some(mesh)).pack_us);
+                }
+                let stats = crate::renderer::pack_world_stats(&fillers, Some(mesh));
+                (median(&mut packs), percentile(&mut packs, 0.95), stats)
+            } else {
+                let fillers: Vec<DrawQuad> = (0..quads)
+                    .map(|index| {
+                        DrawQuad::rect([index as f32, 0.0], [0.1, 0.1], [1.0, 1.0, 1.0, 1.0])
+                    })
+                    .collect();
+                let mut packs = Vec::with_capacity(SAMPLES);
+                for _ in 0..SAMPLES {
+                    packs.push(crate::renderer::pack_world_stats(&fillers, None).pack_us);
+                }
+                let stats = crate::renderer::pack_world_stats(&fillers, None);
+                (median(&mut packs), percentile(&mut packs, 0.95), stats)
+            };
+            eprintln!(
+                "BASELINE case={name} pose=elbow_90 scale=1.15 facing=right quads={quads} verts={mesh_verts} indices={mesh_indices} tris={} wireframe_skipped={} mesh_skipped={} draw_median_us={} draw_p95_us={} curve_median_us={} vertex_median_us={} shade_median_us={} metrics_median_us={} prepare_median_us={} pack_median_us={} pack_p95_us={} packed_verts={} packed_indices={} pack_skipped={} pack_dynamic={}",
+                mesh_indices / 3,
+                draw.wireframe_skipped,
+                draw.mesh_skipped,
+                median(&mut totals),
+                percentile(&mut totals, 0.95),
+                median(&mut curves),
+                median(&mut vertices),
+                median(&mut shades),
+                median(&mut metrics),
+                median(&mut prepares),
+                pack_stats.0,
+                pack_stats.1,
+                pack_stats.2.vertices,
+                pack_stats.2.indices,
+                pack_stats.2.mesh_skipped,
+                pack_stats.2.dynamic_mesh,
+            );
+            assert!(draw.metrics.wrist_error.is_finite());
+            assert!(!draw.mesh_skipped);
+        }
+
+        let smooth = presentation_draw_with_assets(
+            set.bone_map(),
+            entry,
+            &assets,
+            &pack,
+            scale,
+            true,
+            PresentationView::Side,
+            0,
+            smooth,
+        );
+        assert_eq!(smooth.mesh_vertices, 1649);
+        assert_eq!(smooth.mesh_indices, 9216);
+        assert!(
+            smooth.shade_us >= 1,
+            "shading pass reported {}",
+            smooth.shade_us
+        );
+        assert!(smooth.curve_us >= 1);
+        assert!(smooth.metrics_us >= 1);
+        assert_eq!(smooth.metrics.new_inversions, 0);
+        let wire = presentation_draw_with_assets(
+            set.bone_map(),
+            entry,
+            &assets,
+            &pack,
+            scale,
+            true,
+            PresentationView::Side,
+            0,
+            smooth_wire,
+        );
+        assert!(
+            wire.wireframe_skipped,
+            "dense wireframe still exceeds the quad budget at baseline"
+        );
+        let diagnostic = presentation_draw_with_assets(
+            set.bone_map(),
+            entry,
+            &assets,
+            &pack,
+            scale,
+            true,
+            PresentationView::Side,
+            0,
+            diagnostic,
+        );
+        assert_eq!(diagnostic.mesh_vertices, 21);
+        assert_eq!(diagnostic.mesh_indices, 72);
+        assert!(diagnostic.shade_us >= 1);
+        assert_eq!(diagnostic.curve_us, 0);
+        let rigid_draw = presentation_draw_with_assets(
+            set.bone_map(),
+            entry,
+            &assets,
+            &pack,
+            scale,
+            true,
+            PresentationView::Side,
+            0,
+            rigid,
+        );
+        assert!(rigid_draw.mesh.is_none());
+        assert!(rigid_draw.quads.len() > diagnostic.quads.len());
+    }
+
+    fn elapsed_profile_us(started: std::time::Instant) -> u32 {
+        u32::try_from(started.elapsed().as_micros()).unwrap_or(u32::MAX)
+    }
+
+    fn median(values: &mut [u32]) -> u32 {
+        percentile(values, 0.50)
+    }
+
+    fn percentile(values: &mut [u32], p: f64) -> u32 {
+        assert!(!values.is_empty());
+        values.sort_unstable();
+        let index = ((values.len() - 1) as f64 * p).round() as usize;
+        values[index.min(values.len() - 1)]
     }
 }

@@ -15,6 +15,7 @@
 //! by the upper-arm world transform.
 
 use std::sync::OnceLock;
+use std::time::Instant;
 
 use image::RgbaImage;
 use purgatory_skeleton::{
@@ -377,6 +378,7 @@ pub(crate) fn skin_smooth(
     let lengths_match =
         (upper_len - bind_upper).abs() < 1.0e-3 && (lower_len - bind_lower).abs() < 1.0e-3;
     if theta.abs() <= 1.0e-5 && lengths_match {
+        let vertex_started = Instant::now();
         out.clear();
         out.reserve(fitted.local_rest.len());
         for (index, position) in fitted.local_rest.iter().enumerate() {
@@ -386,7 +388,17 @@ pub(crate) fn skin_smooth(
                 color: [1.0, 1.0, 1.0, 1.0],
             });
         }
+        let vertex_us = elapsed_at_least_one(vertex_started);
+        let shade_us = if pose_shading {
+            let shade_started = Instant::now();
+            shade_smooth(out, &fitted.source, fitted.elbow_x, &fitted.row_s, theta);
+            elapsed_at_least_one(shade_started)
+        } else {
+            0
+        };
+        let metrics_started = Instant::now();
         let metrics = smooth_metrics(fitted, world, &fitted.local_rest, theta);
+        let metrics_us = elapsed_at_least_one(metrics_started);
         let root = world
             .get(purgatory_skeleton::ROOT)
             .map(|bone| bone.translation)
@@ -399,11 +411,15 @@ pub(crate) fn skin_smooth(
         }
         return Some(SkinnedArm {
             samples: out.clone(),
+            curve_us: 0,
+            vertex_us,
             correct_us: 0,
-            shade_us: 0,
+            shade_us,
+            metrics_us,
             metrics,
         });
     }
+    let curve_started = Instant::now();
     let curve = Curve {
         theta,
         elbow_local,
@@ -414,6 +430,8 @@ pub(crate) fn skin_smooth(
     let centers = integrate_local(&fitted.row_s, &curve);
     let wrist_center = spine_at(&fitted.row_s, &centers, fitted.wrist_s, &curve);
     let delta = sub(wrist_local, wrist_center);
+    let curve_us = elapsed_at_least_one(curve_started);
+    let vertex_started = Instant::now();
     out.clear();
     out.reserve(fitted.source.len());
     let mut posed_local = Vec::with_capacity(fitted.source.len());
@@ -435,10 +453,17 @@ pub(crate) fn skin_smooth(
             color: [1.0, 1.0, 1.0, 1.0],
         });
     }
-    if pose_shading {
+    let vertex_us = elapsed_at_least_one(vertex_started);
+    let shade_us = if pose_shading {
+        let shade_started = Instant::now();
         shade_smooth(out, &fitted.source, fitted.elbow_x, &fitted.row_s, theta);
-    }
+        elapsed_at_least_one(shade_started)
+    } else {
+        0
+    };
+    let metrics_started = Instant::now();
     let metrics = smooth_metrics(fitted, world, &posed_local, theta);
+    let metrics_us = elapsed_at_least_one(metrics_started);
     let root = world
         .get(purgatory_skeleton::ROOT)
         .map(|bone| bone.translation)
@@ -451,10 +476,21 @@ pub(crate) fn skin_smooth(
     }
     Some(SkinnedArm {
         samples: out.clone(),
+        curve_us,
+        vertex_us,
         correct_us: 0,
-        shade_us: 0,
+        shade_us,
+        metrics_us,
         metrics,
     })
+}
+
+fn elapsed_us(started: Instant) -> u32 {
+    u32::try_from(started.elapsed().as_micros()).unwrap_or(u32::MAX)
+}
+
+fn elapsed_at_least_one(started: Instant) -> u32 {
+    elapsed_us(started).max(1)
 }
 
 struct Curve {
