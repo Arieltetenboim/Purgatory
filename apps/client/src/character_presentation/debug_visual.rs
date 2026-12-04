@@ -146,6 +146,10 @@ pub fn presentation_debug_quads_with_headwear(
 pub(crate) struct CharacterDraw {
     pub quads: Vec<DrawQuad>,
     pub mesh: Option<MeshSplice>,
+    /// Additional slices in painter order, such as the far arm.
+    pub extra_meshes: Vec<MeshSplice>,
+    pub regions_requested: u32,
+    pub regions_built: u32,
     pub skin_us: u32,
     pub prepare_us: u32,
     pub mesh_skipped: bool,
@@ -232,6 +236,8 @@ pub(crate) fn presentation_draw_with_assets(
     let mut mesh_index_source: Vec<u16> = Vec::new();
     let mut smooth_edges: Option<&'static [(u16, u16)]> = None;
     let mut landmark_vertices = [0usize; 3];
+    let mut far_skinned: Option<SkinnedArm> = None;
+    let mut smooth_surface = None;
     if arm_draw == FrontArmDraw::WeightedMesh {
         let skin_started = Instant::now();
         let facing_left = entry.state().facing == Facing::Left;
@@ -242,7 +248,9 @@ pub(crate) fn presentation_draw_with_assets(
                 } else {
                     SmoothSurface::Skin
                 };
+                smooth_surface = Some(surface);
                 let mut samples = Vec::new();
+                let mut far_samples = Vec::new();
                 skinned = smooth_arm::skin_smooth(
                     surface,
                     world,
@@ -255,6 +263,15 @@ pub(crate) fn presentation_draw_with_assets(
                 mesh_index_source = smooth_arm::smooth_indices(surface).to_vec();
                 smooth_edges = Some(smooth_arm::smooth_edges(surface));
                 landmark_vertices = smooth_arm::smooth_landmark_indices(surface);
+                far_skinned = smooth_arm::skin_far(
+                    surface,
+                    world,
+                    preview_scale,
+                    facing_left,
+                    params.pose_shading,
+                    params.validate_geometry,
+                    &mut far_samples,
+                );
             }
             ArmMeshKind::Diagnostic => {
                 skinned = skin_reused(
@@ -283,8 +300,17 @@ pub(crate) fn presentation_draw_with_assets(
     }
     let mut quads = Vec::with_capacity(plan.len());
     let mut mesh_at = None;
+    let mut far_at = None;
     for kind in plan {
         match kind {
+            PlannedKind::Base(piece)
+                if far_skinned.is_some()
+                    && matches!(piece, BasePiece::UpperArmBack | BasePiece::LowerArmBack) =>
+            {
+                if piece == BasePiece::UpperArmBack {
+                    far_at = Some(quads.len());
+                }
+            }
             PlannedKind::Base(piece)
                 if arm_draw == FrontArmDraw::WeightedMesh
                     && matches!(piece, BasePiece::UpperArmFront | BasePiece::LowerArmFront) =>
@@ -353,6 +379,7 @@ pub(crate) fn presentation_draw_with_assets(
         }
     }
     let mut mesh = None;
+    let mut extra_meshes = Vec::new();
     let mut mesh_vertices = 0;
     let mut mesh_indices = 0;
     let mut wireframe_skipped = false;
@@ -420,12 +447,40 @@ pub(crate) fn presentation_draw_with_assets(
                 .collect(),
             indices,
         });
+        if let (Some(at), Some(far)) = (far_at, far_skinned.as_ref()) {
+            extra_meshes.push(MeshSplice {
+                before_quad: at,
+                texture,
+                vertices: far
+                    .samples
+                    .iter()
+                    .map(|sample| MeshVertex {
+                        position: sample.position,
+                        color: sample.color,
+                        uv: sample.uv,
+                    })
+                    .collect(),
+                indices: smooth_arm::smooth_indices(
+                    smooth_surface.unwrap_or(smooth_arm::SmoothSurface::Skin),
+                )
+                .to_vec(),
+            });
+        }
     }
     let mesh_skipped = arm_draw == FrontArmDraw::WeightedMesh && mesh.is_none();
+    let regions_requested = match (arm_draw, params.mesh) {
+        (FrontArmDraw::WeightedMesh, ArmMeshKind::Smooth) => 2,
+        (FrontArmDraw::WeightedMesh, _) => 1,
+        _ => 0,
+    };
+    let regions_built = u32::from(mesh.is_some()) + extra_meshes.len() as u32;
     let prepare_us = elapsed_us(started).saturating_sub(skin_us);
     CharacterDraw {
         quads,
         mesh,
+        extra_meshes,
+        regions_requested,
+        regions_built,
         skin_us: skin_us.saturating_sub(correct_us.saturating_add(shade_us)),
         prepare_us,
         mesh_skipped,
@@ -448,6 +503,9 @@ fn empty_draw(started: Instant, skin_us: u32) -> CharacterDraw {
     CharacterDraw {
         quads: Vec::new(),
         mesh: None,
+        extra_meshes: Vec::new(),
+        regions_requested: 0,
+        regions_built: 0,
         skin_us,
         prepare_us: elapsed_us(started).saturating_sub(skin_us),
         mesh_skipped: false,
@@ -1347,8 +1405,20 @@ mod tests {
             },
         );
         assert!(smooth.mesh.is_some());
+        assert_eq!(smooth.extra_meshes.len(), 1);
+        assert_eq!(smooth.regions_requested, 2);
+        assert_eq!(smooth.regions_built, 2);
+        assert!(
+            smooth.extra_meshes[0].before_quad < smooth.mesh.as_ref().unwrap().before_quad,
+            "far arm must paint before the near arm"
+        );
         assert_eq!(smooth.mesh_vertices, 5 * 33);
         assert_eq!(smooth.mesh_indices, (5 - 1) * (33 - 1) * 2 * 3);
+        assert_eq!(smooth.extra_meshes[0].vertices.len(), 5 * 33);
+        assert!(
+            smooth.quads.len() > 6,
+            "torso, legs, head, hands, and feet stay rigid quads"
+        );
         let smooth_equipped = presentation_draw_with_assets(
             set.bone_map(),
             entry,

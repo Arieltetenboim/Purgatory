@@ -3062,7 +3062,7 @@ impl ClientApp {
         };
 
         let mut quads = Vec::new();
-        let mut mesh_splice: Option<crate::renderer::MeshSplice> = None;
+        let mut mesh_splices: Vec<crate::renderer::MeshSplice> = Vec::new();
         if !on_connection {
             self.interp.sample(Instant::now());
             self.refresh_character_presentation(frame_dt);
@@ -3338,11 +3338,14 @@ impl ClientApp {
                                 headwear_cell,
                                 params,
                             );
-                            if mesh_splice.is_none()
-                                && let Some(mut mesh) = draw.mesh
-                            {
-                                mesh.before_quad += quads.len();
-                                mesh_splice = Some(mesh);
+                            let quad_base = quads.len();
+                            if let Some(mut mesh) = draw.mesh {
+                                mesh.before_quad += quad_base;
+                                mesh_splices.push(mesh);
+                            }
+                            for mut mesh in draw.extra_meshes {
+                                mesh.before_quad += quad_base;
+                                mesh_splices.push(mesh);
                             }
                             if let Some(debug) = self.debug.as_mut() {
                                 debug.ui.prototype_skin_us = draw.skin_us;
@@ -3857,7 +3860,7 @@ impl ClientApp {
                 let overlay = self.debug.as_mut();
                 renderer.render(
                     &quads,
-                    mesh_splice.as_ref(),
+                    &mesh_splices,
                     &ui_compositions,
                     effective_pixels_per_point(
                         window.scale_factor() as f32,
@@ -3883,7 +3886,7 @@ impl ClientApp {
                 let _ = (&window, on_connection);
                 renderer.render(
                     &quads,
-                    mesh_splice.as_ref(),
+                    &mesh_splices,
                     &ui_compositions,
                     effective_pixels_per_point(
                         window.scale_factor() as f32,
