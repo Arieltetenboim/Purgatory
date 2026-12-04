@@ -132,21 +132,9 @@ fn postgres_12c_server_process_starts_after_postgres_opens_and_rejects_invalid_s
 }
 
 fn server_command() -> Command {
-    let mut dir = std::env::current_exe().expect("test executable");
-    dir.pop();
-    dir.pop();
-    let windows = dir.join("purgatory-server.exe");
-    let exe = if windows.is_file() {
-        windows
-    } else {
-        dir.join("purgatory-server")
-    };
-    assert!(
-        exe.is_file(),
-        "purgatory-server executable is missing at {}",
-        exe.display()
-    );
-    Command::new(exe)
+    // Integration tests may live under target/.../build/.../out; do not walk
+    // from current_exe(). Cargo provides the built binary path directly.
+    Command::new(env!("CARGO_BIN_EXE_purgatory-server"))
 }
 
 fn assert_udp_port_free(port: u16) {
