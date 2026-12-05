@@ -9,8 +9,9 @@
 use std::collections::BTreeMap;
 
 use purgatory_skeleton::{
-    BoneIndex, FOOT_BACK, FOOT_FRONT, HAND_BACK, HAND_FRONT, HEAD, LOWER_ARM_FRONT, PELVIS, ROOT,
-    TORSO, UPPER_ARM_FRONT, WorldPose,
+    BoneIndex, FOOT_BACK, FOOT_FRONT, HAND_BACK, HAND_FRONT, HEAD, LOWER_ARM_BACK, LOWER_ARM_FRONT,
+    LOWER_LEG_BACK, LOWER_LEG_FRONT, PELVIS, ROOT, TORSO, UPPER_ARM_BACK, UPPER_ARM_FRONT,
+    WorldPose,
 };
 
 use crate::renderer::DrawQuad;
@@ -41,10 +42,16 @@ pub(crate) enum RigidAttachId {
     BeltTunic,
     Bracer,
     Pauldron,
+    PauldronFar,
+    BracerFar,
+    Mantle,
+    GreaveNear,
+    GreaveFar,
+    MageTunic,
 }
 
 impl RigidAttachId {
-    pub(crate) const ALL: [Self; 17] = [
+    pub(crate) const ALL: [Self; 23] = [
         Self::HandNear,
         Self::HandFar,
         Self::FootNear,
@@ -62,6 +69,12 @@ impl RigidAttachId {
         Self::BeltTunic,
         Self::Bracer,
         Self::Pauldron,
+        Self::PauldronFar,
+        Self::BracerFar,
+        Self::Mantle,
+        Self::GreaveNear,
+        Self::GreaveFar,
+        Self::MageTunic,
     ];
 
     pub(crate) const fn as_str(self) -> &'static str {
@@ -83,6 +96,12 @@ impl RigidAttachId {
             Self::BeltTunic => "belt_tunic",
             Self::Bracer => "bracer",
             Self::Pauldron => "pauldron",
+            Self::PauldronFar => "pauldron_far",
+            Self::BracerFar => "bracer_far",
+            Self::Mantle => "mantle",
+            Self::MageTunic => "mage_tunic",
+            Self::GreaveNear => "greave_near",
+            Self::GreaveFar => "greave_far",
         }
     }
 
@@ -101,6 +120,11 @@ impl RigidAttachId {
             Self::Pelvis | Self::Trousers | Self::BeltTunic => "PELVIS",
             Self::Bracer => "LOWER_ARM_FRONT",
             Self::Pauldron => "UPPER_ARM_FRONT",
+            Self::PauldronFar => "UPPER_ARM_BACK",
+            Self::BracerFar => "LOWER_ARM_BACK",
+            Self::Mantle | Self::MageTunic => "TORSO",
+            Self::GreaveNear => "LOWER_LEG_FRONT",
+            Self::GreaveFar => "LOWER_LEG_BACK",
         }
     }
 
@@ -115,6 +139,11 @@ impl RigidAttachId {
             Self::Pelvis | Self::Trousers | Self::BeltTunic => PELVIS,
             Self::Bracer => LOWER_ARM_FRONT,
             Self::Pauldron => UPPER_ARM_FRONT,
+            Self::PauldronFar => UPPER_ARM_BACK,
+            Self::BracerFar => LOWER_ARM_BACK,
+            Self::Mantle | Self::MageTunic => TORSO,
+            Self::GreaveNear => LOWER_LEG_FRONT,
+            Self::GreaveFar => LOWER_LEG_BACK,
         }
     }
 
@@ -137,6 +166,12 @@ impl RigidAttachId {
             Self::BeltTunic => [70.0, 61.0],
             Self::Bracer => connect::BRACER,
             Self::Pauldron => connect::PAULDRON,
+            Self::PauldronFar => [41.0, 45.0],
+            Self::BracerFar => [30.0, 7.0],
+            Self::Mantle => [89.0, 85.0],
+            Self::MageTunic => [66.0, 66.0],
+            Self::GreaveNear => [35.0, -54.0],
+            Self::GreaveFar => [32.0, -54.0],
         }
     }
 

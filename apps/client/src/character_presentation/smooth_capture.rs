@@ -273,6 +273,17 @@ impl CaptureApp {
             ref_shot("base_reference_right", FullBodyAppearance::Base),
             ref_shot("cloth_reference_right", FullBodyAppearance::Cloth),
             ref_shot("armored_reference_right", FullBodyAppearance::Armored),
+            ref_shot("archer_outfit_right", FullBodyAppearance::Archer),
+            ref_shot("mage_outfit_right", FullBodyAppearance::Mage),
+            ref_shot("fighter_outfit_right", FullBodyAppearance::Fighter),
+            FullBodyShot {
+                elbow_radians: Some(60.0_f32.to_radians()),
+                ..ref_shot("fighter_outfit_elbow_right", FullBodyAppearance::Fighter)
+            },
+            FullBodyShot {
+                facing: Facing::Left,
+                ..ref_shot("fighter_outfit_left", FullBodyAppearance::Fighter)
+            },
             FullBodyShot {
                 name: "base_reference_skeleton_overlay",
                 skeleton_overlay: true,

@@ -81,10 +81,21 @@ pub(crate) enum FullBodyAppearance {
     Base,
     Cloth,
     Armored,
+    Archer,
+    Mage,
+    Fighter,
 }
 
 impl FullBodyAppearance {
-    pub(crate) const ALL: [Self; 4] = [Self::Legacy, Self::Base, Self::Cloth, Self::Armored];
+    pub(crate) const ALL: [Self; 7] = [
+        Self::Legacy,
+        Self::Base,
+        Self::Cloth,
+        Self::Armored,
+        Self::Archer,
+        Self::Mage,
+        Self::Fighter,
+    ];
 
     pub(crate) const fn calibration_key(self) -> &'static str {
         match self {
@@ -92,6 +103,9 @@ impl FullBodyAppearance {
             Self::Base => "base",
             Self::Cloth => "cloth",
             Self::Armored => "armored",
+            Self::Archer => "archer",
+            Self::Mage => "mage",
+            Self::Fighter => "fighter",
         }
     }
 
@@ -101,6 +115,9 @@ impl FullBodyAppearance {
             Self::Base => "Full-body anatomical",
             Self::Cloth => "Full-body cloth",
             Self::Armored => "Full-body leather armor",
+            Self::Archer => "Archer outfit",
+            Self::Mage => "Mage outfit",
+            Self::Fighter => "Fighter outfit",
         }
     }
 }
@@ -124,15 +141,20 @@ impl FullBodyLayer {
         &[
             Rigid(HandFar),
             FarArm,
+            Rigid(BracerFar),
+            Rigid(PauldronFar),
             Rigid(FootFar),
             Rigid(BootFar),
             FarLeg,
+            Rigid(GreaveFar),
             Rigid(FootNear),
             Rigid(BootNear),
             NearLeg,
+            Rigid(GreaveNear),
             Rigid(Torso),
             Rigid(Pelvis),
             Rigid(ClothVest),
+            Rigid(MageTunic),
             Rigid(Trousers),
             Rigid(LeatherChest),
             Rigid(BeltTunic),
@@ -143,6 +165,7 @@ impl FullBodyLayer {
             NearArm,
             Rigid(Bracer),
             Rigid(Pauldron),
+            Rigid(Mantle),
         ]
     };
 
@@ -157,19 +180,28 @@ impl FullBodyLayer {
     }
 
     pub(crate) fn visible_in(self, appearance: FullBodyAppearance) -> bool {
-        use FullBodyAppearance::{Armored, Base, Cloth, Legacy};
+        use FullBodyAppearance::{Archer, Armored, Base, Fighter, Legacy, Mage};
         use RigidAttachId::*;
         match self {
             Self::Rigid(FootNear | FootFar) => appearance == Base,
-            Self::Rigid(BootNear | BootFar | HairBack | HairFront | ClothVest | Trousers) => {
-                matches!(appearance, Cloth | Armored)
+            Self::Rigid(BootNear | BootFar | HairBack | HairFront | Trousers) => {
+                !matches!(appearance, Base | Legacy)
             }
-            Self::Rigid(LeatherChest | BeltTunic | Bracer | Pauldron) => appearance == Armored,
+            Self::Rigid(LeatherChest | Bracer | Pauldron) => {
+                matches!(appearance, Armored | Archer | Fighter)
+            }
+            Self::Rigid(BeltTunic) => matches!(appearance, Armored | Archer | Mage | Fighter),
+            Self::Rigid(BracerFar | PauldronFar | GreaveNear | GreaveFar) => appearance == Fighter,
+            Self::Rigid(Mantle | MageTunic) => appearance == Mage,
+            Self::Rigid(ClothVest) => !matches!(appearance, Base | Legacy | Mage),
             _ => appearance != Legacy,
         }
     }
 
     pub(crate) fn asset_id(self, appearance: FullBodyAppearance) -> &'static str {
+        if let Some(asset) = super::outfit_art::asset_id(appearance, self) {
+            return asset;
+        }
         let base = appearance == FullBodyAppearance::Base;
         match (self, base) {
             (Self::Rigid(id), _) => id.as_str(),
@@ -237,7 +269,7 @@ pub(crate) fn register_assets(assets: &mut AssetRuntime) -> Result<(), String> {
     for asset in ASSETS {
         assets.register_png(&format!("{PREFIX}{}", asset.id), asset.png)?;
     }
-    Ok(())
+    super::outfit_art::register(assets, PREFIX)
 }
 
 #[derive(Clone, Copy)]
@@ -338,7 +370,11 @@ pub(crate) fn draw_with_calib(
             ChainSpec::near_leg([94.0, 200.0], [[47.0, 7.0], [41.0, 91.0], [31.0, 191.0]]),
             ChainSpec::far_leg([92.0, 200.0], [[48.0, 7.0], [46.0, 91.0], [37.0, 191.0]]),
         ),
-        FullBodyAppearance::Cloth | FullBodyAppearance::Armored => (
+        FullBodyAppearance::Cloth
+        | FullBodyAppearance::Armored
+        | FullBodyAppearance::Archer
+        | FullBodyAppearance::Mage
+        | FullBodyAppearance::Fighter => (
             ChainSpec::near_arm([87.0, 136.0], [[55.0, 9.0], [33.0, 67.0], [49.0, 127.0]]),
             ChainSpec::far_arm([79.0, 133.0], [[40.0, 8.0], [29.0, 65.0], [52.0, 124.0]]),
             ChainSpec::near_leg([92.0, 141.0], [[52.0, 7.0], [43.0, 65.0], [35.0, 132.0]]),
@@ -363,13 +399,19 @@ pub(crate) fn draw_with_calib(
                         (resolved.pivot_px, resolved.local_rotation_deg)
                     },
                 );
+                let pivot = match (appearance, id) {
+                    (FullBodyAppearance::Mage, RigidAttachId::ClothVest) => {
+                        [pivot[0] + 5.0, pivot[1]]
+                    }
+                    _ => pivot,
+                };
                 push_rigid(
                     &mut quads,
                     assets,
                     world,
                     scale,
                     facing,
-                    id.as_str(),
+                    layer.asset_id(appearance),
                     id.bone(),
                     pivot,
                     [PPU, PPU],
@@ -528,7 +570,10 @@ mod tests {
     #[test]
     fn extracted_assets_decode_and_have_clean_transparent_corners() {
         let assets = assets();
-        assert_eq!(assets.resource_count(), ASSETS.len());
+        assert_eq!(
+            assets.resource_count(),
+            ASSETS.len() + super::super::outfit_art::COUNT
+        );
         let manifest: serde_json::Value = serde_json::from_str(include_str!(
             "../../../../Graphic/character/authoring/full_body_v1/manifest.json"
         ))
@@ -576,6 +621,33 @@ mod tests {
             assert!(draw.meshes.windows(2).all(|pair| {
                 pair[0].texture != pair[1].texture && pair[0].before_quad <= pair[1].before_quad
             }));
+        }
+    }
+
+    #[test]
+    fn profession_outfits_resolve_all_visible_layers_and_their_fitted_sleeves() {
+        use FullBodyAppearance::{Archer, Fighter, Mage};
+        let assets = assets();
+        for appearance in [Archer, Mage, Fighter] {
+            for facing in [Facing::Right, Facing::Left] {
+                let figure = draw(&assets, &world(), 1.0, facing, appearance).unwrap();
+                assert_eq!(figure.meshes.len(), 4);
+                for layer in FullBodyLayer::DEFAULT_ORDER
+                    .iter()
+                    .filter(|layer| layer.visible_in(appearance))
+                {
+                    let expected = texture(&assets, layer.asset_id(appearance)).unwrap();
+                    match layer {
+                        FullBodyLayer::Rigid(_) => assert!(
+                            figure
+                                .quads
+                                .iter()
+                                .any(|quad| quad.sprite_texture_id() == Some(expected))
+                        ),
+                        _ => assert!(figure.meshes.iter().any(|mesh| mesh.texture == expected)),
+                    }
+                }
+            }
         }
     }
 

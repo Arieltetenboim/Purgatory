@@ -21,6 +21,7 @@ Scoped workflows: [`.cursor/skills/`](.cursor/skills/) (`purgatory-implement`, `
 - `docs/QUALITY.md` — repository quality policy
 - `docs/PERFORMANCE_BUDGETS.md` — living performance budgets
 - `docs/CONTENT_PIPELINE.md` — content authoring boundary
+- [Full-Body V1 outfit art](Graphic/character/authoring/full_body_v1/profession_outfits/README.md) — camera-relative near and far artwork, fit, and dye masks
 - `docs/PERSISTENCE_AND_AUTHORING_CONTRACT.md` — saving rules for authored content and durable gameplay state
 - `docs/DIAGNOSTICS_ARCHITECTURE.md` — client debug/diagnostics split (D-track)
 - root `PHASE` — current phase marker

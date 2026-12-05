@@ -1,0 +1,755 @@
+{
+  "schema_version": 1,
+  "view": "side",
+  "authored_facing": "right",
+  "runtime_fit": "FullBody V1",
+  "size_px": [
+    1024,
+    512
+  ],
+  "art_atlas": "uv/side_art.png",
+  "mask_encoding": "rgb_ramp_weights_v1",
+  "mask_channels": [
+    "highlight",
+    "base",
+    "shadow"
+  ],
+  "mask_atlases": {
+    "dye_primary": "uv/side_dye_primary.png",
+    "dye_secondary": "uv/side_dye_secondary.png"
+  },
+  "uv_origin": "top_left_texel_center",
+  "regions": [
+    {
+      "id": "archer_torso",
+      "look": "archer",
+      "part": "torso",
+      "png": "parts/archer_torso.png",
+      "source_sheet": "archer.png",
+      "source_cell_xy": [
+        0,
+        0
+      ],
+      "source_cell_bounds_ltrb": [
+        90,
+        62,
+        353,
+        392
+      ],
+      "rect_px": [
+        3,
+        3,
+        112,
+        140
+      ],
+      "uv_tlbr": [
+        0.00341796875,
+        0.0068359375,
+        0.11181640625,
+        0.2783203125
+      ],
+      "dye_slots": [
+        "dye_primary"
+      ]
+    },
+    {
+      "id": "archer_sleeve_near",
+      "look": "archer",
+      "part": "sleeve_near",
+      "png": "parts/archer_sleeve_near.png",
+      "source_sheet": "archer.png",
+      "source_cell_xy": [
+        1,
+        0
+      ],
+      "source_cell_bounds_ltrb": [
+        92,
+        62,
+        288,
+        391
+      ],
+      "rect_px": [
+        121,
+        3,
+        87,
+        136
+      ],
+      "uv_tlbr": [
+        0.11865234375,
+        0.0068359375,
+        0.20263671875,
+        0.2705078125
+      ],
+      "dye_slots": [
+        "dye_primary"
+      ]
+    },
+    {
+      "id": "archer_sleeve_far",
+      "look": "archer",
+      "part": "sleeve_far",
+      "png": "parts/archer_sleeve_far.png",
+      "source_sheet": "far_cloth.png",
+      "source_cell_xy": [
+        0,
+        0
+      ],
+      "source_cell_bounds_ltrb": [
+        234,
+        80,
+        691,
+        826
+      ],
+      "rect_px": [
+        214,
+        3,
+        79,
+        133
+      ],
+      "uv_tlbr": [
+        0.20947265625,
+        0.0068359375,
+        0.28564453125,
+        0.2646484375
+      ],
+      "dye_slots": [
+        "dye_primary"
+      ]
+    },
+    {
+      "id": "archer_chest",
+      "look": "archer",
+      "part": "chest",
+      "png": "parts/archer_chest.png",
+      "source_sheet": "archer.png",
+      "source_cell_xy": [
+        0,
+        1
+      ],
+      "source_cell_bounds_ltrb": [
+        100,
+        65,
+        356,
+        368
+      ],
+      "rect_px": [
+        299,
+        3,
+        127,
+        127
+      ],
+      "uv_tlbr": [
+        0.29248046875,
+        0.0068359375,
+        0.41552734375,
+        0.2529296875
+      ],
+      "dye_slots": [
+        "dye_secondary"
+      ]
+    },
+    {
+      "id": "archer_pauldron",
+      "look": "archer",
+      "part": "pauldron",
+      "png": "parts/archer_pauldron.png",
+      "source_sheet": "archer.png",
+      "source_cell_xy": [
+        1,
+        1
+      ],
+      "source_cell_bounds_ltrb": [
+        91,
+        114,
+        323,
+        270
+      ],
+      "rect_px": [
+        432,
+        3,
+        109,
+        77
+      ],
+      "uv_tlbr": [
+        0.42236328125,
+        0.0068359375,
+        0.52783203125,
+        0.1552734375
+      ],
+      "dye_slots": [
+        "dye_secondary"
+      ]
+    },
+    {
+      "id": "archer_bracer",
+      "look": "archer",
+      "part": "bracer",
+      "png": "parts/archer_bracer.png",
+      "source_sheet": "archer.png",
+      "source_cell_xy": [
+        2,
+        1
+      ],
+      "source_cell_bounds_ltrb": [
+        121,
+        110,
+        284,
+        306
+      ],
+      "rect_px": [
+        547,
+        3,
+        70,
+        79
+      ],
+      "uv_tlbr": [
+        0.53466796875,
+        0.0068359375,
+        0.60205078125,
+        0.1591796875
+      ],
+      "dye_slots": [
+        "dye_secondary"
+      ]
+    },
+    {
+      "id": "archer_waist",
+      "look": "archer",
+      "part": "waist",
+      "png": "parts/archer_waist.png",
+      "source_sheet": "archer.png",
+      "source_cell_xy": [
+        0,
+        2
+      ],
+      "source_cell_bounds_ltrb": [
+        52,
+        108,
+        382,
+        337
+      ],
+      "rect_px": [
+        623,
+        3,
+        140,
+        95
+      ],
+      "uv_tlbr": [
+        0.60888671875,
+        0.0068359375,
+        0.74462890625,
+        0.1904296875
+      ],
+      "dye_slots": [
+        "dye_primary",
+        "dye_secondary"
+      ]
+    },
+    {
+      "id": "mage_torso",
+      "look": "mage",
+      "part": "torso",
+      "png": "parts/mage_torso.png",
+      "source_sheet": "mage.png",
+      "source_cell_xy": [
+        0,
+        0
+      ],
+      "source_cell_bounds_ltrb": [
+        114,
+        65,
+        351,
+        409
+      ],
+      "rect_px": [
+        769,
+        3,
+        130,
+        140
+      ],
+      "uv_tlbr": [
+        0.75146484375,
+        0.0068359375,
+        0.87744140625,
+        0.2783203125
+      ],
+      "dye_slots": [
+        "dye_primary"
+      ]
+    },
+    {
+      "id": "mage_sleeve_near",
+      "look": "mage",
+      "part": "sleeve_near",
+      "png": "parts/mage_sleeve_near.png",
+      "source_sheet": "mage.png",
+      "source_cell_xy": [
+        1,
+        0
+      ],
+      "source_cell_bounds_ltrb": [
+        90,
+        68,
+        281,
+        403
+      ],
+      "rect_px": [
+        905,
+        3,
+        87,
+        136
+      ],
+      "uv_tlbr": [
+        0.88427734375,
+        0.0068359375,
+        0.96826171875,
+        0.2705078125
+      ],
+      "dye_slots": [
+        "dye_primary"
+      ]
+    },
+    {
+      "id": "mage_sleeve_far",
+      "look": "mage",
+      "part": "sleeve_far",
+      "png": "parts/mage_sleeve_far.png",
+      "source_sheet": "far_cloth.png",
+      "source_cell_xy": [
+        1,
+        0
+      ],
+      "source_cell_bounds_ltrb": [
+        200,
+        76,
+        665,
+        832
+      ],
+      "rect_px": [
+        3,
+        149,
+        79,
+        133
+      ],
+      "uv_tlbr": [
+        0.00341796875,
+        0.2919921875,
+        0.07958984375,
+        0.5498046875
+      ],
+      "dye_slots": [
+        "dye_primary"
+      ]
+    },
+    {
+      "id": "mage_mantle",
+      "look": "mage",
+      "part": "mantle",
+      "png": "parts/mage_mantle.png",
+      "source_sheet": "mage.png",
+      "source_cell_xy": [
+        0,
+        1
+      ],
+      "source_cell_bounds_ltrb": [
+        48,
+        98,
+        402,
+        319
+      ],
+      "rect_px": [
+        88,
+        149,
+        164,
+        105
+      ],
+      "uv_tlbr": [
+        0.08642578125,
+        0.2919921875,
+        0.24560546875,
+        0.4951171875
+      ],
+      "dye_slots": [
+        "dye_primary"
+      ]
+    },
+    {
+      "id": "mage_waist",
+      "look": "mage",
+      "part": "waist",
+      "png": "parts/mage_waist.png",
+      "source_sheet": "mage.png",
+      "source_cell_xy": [
+        1,
+        1
+      ],
+      "source_cell_bounds_ltrb": [
+        60,
+        79,
+        356,
+        341
+      ],
+      "rect_px": [
+        258,
+        149,
+        140,
+        95
+      ],
+      "uv_tlbr": [
+        0.25244140625,
+        0.2919921875,
+        0.38818359375,
+        0.4755859375
+      ],
+      "dye_slots": [
+        "dye_primary",
+        "dye_secondary"
+      ]
+    },
+    {
+      "id": "fighter_torso",
+      "look": "fighter",
+      "part": "torso",
+      "png": "parts/fighter_torso.png",
+      "source_sheet": "fighter.png",
+      "source_cell_xy": [
+        0,
+        0
+      ],
+      "source_cell_bounds_ltrb": [
+        101,
+        48,
+        338,
+        397
+      ],
+      "rect_px": [
+        404,
+        149,
+        112,
+        140
+      ],
+      "uv_tlbr": [
+        0.39501953125,
+        0.2919921875,
+        0.50341796875,
+        0.5634765625
+      ],
+      "dye_slots": [
+        "dye_primary"
+      ]
+    },
+    {
+      "id": "fighter_sleeve_near",
+      "look": "fighter",
+      "part": "sleeve_near",
+      "png": "parts/fighter_sleeve_near.png",
+      "source_sheet": "fighter.png",
+      "source_cell_xy": [
+        1,
+        0
+      ],
+      "source_cell_bounds_ltrb": [
+        102,
+        56,
+        283,
+        396
+      ],
+      "rect_px": [
+        522,
+        149,
+        87,
+        136
+      ],
+      "uv_tlbr": [
+        0.51025390625,
+        0.2919921875,
+        0.59423828125,
+        0.5556640625
+      ],
+      "dye_slots": [
+        "dye_primary"
+      ]
+    },
+    {
+      "id": "fighter_sleeve_far",
+      "look": "fighter",
+      "part": "sleeve_far",
+      "png": "parts/fighter_sleeve_far.png",
+      "source_sheet": "far_fighter.png",
+      "source_cell_xy": [
+        1,
+        0
+      ],
+      "source_cell_bounds_ltrb": [
+        174,
+        20,
+        526,
+        671
+      ],
+      "rect_px": [
+        615,
+        149,
+        79,
+        133
+      ],
+      "uv_tlbr": [
+        0.60107421875,
+        0.2919921875,
+        0.67724609375,
+        0.5498046875
+      ],
+      "dye_slots": [
+        "dye_primary"
+      ]
+    },
+    {
+      "id": "fighter_chest",
+      "look": "fighter",
+      "part": "chest",
+      "png": "parts/fighter_chest.png",
+      "source_sheet": "fighter.png",
+      "source_cell_xy": [
+        0,
+        1
+      ],
+      "source_cell_bounds_ltrb": [
+        92,
+        44,
+        368,
+        387
+      ],
+      "rect_px": [
+        700,
+        149,
+        127,
+        127
+      ],
+      "uv_tlbr": [
+        0.68408203125,
+        0.2919921875,
+        0.80712890625,
+        0.5380859375
+      ],
+      "dye_slots": [
+        "dye_secondary"
+      ]
+    },
+    {
+      "id": "fighter_pauldron",
+      "look": "fighter",
+      "part": "pauldron",
+      "png": "parts/fighter_pauldron.png",
+      "source_sheet": "fighter.png",
+      "source_cell_xy": [
+        1,
+        1
+      ],
+      "source_cell_bounds_ltrb": [
+        64,
+        69,
+        374,
+        323
+      ],
+      "rect_px": [
+        833,
+        149,
+        109,
+        77
+      ],
+      "uv_tlbr": [
+        0.81396484375,
+        0.2919921875,
+        0.91943359375,
+        0.4404296875
+      ],
+      "dye_slots": [
+        "dye_secondary"
+      ]
+    },
+    {
+      "id": "fighter_pauldron_far",
+      "look": "fighter",
+      "part": "pauldron_far",
+      "png": "parts/fighter_pauldron_far.png",
+      "source_sheet": "far_fighter.png",
+      "source_cell_xy": [
+        0,
+        0
+      ],
+      "source_cell_bounds_ltrb": [
+        203,
+        119,
+        618,
+        575
+      ],
+      "rect_px": [
+        948,
+        149,
+        72,
+        68
+      ],
+      "uv_tlbr": [
+        0.92626953125,
+        0.2919921875,
+        0.99560546875,
+        0.4228515625
+      ],
+      "dye_slots": [
+        "dye_secondary"
+      ]
+    },
+    {
+      "id": "fighter_bracer",
+      "look": "fighter",
+      "part": "bracer",
+      "png": "parts/fighter_bracer.png",
+      "source_sheet": "fighter.png",
+      "source_cell_xy": [
+        0,
+        2
+      ],
+      "source_cell_bounds_ltrb": [
+        108,
+        74,
+        311,
+        321
+      ],
+      "rect_px": [
+        3,
+        295,
+        70,
+        79
+      ],
+      "uv_tlbr": [
+        0.00341796875,
+        0.5771484375,
+        0.07080078125,
+        0.7294921875
+      ],
+      "dye_slots": []
+    },
+    {
+      "id": "fighter_bracer_far",
+      "look": "fighter",
+      "part": "bracer_far",
+      "png": "parts/fighter_bracer_far.png",
+      "source_sheet": "far_fighter.png",
+      "source_cell_xy": [
+        2,
+        0
+      ],
+      "source_cell_bounds_ltrb": [
+        199,
+        159,
+        497,
+        555
+      ],
+      "rect_px": [
+        79,
+        295,
+        60,
+        71
+      ],
+      "uv_tlbr": [
+        0.07763671875,
+        0.5771484375,
+        0.13525390625,
+        0.7138671875
+      ],
+      "dye_slots": []
+    },
+    {
+      "id": "fighter_waist",
+      "look": "fighter",
+      "part": "waist",
+      "png": "parts/fighter_waist.png",
+      "source_sheet": "fighter.png",
+      "source_cell_xy": [
+        2,
+        2
+      ],
+      "source_cell_bounds_ltrb": [
+        37,
+        71,
+        377,
+        344
+      ],
+      "rect_px": [
+        145,
+        295,
+        140,
+        95
+      ],
+      "uv_tlbr": [
+        0.14208984375,
+        0.5771484375,
+        0.27783203125,
+        0.7607421875
+      ],
+      "dye_slots": [
+        "dye_primary",
+        "dye_secondary"
+      ]
+    },
+    {
+      "id": "fighter_greave_near",
+      "look": "fighter",
+      "part": "greave_near",
+      "png": "parts/fighter_greave_near.png",
+      "source_sheet": "greaves.png",
+      "source_cell_xy": [
+        0,
+        0
+      ],
+      "source_cell_bounds_ltrb": [
+        237,
+        111,
+        761,
+        712
+      ],
+      "rect_px": [
+        291,
+        295,
+        74,
+        60
+      ],
+      "uv_tlbr": [
+        0.28466796875,
+        0.5771484375,
+        0.35595703125,
+        0.6923828125
+      ],
+      "dye_slots": []
+    },
+    {
+      "id": "fighter_greave_far",
+      "look": "fighter",
+      "part": "greave_far",
+      "png": "parts/fighter_greave_far.png",
+      "source_sheet": "greaves.png",
+      "source_cell_xy": [
+        1,
+        0
+      ],
+      "source_cell_bounds_ltrb": [
+        171,
+        131,
+        607,
+        706
+      ],
+      "rect_px": [
+        371,
+        295,
+        64,
+        57
+      ],
+      "uv_tlbr": [
+        0.36279296875,
+        0.5771484375,
+        0.42431640625,
+        0.6865234375
+      ],
+      "dye_slots": []
+    }
+  ]
+}

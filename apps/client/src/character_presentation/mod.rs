@@ -24,6 +24,7 @@ mod debug_visual;
 mod draw_order;
 mod full_body;
 mod oneshot_table;
+mod outfit_art;
 mod preview;
 mod resolve;
 mod skeleton_input;
