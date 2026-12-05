@@ -748,14 +748,14 @@ fn full_body_connection_markers(
             [UPPER_ARM_FRONT, LOWER_ARM_FRONT, HAND_FRONT],
             connect::HAND_NEAR,
             // Left wrist stump lip (outside the inset pivot) for displacement viz.
-            [8.0_f32, 33.0],
+            [8.0_f32, 43.0],
             connect::HAND_NEAR_WIDTH_PX,
             connect::HAND_NEAR_LOCAL_ROT,
         ),
         super::weighted_mesh::LimbTarget::FarArm => (
             [UPPER_ARM_BACK, LOWER_ARM_BACK, HAND_BACK],
             connect::HAND_FAR,
-            [8.0, 46.0],
+            [8.0, 45.0],
             connect::HAND_FAR_WIDTH_PX,
             connect::HAND_FAR_LOCAL_ROT,
         ),

@@ -35,12 +35,12 @@ const CHAIN_CUFF_KEEP: f32 = 1.0;
 /// opaque shaft midlines so tip art and tip bones coincide.
 pub(crate) mod connect {
     /// Anatomical wrist boundary on the narrow left stump (not fist interior).
-    /// Pivots are bone-local art pixels converted from owner screen nudges on the
-    /// 2048×1152 capture (world height 2.0, preview scale 1.15, then −90° frame).
-    pub const HAND_NEAR: [f32; 2] = [20.0, 33.0];
-    pub const HAND_FAR: [f32; 2] = [29.0, 46.0];
+    /// Bone-local pivots from owner screen nudges (latest: 1024×576; world height
+    /// 2.0, preview scale 1.15, inverted through the current local bind rotations).
+    pub const HAND_NEAR: [f32; 2] = [20.0, 43.0];
+    pub const HAND_FAR: [f32; 2] = [24.0, 45.0];
     /// Local bind rotation (CCW): geometric −90° (texture +X → distal forearm)
-    /// plus owner CCW refinement (+22.5° near / +12.5° far) from the corrected pose.
+    /// plus owner CCW refinement (+22.5° near / +12.5° far). Angles preserved.
     pub const HAND_NEAR_LOCAL_ROT: f32 = -67.5_f32.to_radians();
     pub const HAND_FAR_LOCAL_ROT: f32 = -77.5_f32.to_radians();
     /// Ankle opening centers (painted hollow cup mid). Shaft covers the cup via

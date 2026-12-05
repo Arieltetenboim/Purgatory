@@ -305,6 +305,17 @@ impl CaptureApp {
                 ..ref_shot("base_elbow_90", FullBodyAppearance::Base)
             },
             FullBodyShot {
+                name: "base_reference_left",
+                facing: Facing::Left,
+                ..ref_shot("base_reference_left", FullBodyAppearance::Base)
+            },
+            FullBodyShot {
+                name: "base_elbow_90_left",
+                facing: Facing::Left,
+                elbow_radians: Some(90.0_f32.to_radians()),
+                ..ref_shot("base_elbow_90_left", FullBodyAppearance::Base)
+            },
+            FullBodyShot {
                 name: "base_knee_60",
                 knee_radians: Some(60.0_f32.to_radians()),
                 ..ref_shot("base_knee_60", FullBodyAppearance::Base)

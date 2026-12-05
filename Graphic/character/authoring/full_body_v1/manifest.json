@@ -295,7 +295,7 @@
       "landmarks_px": {
         "wrist": [
           20,
-          33
+          43
         ]
       },
       "region": "hand",
@@ -328,8 +328,8 @@
       ],
       "landmarks_px": {
         "wrist": [
-          29,
-          46
+          24,
+          45
         ]
       },
       "region": "hand",
@@ -1061,7 +1061,7 @@
         "target_bone": "HAND_FRONT",
         "pivot_px": [
           20,
-          33
+          43
         ],
         "bind_orientation": "tip_bone",
         "scale_ppu": 600,
@@ -1071,10 +1071,9 @@
         "local_rotation_deg": -67.5,
         "intended_overlap_px": 7,
         "note": "Wrist-left stump pivot; local -90 deg aligns wrist\u2192knuckles with distal forearm at bind.",
-        "screen_nudge_2048x1152": {
-          "px_left": 8,
-          "px_up": 5,
-          "ccw_deg": 22.5
+        "screen_nudge_1024x576": {
+          "px_right": 5,
+          "px_up": 2
         }
       },
       {
@@ -1082,8 +1081,8 @@
         "source_landmark": "wrist_boundary_left_stump",
         "target_bone": "HAND_BACK",
         "pivot_px": [
-          29,
-          46
+          24,
+          45
         ],
         "bind_orientation": "tip_bone",
         "scale_ppu": 600,
@@ -1093,10 +1092,8 @@
         "local_rotation_deg": -77.5,
         "intended_overlap_px": 7,
         "note": "Wrist-left stump pivot; local -90 deg aligns wrist\u2192knuckles with distal forearm at bind.",
-        "screen_nudge_2048x1152": {
-          "px_right": 4,
-          "px_up": 15,
-          "ccw_deg": 12.5
+        "screen_nudge_1024x576": {
+          "px_down": 3
         }
       },
       {
