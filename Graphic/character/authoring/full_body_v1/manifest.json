@@ -294,8 +294,8 @@
       ],
       "landmarks_px": {
         "wrist": [
-          22,
-          30
+          15,
+          40
         ]
       },
       "region": "hand",
@@ -328,8 +328,8 @@
       ],
       "landmarks_px": {
         "wrist": [
-          22,
-          32
+          15,
+          42
         ]
       },
       "region": "hand",
@@ -1060,8 +1060,8 @@
         "source_landmark": "wrist_boundary_left_stump",
         "target_bone": "HAND_FRONT",
         "pivot_px": [
-          22,
-          30
+          15,
+          40
         ],
         "bind_orientation": "tip_bone",
         "scale_ppu": 600,
@@ -1077,8 +1077,8 @@
         "source_landmark": "wrist_boundary_left_stump",
         "target_bone": "HAND_BACK",
         "pivot_px": [
-          22,
-          32
+          15,
+          42
         ],
         "bind_orientation": "tip_bone",
         "scale_ppu": 600,

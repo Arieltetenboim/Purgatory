@@ -35,10 +35,10 @@ const CHAIN_CUFF_KEEP: f32 = 1.0;
 /// opaque shaft midlines so tip art and tip bones coincide.
 pub(crate) mod connect {
     /// Anatomical wrist boundary on the narrow left stump (not fist interior).
-    /// ~6–8 px inset from the left silhouette so the forearm shaft overlaps the
-    /// wrist root; local bind rotation aligns the wrist axis to the forearm.
-    pub const HAND_NEAR: [f32; 2] = [22.0, 30.0];
-    pub const HAND_FAR: [f32; 2] = [22.0, 32.0];
+    /// Measured left-stump mid with ~7 px inset toward the knuckles so the
+    /// forearm tip sits in the wrist opening after the −90° bind rotation.
+    pub const HAND_NEAR: [f32; 2] = [15.0, 40.0];
+    pub const HAND_FAR: [f32; 2] = [15.0, 42.0];
     /// Extra local rotation (radians, CCW) so texture +X (wrist→knuckles) follows
     /// the distal forearm. At bind the forearm points down (−90°) while the hand
     /// bone rotation is 0°, and the wrist stump is on the left of the PNG — so
