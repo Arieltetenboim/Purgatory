@@ -24,7 +24,7 @@ SmoothChain maps authored opaque midlines → shoulder/elbow/wrist (or hip/knee/
 
 | Interface | Current error | Root cause | Correction |
 |---|---|---|---|
-| Wrist↔hand | Fist-interior pivots; wrist stump is on the **left** of the PNG; bind forearm is −90° while hand bone rot is 0° | Wrong pivot class + missing local bind rotation | Pivot `[22,30]` / `[22,32]` on left wrist stump; local rot **−90°** (texture +X → distal); tip-then-chain overlap ~7 px |
+| Wrist↔hand | Fist-interior pivots; wrist stump on PNG left; bind forearm −90° vs hand bone 0° | Wrong pivot class + missing local bind rotation | Geometric −90° then owner screen nudges on 2048×1152 → bone-local pivots `[20,33]` / `[29,46]`, local rot **−67.5°** / **−77.5°**; tip-then-chain overlap ~7 px |
 | Ankle↔foot | Cup mid X≈40 vs lm/pivot X=55 (−15 px); foot drew after chain so opaque painted cup covered shaft | Lateral landmark error + wrong boundary ownership | Pivot `[40,14]` / `[39,14]`; leg ankle lm → opaque mid; foot then chain |
 | Hair↔head | Hair canvas top 20 px below head top at equal PPU (`py` 118 vs 138); fringe split used that offset | Unvalidated shared pivot Y; geometric split on wrong alignment | `HAIR` pivot `[126,138]`; crown-aligned silhouette split |
 | Diagnostics | Fixed 0.06×0.012 wu bands on joints only | Fabricated widths, no art transform | Joint + transformed cuff lip + measured width + orientation + displacement |

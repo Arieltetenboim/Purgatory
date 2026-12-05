@@ -294,8 +294,8 @@
       ],
       "landmarks_px": {
         "wrist": [
-          15,
-          40
+          20,
+          33
         ]
       },
       "region": "hand",
@@ -306,7 +306,7 @@
         "arm_near",
         "bracer"
       ],
-      "note": "Wrist-boundary pivot on narrow left stump; local rot -90 deg (forearm axis)."
+      "note": "Wrist stump; bone-local from 2048x1152 nudge; local rot -67.5 deg."
     },
     {
       "id": "hand_far",
@@ -328,8 +328,8 @@
       ],
       "landmarks_px": {
         "wrist": [
-          15,
-          42
+          29,
+          46
         ]
       },
       "region": "hand",
@@ -339,7 +339,7 @@
       "coverage_relationships": [
         "arm_far"
       ],
-      "note": "Wrist-boundary pivot on narrow left stump; local rot -90 deg (forearm axis)."
+      "note": "Wrist stump; bone-local from 2048x1152 nudge; local rot -77.5 deg."
     },
     {
       "id": "leg_near",
@@ -1060,34 +1060,44 @@
         "source_landmark": "wrist_boundary_left_stump",
         "target_bone": "HAND_FRONT",
         "pivot_px": [
-          15,
-          40
+          20,
+          33
         ],
         "bind_orientation": "tip_bone",
         "scale_ppu": 600,
         "connection_width_px": 28,
         "intended_overlap_wu": 0.02,
         "painter": "before_near_arm_chain",
-        "local_rotation_deg": -90,
+        "local_rotation_deg": -67.5,
         "intended_overlap_px": 7,
-        "note": "Wrist-left stump pivot; local -90 deg aligns wrist\u2192knuckles with distal forearm at bind."
+        "note": "Wrist-left stump pivot; local -90 deg aligns wrist\u2192knuckles with distal forearm at bind.",
+        "screen_nudge_2048x1152": {
+          "px_left": 8,
+          "px_up": 5,
+          "ccw_deg": 22.5
+        }
       },
       {
         "id": "hand_far",
         "source_landmark": "wrist_boundary_left_stump",
         "target_bone": "HAND_BACK",
         "pivot_px": [
-          15,
-          42
+          29,
+          46
         ],
         "bind_orientation": "tip_bone",
         "scale_ppu": 600,
         "connection_width_px": 26,
         "intended_overlap_wu": 0.02,
         "painter": "before_far_arm_chain",
-        "local_rotation_deg": -90,
+        "local_rotation_deg": -77.5,
         "intended_overlap_px": 7,
-        "note": "Wrist-left stump pivot; local -90 deg aligns wrist\u2192knuckles with distal forearm at bind."
+        "note": "Wrist-left stump pivot; local -90 deg aligns wrist\u2192knuckles with distal forearm at bind.",
+        "screen_nudge_2048x1152": {
+          "px_right": 4,
+          "px_up": 15,
+          "ccw_deg": 12.5
+        }
       },
       {
         "id": "foot_near",

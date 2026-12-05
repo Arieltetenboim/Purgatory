@@ -35,17 +35,14 @@ const CHAIN_CUFF_KEEP: f32 = 1.0;
 /// opaque shaft midlines so tip art and tip bones coincide.
 pub(crate) mod connect {
     /// Anatomical wrist boundary on the narrow left stump (not fist interior).
-    /// Measured left-stump mid with ~7 px inset toward the knuckles so the
-    /// forearm tip sits in the wrist opening after the −90° bind rotation.
-    pub const HAND_NEAR: [f32; 2] = [15.0, 40.0];
-    pub const HAND_FAR: [f32; 2] = [15.0, 42.0];
-    /// Extra local rotation (radians, CCW) so texture +X (wrist→knuckles) follows
-    /// the distal forearm. At bind the forearm points down (−90°) while the hand
-    /// bone rotation is 0°, and the wrist stump is on the left of the PNG — so
-    /// the geometric attach rotation is ≈ −90° (not a small +18° tweak on a
-    /// top-mounted pivot).
-    pub const HAND_NEAR_LOCAL_ROT: f32 = -90.0_f32.to_radians();
-    pub const HAND_FAR_LOCAL_ROT: f32 = -90.0_f32.to_radians();
+    /// Pivots are bone-local art pixels converted from owner screen nudges on the
+    /// 2048×1152 capture (world height 2.0, preview scale 1.15, then −90° frame).
+    pub const HAND_NEAR: [f32; 2] = [20.0, 33.0];
+    pub const HAND_FAR: [f32; 2] = [29.0, 46.0];
+    /// Local bind rotation (CCW): geometric −90° (texture +X → distal forearm)
+    /// plus owner CCW refinement (+22.5° near / +12.5° far) from the corrected pose.
+    pub const HAND_NEAR_LOCAL_ROT: f32 = -67.5_f32.to_radians();
+    pub const HAND_FAR_LOCAL_ROT: f32 = -77.5_f32.to_radians();
     /// Ankle opening centers (painted hollow cup mid). Shaft covers the cup via
     /// painter order (rigid tip, then chain), not by burying the pivot.
     pub const FOOT_NEAR: [f32; 2] = [40.0, 14.0];
@@ -923,9 +920,15 @@ mod tests {
             connect::HAND_NEAR_LOCAL_ROT.to_degrees(),
             err.to_degrees()
         );
+        // Owner CCW refinement sits on top of the geometric −90° attach.
         assert!(
-            err.to_degrees() < 15.0,
-            "near hand local rot should track forearm axis (err_deg={})",
+            err.to_degrees() < 30.0,
+            "near hand local rot should stay near the forearm axis (err_deg={})",
+            err.to_degrees()
+        );
+        assert!(
+            (err.to_degrees() - 22.5).abs() < 1.0,
+            "near hand should keep the +22.5° CCW owner bias (err_deg={})",
             err.to_degrees()
         );
 
@@ -944,8 +947,13 @@ mod tests {
             err_b.to_degrees()
         );
         assert!(
-            err_b.to_degrees() < 15.0,
-            "far hand local rot should track forearm axis (err_deg={})",
+            err_b.to_degrees() < 30.0,
+            "far hand local rot should stay near the forearm axis (err_deg={})",
+            err_b.to_degrees()
+        );
+        assert!(
+            (err_b.to_degrees() - 12.5).abs() < 1.0,
+            "far hand should keep the +12.5° CCW owner bias (err_deg={})",
             err_b.to_degrees()
         );
     }
@@ -967,8 +975,8 @@ mod tests {
         };
         assert_eq!(pivot("hand_near"), connect::HAND_NEAR);
         assert_eq!(pivot("hand_far"), connect::HAND_FAR);
-        assert!((connect::HAND_NEAR_LOCAL_ROT.to_degrees() + 90.0).abs() < 1.0e-3);
-        assert!((connect::HAND_FAR_LOCAL_ROT.to_degrees() + 90.0).abs() < 1.0e-3);
+        assert!((connect::HAND_NEAR_LOCAL_ROT.to_degrees() + 67.5).abs() < 1.0e-3);
+        assert!((connect::HAND_FAR_LOCAL_ROT.to_degrees() + 77.5).abs() < 1.0e-3);
         assert_eq!(pivot("foot_near"), connect::FOOT_NEAR);
         assert_eq!(pivot("foot_far"), connect::FOOT_FAR);
         assert_eq!(pivot("boot_near"), connect::BOOT_NEAR);
