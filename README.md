@@ -49,6 +49,8 @@ DEV.BAT
 cargo run -p purgatory-client
 ```
 
+In a local game, open the DEV overlay with the backquote key. Under **Skeleton → View**, select a **Full-body** appearance and enable live calibration. Adjust the rigid attachments under **Attachment calibration**, or reorder any visible body or clothing layer under **Draw order**. The JSON export includes changed pivots and any per-appearance draw orders. Live edits reset when the client closes.
+
 ### Direct server
 
 ```powershell

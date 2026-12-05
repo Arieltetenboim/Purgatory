@@ -7,15 +7,16 @@
 use std::time::Instant;
 
 use purgatory_skeleton::{
-    BoneIndex, FOOT_BACK, FOOT_FRONT, HAND_BACK, HAND_FRONT, HEAD, LOWER_ARM_BACK, LOWER_ARM_FRONT,
-    LOWER_LEG_BACK, LOWER_LEG_FRONT, PELVIS, ROOT, TORSO, UPPER_ARM_BACK, UPPER_ARM_FRONT,
-    UPPER_LEG_BACK, UPPER_LEG_FRONT, WorldPose,
+    BoneIndex, FOOT_BACK, FOOT_FRONT, HAND_BACK, HAND_FRONT, LOWER_ARM_BACK, LOWER_ARM_FRONT,
+    LOWER_LEG_BACK, LOWER_LEG_FRONT, ROOT, UPPER_ARM_BACK, UPPER_ARM_FRONT, UPPER_LEG_BACK,
+    UPPER_LEG_FRONT, WorldPose,
 };
 
 use crate::asset_runtime::AssetRuntime;
 use crate::renderer::{DrawQuad, MeshSplice, SpriteTextureId};
 use crate::skeleton_debug::{sanitize_preview_scale, scale_about_root};
 
+use super::attachment_calib::{AttachmentCalibSnapshot, RigidAttachId};
 use super::smooth_chain::{self, SmoothChainSpec};
 use super::state::Facing;
 
@@ -35,29 +36,28 @@ const CHAIN_CUFF_KEEP: f32 = 1.0;
 /// opaque shaft midlines so tip art and tip bones coincide.
 pub(crate) mod connect {
     /// Anatomical wrist boundary on the narrow left stump (not fist interior).
-    /// Bone-local pivots from owner screen nudges (latest: 1024×576; world height
-    /// 2.0, preview scale 1.15, inverted through the current local bind rotations).
-    pub const HAND_NEAR: [f32; 2] = [20.0, 43.0];
-    pub const HAND_FAR: [f32; 2] = [24.0, 45.0];
+    /// Calibrated against wrist and sleeve overlap in the client renderer.
+    pub const HAND_NEAR: [f32; 2] = [22.0, 43.0];
+    pub const HAND_FAR: [f32; 2] = [31.0, 46.0];
     /// Local bind rotation (CCW): geometric −90° (texture +X → distal forearm)
     /// plus owner CCW refinement (+22.5° near / +12.5° far). Angles preserved.
     pub const HAND_NEAR_LOCAL_ROT: f32 = -67.5_f32.to_radians();
     pub const HAND_FAR_LOCAL_ROT: f32 = -77.5_f32.to_radians();
     /// Ankle opening centers (painted hollow cup mid). Shaft covers the cup via
     /// painter order (rigid tip, then chain), not by burying the pivot.
-    pub const FOOT_NEAR: [f32; 2] = [40.0, 14.0];
-    pub const FOOT_FAR: [f32; 2] = [39.0, 14.0];
+    pub const FOOT_NEAR: [f32; 2] = [40.0, 25.0];
+    pub const FOOT_FAR: [f32; 2] = [39.0, 25.0];
     /// Boot openings (legitimate gear lips — not skin cups).
-    pub const BOOT_NEAR: [f32; 2] = [35.0, 10.0];
-    pub const BOOT_FAR: [f32; 2] = [32.0, 10.0];
+    pub const BOOT_NEAR: [f32; 2] = [33.0, 14.0];
+    pub const BOOT_FAR: [f32; 2] = [32.0, 14.0];
     /// Bracer art: elbow-end pivot on `LOWER_ARM_FRONT` (spans elbow→wrist).
-    pub const BRACER: [f32; 2] = [34.0, 10.0];
-    pub const PAULDRON: [f32; 2] = [57.0, 55.0];
-    /// Crown-aligned with `HEAD` so hair canvas top meets head canvas top.
-    pub const HAIR: [f32; 2] = [126.0, 138.0];
+    pub const BRACER: [f32; 2] = [34.0, 6.0];
+    pub const PAULDRON: [f32; 2] = [57.0, 51.0];
+    /// Raise both halves together so the hair covers the scalp at the crown.
+    pub const HAIR: [f32; 2] = [126.0, 146.0];
     pub const HEAD: [f32; 2] = [94.0, 138.0];
     pub const TORSO: [f32; 2] = [75.0, 88.0];
-    pub const PELVIS: [f32; 2] = [80.0, 55.0];
+    pub const PELVIS: [f32; 2] = [80.0, 59.0];
 
     /// Opaque connection widths (px) at the wrist stump — for diagnostics.
     pub const HAND_NEAR_WIDTH_PX: f32 = 28.0;
@@ -74,7 +74,7 @@ pub(crate) mod connect {
 
 const PREFIX: &str = "character.full_body_v1.";
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd)]
 pub(crate) enum FullBodyAppearance {
     #[default]
     Legacy,
@@ -86,12 +86,101 @@ pub(crate) enum FullBodyAppearance {
 impl FullBodyAppearance {
     pub(crate) const ALL: [Self; 4] = [Self::Legacy, Self::Base, Self::Cloth, Self::Armored];
 
+    pub(crate) const fn calibration_key(self) -> &'static str {
+        match self {
+            Self::Legacy => "legacy",
+            Self::Base => "base",
+            Self::Cloth => "cloth",
+            Self::Armored => "armored",
+        }
+    }
+
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Legacy => "Legacy / arm prototype",
             Self::Base => "Full-body anatomical",
             Self::Cloth => "Full-body cloth",
             Self::Armored => "Full-body leather armor",
+        }
+    }
+}
+
+/// Drawn from back to front. Rigid cuffs are painted before the matching
+/// deforming limb so the shaft covers the artwork's painted opening. Legs
+/// tuck behind the waist. Both matching hair cuts sit together over the head.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FullBodyLayer {
+    Rigid(RigidAttachId),
+    FarArm,
+    FarLeg,
+    NearLeg,
+    NearArm,
+}
+
+impl FullBodyLayer {
+    pub(crate) const DEFAULT_ORDER: &[Self] = {
+        use FullBodyLayer::{FarArm, FarLeg, NearArm, NearLeg, Rigid};
+        use RigidAttachId::*;
+        &[
+            Rigid(HandFar),
+            FarArm,
+            Rigid(FootFar),
+            Rigid(BootFar),
+            FarLeg,
+            Rigid(FootNear),
+            Rigid(BootNear),
+            NearLeg,
+            Rigid(Torso),
+            Rigid(Pelvis),
+            Rigid(ClothVest),
+            Rigid(Trousers),
+            Rigid(LeatherChest),
+            Rigid(BeltTunic),
+            Rigid(Head),
+            Rigid(HairBack),
+            Rigid(HairFront),
+            Rigid(HandNear),
+            NearArm,
+            Rigid(Bracer),
+            Rigid(Pauldron),
+        ]
+    };
+
+    pub(super) fn for_limb(limb: super::weighted_mesh::LimbTarget) -> Self {
+        use super::weighted_mesh::LimbTarget;
+        match limb {
+            LimbTarget::FarArm => Self::FarArm,
+            LimbTarget::FarLeg => Self::FarLeg,
+            LimbTarget::NearLeg => Self::NearLeg,
+            LimbTarget::NearArm => Self::NearArm,
+        }
+    }
+
+    pub(crate) fn visible_in(self, appearance: FullBodyAppearance) -> bool {
+        use FullBodyAppearance::{Armored, Base, Cloth, Legacy};
+        use RigidAttachId::*;
+        match self {
+            Self::Rigid(FootNear | FootFar) => appearance == Base,
+            Self::Rigid(BootNear | BootFar | HairBack | HairFront | ClothVest | Trousers) => {
+                matches!(appearance, Cloth | Armored)
+            }
+            Self::Rigid(LeatherChest | BeltTunic | Bracer | Pauldron) => appearance == Armored,
+            _ => appearance != Legacy,
+        }
+    }
+
+    pub(crate) fn asset_id(self, appearance: FullBodyAppearance) -> &'static str {
+        let base = appearance == FullBodyAppearance::Base;
+        match (self, base) {
+            (Self::Rigid(id), _) => id.as_str(),
+            (Self::FarArm, true) => "arm_far",
+            (Self::FarArm, false) => "sleeve_far",
+            (Self::FarLeg, true) => "leg_far",
+            (Self::FarLeg, false) => "trouser_leg_far",
+            (Self::NearLeg, true) => "leg_near",
+            (Self::NearLeg, false) => "trouser_leg_near",
+            (Self::NearArm, true) => "arm_near",
+            (Self::NearArm, false) => "sleeve_near",
         }
     }
 }
@@ -153,7 +242,6 @@ pub(crate) fn register_assets(assets: &mut AssetRuntime) -> Result<(), String> {
 
 #[derive(Clone, Copy)]
 struct ChainSpec {
-    id: &'static str,
     dimensions: [f32; 2],
     landmarks: [[f32; 2]; 3],
     upper: BoneIndex,
@@ -162,9 +250,8 @@ struct ChainSpec {
 }
 
 impl ChainSpec {
-    fn near_arm(id: &'static str, dimensions: [f32; 2], landmarks: [[f32; 2]; 3]) -> Self {
+    fn near_arm(dimensions: [f32; 2], landmarks: [[f32; 2]; 3]) -> Self {
         Self {
-            id,
             dimensions,
             landmarks,
             upper: UPPER_ARM_FRONT,
@@ -173,9 +260,8 @@ impl ChainSpec {
         }
     }
 
-    fn far_arm(id: &'static str, dimensions: [f32; 2], landmarks: [[f32; 2]; 3]) -> Self {
+    fn far_arm(dimensions: [f32; 2], landmarks: [[f32; 2]; 3]) -> Self {
         Self {
-            id,
             dimensions,
             landmarks,
             upper: UPPER_ARM_BACK,
@@ -184,9 +270,8 @@ impl ChainSpec {
         }
     }
 
-    fn near_leg(id: &'static str, dimensions: [f32; 2], landmarks: [[f32; 2]; 3]) -> Self {
+    fn near_leg(dimensions: [f32; 2], landmarks: [[f32; 2]; 3]) -> Self {
         Self {
-            id,
             dimensions,
             landmarks,
             upper: UPPER_LEG_FRONT,
@@ -195,9 +280,8 @@ impl ChainSpec {
         }
     }
 
-    fn far_leg(id: &'static str, dimensions: [f32; 2], landmarks: [[f32; 2]; 3]) -> Self {
+    fn far_leg(dimensions: [f32; 2], landmarks: [[f32; 2]; 3]) -> Self {
         Self {
-            id,
             dimensions,
             landmarks,
             upper: UPPER_LEG_BACK,
@@ -235,7 +319,7 @@ pub(crate) fn draw_with_calib(
     preview_scale: f32,
     facing: Facing,
     appearance: FullBodyAppearance,
-    calib: Option<&super::attachment_calib::AttachmentCalibSnapshot>,
+    calib: Option<&AttachmentCalibSnapshot>,
 ) -> Option<FullBodyDraw> {
     if appearance == FullBodyAppearance::Legacy {
         return None;
@@ -246,315 +330,70 @@ pub(crate) fn draw_with_calib(
     let mut meshes = Vec::with_capacity(4);
     let mut rigid_regions = 0u32;
     let mut deform_us = 0u32;
-    let resolve = |asset: &str, authored_pivot: [f32; 2], authored_rot: f32| -> ([f32; 2], f32) {
-        if let Some(calib) = calib
-            && let Some(r) = calib.resolve_by_asset(asset)
-        {
-            return (r.pivot_px, r.local_rotation_deg.to_radians());
-        }
-        (authored_pivot, authored_rot)
-    };
-
     // SmoothChain landmarks = measured opaque shaft midlines (see runtime_fit).
     let (arm_near, arm_far, leg_near, leg_far) = match appearance {
         FullBodyAppearance::Base => (
-            ChainSpec::near_arm(
-                "arm_near",
-                [96.0, 172.0],
-                [[59.0, 11.0], [37.0, 84.0], [67.0, 163.0]],
-            ),
-            ChainSpec::far_arm(
-                "arm_far",
-                [99.0, 169.0],
-                [[52.0, 9.0], [35.0, 83.0], [72.0, 160.0]],
-            ),
-            ChainSpec::near_leg(
-                "leg_near",
-                [94.0, 200.0],
-                [[47.0, 7.0], [41.0, 91.0], [31.0, 191.0]],
-            ),
-            ChainSpec::far_leg(
-                "leg_far",
-                [92.0, 200.0],
-                [[48.0, 7.0], [46.0, 91.0], [37.0, 191.0]],
-            ),
+            ChainSpec::near_arm([96.0, 172.0], [[59.0, 11.0], [37.0, 84.0], [67.0, 163.0]]),
+            ChainSpec::far_arm([99.0, 169.0], [[52.0, 9.0], [35.0, 83.0], [72.0, 160.0]]),
+            ChainSpec::near_leg([94.0, 200.0], [[47.0, 7.0], [41.0, 91.0], [31.0, 191.0]]),
+            ChainSpec::far_leg([92.0, 200.0], [[48.0, 7.0], [46.0, 91.0], [37.0, 191.0]]),
         ),
         FullBodyAppearance::Cloth | FullBodyAppearance::Armored => (
-            ChainSpec::near_arm(
-                "sleeve_near",
-                [87.0, 136.0],
-                [[55.0, 9.0], [33.0, 67.0], [49.0, 127.0]],
-            ),
-            ChainSpec::far_arm(
-                "sleeve_far",
-                [79.0, 133.0],
-                [[40.0, 8.0], [29.0, 65.0], [52.0, 124.0]],
-            ),
-            ChainSpec::near_leg(
-                "trouser_leg_near",
-                [92.0, 141.0],
-                [[52.0, 7.0], [43.0, 65.0], [35.0, 132.0]],
-            ),
-            ChainSpec::far_leg(
-                "trouser_leg_far",
-                [81.0, 139.0],
-                [[43.0, 7.0], [39.0, 65.0], [35.0, 130.0]],
-            ),
+            ChainSpec::near_arm([87.0, 136.0], [[55.0, 9.0], [33.0, 67.0], [49.0, 127.0]]),
+            ChainSpec::far_arm([79.0, 133.0], [[40.0, 8.0], [29.0, 65.0], [52.0, 124.0]]),
+            ChainSpec::near_leg([92.0, 141.0], [[52.0, 7.0], [43.0, 65.0], [35.0, 132.0]]),
+            ChainSpec::far_leg([81.0, 139.0], [[43.0, 7.0], [39.0, 65.0], [35.0, 130.0]]),
         ),
         FullBodyAppearance::Legacy => unreachable!(),
     };
 
-    // Far→core→near. Rigid tip first, then SmoothChain so the shaft covers the
-    // painted cuff/cup (assets use opaque painted hollows, not alpha holes).
-    {
-        let (pivot, rot) = resolve("hand_far", connect::HAND_FAR, connect::HAND_FAR_LOCAL_ROT);
-        push_hand(
-            &mut quads, assets, world, scale, facing, "hand_far", HAND_BACK, pivot, rot,
-        )?;
-    }
-    rigid_regions += 1;
-    let chain_started = Instant::now();
-    push_chain(&mut meshes, &quads, assets, world, scale, facing, arm_far)?;
-    deform_us = deform_us.saturating_add(elapsed_us(chain_started));
-    {
-        let (id, bone, authored) = match appearance {
-            FullBodyAppearance::Base => ("foot_far", FOOT_BACK, connect::FOOT_FAR),
-            _ => ("boot_far", FOOT_BACK, connect::BOOT_FAR),
+    let layer_order = calib
+        .and_then(|calib| calib.layer_order(appearance))
+        .unwrap_or(FullBodyLayer::DEFAULT_ORDER);
+    for &layer in layer_order {
+        if !layer.visible_in(appearance) {
+            continue;
+        }
+        let chain = match layer {
+            FullBodyLayer::Rigid(id) => {
+                let (pivot, rot) = calib.map_or_else(
+                    || (id.authored_pivot_px(), id.authored_local_rotation_deg()),
+                    |calib| {
+                        let resolved = calib.resolve(id);
+                        (resolved.pivot_px, resolved.local_rotation_deg)
+                    },
+                );
+                push_rigid(
+                    &mut quads,
+                    assets,
+                    world,
+                    scale,
+                    facing,
+                    id.as_str(),
+                    id.bone(),
+                    pivot,
+                    [PPU, PPU],
+                    rot.to_radians(),
+                )?;
+                rigid_regions += 1;
+                continue;
+            }
+            FullBodyLayer::FarArm => arm_far,
+            FullBodyLayer::FarLeg => leg_far,
+            FullBodyLayer::NearLeg => leg_near,
+            FullBodyLayer::NearArm => arm_near,
         };
-        let (pivot, rot) = resolve(id, authored, 0.0);
-        push_rigid(
-            &mut quads,
-            assets,
+        let chain_started = Instant::now();
+        let texture = texture(assets, layer.asset_id(appearance))?;
+        meshes.push(chain_mesh(
+            texture,
             world,
             scale,
             facing,
-            id,
-            bone,
-            pivot,
-            [PPU, PPU],
-            rot,
-        )?;
-    }
-    rigid_regions += 1;
-    let chain_started = Instant::now();
-    push_chain(&mut meshes, &quads, assets, world, scale, facing, leg_far)?;
-    deform_us = deform_us.saturating_add(elapsed_us(chain_started));
-
-    // Core fit: stretch torso across Humanoid v0 torso→head and torso→pelvis spans
-    // so neck/waist landmarks meet head and pelvis instead of floating mid-air.
-    {
-        let (pivot, rot) = resolve("base_torso", connect::TORSO, 0.0);
-        push_rigid(
-            &mut quads,
-            assets,
-            world,
-            scale,
-            facing,
-            "base_torso",
-            TORSO,
-            pivot,
-            [PPU, PPU],
-            rot,
-        )?;
-        let (pivot, rot) = resolve("base_pelvis", connect::PELVIS, 0.0);
-        push_rigid(
-            &mut quads,
-            assets,
-            world,
-            scale,
-            facing,
-            "base_pelvis",
-            PELVIS,
-            pivot,
-            [PPU, PPU],
-            rot,
-        )?;
-    }
-    rigid_regions += 2;
-    if appearance != FullBodyAppearance::Base {
-        let (pivot, rot) = resolve("cloth_vest", [56.0, 68.0], 0.0);
-        push_rigid(
-            &mut quads,
-            assets,
-            world,
-            scale,
-            facing,
-            "cloth_vest",
-            TORSO,
-            pivot,
-            [PPU, PPU],
-            rot,
-        )?;
-        let (pivot, rot) = resolve("trousers", [69.0, 58.0], 0.0);
-        push_rigid(
-            &mut quads,
-            assets,
-            world,
-            scale,
-            facing,
-            "trousers",
-            PELVIS,
-            pivot,
-            [PPU, PPU],
-            rot,
-        )?;
-        rigid_regions += 2;
-    }
-    if appearance == FullBodyAppearance::Armored {
-        let (pivot, rot) = resolve("leather_chest", [64.0, 64.0], 0.0);
-        push_rigid(
-            &mut quads,
-            assets,
-            world,
-            scale,
-            facing,
-            "leather_chest",
-            TORSO,
-            pivot,
-            [PPU, PPU],
-            rot,
-        )?;
-        let (pivot, rot) = resolve("belt_tunic", [70.0, 56.0], 0.0);
-        push_rigid(
-            &mut quads,
-            assets,
-            world,
-            scale,
-            facing,
-            "belt_tunic",
-            PELVIS,
-            pivot,
-            [PPU, PPU],
-            rot,
-        )?;
-        rigid_regions += 2;
-    }
-
-    {
-        let (id, bone, authored) = match appearance {
-            FullBodyAppearance::Base => ("foot_near", FOOT_FRONT, connect::FOOT_NEAR),
-            _ => ("boot_near", FOOT_FRONT, connect::BOOT_NEAR),
-        };
-        let (pivot, rot) = resolve(id, authored, 0.0);
-        push_rigid(
-            &mut quads,
-            assets,
-            world,
-            scale,
-            facing,
-            id,
-            bone,
-            pivot,
-            [PPU, PPU],
-            rot,
-        )?;
-    }
-    rigid_regions += 1;
-    let chain_started = Instant::now();
-    push_chain(&mut meshes, &quads, assets, world, scale, facing, leg_near)?;
-    deform_us = deform_us.saturating_add(elapsed_us(chain_started));
-    if appearance != FullBodyAppearance::Base {
-        // SLOT_HAIR_BACK: rear volume behind the head disk.
-        let (pivot, rot) = resolve("hair_back", connect::HAIR, 0.0);
-        push_rigid(
-            &mut quads,
-            assets,
-            world,
-            scale,
-            facing,
-            "hair_back",
-            HEAD,
-            pivot,
-            [PPU, PPU],
-            rot,
-        )?;
-        rigid_regions += 1;
-    }
-    {
-        let (pivot, rot) = resolve("base_head", connect::HEAD, 0.0);
-        push_rigid(
-            &mut quads,
-            assets,
-            world,
-            scale,
-            facing,
-            "base_head",
-            HEAD,
-            pivot,
-            [PPU, PPU],
-            rot,
-        )?;
-    }
-    rigid_regions += 1;
-    if appearance != FullBodyAppearance::Base {
-        // SLOT_HAIR_FRONT: crown + forehead fringe after the head disk.
-        let (pivot, rot) = resolve("hair_front", connect::HAIR, 0.0);
-        push_rigid(
-            &mut quads,
-            assets,
-            world,
-            scale,
-            facing,
-            "hair_front",
-            HEAD,
-            pivot,
-            [PPU, PPU],
-            rot,
-        )?;
-        rigid_regions += 1;
-    }
-    {
-        let (pivot, rot) = resolve(
-            "hand_near",
-            connect::HAND_NEAR,
-            connect::HAND_NEAR_LOCAL_ROT,
-        );
-        push_hand(
-            &mut quads,
-            assets,
-            world,
-            scale,
-            facing,
-            "hand_near",
-            HAND_FRONT,
-            pivot,
-            rot,
-        )?;
-    }
-    rigid_regions += 1;
-    let chain_started = Instant::now();
-    push_chain(&mut meshes, &quads, assets, world, scale, facing, arm_near)?;
-    deform_us = deform_us.saturating_add(elapsed_us(chain_started));
-    if appearance == FullBodyAppearance::Armored {
-        // Elbow-end pivot on LOWER_ARM_FRONT: spans elbow→wrist (not shoulder).
-        let (pivot, rot) = resolve("bracer", connect::BRACER, 0.0);
-        push_rigid(
-            &mut quads,
-            assets,
-            world,
-            scale,
-            facing,
-            "bracer",
-            LOWER_ARM_FRONT,
-            pivot,
-            [PPU, PPU],
-            rot,
-        )?;
-        rigid_regions += 1;
-        let (pivot, rot) = resolve("pauldron", connect::PAULDRON, 0.0);
-        push_rigid(
-            &mut quads,
-            assets,
-            world,
-            scale,
-            facing,
-            "pauldron",
-            UPPER_ARM_FRONT,
-            pivot,
-            [PPU, PPU],
-            rot,
-        )?;
-        rigid_regions += 1;
+            chain,
+            quads.len(),
+        )?);
+        deform_us = deform_us.saturating_add(elapsed_us(chain_started));
     }
 
     let prepare_us = elapsed_us(started).saturating_sub(deform_us);
@@ -572,32 +411,6 @@ pub(crate) fn draw_with_calib(
         smooth_regions: 4,
         draw_runs_upper_bound,
     })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn push_hand(
-    quads: &mut Vec<DrawQuad>,
-    assets: &AssetRuntime,
-    world: &WorldPose,
-    scale: f32,
-    facing: Facing,
-    id: &str,
-    bone: BoneIndex,
-    pivot_px: [f32; 2],
-    local_rotation: f32,
-) -> Option<()> {
-    push_rigid(
-        quads,
-        assets,
-        world,
-        scale,
-        facing,
-        id,
-        bone,
-        pivot_px,
-        [PPU, PPU],
-        local_rotation,
-    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -641,28 +454,14 @@ fn push_rigid(
     Some(())
 }
 
-fn push_chain(
-    meshes: &mut Vec<MeshSplice>,
-    quads: &[DrawQuad],
-    assets: &AssetRuntime,
-    world: &WorldPose,
-    scale: f32,
-    facing: Facing,
-    spec: ChainSpec,
-) -> Option<()> {
-    meshes.push(chain_mesh(assets, world, scale, facing, spec, quads.len())?);
-    Some(())
-}
-
 fn chain_mesh(
-    assets: &AssetRuntime,
+    texture: SpriteTextureId,
     world: &WorldPose,
     scale: f32,
     facing: Facing,
     spec: ChainSpec,
     before_quad: usize,
 ) -> Option<MeshSplice> {
-    let texture = texture(assets, spec.id)?;
     let shoulder = world.get(spec.upper)?.translation;
     let elbow = world.get(spec.lower)?.translation;
     let end = world.get(spec.end)?.translation;
@@ -693,7 +492,7 @@ fn chain_mesh(
     })
 }
 
-fn texture(assets: &AssetRuntime, id: &str) -> Option<SpriteTextureId> {
+pub(super) fn texture(assets: &AssetRuntime, id: &str) -> Option<SpriteTextureId> {
     assets.texture_for_key(&format!("{PREFIX}{id}"))
 }
 
@@ -849,6 +648,77 @@ mod tests {
                     .any(|quad| quad.sprite_texture_id() == Some(texture)),
                 "{id}"
             );
+        }
+    }
+
+    #[test]
+    fn calibration_reorders_rigid_and_deforming_layers_for_each_appearance() {
+        use super::super::attachment_calib::AttachmentCalibSession;
+
+        let assets = assets();
+        let world = world();
+        let mut session = AttachmentCalibSession::default();
+        session.enabled = true;
+        for appearance in [
+            FullBodyAppearance::Base,
+            FullBodyAppearance::Cloth,
+            FullBodyAppearance::Armored,
+        ] {
+            let default_order = session.layer_order(appearance);
+            let front = default_order.len() - 1;
+            let rear_chain = default_order
+                .iter()
+                .position(|part| *part == FullBodyLayer::FarArm)
+                .unwrap();
+            session.move_layer(appearance, rear_chain, front);
+            session.move_layer(appearance, 0, front);
+
+            let drawn = draw_with_calib(
+                &assets,
+                &world,
+                1.0,
+                Facing::Left,
+                appearance,
+                Some(&session.snapshot()),
+            )
+            .unwrap();
+            let wanted = session.layer_order(appearance);
+            let drawn_textures: Vec<_> = (0..=drawn.quads.len())
+                .flat_map(|index| {
+                    drawn
+                        .meshes
+                        .iter()
+                        .filter(move |mesh| mesh.before_quad == index)
+                        .map(|mesh| mesh.texture)
+                        .chain(
+                            drawn
+                                .quads
+                                .get(index)
+                                .and_then(|quad| quad.sprite_texture_id()),
+                        )
+                })
+                .collect();
+            let expected: Vec<_> = wanted
+                .iter()
+                .map(|layer| texture(&assets, layer.asset_id(appearance)).unwrap())
+                .collect();
+            assert_eq!(drawn_textures, expected);
+            assert_eq!(
+                drawn.meshes.last().unwrap().before_quad + 1,
+                drawn.quads.len()
+            );
+
+            let export: serde_json::Value = serde_json::from_str(&session.export_json()).unwrap();
+            assert_eq!(
+                export["draw_order_back_to_front"][appearance.calibration_key()][front - 1],
+                FullBodyLayer::FarArm.asset_id(appearance)
+            );
+
+            session.enabled = false;
+            assert!(session.snapshot().layer_order(appearance).is_none());
+            session.enabled = true;
+            session.reset_layer_order(appearance);
+            assert_eq!(session.layer_order(appearance), default_order);
         }
     }
 

@@ -256,7 +256,7 @@ pub(crate) fn presentation_draw_with_assets_calib(
             return empty_draw(started, 0);
         };
         if params.isolate_limb {
-            isolate_full_body_limb(&mut full, params.limb_target);
+            isolate_full_body_limb(&mut full, assets, params.full_body, params.limb_target);
         }
         if params.landmarks || params.connection_boundaries {
             full.quads.extend(full_body_connection_markers(
@@ -738,23 +738,20 @@ fn mirrored_quad(
 
 fn isolate_full_body_limb(
     full: &mut super::full_body::FullBodyDraw,
+    assets: &AssetRuntime,
+    appearance: super::full_body::FullBodyAppearance,
     limb: super::weighted_mesh::LimbTarget,
 ) {
-    // Painter mesh order: far arm, far leg, near leg, near arm.
-    let keep = match limb {
-        super::weighted_mesh::LimbTarget::FarArm => 0,
-        super::weighted_mesh::LimbTarget::FarLeg => 1,
-        super::weighted_mesh::LimbTarget::NearLeg => 2,
-        super::weighted_mesh::LimbTarget::NearArm => 3,
-    };
-    if keep < full.meshes.len() {
-        let selected = full.meshes[keep].clone();
-        full.meshes.clear();
-        full.meshes.push(selected);
-        full.smooth_regions = 1;
-        full.vertices = full.meshes[0].vertices.len() as u32;
-        full.indices = full.meshes[0].indices.len() as u32;
+    let layer = super::full_body::FullBodyLayer::for_limb(limb);
+    let texture = super::full_body::texture(assets, layer.asset_id(appearance));
+    full.meshes.retain(|mesh| Some(mesh.texture) == texture);
+    if let Some(mesh) = full.meshes.first_mut() {
+        // The isolated mesh is now drawn without any of the original rigid quads.
+        mesh.before_quad = 0;
+        full.vertices = mesh.vertices.len() as u32;
+        full.indices = mesh.indices.len() as u32;
     }
+    full.smooth_regions = full.meshes.len() as u32;
     full.quads.clear();
     full.rigid_regions = 0;
     full.draw_runs_upper_bound = full.meshes.len() as u32;

@@ -16,7 +16,7 @@ use purgatory_skeleton::{
 use crate::renderer::DrawQuad;
 use crate::skeleton_debug::{sanitize_preview_scale, scale_about_root};
 
-use super::full_body::connect;
+use super::full_body::{FullBodyAppearance, FullBodyLayer, connect};
 use super::state::Facing;
 
 pub const CALIB_PPU: f32 = 600.0;
@@ -86,6 +86,10 @@ impl RigidAttachId {
         }
     }
 
+    pub(crate) fn visible_in(self, appearance: FullBodyAppearance) -> bool {
+        FullBodyLayer::Rigid(self).visible_in(appearance)
+    }
+
     pub(crate) const fn bone_name(self) -> &'static str {
         match self {
             Self::HandNear => "HAND_FRONT",
@@ -114,7 +118,7 @@ impl RigidAttachId {
         }
     }
 
-    /// Authored pivot in source pixels (canonical `connect` / hard-coded fit).
+    /// Default pivot in source pixels for the full-body fit.
     pub(crate) fn authored_pivot_px(self) -> [f32; 2] {
         match self {
             Self::HandNear => connect::HAND_NEAR,
@@ -127,10 +131,10 @@ impl RigidAttachId {
             Self::HairBack | Self::HairFront => connect::HAIR,
             Self::Torso => connect::TORSO,
             Self::Pelvis => connect::PELVIS,
-            Self::ClothVest => [56.0, 68.0],
-            Self::Trousers => [69.0, 58.0],
-            Self::LeatherChest => [64.0, 64.0],
-            Self::BeltTunic => [70.0, 56.0],
+            Self::ClothVest => [52.0, 66.0],
+            Self::Trousers => [71.0, 70.0],
+            Self::LeatherChest => [61.0, 62.0],
+            Self::BeltTunic => [70.0, 61.0],
             Self::Bracer => connect::BRACER,
             Self::Pauldron => connect::PAULDRON,
         }
@@ -179,6 +183,8 @@ pub(crate) struct AttachmentCalibSession {
     pub enabled: bool,
     pub selected: RigidAttachId,
     pub overrides: BTreeMap<RigidAttachId, AttachOverride>,
+    pub selected_layer: Option<FullBodyLayer>,
+    layer_orders: BTreeMap<FullBodyAppearance, Vec<FullBodyLayer>>,
     pub last_export: String,
 }
 
@@ -203,11 +209,46 @@ impl AttachmentCalibSession {
         self.overrides.clear();
     }
 
+    pub(crate) fn layer_order(&self, appearance: FullBodyAppearance) -> Vec<FullBodyLayer> {
+        self.layer_orders
+            .get(&appearance)
+            .cloned()
+            .unwrap_or_else(|| {
+                FullBodyLayer::DEFAULT_ORDER
+                    .iter()
+                    .copied()
+                    .filter(|layer| layer.visible_in(appearance))
+                    .collect()
+            })
+    }
+
+    pub(crate) fn move_layer(&mut self, appearance: FullBodyAppearance, from: usize, to: usize) {
+        let mut order = self.layer_order(appearance);
+        if from < order.len() && to < order.len() && from != to {
+            let part = order.remove(from);
+            order.insert(to, part);
+            if order.iter().copied().eq(FullBodyLayer::DEFAULT_ORDER
+                .iter()
+                .copied()
+                .filter(|layer| layer.visible_in(appearance)))
+            {
+                self.reset_layer_order(appearance);
+            } else {
+                self.layer_orders.insert(appearance, order);
+            }
+        }
+    }
+
+    pub(crate) fn reset_layer_order(&mut self, appearance: FullBodyAppearance) {
+        self.layer_orders.remove(&appearance);
+    }
+
     pub(crate) fn snapshot(&self) -> AttachmentCalibSnapshot {
         AttachmentCalibSnapshot {
             enabled: self.enabled,
             selected: self.selected,
             overrides: self.overrides.clone(),
+            layer_orders: self.layer_orders.clone(),
         }
     }
 
@@ -222,9 +263,18 @@ pub(crate) struct AttachmentCalibSnapshot {
     pub enabled: bool,
     pub selected: RigidAttachId,
     pub overrides: BTreeMap<RigidAttachId, AttachOverride>,
+    layer_orders: BTreeMap<FullBodyAppearance, Vec<FullBodyLayer>>,
 }
 
 impl AttachmentCalibSnapshot {
+    pub(crate) fn layer_order(&self, appearance: FullBodyAppearance) -> Option<&[FullBodyLayer]> {
+        if self.enabled {
+            self.layer_orders.get(&appearance).map(Vec::as_slice)
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn resolve(&self, id: RigidAttachId) -> ResolvedAttach {
         let authored_pivot = id.authored_pivot_px();
         let authored_rot = id.authored_local_rotation_deg();
@@ -243,13 +293,6 @@ impl AttachmentCalibSnapshot {
             local_rotation_deg: authored_rot + o.rot_deg_delta,
             landmark_px: id.anatomical_landmark_px(),
         }
-    }
-
-    pub(crate) fn resolve_by_asset(&self, asset_id: &str) -> Option<ResolvedAttach> {
-        RigidAttachId::ALL
-            .into_iter()
-            .find(|id| id.as_str() == asset_id)
-            .map(|id| self.resolve(id))
     }
 }
 
@@ -400,7 +443,24 @@ fn export_json(session: &AttachmentCalibSession) -> String {
         ));
         lines.push(format!("    }}{comma}"));
     }
-    lines.push("  ]".to_string());
+    lines.push("  ],".to_string());
+    let layer_orders: BTreeMap<_, Vec<_>> = session
+        .layer_orders
+        .iter()
+        .map(|(&appearance, order)| {
+            (
+                appearance.calibration_key(),
+                order
+                    .iter()
+                    .map(|layer| layer.asset_id(appearance))
+                    .collect(),
+            )
+        })
+        .collect();
+    lines.push(format!(
+        "  \"draw_order_back_to_front\": {}",
+        serde_json::to_string(&layer_orders).expect("layer IDs are serializable")
+    ));
     lines.push("}".to_string());
     lines.join("\n")
 }
@@ -482,8 +542,14 @@ mod tests {
         );
         let near = session.snapshot().resolve(RigidAttachId::HandNear);
         let far = session.snapshot().resolve(RigidAttachId::HandFar);
-        assert_eq!(near.pivot_px, [18.0, 43.0]);
-        assert_eq!(far.pivot_px, [25.0, 48.0]);
+        assert_eq!(
+            near.pivot_px,
+            [connect::HAND_NEAR[0] - 2.0, connect::HAND_NEAR[1]]
+        );
+        assert_eq!(
+            far.pivot_px,
+            [connect::HAND_FAR[0] + 1.0, connect::HAND_FAR[1] + 3.0]
+        );
         assert!((near.local_rotation_delta_deg - 1.0).abs() < 1.0e-5);
         assert!((far.local_rotation_delta_deg + 2.0).abs() < 1.0e-5);
     }
@@ -503,13 +569,12 @@ mod tests {
                 rot_deg_delta: 2.5,
             },
         );
-        let json = session.export_json();
-        assert!(json.contains("\"id\": \"hand_near\""));
-        assert!(json.contains("\"pivot_px\": [18.5, 42.5]"));
-        assert!(json.contains("\"local_rotation_deg\": -65"));
-        let r = session.snapshot().resolve(RigidAttachId::HandNear);
-        assert_eq!(r.pivot_px, [18.5, 42.5]);
-        assert!((r.local_rotation_deg - (-65.0)).abs() < 1.0e-3);
+        let json: serde_json::Value = serde_json::from_str(&session.export_json()).unwrap();
+        let attachment = &json["attachments"][0];
+        let expected = [connect::HAND_NEAR[0] - 1.5, connect::HAND_NEAR[1] - 0.5];
+        assert_eq!(attachment["id"], "hand_near");
+        assert_eq!(attachment["pivot_px"], serde_json::json!(expected));
+        assert_eq!(attachment["local_rotation_deg"].as_f64(), Some(-65.0));
     }
 
     #[test]

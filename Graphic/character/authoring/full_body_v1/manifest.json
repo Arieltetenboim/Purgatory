@@ -1043,7 +1043,7 @@
     }
   ],
   "runtime_fit": {
-    "owner": "apps/client/src/character_presentation/full_body.rs::connect + ChainSpec landmarks",
+    "owner": "apps/client/src/character_presentation/full_body.rs::FullBodyLayer, connect and ChainSpec; attachment_calib.rs::RigidAttachId",
     "pixels_per_unit": 600,
     "convention": {
       "source_landmark": "opaque shaft midline or painted cuff lip mid of extracted PNG",
@@ -1052,7 +1052,7 @@
       "scale": "preview_scale / PPU",
       "connection_boundary": "measured opaque width at cuff lip (px)",
       "intended_overlap_wu": 0.02,
-      "painter_order": "rigid tip then SmoothChain so shaft covers painted cup"
+      "painter_order": "rigid tip then SmoothChain; legs behind the waist; both hair cuts over the head; armor over cloth"
     },
     "attachments": [
       {
@@ -1060,7 +1060,7 @@
         "source_landmark": "wrist_boundary_left_stump",
         "target_bone": "HAND_FRONT",
         "pivot_px": [
-          20,
+          22,
           43
         ],
         "bind_orientation": "tip_bone",
@@ -1070,19 +1070,15 @@
         "painter": "before_near_arm_chain",
         "local_rotation_deg": -67.5,
         "intended_overlap_px": 7,
-        "note": "Wrist-left stump pivot; local -90 deg aligns wrist\u2192knuckles with distal forearm at bind.",
-        "screen_nudge_1024x576": {
-          "px_right": 5,
-          "px_up": 2
-        }
+        "note": "Wrist-left stump pivot; local -90 deg aligns wrist\u2192knuckles with distal forearm at bind."
       },
       {
         "id": "hand_far",
         "source_landmark": "wrist_boundary_left_stump",
         "target_bone": "HAND_BACK",
         "pivot_px": [
-          24,
-          45
+          31,
+          46
         ],
         "bind_orientation": "tip_bone",
         "scale_ppu": 600,
@@ -1091,10 +1087,7 @@
         "painter": "before_far_arm_chain",
         "local_rotation_deg": -77.5,
         "intended_overlap_px": 7,
-        "note": "Wrist-left stump pivot; local -90 deg aligns wrist\u2192knuckles with distal forearm at bind.",
-        "screen_nudge_1024x576": {
-          "px_down": 3
-        }
+        "note": "Wrist-left stump pivot; local -90 deg aligns wrist\u2192knuckles with distal forearm at bind."
       },
       {
         "id": "foot_near",
@@ -1102,7 +1095,7 @@
         "target_bone": "FOOT_FRONT",
         "pivot_px": [
           40,
-          14
+          25
         ],
         "bind_orientation": "tip_bone",
         "scale_ppu": 600,
@@ -1116,7 +1109,7 @@
         "target_bone": "FOOT_BACK",
         "pivot_px": [
           39,
-          14
+          25
         ],
         "bind_orientation": "tip_bone",
         "scale_ppu": 600,
@@ -1129,8 +1122,8 @@
         "source_landmark": "boot_opening_mid",
         "target_bone": "FOOT_FRONT",
         "pivot_px": [
-          35,
-          10
+          33,
+          14
         ],
         "bind_orientation": "tip_bone",
         "scale_ppu": 600,
@@ -1144,7 +1137,7 @@
         "target_bone": "FOOT_BACK",
         "pivot_px": [
           32,
-          10
+          14
         ],
         "bind_orientation": "tip_bone",
         "scale_ppu": 600,
@@ -1158,13 +1151,13 @@
         "target_bone": "HEAD",
         "pivot_px": [
           126,
-          138
+          146
         ],
         "bind_orientation": "head",
         "scale_ppu": 600,
         "connection_width_px": null,
         "intended_overlap_wu": 0.0,
-        "painter": "back_before_head_front_after"
+        "painter": "back_cut_then_front_cut_over_head"
       },
       {
         "id": "base_head",
@@ -1178,7 +1171,7 @@
         "scale_ppu": 600,
         "connection_width_px": null,
         "intended_overlap_wu": 0.0,
-        "painter": "after_hair_back"
+        "painter": "before_both_hair_cuts"
       },
       {
         "id": "arm_near",

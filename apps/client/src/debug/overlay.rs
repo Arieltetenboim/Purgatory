@@ -1454,7 +1454,7 @@ fn draw_attachment_calib_panel(ui: &mut egui::Ui, ui_state: &mut DebugUiState) {
     ui.label("Attachment calibration (temporary)");
     ui.checkbox(
         &mut ui_state.attachment_calib.enabled,
-        "Enable live rigid offsets",
+        "Enable live calibration",
     );
     if !ui_state.attachment_calib.enabled {
         ui.small(
@@ -1465,12 +1465,19 @@ fn draw_attachment_calib_panel(ui: &mut egui::Ui, ui_state: &mut DebugUiState) {
     ui.small(
         "Markers: cyan = bone joint, green = effective pivot, amber = anatomical landmark. pivot = authored −/+ offset (Y toward top).",
     );
+    let appearance = ui_state.full_body_appearance;
+    if !ui_state.attachment_calib.selected.visible_in(appearance) {
+        ui_state.attachment_calib.selected = Default::default();
+    }
     ui.horizontal(|ui| {
         ui.label("Attachment:");
         egui::ComboBox::from_id_salt("skeleton.full_body.calib.attach")
             .selected_text(ui_state.attachment_calib.selected.as_str())
             .show_ui(ui, |ui| {
-                for id in crate::character_presentation::RigidAttachId::ALL {
+                for id in crate::character_presentation::RigidAttachId::ALL
+                    .into_iter()
+                    .filter(|id| id.visible_in(appearance))
+                {
                     ui.selectable_value(&mut ui_state.attachment_calib.selected, id, id.as_str());
                 }
             });
@@ -1532,11 +1539,59 @@ fn draw_attachment_calib_panel(ui: &mut egui::Ui, ui_state: &mut DebugUiState) {
     nudge_row(ui, "rot Δ", &mut ov.rot_deg_delta, "°");
     ui_state.attachment_calib.set_override(selected, ov);
 
+    ui.collapsing("Draw order (back to front)", |ui| {
+        let appearance = ui_state.full_body_appearance;
+        let session = &mut ui_state.attachment_calib;
+        let order = session.layer_order(appearance);
+        if !session
+            .selected_layer
+            .is_some_and(|part| order.contains(&part))
+        {
+            session.selected_layer = order.first().copied();
+        }
+        if let Some(selected) = session.selected_layer {
+            egui::ComboBox::from_id_salt("skeleton.full_body.calib.layer")
+                .selected_text(selected.asset_id(appearance))
+                .show_ui(ui, |ui| {
+                    for (index, &part) in order.iter().enumerate() {
+                        ui.selectable_value(
+                            &mut session.selected_layer,
+                            Some(part),
+                            format!("{}. {}", index + 1, part.asset_id(appearance)),
+                        );
+                    }
+                });
+        }
+        if let Some(index) = order
+            .iter()
+            .position(|part| Some(*part) == session.selected_layer)
+        {
+            ui.small(format!("Layer {} of {}", index + 1, order.len()));
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(index > 0, egui::Button::new("Send backward"))
+                    .clicked()
+                {
+                    session.move_layer(appearance, index, index - 1);
+                }
+                if ui
+                    .add_enabled(index + 1 < order.len(), egui::Button::new("Bring forward"))
+                    .clicked()
+                {
+                    session.move_layer(appearance, index, index + 1);
+                }
+                if ui.button("Reset draw order").clicked() {
+                    session.reset_layer_order(appearance);
+                }
+            });
+        }
+    });
+
     ui.horizontal(|ui| {
         if ui.button("Reset selected").clicked() {
             ui_state.attachment_calib.reset_selected();
         }
-        if ui.button("Reset all").clicked() {
+        if ui.button("Reset all offsets").clicked() {
             ui_state.attachment_calib.reset_all();
         }
         if ui.button("Export JSON").clicked() {
