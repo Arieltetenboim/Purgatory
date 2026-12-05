@@ -27,6 +27,27 @@ const CHAIN_TRANSITION_FRAC: f32 = 0.35;
 /// Keep the full authored wrist/ankle cuff so the chain overlaps the rigid tip.
 const CHAIN_CUFF_KEEP: f32 = 1.0;
 
+/// Anatomical connection convention (art-space pivots at `PPU`).
+/// Parent = SmoothChain end landmark; child = rigid tip pivot. Child pivot Y is
+/// deepened past the painted hollow cuff so the chain shaft owns the outer
+/// contour and covers the tip opening without alpha fades.
+mod connect {
+    pub const HAND_NEAR: [f32; 2] = [48.0, 24.0];
+    pub const HAND_FAR: [f32; 2] = [48.0, 26.0];
+    pub const FOOT_NEAR: [f32; 2] = [55.0, 28.0];
+    pub const FOOT_FAR: [f32; 2] = [55.0, 28.0];
+    pub const BOOT_NEAR: [f32; 2] = [44.0, 26.0];
+    pub const BOOT_FAR: [f32; 2] = [43.0, 24.0];
+    /// Bracer art wrist landmark is near the image bottom; pin the elbow end
+    /// (near image top) to `LOWER_ARM_FRONT` so the piece spans elbow→wrist.
+    pub const BRACER: [f32; 2] = [34.0, 10.0];
+    pub const PAULDRON: [f32; 2] = [57.0, 55.0];
+    pub const HAIR: [f32; 2] = [126.0, 118.0];
+    pub const HEAD: [f32; 2] = [94.0, 138.0];
+    pub const TORSO: [f32; 2] = [75.0, 88.0];
+    pub const PELVIS: [f32; 2] = [80.0, 55.0];
+}
+
 const PREFIX: &str = "character.full_body_v1.";
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -251,7 +272,7 @@ pub(crate) fn draw(
         facing,
         "hand_far",
         HAND_BACK,
-        [48.0, 12.0],
+        connect::HAND_FAR,
         [PPU, PPU],
     )?;
     rigid_regions += 1;
@@ -271,7 +292,7 @@ pub(crate) fn draw(
         facing,
         "base_torso",
         TORSO,
-        [75.0, 88.0],
+        connect::TORSO,
         [PPU, PPU],
     )?;
     push_rigid(
@@ -282,7 +303,7 @@ pub(crate) fn draw(
         facing,
         "base_pelvis",
         PELVIS,
-        [80.0, 55.0],
+        connect::PELVIS,
         [PPU, PPU],
     )?;
     rigid_regions += 2;
@@ -295,7 +316,7 @@ pub(crate) fn draw(
             facing,
             "cloth_vest",
             TORSO,
-            [56.0, 74.0],
+            [56.0, 68.0],
             [PPU, PPU],
         )?;
         push_rigid(
@@ -306,7 +327,7 @@ pub(crate) fn draw(
             facing,
             "trousers",
             PELVIS,
-            [69.0, 48.0],
+            [69.0, 58.0],
             [PPU, PPU],
         )?;
         rigid_regions += 2;
@@ -320,7 +341,7 @@ pub(crate) fn draw(
             facing,
             "leather_chest",
             TORSO,
-            [64.0, 68.0],
+            [64.0, 64.0],
             [PPU, PPU],
         )?;
         push_rigid(
@@ -331,7 +352,7 @@ pub(crate) fn draw(
             facing,
             "belt_tunic",
             PELVIS,
-            [70.0, 48.0],
+            [70.0, 56.0],
             [PPU, PPU],
         )?;
         rigid_regions += 2;
@@ -352,7 +373,7 @@ pub(crate) fn draw(
             facing,
             "hair_back",
             HEAD,
-            [126.0, 118.0],
+            connect::HAIR,
             [PPU, PPU],
         )?;
         rigid_regions += 1;
@@ -365,12 +386,12 @@ pub(crate) fn draw(
         facing,
         "base_head",
         HEAD,
-        [94.0, 138.0],
+        connect::HEAD,
         [PPU, PPU],
     )?;
     rigid_regions += 1;
     if appearance != FullBodyAppearance::Base {
-        // SLOT_HAIR_FRONT: fringe over the forehead after the head disk.
+        // SLOT_HAIR_FRONT: forehead locks after the head disk.
         push_rigid(
             &mut quads,
             assets,
@@ -379,7 +400,7 @@ pub(crate) fn draw(
             facing,
             "hair_front",
             HEAD,
-            [126.0, 118.0],
+            connect::HAIR,
             [PPU, PPU],
         )?;
         rigid_regions += 1;
@@ -388,6 +409,7 @@ pub(crate) fn draw(
     push_chain(&mut meshes, &quads, assets, world, scale, facing, arm_near)?;
     deform_us = deform_us.saturating_add(elapsed_us(chain_started));
     if appearance == FullBodyAppearance::Armored {
+        // Elbow-end pivot on LOWER_ARM_FRONT: spans elbow→wrist (not shoulder).
         push_rigid(
             &mut quads,
             assets,
@@ -396,7 +418,7 @@ pub(crate) fn draw(
             facing,
             "bracer",
             LOWER_ARM_FRONT,
-            [34.0, 69.0],
+            connect::BRACER,
             [PPU, PPU],
         )?;
         rigid_regions += 1;
@@ -409,7 +431,7 @@ pub(crate) fn draw(
         facing,
         "hand_near",
         HAND_FRONT,
-        [48.0, 10.0],
+        connect::HAND_NEAR,
         [PPU, PPU],
     )?;
     rigid_regions += 1;
@@ -422,7 +444,7 @@ pub(crate) fn draw(
             facing,
             "pauldron",
             UPPER_ARM_FRONT,
-            [57.0, 55.0],
+            connect::PAULDRON,
             [PPU, PPU],
         )?;
         rigid_regions += 1;
@@ -455,10 +477,10 @@ fn push_foot(
     near: bool,
 ) -> Option<()> {
     let (id, bone, pivot) = match (appearance, near) {
-        (FullBodyAppearance::Base, true) => ("foot_near", FOOT_FRONT, [55.0, 10.0]),
-        (FullBodyAppearance::Base, false) => ("foot_far", FOOT_BACK, [55.0, 10.0]),
-        (_, true) => ("boot_near", FOOT_FRONT, [44.0, 10.0]),
-        (_, false) => ("boot_far", FOOT_BACK, [43.0, 9.0]),
+        (FullBodyAppearance::Base, true) => ("foot_near", FOOT_FRONT, connect::FOOT_NEAR),
+        (FullBodyAppearance::Base, false) => ("foot_far", FOOT_BACK, connect::FOOT_FAR),
+        (_, true) => ("boot_near", FOOT_FRONT, connect::BOOT_NEAR),
+        (_, false) => ("boot_far", FOOT_BACK, connect::BOOT_FAR),
     };
     push_rigid(
         quads,
@@ -847,6 +869,35 @@ mod tests {
             distance(wrist, tip) > 0.01,
             "wrist cuff collapsed onto the joint"
         );
+    }
+
+    #[test]
+    fn bracer_pivot_sits_near_elbow_not_shoulder() {
+        let assets = assets();
+        let world = world();
+        let draw = draw(
+            &assets,
+            &world,
+            1.0,
+            Facing::Right,
+            FullBodyAppearance::Armored,
+        )
+        .unwrap();
+        let want = texture(&assets, "bracer").unwrap();
+        let quad = draw
+            .quads
+            .iter()
+            .find(|quad| quad.sprite_texture_id() == Some(want))
+            .expect("bracer");
+        let elbow = world.get(LOWER_ARM_FRONT).unwrap().translation;
+        let shoulder = world.get(UPPER_ARM_FRONT).unwrap().translation;
+        let d_elbow = (quad.center[0] - elbow[0]).hypot(quad.center[1] - elbow[1]);
+        let d_shoulder = (quad.center[0] - shoulder[0]).hypot(quad.center[1] - shoulder[1]);
+        assert!(
+            d_elbow < d_shoulder,
+            "bracer center should track the forearm/elbow span, not the shoulder (elbow_d={d_elbow} shoulder_d={d_shoulder})"
+        );
+        assert!(d_elbow < 0.12, "bracer too far from elbow bone: {d_elbow}");
     }
 
     #[test]

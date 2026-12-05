@@ -114,4 +114,5 @@ Art lengths at manifest PPU with feet planted:
 
 Topology, bone identities, and slots remain frozen.
 
-Retune diagnosis and fit notes: [`ANATOMY_RETUNE_V1.md`](ANATOMY_RETUNE_V1.md).
+Retune diagnosis and fit notes: [`ANATOMY_RETUNE_V1.md`](ANATOMY_RETUNE_V1.md).  
+Connection convention and asset fitting: [`ANATOMY_CONNECTIONS_V1.md`](ANATOMY_CONNECTIONS_V1.md).

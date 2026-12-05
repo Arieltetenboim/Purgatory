@@ -29,7 +29,8 @@ use std::time::Instant;
 use image::{Rgba, RgbaImage};
 use purgatory_skeleton::{
     BIND_HAND_FRONT, BIND_LOWER_ARM_FRONT, BONE_COUNT, BoneIndex, BoneTransform, HAND_FRONT,
-    LOWER_ARM_FRONT, LocalPose, UPPER_ARM_FRONT, WorldPose, evaluate, humanoid_v0,
+    LOWER_ARM_BACK, LOWER_ARM_FRONT, LOWER_LEG_BACK, LOWER_LEG_FRONT, LocalPose, UPPER_ARM_FRONT,
+    WorldPose, evaluate, humanoid_v0,
 };
 
 use crate::asset_runtime::AssetRuntime;
@@ -96,6 +97,40 @@ impl ArmPrototypeMode {
             Self::Original => "Original rigid",
             Self::DiagnosticRigid => "Diagnostic rigid",
             Self::Weighted => "Weighted",
+        }
+    }
+}
+
+/// Which limb the full-body / arm diagnostic joint controls act on.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum LimbTarget {
+    #[default]
+    NearArm,
+    FarArm,
+    NearLeg,
+    FarLeg,
+}
+
+impl LimbTarget {
+    pub(crate) const ALL: [Self; 4] = [Self::NearArm, Self::FarArm, Self::NearLeg, Self::FarLeg];
+
+    #[must_use]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::NearArm => "Near arm",
+            Self::FarArm => "Far arm",
+            Self::NearLeg => "Near leg",
+            Self::FarLeg => "Far leg",
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn joint_bone(self) -> purgatory_skeleton::BoneIndex {
+        match self {
+            Self::NearArm => LOWER_ARM_FRONT,
+            Self::FarArm => LOWER_ARM_BACK,
+            Self::NearLeg => LOWER_LEG_FRONT,
+            Self::FarLeg => LOWER_LEG_BACK,
         }
     }
 }
@@ -284,6 +319,11 @@ pub(crate) struct ArmPrototypeParams {
     pub correction: ElbowCorrection,
     pub pose_shading: bool,
     pub landmarks: bool,
+    /// Draw intended connection widths / overlap markers (full-body).
+    pub connection_boundaries: bool,
+    /// When set with full-body, only the selected limb's chain (+ tip) is drawn.
+    pub isolate_limb: bool,
+    pub limb_target: LimbTarget,
     pub surface: ArmSurface,
     pub equipment: ArmEquipment,
     pub mesh: ArmMeshKind,
@@ -306,6 +346,9 @@ impl Default for ArmPrototypeParams {
             correction: ElbowCorrection::Off,
             pose_shading: false,
             landmarks: false,
+            connection_boundaries: false,
+            isolate_limb: false,
+            limb_target: LimbTarget::NearArm,
             surface: ArmSurface::Anatomical,
             equipment: ArmEquipment::Base,
             mesh: ArmMeshKind::Smooth,
@@ -323,6 +366,8 @@ impl ArmPrototypeParams {
             && self.mode == ArmPrototypeMode::Original
             && self.elbow == ElbowInspect::Off
             && self.forearm_radians.is_none()
+            && !self.connection_boundaries
+            && !self.isolate_limb
             && self.hand_wander.is_none()
             && !self.depth_sample
     }
@@ -379,19 +424,30 @@ pub(crate) fn advance_arm_diagnostic(
     }
 }
 
-/// Draw-only. Sets the near forearm rotation and, when requested, a hand-local offset.
-/// Other bones, including the upper arm and torso, are left as they were.
+/// Draw-only. Sets the selected limb's mid-joint rotation and, when requested,
+/// a near-hand local offset. Unrelated limbs stay as sampled.
 pub(crate) fn apply_arm_diagnostic(
     local: &mut LocalPose,
     forearm_radians: Option<f32>,
     hand_wander: Option<([f32; 2], f32)>,
 ) {
-    if let Some(radians) = forearm_radians
-        && let Some(forearm) = local.get_mut(LOWER_ARM_FRONT)
+    apply_limb_diagnostic(local, LimbTarget::NearArm, forearm_radians, hand_wander);
+}
+
+/// Draw-only joint override for any of the four SmoothChain limbs.
+pub(crate) fn apply_limb_diagnostic(
+    local: &mut LocalPose,
+    limb: LimbTarget,
+    joint_radians: Option<f32>,
+    hand_wander: Option<([f32; 2], f32)>,
+) {
+    if let Some(radians) = joint_radians
+        && let Some(joint) = local.get_mut(limb.joint_bone())
     {
-        forearm.rotation = radians;
+        joint.rotation = radians;
     }
-    if let Some((delta, rotation)) = hand_wander
+    if limb == LimbTarget::NearArm
+        && let Some((delta, rotation)) = hand_wander
         && let Some(hand) = local.get_mut(HAND_FRONT)
     {
         hand.translation[0] += delta[0];

@@ -47,7 +47,6 @@ pub fn skin_chain(
         [source_end[0], spec.dimensions[1]],
     ];
     let authored_s = polyline_lengths(&authored);
-    let authored_total = *authored_s.last().unwrap_or(&0.0);
     let upper_len = distance(shoulder, mid).max(1.0e-4);
     let lower_len = distance(mid, end).max(1.0e-4);
     let authored_upper = (authored_s[2] - authored_s[1]).max(1.0e-4);
@@ -68,28 +67,23 @@ pub fn skin_chain(
         add(end, mul(lower_dir, cuff)),
     ];
     let posed_s = polyline_lengths(&posed);
-    let posed_total = *posed_s.last().unwrap_or(&0.0);
-    let mid_authored_s = authored_s[2];
+    let mid_posed_s = posed_s[2];
     let transition = (spec.transition_frac * spec.dimensions[1]).max(1.0);
+    // Transition half-width in posed space: scale authored pixel window by the
+    // local segment's posed/authored ratio so mid stays on the joint.
+    let authored_mid_span = ((authored_s[3] - authored_s[1]) * 0.5).max(1.0e-4);
+    let posed_mid_span = ((posed_s[3] - posed_s[1]) * 0.5).max(1.0e-4);
+    let half = (transition * 0.5) * (posed_mid_span / authored_mid_span);
 
     let mut vertices = Vec::with_capacity(COLS * ROWS);
     for row in 0..ROWS {
         let v = row as f32 / (ROWS - 1) as f32;
         let source_y = v * spec.dimensions[1];
         let sample = sample_polyline_at_y(&authored, &authored_s, source_y);
-        let along = if authored_total > 1.0e-4 {
-            sample.s / authored_total * posed_total
-        } else {
-            0.0
-        };
-        let posed_sample = sample_smooth_posed(
-            &posed,
-            &posed_s,
-            along,
-            mid_authored_s,
-            transition,
-            &authored_s,
-        );
+        // Landmark-constrained mapping: each authored polyline segment maps onto
+        // its posed counterpart so shoulder/elbow/wrist (or hip/knee/ankle) stay put.
+        let along = map_segment_s(sample.s, &authored_s, &posed_s);
+        let posed_sample = sample_smooth_posed(&posed, &posed_s, along, mid_posed_s, half);
         let normal = [-posed_sample.tangent[1], posed_sample.tangent[0]];
         for col in 0..COLS {
             let u = col as f32 / (COLS - 1) as f32;
@@ -123,24 +117,37 @@ pub fn grid_indices() -> Vec<u16> {
     indices
 }
 
+/// Map arc length through matching authored→posed polyline segments.
+fn map_segment_s(s: f32, authored_s: &[f32], posed_s: &[f32]) -> f32 {
+    let n = authored_s.len().min(posed_s.len());
+    if n < 2 {
+        return 0.0;
+    }
+    let s = s.clamp(0.0, authored_s[n - 1]);
+    for index in 1..n {
+        if s <= authored_s[index] || index + 1 == n {
+            let a0 = authored_s[index - 1];
+            let a1 = authored_s[index];
+            let span = (a1 - a0).max(1.0e-4);
+            let t = ((s - a0) / span).clamp(0.0, 1.0);
+            return posed_s[index - 1] + t * (posed_s[index] - posed_s[index - 1]);
+        }
+    }
+    posed_s[n - 1]
+}
+
 fn sample_smooth_posed(
     points: &[[f32; 2]],
     lengths: &[f32],
     s: f32,
-    mid_authored_s: f32,
-    transition: f32,
-    authored_s: &[f32],
+    mid_posed: f32,
+    half: f32,
 ) -> PolySample {
     let hard = sample_polyline_at_s(points, lengths, s);
-    // Blend tangents across the mid joint with the same smoothstep family as the
-    // approved arm prototype, scaled into authored arc length.
-    let authored_total = *authored_s.last().unwrap_or(&0.0);
     let posed_total = *lengths.last().unwrap_or(&0.0);
-    if authored_total <= 1.0e-4 || posed_total <= 1.0e-4 {
+    if posed_total <= 1.0e-4 || half <= 1.0e-6 {
         return hard;
     }
-    let mid_posed = mid_authored_s / authored_total * posed_total;
-    let half = (transition / authored_total * posed_total) * 0.5;
     let t = smoothstep((s - (mid_posed - half)) / (half * 2.0).max(1.0e-4));
     let upper = sample_polyline_at_s(points, lengths, (mid_posed - half).max(0.0));
     let lower = sample_polyline_at_s(points, lengths, (mid_posed + half).min(posed_total));
@@ -232,17 +239,20 @@ fn lerp(a: [f32; 2], b: [f32; 2], t: f32) -> [f32; 2] {
 mod tests {
     use super::*;
 
-    #[test]
-    fn chain_emits_finite_5x33_grid() {
-        let spec = SmoothChainSpec {
+    fn arm_spec() -> SmoothChainSpec {
+        SmoothChainSpec {
             dimensions: [96.0, 172.0],
             landmarks: [[48.0, 11.0], [38.0, 84.0], [47.0, 163.0]],
             ppu: 600.0,
             transition_frac: 0.35,
-            cuff_keep: 0.85,
-        };
+            cuff_keep: 1.0,
+        }
+    }
+
+    #[test]
+    fn chain_emits_finite_5x33_grid() {
         let verts = skin_chain(
-            spec,
+            arm_spec(),
             [0.0, 0.5],
             [0.02, 0.35],
             [0.0, 0.2],
@@ -257,5 +267,52 @@ mod tests {
                 .all(|v| v.position[0].is_finite() && v.position[1].is_finite())
         );
         assert_eq!(grid_indices().len(), (COLS - 1) * (ROWS - 1) * 6);
+    }
+
+    #[test]
+    fn segment_mapping_keeps_authored_landmarks_on_posed_joints() {
+        let shoulder = [0.0, 0.50];
+        let elbow = [0.04, 0.38];
+        let wrist = [-0.01, 0.24];
+        // Uneven posed vs authored ratios to catch global-normalization drift.
+        let verts = skin_chain(arm_spec(), shoulder, elbow, wrist, [0.0, 0.0], 1.0, false);
+        let nearest = |y: f32, bone: [f32; 2]| -> f32 {
+            let target_v = y / 172.0;
+            let mut best = f32::MAX;
+            for (index, vertex) in verts.iter().enumerate() {
+                let row = index / COLS;
+                let v = row as f32 / (ROWS - 1) as f32;
+                if (v - target_v).abs() > 0.05 {
+                    continue;
+                }
+                let d = (vertex.position[0] - bone[0]).hypot(vertex.position[1] - bone[1]);
+                best = best.min(d);
+            }
+            best
+        };
+        // Discrete 33-row sampling cannot hit every authored Y exactly; keep
+        // joint error well under a tip-overlap width (~0.04 wu).
+        assert!(
+            nearest(11.0, shoulder) < 0.02,
+            "shoulder landmark drift {}",
+            nearest(11.0, shoulder)
+        );
+        assert!(
+            nearest(84.0, elbow) < 0.02,
+            "elbow landmark drift {}",
+            nearest(84.0, elbow)
+        );
+        assert!(
+            nearest(163.0, wrist) < 0.02,
+            "wrist landmark drift {}",
+            nearest(163.0, wrist)
+        );
+    }
+
+    #[test]
+    fn map_segment_s_is_identity_on_matching_polylines() {
+        let s = [0.0, 1.0, 3.0, 5.5, 6.0];
+        assert!((map_segment_s(3.0, &s, &s) - 3.0).abs() < 1.0e-5);
+        assert!((map_segment_s(1.5, &s, &s) - 1.5).abs() < 1.0e-5);
     }
 }

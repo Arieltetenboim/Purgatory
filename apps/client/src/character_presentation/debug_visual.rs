@@ -22,8 +22,8 @@ use super::state::Facing;
 use super::state::PresentationView;
 use super::weighted_mesh::{
     ArmEquipment, ArmMeshKind, ArmPrototypeMode, ArmPrototypeParams, ArmSkinMetrics, BRACER_LOCAL,
-    FrontArmDraw, PAULDRON_LOCAL, SkinOptions, SkinnedArm, SkinnedSample, apply_arm_diagnostic,
-    front_arm_draw_kind, near_arm_mesh, near_arm_segments, skin_reused,
+    FrontArmDraw, PAULDRON_LOCAL, SkinOptions, SkinnedArm, SkinnedSample, front_arm_draw_kind,
+    near_arm_mesh, near_arm_segments, skin_reused,
 };
 use crate::asset_runtime::{AssetRuntime, ResolvedVisual};
 use crate::character_assets::CharacterVisualPack;
@@ -227,6 +227,18 @@ pub(crate) fn presentation_draw_with_assets(
         ) else {
             return empty_draw(started, 0);
         };
+        if params.isolate_limb {
+            isolate_full_body_limb(&mut full, params.limb_target);
+        }
+        if params.landmarks || params.connection_boundaries {
+            full.quads.extend(full_body_connection_markers(
+                world,
+                preview_scale,
+                params.limb_target,
+                params.landmarks,
+                params.connection_boundaries,
+            ));
+        }
         let mut wireframe_skipped = false;
         let mut wireframe_sampled = false;
         let mut wireframe_shown = 0u32;
@@ -687,17 +699,96 @@ fn mirrored_quad(
     }
 }
 
+fn isolate_full_body_limb(
+    full: &mut super::full_body::FullBodyDraw,
+    limb: super::weighted_mesh::LimbTarget,
+) {
+    // Painter mesh order: far arm, far leg, near leg, near arm.
+    let keep = match limb {
+        super::weighted_mesh::LimbTarget::FarArm => 0,
+        super::weighted_mesh::LimbTarget::FarLeg => 1,
+        super::weighted_mesh::LimbTarget::NearLeg => 2,
+        super::weighted_mesh::LimbTarget::NearArm => 3,
+    };
+    if keep < full.meshes.len() {
+        let selected = full.meshes[keep].clone();
+        full.meshes.clear();
+        full.meshes.push(selected);
+        full.smooth_regions = 1;
+        full.vertices = full.meshes[0].vertices.len() as u32;
+        full.indices = full.meshes[0].indices.len() as u32;
+    }
+    full.quads.clear();
+    full.rigid_regions = 0;
+    full.draw_runs_upper_bound = full.meshes.len() as u32;
+}
+
+fn full_body_connection_markers(
+    world: &purgatory_skeleton::WorldPose,
+    preview_scale: f32,
+    limb: super::weighted_mesh::LimbTarget,
+    landmarks: bool,
+    boundaries: bool,
+) -> Vec<DrawQuad> {
+    use purgatory_skeleton::{
+        FOOT_BACK, FOOT_FRONT, HAND_BACK, HAND_FRONT, LOWER_ARM_BACK, LOWER_ARM_FRONT,
+        LOWER_LEG_BACK, LOWER_LEG_FRONT, ROOT, UPPER_ARM_BACK, UPPER_ARM_FRONT, UPPER_LEG_BACK,
+        UPPER_LEG_FRONT,
+    };
+    let scale = crate::skeleton_debug::sanitize_preview_scale(preview_scale);
+    let root = world.get(ROOT).map(|t| t.translation).unwrap_or([0.0, 0.0]);
+    let bones = match limb {
+        super::weighted_mesh::LimbTarget::NearArm => [UPPER_ARM_FRONT, LOWER_ARM_FRONT, HAND_FRONT],
+        super::weighted_mesh::LimbTarget::FarArm => [UPPER_ARM_BACK, LOWER_ARM_BACK, HAND_BACK],
+        super::weighted_mesh::LimbTarget::NearLeg => [UPPER_LEG_FRONT, LOWER_LEG_FRONT, FOOT_FRONT],
+        super::weighted_mesh::LimbTarget::FarLeg => [UPPER_LEG_BACK, LOWER_LEG_BACK, FOOT_BACK],
+    };
+    let colors = [
+        [0.2, 0.85, 1.0, 0.95],
+        [1.0, 0.85, 0.2, 0.95],
+        [1.0, 0.35, 0.75, 0.95],
+    ];
+    let mut quads = Vec::new();
+    for (bone, color) in bones.into_iter().zip(colors) {
+        let Some(xf) = world.get(bone) else {
+            continue;
+        };
+        let center = scale_about_root(xf.translation, root, scale);
+        if landmarks {
+            quads.push(DrawQuad::rect(
+                center,
+                [0.028 * scale, 0.028 * scale],
+                color,
+            ));
+        }
+        if boundaries {
+            // Connection width marker: authored tip overlap band (~0.04 wu).
+            quads.push(DrawQuad::rect(
+                center,
+                [0.06 * scale, 0.012 * scale],
+                [color[0], color[1], color[2], 0.55],
+            ));
+        }
+    }
+    quads
+}
+
 fn overridden_world(
     entry: &CharacterPresentationEntry,
     params: ArmPrototypeParams,
 ) -> Option<purgatory_skeleton::WorldPose> {
-    let forearm = params.forearm_radians.or_else(|| params.elbow.radians());
-    if forearm.is_none() && params.hand_wander.is_none() && !params.depth_sample {
+    let joint = params.forearm_radians.or_else(|| params.elbow.radians());
+    if joint.is_none() && params.hand_wander.is_none() && !params.depth_sample {
         return None;
     }
     let def = purgatory_skeleton::humanoid_v0();
     let mut local = entry.prepared().local.clone();
-    apply_arm_diagnostic(&mut local, forearm, params.hand_wander);
+    super::weighted_mesh::apply_limb_diagnostic(
+        &mut local,
+        params.limb_target,
+        joint,
+        params.hand_wander,
+    );
     if params.depth_sample {
         let mut depth = purgatory_animation::DepthPose::zeros(def.bone_count());
         depth.set(purgatory_skeleton::UPPER_ARM_FRONT, 60.0_f32.to_radians());
