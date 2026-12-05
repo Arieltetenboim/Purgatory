@@ -742,31 +742,36 @@ fn full_body_connection_markers(
     let root = world.get(ROOT).map(|t| t.translation).unwrap_or([0.0, 0.0]);
     let ppu = 600.0_f32;
     // Tip pivot + painted cuff lip (art px) + measured opaque width at the lip.
-    // Lip Y is shallower than the pivot so the shaft overlap is visible.
-    let (bones, tip_pivot, cuff_lip, tip_width_px) = match limb {
+    // Hands also carry a local bind rotation so the wrist axis follows the forearm.
+    let (bones, tip_pivot, cuff_lip, tip_width_px, local_rot) = match limb {
         super::weighted_mesh::LimbTarget::NearArm => (
             [UPPER_ARM_FRONT, LOWER_ARM_FRONT, HAND_FRONT],
             connect::HAND_NEAR,
-            [56.0_f32, 6.0],
+            // Left wrist stump lip (outside the inset pivot) for displacement viz.
+            [15.0_f32, 30.0],
             connect::HAND_NEAR_WIDTH_PX,
+            connect::HAND_NEAR_LOCAL_ROT,
         ),
         super::weighted_mesh::LimbTarget::FarArm => (
             [UPPER_ARM_BACK, LOWER_ARM_BACK, HAND_BACK],
             connect::HAND_FAR,
-            [50.0, 10.0],
+            [15.0, 32.0],
             connect::HAND_FAR_WIDTH_PX,
+            connect::HAND_FAR_LOCAL_ROT,
         ),
         super::weighted_mesh::LimbTarget::NearLeg => (
             [UPPER_LEG_FRONT, LOWER_LEG_FRONT, FOOT_FRONT],
             connect::FOOT_NEAR,
             [40.0, 6.0],
             connect::FOOT_NEAR_WIDTH_PX,
+            0.0,
         ),
         super::weighted_mesh::LimbTarget::FarLeg => (
             [UPPER_LEG_BACK, LOWER_LEG_BACK, FOOT_BACK],
             connect::FOOT_FAR,
             [39.0, 6.0],
             connect::FOOT_FAR_WIDTH_PX,
+            0.0,
         ),
     };
     let joint_color = [0.2, 0.85, 1.0, 0.95];
@@ -784,17 +789,19 @@ fn full_body_connection_markers(
     };
 
     // Rigid-art pixel → world, matching `full_body::push_rigid` local axes:
-    // +X right in texture, +Y toward texture top (pivot_y - py).
-    let art_to_world = |xf: &purgatory_skeleton::BoneTransform, pivot: [f32; 2], px: [f32; 2]| {
-        let local = [
-            (px[0] - pivot[0]) / ppu * scale,
-            (pivot[1] - px[1]) / ppu * scale,
-        ];
-        let (s, c) = xf.rotation.sin_cos();
-        let rotated = [local[0] * c - local[1] * s, local[0] * s + local[1] * c];
-        let bone = scale_about_root(xf.translation, root, scale);
-        mirror([bone[0] + rotated[0], bone[1] + rotated[1]])
-    };
+    // +X right in texture, +Y toward texture top (pivot_y - py), plus local bind rot.
+    let art_to_world =
+        |xf: &purgatory_skeleton::BoneTransform, pivot: [f32; 2], px: [f32; 2], extra_rot: f32| {
+            let local = [
+                (px[0] - pivot[0]) / ppu * scale,
+                (pivot[1] - px[1]) / ppu * scale,
+            ];
+            let rot = xf.rotation + extra_rot;
+            let (s, c) = rot.sin_cos();
+            let rotated = [local[0] * c - local[1] * s, local[0] * s + local[1] * c];
+            let bone = scale_about_root(xf.translation, root, scale);
+            mirror([bone[0] + rotated[0], bone[1] + rotated[1]])
+        };
 
     // 1) Skeletal joint positions + local orientation (renderer bones).
     for bone in bones {
@@ -831,7 +838,7 @@ fn full_body_connection_markers(
     };
     let joint = mirror(scale_about_root(xf.translation, root, scale));
     // 2) Transformed authored cuff landmark (lip pixel through the same rigid xform).
-    let lip_world = art_to_world(&xf, tip_pivot, cuff_lip);
+    let lip_world = art_to_world(&xf, tip_pivot, cuff_lip, local_rot);
     if landmarks {
         quads.push(DrawQuad::rect(
             lip_world,
@@ -841,9 +848,9 @@ fn full_body_connection_markers(
     }
 
     let angle = if facing == Facing::Left {
-        std::f32::consts::PI - xf.rotation
+        std::f32::consts::PI - (xf.rotation + local_rot)
     } else {
-        xf.rotation
+        xf.rotation + local_rot
     };
     if boundaries {
         // 3) Measured opaque connection width at the cuff lip, bone-oriented.

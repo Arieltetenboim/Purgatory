@@ -34,9 +34,18 @@ const CHAIN_CUFF_KEEP: f32 = 1.0;
 /// fist centers or fabricated fixed widths. Chain landmarks follow the same
 /// opaque shaft midlines so tip art and tip bones coincide.
 pub(crate) mod connect {
-    /// Wrist opening centers (painted cup mid), modest depth past the lip.
-    pub const HAND_NEAR: [f32; 2] = [56.0, 14.0];
-    pub const HAND_FAR: [f32; 2] = [50.0, 18.0];
+    /// Anatomical wrist boundary on the narrow left stump (not fist interior).
+    /// ~6–8 px inset from the left silhouette so the forearm shaft overlaps the
+    /// wrist root; local bind rotation aligns the wrist axis to the forearm.
+    pub const HAND_NEAR: [f32; 2] = [22.0, 30.0];
+    pub const HAND_FAR: [f32; 2] = [22.0, 32.0];
+    /// Extra local rotation (radians, CCW) so texture +X (wrist→knuckles) follows
+    /// the distal forearm. At bind the forearm points down (−90°) while the hand
+    /// bone rotation is 0°, and the wrist stump is on the left of the PNG — so
+    /// the geometric attach rotation is ≈ −90° (not a small +18° tweak on a
+    /// top-mounted pivot).
+    pub const HAND_NEAR_LOCAL_ROT: f32 = -90.0_f32.to_radians();
+    pub const HAND_FAR_LOCAL_ROT: f32 = -90.0_f32.to_radians();
     /// Ankle opening centers (painted hollow cup mid). Shaft covers the cup via
     /// painter order (rigid tip, then chain), not by burying the pivot.
     pub const FOOT_NEAR: [f32; 2] = [40.0, 14.0];
@@ -53,9 +62,11 @@ pub(crate) mod connect {
     pub const TORSO: [f32; 2] = [75.0, 88.0];
     pub const PELVIS: [f32; 2] = [80.0, 55.0];
 
-    /// Opaque connection widths (px) at the child cuff lip — for diagnostics.
-    pub const HAND_NEAR_WIDTH_PX: f32 = 24.0;
-    pub const HAND_FAR_WIDTH_PX: f32 = 23.0;
+    /// Opaque connection widths (px) at the wrist stump — for diagnostics.
+    pub const HAND_NEAR_WIDTH_PX: f32 = 28.0;
+    pub const HAND_FAR_WIDTH_PX: f32 = 26.0;
+    /// Forearm→wrist intended overlap in source pixels (shaft into hand root).
+    pub const HAND_OVERLAP_PX: f32 = 7.0;
     pub const FOOT_NEAR_WIDTH_PX: f32 = 26.0;
     pub const FOOT_FAR_WIDTH_PX: f32 = 22.0;
     pub const BOOT_NEAR_WIDTH_PX: f32 = 26.0;
@@ -279,7 +290,7 @@ pub(crate) fn draw(
 
     // Far→core→near. Rigid tip first, then SmoothChain so the shaft covers the
     // painted cuff/cup (assets use opaque painted hollows, not alpha holes).
-    push_rigid(
+    push_hand(
         &mut quads,
         assets,
         world,
@@ -288,7 +299,7 @@ pub(crate) fn draw(
         "hand_far",
         HAND_BACK,
         connect::HAND_FAR,
-        [PPU, PPU],
+        connect::HAND_FAR_LOCAL_ROT,
     )?;
     rigid_regions += 1;
     let chain_started = Instant::now();
@@ -312,6 +323,7 @@ pub(crate) fn draw(
         TORSO,
         connect::TORSO,
         [PPU, PPU],
+        0.0,
     )?;
     push_rigid(
         &mut quads,
@@ -323,6 +335,7 @@ pub(crate) fn draw(
         PELVIS,
         connect::PELVIS,
         [PPU, PPU],
+        0.0,
     )?;
     rigid_regions += 2;
     if appearance != FullBodyAppearance::Base {
@@ -336,6 +349,7 @@ pub(crate) fn draw(
             TORSO,
             [56.0, 68.0],
             [PPU, PPU],
+            0.0,
         )?;
         push_rigid(
             &mut quads,
@@ -347,6 +361,7 @@ pub(crate) fn draw(
             PELVIS,
             [69.0, 58.0],
             [PPU, PPU],
+            0.0,
         )?;
         rigid_regions += 2;
     }
@@ -361,6 +376,7 @@ pub(crate) fn draw(
             TORSO,
             [64.0, 64.0],
             [PPU, PPU],
+            0.0,
         )?;
         push_rigid(
             &mut quads,
@@ -372,6 +388,7 @@ pub(crate) fn draw(
             PELVIS,
             [70.0, 56.0],
             [PPU, PPU],
+            0.0,
         )?;
         rigid_regions += 2;
     }
@@ -393,6 +410,7 @@ pub(crate) fn draw(
             HEAD,
             connect::HAIR,
             [PPU, PPU],
+            0.0,
         )?;
         rigid_regions += 1;
     }
@@ -406,6 +424,7 @@ pub(crate) fn draw(
         HEAD,
         connect::HEAD,
         [PPU, PPU],
+        0.0,
     )?;
     rigid_regions += 1;
     if appearance != FullBodyAppearance::Base {
@@ -420,10 +439,11 @@ pub(crate) fn draw(
             HEAD,
             connect::HAIR,
             [PPU, PPU],
+            0.0,
         )?;
         rigid_regions += 1;
     }
-    push_rigid(
+    push_hand(
         &mut quads,
         assets,
         world,
@@ -432,7 +452,7 @@ pub(crate) fn draw(
         "hand_near",
         HAND_FRONT,
         connect::HAND_NEAR,
-        [PPU, PPU],
+        connect::HAND_NEAR_LOCAL_ROT,
     )?;
     rigid_regions += 1;
     let chain_started = Instant::now();
@@ -450,6 +470,7 @@ pub(crate) fn draw(
             LOWER_ARM_FRONT,
             connect::BRACER,
             [PPU, PPU],
+            0.0,
         )?;
         rigid_regions += 1;
         push_rigid(
@@ -462,6 +483,7 @@ pub(crate) fn draw(
             UPPER_ARM_FRONT,
             connect::PAULDRON,
             [PPU, PPU],
+            0.0,
         )?;
         rigid_regions += 1;
     }
@@ -508,6 +530,33 @@ fn push_foot(
         bone,
         pivot,
         [PPU, PPU],
+        0.0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_hand(
+    quads: &mut Vec<DrawQuad>,
+    assets: &AssetRuntime,
+    world: &WorldPose,
+    scale: f32,
+    facing: Facing,
+    id: &str,
+    bone: BoneIndex,
+    pivot_px: [f32; 2],
+    local_rotation: f32,
+) -> Option<()> {
+    push_rigid(
+        quads,
+        assets,
+        world,
+        scale,
+        facing,
+        id,
+        bone,
+        pivot_px,
+        [PPU, PPU],
+        local_rotation,
     )
 }
 
@@ -522,6 +571,7 @@ fn push_rigid(
     bone: BoneIndex,
     pivot_px: [f32; 2],
     ppu: [f32; 2],
+    local_rotation: f32,
 ) -> Option<()> {
     let texture = texture(assets, id)?;
     let image = assets.resource(texture)?;
@@ -542,7 +592,7 @@ fn push_rigid(
         scale_about_root(xf.translation, root, scale),
         corners,
         [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]],
-        xf.rotation,
+        xf.rotation + local_rotation,
     );
     if facing == Facing::Left {
         quad = quad.mirror_x_about(root);
@@ -852,6 +902,55 @@ mod tests {
     }
 
     #[test]
+    fn hand_local_rotation_aligns_wrist_axis_to_forearm() {
+        let world = world();
+        let elbow = world.get(LOWER_ARM_FRONT).unwrap().translation;
+        let hand = world.get(HAND_FRONT).unwrap().translation;
+        let hand_xf = world.get(HAND_FRONT).unwrap();
+        let distal = [hand[0] - elbow[0], hand[1] - elbow[1]];
+        let distal_angle = distal[1].atan2(distal[0]);
+        // Texture +X (wrist → knuckles) should follow the distal forearm.
+        let wrap = |a: f32| {
+            (a + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI
+        };
+        let needed = wrap(distal_angle - hand_xf.rotation);
+        let err = wrap(connect::HAND_NEAR_LOCAL_ROT - needed).abs();
+        println!(
+            "HAND_NEAR bind: distal_deg={} bone_deg={} needed_local_deg={} used_deg={} err_deg={}",
+            distal_angle.to_degrees(),
+            hand_xf.rotation.to_degrees(),
+            needed.to_degrees(),
+            connect::HAND_NEAR_LOCAL_ROT.to_degrees(),
+            err.to_degrees()
+        );
+        assert!(
+            err.to_degrees() < 15.0,
+            "near hand local rot should track forearm axis (err_deg={})",
+            err.to_degrees()
+        );
+
+        let elbow_b = world.get(LOWER_ARM_BACK).unwrap().translation;
+        let hand_b = world.get(HAND_BACK).unwrap().translation;
+        let hand_xf_b = world.get(HAND_BACK).unwrap();
+        let distal_b = [hand_b[0] - elbow_b[0], hand_b[1] - elbow_b[1]];
+        let needed_b = wrap(distal_b[1].atan2(distal_b[0]) - hand_xf_b.rotation);
+        let err_b = wrap(connect::HAND_FAR_LOCAL_ROT - needed_b).abs();
+        println!(
+            "HAND_FAR bind: distal_deg={} bone_deg={} needed_local_deg={} used_deg={} err_deg={}",
+            distal_b[1].atan2(distal_b[0]).to_degrees(),
+            hand_xf_b.rotation.to_degrees(),
+            needed_b.to_degrees(),
+            connect::HAND_FAR_LOCAL_ROT.to_degrees(),
+            err_b.to_degrees()
+        );
+        assert!(
+            err_b.to_degrees() < 15.0,
+            "far hand local rot should track forearm axis (err_deg={})",
+            err_b.to_degrees()
+        );
+    }
+
+    #[test]
     fn runtime_fit_manifest_matches_connect_pivots() {
         let manifest: serde_json::Value = serde_json::from_str(include_str!(
             "../../../../Graphic/character/authoring/full_body_v1/manifest.json"
@@ -868,6 +967,8 @@ mod tests {
         };
         assert_eq!(pivot("hand_near"), connect::HAND_NEAR);
         assert_eq!(pivot("hand_far"), connect::HAND_FAR);
+        assert!((connect::HAND_NEAR_LOCAL_ROT.to_degrees() + 90.0).abs() < 1.0e-3);
+        assert!((connect::HAND_FAR_LOCAL_ROT.to_degrees() + 90.0).abs() < 1.0e-3);
         assert_eq!(pivot("foot_near"), connect::FOOT_NEAR);
         assert_eq!(pivot("foot_far"), connect::FOOT_FAR);
         assert_eq!(pivot("boot_near"), connect::BOOT_NEAR);
