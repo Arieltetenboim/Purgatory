@@ -16,6 +16,7 @@
 mod adapters;
 mod anchors;
 mod arm_authoring;
+mod attachment_calib;
 mod bone_map;
 mod collection;
 mod compose;
@@ -38,11 +39,12 @@ pub(crate) use adapters::{
     apply_local_dialogue_facing, equipment_view_from_replica, from_local_with_presentation,
     from_remote_with_presentation, from_social_npc,
 };
+pub(crate) use attachment_calib::{AttachmentCalibSession, RigidAttachId};
 pub(crate) use collection::{
     CharacterPresentationSet, DialogueAnimationRequest, PresentationEntityKey,
 };
 pub(crate) use debug_visual::{
-    presentation_debug_quads_with_assets, presentation_draw_with_assets,
+    presentation_debug_quads_with_assets, presentation_draw_with_assets_calib,
 };
 pub(crate) use full_body::{FullBodyAppearance, register_assets as register_full_body_assets};
 pub(crate) use oneshot_table::PresentationOneShotTable;

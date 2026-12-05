@@ -226,6 +226,17 @@ pub(crate) fn draw(
     facing: Facing,
     appearance: FullBodyAppearance,
 ) -> Option<FullBodyDraw> {
+    draw_with_calib(assets, world, preview_scale, facing, appearance, None)
+}
+
+pub(crate) fn draw_with_calib(
+    assets: &AssetRuntime,
+    world: &WorldPose,
+    preview_scale: f32,
+    facing: Facing,
+    appearance: FullBodyAppearance,
+    calib: Option<&super::attachment_calib::AttachmentCalibSnapshot>,
+) -> Option<FullBodyDraw> {
     if appearance == FullBodyAppearance::Legacy {
         return None;
     }
@@ -235,6 +246,14 @@ pub(crate) fn draw(
     let mut meshes = Vec::with_capacity(4);
     let mut rigid_regions = 0u32;
     let mut deform_us = 0u32;
+    let resolve = |asset: &str, authored_pivot: [f32; 2], authored_rot: f32| -> ([f32; 2], f32) {
+        if let Some(calib) = calib
+            && let Some(r) = calib.resolve_by_asset(asset)
+        {
+            return (r.pivot_px, r.local_rotation_deg.to_radians());
+        }
+        (authored_pivot, authored_rot)
+    };
 
     // SmoothChain landmarks = measured opaque shaft midlines (see runtime_fit).
     let (arm_near, arm_far, leg_near, leg_far) = match appearance {
@@ -287,22 +306,35 @@ pub(crate) fn draw(
 
     // Far→core→near. Rigid tip first, then SmoothChain so the shaft covers the
     // painted cuff/cup (assets use opaque painted hollows, not alpha holes).
-    push_hand(
-        &mut quads,
-        assets,
-        world,
-        scale,
-        facing,
-        "hand_far",
-        HAND_BACK,
-        connect::HAND_FAR,
-        connect::HAND_FAR_LOCAL_ROT,
-    )?;
+    {
+        let (pivot, rot) = resolve("hand_far", connect::HAND_FAR, connect::HAND_FAR_LOCAL_ROT);
+        push_hand(
+            &mut quads, assets, world, scale, facing, "hand_far", HAND_BACK, pivot, rot,
+        )?;
+    }
     rigid_regions += 1;
     let chain_started = Instant::now();
     push_chain(&mut meshes, &quads, assets, world, scale, facing, arm_far)?;
     deform_us = deform_us.saturating_add(elapsed_us(chain_started));
-    push_foot(&mut quads, assets, world, scale, facing, appearance, false)?;
+    {
+        let (id, bone, authored) = match appearance {
+            FullBodyAppearance::Base => ("foot_far", FOOT_BACK, connect::FOOT_FAR),
+            _ => ("boot_far", FOOT_BACK, connect::BOOT_FAR),
+        };
+        let (pivot, rot) = resolve(id, authored, 0.0);
+        push_rigid(
+            &mut quads,
+            assets,
+            world,
+            scale,
+            facing,
+            id,
+            bone,
+            pivot,
+            [PPU, PPU],
+            rot,
+        )?;
+    }
     rigid_regions += 1;
     let chain_started = Instant::now();
     push_chain(&mut meshes, &quads, assets, world, scale, facing, leg_far)?;
@@ -310,32 +342,37 @@ pub(crate) fn draw(
 
     // Core fit: stretch torso across Humanoid v0 torso→head and torso→pelvis spans
     // so neck/waist landmarks meet head and pelvis instead of floating mid-air.
-    push_rigid(
-        &mut quads,
-        assets,
-        world,
-        scale,
-        facing,
-        "base_torso",
-        TORSO,
-        connect::TORSO,
-        [PPU, PPU],
-        0.0,
-    )?;
-    push_rigid(
-        &mut quads,
-        assets,
-        world,
-        scale,
-        facing,
-        "base_pelvis",
-        PELVIS,
-        connect::PELVIS,
-        [PPU, PPU],
-        0.0,
-    )?;
+    {
+        let (pivot, rot) = resolve("base_torso", connect::TORSO, 0.0);
+        push_rigid(
+            &mut quads,
+            assets,
+            world,
+            scale,
+            facing,
+            "base_torso",
+            TORSO,
+            pivot,
+            [PPU, PPU],
+            rot,
+        )?;
+        let (pivot, rot) = resolve("base_pelvis", connect::PELVIS, 0.0);
+        push_rigid(
+            &mut quads,
+            assets,
+            world,
+            scale,
+            facing,
+            "base_pelvis",
+            PELVIS,
+            pivot,
+            [PPU, PPU],
+            rot,
+        )?;
+    }
     rigid_regions += 2;
     if appearance != FullBodyAppearance::Base {
+        let (pivot, rot) = resolve("cloth_vest", [56.0, 68.0], 0.0);
         push_rigid(
             &mut quads,
             assets,
@@ -344,10 +381,11 @@ pub(crate) fn draw(
             facing,
             "cloth_vest",
             TORSO,
-            [56.0, 68.0],
+            pivot,
             [PPU, PPU],
-            0.0,
+            rot,
         )?;
+        let (pivot, rot) = resolve("trousers", [69.0, 58.0], 0.0);
         push_rigid(
             &mut quads,
             assets,
@@ -356,13 +394,14 @@ pub(crate) fn draw(
             facing,
             "trousers",
             PELVIS,
-            [69.0, 58.0],
+            pivot,
             [PPU, PPU],
-            0.0,
+            rot,
         )?;
         rigid_regions += 2;
     }
     if appearance == FullBodyAppearance::Armored {
+        let (pivot, rot) = resolve("leather_chest", [64.0, 64.0], 0.0);
         push_rigid(
             &mut quads,
             assets,
@@ -371,10 +410,11 @@ pub(crate) fn draw(
             facing,
             "leather_chest",
             TORSO,
-            [64.0, 64.0],
+            pivot,
             [PPU, PPU],
-            0.0,
+            rot,
         )?;
+        let (pivot, rot) = resolve("belt_tunic", [70.0, 56.0], 0.0);
         push_rigid(
             &mut quads,
             assets,
@@ -383,20 +423,39 @@ pub(crate) fn draw(
             facing,
             "belt_tunic",
             PELVIS,
-            [70.0, 56.0],
+            pivot,
             [PPU, PPU],
-            0.0,
+            rot,
         )?;
         rigid_regions += 2;
     }
 
-    push_foot(&mut quads, assets, world, scale, facing, appearance, true)?;
+    {
+        let (id, bone, authored) = match appearance {
+            FullBodyAppearance::Base => ("foot_near", FOOT_FRONT, connect::FOOT_NEAR),
+            _ => ("boot_near", FOOT_FRONT, connect::BOOT_NEAR),
+        };
+        let (pivot, rot) = resolve(id, authored, 0.0);
+        push_rigid(
+            &mut quads,
+            assets,
+            world,
+            scale,
+            facing,
+            id,
+            bone,
+            pivot,
+            [PPU, PPU],
+            rot,
+        )?;
+    }
     rigid_regions += 1;
     let chain_started = Instant::now();
     push_chain(&mut meshes, &quads, assets, world, scale, facing, leg_near)?;
     deform_us = deform_us.saturating_add(elapsed_us(chain_started));
     if appearance != FullBodyAppearance::Base {
         // SLOT_HAIR_BACK: rear volume behind the head disk.
+        let (pivot, rot) = resolve("hair_back", connect::HAIR, 0.0);
         push_rigid(
             &mut quads,
             assets,
@@ -405,27 +464,31 @@ pub(crate) fn draw(
             facing,
             "hair_back",
             HEAD,
-            connect::HAIR,
+            pivot,
             [PPU, PPU],
-            0.0,
+            rot,
         )?;
         rigid_regions += 1;
     }
-    push_rigid(
-        &mut quads,
-        assets,
-        world,
-        scale,
-        facing,
-        "base_head",
-        HEAD,
-        connect::HEAD,
-        [PPU, PPU],
-        0.0,
-    )?;
+    {
+        let (pivot, rot) = resolve("base_head", connect::HEAD, 0.0);
+        push_rigid(
+            &mut quads,
+            assets,
+            world,
+            scale,
+            facing,
+            "base_head",
+            HEAD,
+            pivot,
+            [PPU, PPU],
+            rot,
+        )?;
+    }
     rigid_regions += 1;
     if appearance != FullBodyAppearance::Base {
         // SLOT_HAIR_FRONT: crown + forehead fringe after the head disk.
+        let (pivot, rot) = resolve("hair_front", connect::HAIR, 0.0);
         push_rigid(
             &mut quads,
             assets,
@@ -434,29 +497,37 @@ pub(crate) fn draw(
             facing,
             "hair_front",
             HEAD,
-            connect::HAIR,
+            pivot,
             [PPU, PPU],
-            0.0,
+            rot,
         )?;
         rigid_regions += 1;
     }
-    push_hand(
-        &mut quads,
-        assets,
-        world,
-        scale,
-        facing,
-        "hand_near",
-        HAND_FRONT,
-        connect::HAND_NEAR,
-        connect::HAND_NEAR_LOCAL_ROT,
-    )?;
+    {
+        let (pivot, rot) = resolve(
+            "hand_near",
+            connect::HAND_NEAR,
+            connect::HAND_NEAR_LOCAL_ROT,
+        );
+        push_hand(
+            &mut quads,
+            assets,
+            world,
+            scale,
+            facing,
+            "hand_near",
+            HAND_FRONT,
+            pivot,
+            rot,
+        )?;
+    }
     rigid_regions += 1;
     let chain_started = Instant::now();
     push_chain(&mut meshes, &quads, assets, world, scale, facing, arm_near)?;
     deform_us = deform_us.saturating_add(elapsed_us(chain_started));
     if appearance == FullBodyAppearance::Armored {
         // Elbow-end pivot on LOWER_ARM_FRONT: spans elbow→wrist (not shoulder).
+        let (pivot, rot) = resolve("bracer", connect::BRACER, 0.0);
         push_rigid(
             &mut quads,
             assets,
@@ -465,11 +536,12 @@ pub(crate) fn draw(
             facing,
             "bracer",
             LOWER_ARM_FRONT,
-            connect::BRACER,
+            pivot,
             [PPU, PPU],
-            0.0,
+            rot,
         )?;
         rigid_regions += 1;
+        let (pivot, rot) = resolve("pauldron", connect::PAULDRON, 0.0);
         push_rigid(
             &mut quads,
             assets,
@@ -478,9 +550,9 @@ pub(crate) fn draw(
             facing,
             "pauldron",
             UPPER_ARM_FRONT,
-            connect::PAULDRON,
+            pivot,
             [PPU, PPU],
-            0.0,
+            rot,
         )?;
         rigid_regions += 1;
     }
@@ -500,35 +572,6 @@ pub(crate) fn draw(
         smooth_regions: 4,
         draw_runs_upper_bound,
     })
-}
-
-fn push_foot(
-    quads: &mut Vec<DrawQuad>,
-    assets: &AssetRuntime,
-    world: &WorldPose,
-    scale: f32,
-    facing: Facing,
-    appearance: FullBodyAppearance,
-    near: bool,
-) -> Option<()> {
-    let (id, bone, pivot) = match (appearance, near) {
-        (FullBodyAppearance::Base, true) => ("foot_near", FOOT_FRONT, connect::FOOT_NEAR),
-        (FullBodyAppearance::Base, false) => ("foot_far", FOOT_BACK, connect::FOOT_FAR),
-        (_, true) => ("boot_near", FOOT_FRONT, connect::BOOT_NEAR),
-        (_, false) => ("boot_far", FOOT_BACK, connect::BOOT_FAR),
-    };
-    push_rigid(
-        quads,
-        assets,
-        world,
-        scale,
-        facing,
-        id,
-        bone,
-        pivot,
-        [PPU, PPU],
-        0.0,
-    )
 }
 
 #[allow(clippy::too_many_arguments)]

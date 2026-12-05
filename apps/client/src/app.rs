@@ -26,13 +26,14 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 use crate::camera_follow::{CameraCommit, CameraFollow};
+#[cfg(feature = "dev-diagnostics")]
+use crate::character_presentation::presentation_draw_with_assets_calib;
 use crate::character_presentation::{
     CharacterPresentationSet, DialogueAnimationRequest, Facing, LocalMotion, PresentationActivity,
     PresentationEntityKey, PresentationOneShotTable, PresentationView, RemoteMotion,
     SocialNpcMotion, apply_climb_back_overlay, apply_local_dialogue_facing,
     equipment_view_from_replica, from_local_with_presentation, from_remote_with_presentation,
     from_social_npc, immunity_flash_visible, presentation_debug_quads_with_assets,
-    presentation_draw_with_assets,
 };
 use crate::choice_bubble::layout_choice_bubble_in_column;
 #[cfg(feature = "dev-diagnostics")]
@@ -3333,7 +3334,12 @@ impl ClientApp {
                             crate::character_presentation::ArmPrototypeParams::default()
                         };
                         if is_local && !params.is_passthrough() {
-                            let draw = presentation_draw_with_assets(
+                            let calib_snap = self
+                                .debug
+                                .as_ref()
+                                .map(|d| d.ui.attachment_calib.snapshot());
+                            let calib_ref = calib_snap.as_ref().filter(|s| s.enabled);
+                            let draw = presentation_draw_with_assets_calib(
                                 bone_map,
                                 entry,
                                 &self.asset_runtime,
@@ -3343,6 +3349,7 @@ impl ClientApp {
                                 view,
                                 headwear_cell,
                                 params,
+                                calib_ref,
                             );
                             let quad_base = quads.len();
                             if let Some(mut mesh) = draw.mesh {

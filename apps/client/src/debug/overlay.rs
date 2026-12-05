@@ -1445,6 +1445,114 @@ fn draw_runtime_tab(ui: &mut egui::Ui, frame: &DiagnosticsFrame, ui_state: &mut 
     }
 }
 
+fn snap_half(v: f32) -> f32 {
+    (v * 2.0).round() / 2.0
+}
+
+fn draw_attachment_calib_panel(ui: &mut egui::Ui, ui_state: &mut DebugUiState) {
+    ui.separator();
+    ui.label("Attachment calibration (temporary)");
+    ui.checkbox(
+        &mut ui_state.attachment_calib.enabled,
+        "Enable live rigid offsets",
+    );
+    if !ui_state.attachment_calib.enabled {
+        ui.small(
+            "Offsets are attachment-local source px (+X right, +Y toward texture top). Reset restores authored defaults including nonzero hand rotations.",
+        );
+        return;
+    }
+    ui.small(
+        "Markers: cyan = bone joint, green = effective pivot, amber = anatomical landmark. pivot = authored −/+ offset (Y toward top).",
+    );
+    ui.horizontal(|ui| {
+        ui.label("Attachment:");
+        egui::ComboBox::from_id_salt("skeleton.full_body.calib.attach")
+            .selected_text(ui_state.attachment_calib.selected.as_str())
+            .show_ui(ui, |ui| {
+                for id in crate::character_presentation::RigidAttachId::ALL {
+                    ui.selectable_value(&mut ui_state.attachment_calib.selected, id, id.as_str());
+                }
+            });
+    });
+    let selected = ui_state.attachment_calib.selected;
+    let mut ov = ui_state.attachment_calib.override_for(selected);
+    let resolved = ui_state.attachment_calib.snapshot().resolve(selected);
+    ui.label(format!(
+        "Bone {}  authored pivot [{:.1}, {:.1}]  rot {:.1}°",
+        selected.bone_name(),
+        resolved.authored_pivot_px[0],
+        resolved.authored_pivot_px[1],
+        resolved.authored_local_rotation_deg
+    ));
+    ui.label(format!(
+        "Effective pivot [{:.1}, {:.1}]  local rot {:.1}° (Δ {:+.1}°)",
+        resolved.pivot_px[0],
+        resolved.pivot_px[1],
+        resolved.local_rotation_deg,
+        resolved.local_rotation_delta_deg
+    ));
+    ui.label(format!(
+        "Landmark source px [{:.1}, {:.1}]",
+        resolved.landmark_px[0], resolved.landmark_px[1]
+    ));
+
+    let nudge_row = |ui: &mut egui::Ui, label: &str, value: &mut f32, unit: &str| {
+        ui.horizontal(|ui| {
+            ui.label(label);
+            if ui.button("−1").clicked() {
+                *value = snap_half(*value - 1.0);
+            }
+            if ui.button("−0.5").clicked() {
+                *value = snap_half(*value - 0.5);
+            }
+            ui.add(
+                egui::Slider::new(value, -64.0..=64.0)
+                    .step_by(0.5)
+                    .fixed_decimals(1)
+                    .suffix(unit),
+            );
+            ui.add(
+                egui::DragValue::new(value)
+                    .speed(0.5)
+                    .fixed_decimals(1)
+                    .suffix(unit),
+            );
+            if ui.button("+0.5").clicked() {
+                *value = snap_half(*value + 0.5);
+            }
+            if ui.button("+1").clicked() {
+                *value = snap_half(*value + 1.0);
+            }
+        });
+        *value = snap_half(*value);
+    };
+    nudge_row(ui, "offset_x (src px)", &mut ov.offset_x_px, "px");
+    nudge_row(ui, "offset_y (src px)", &mut ov.offset_y_px, "px");
+    nudge_row(ui, "rot Δ", &mut ov.rot_deg_delta, "°");
+    ui_state.attachment_calib.set_override(selected, ov);
+
+    ui.horizontal(|ui| {
+        if ui.button("Reset selected").clicked() {
+            ui_state.attachment_calib.reset_selected();
+        }
+        if ui.button("Reset all").clicked() {
+            ui_state.attachment_calib.reset_all();
+        }
+        if ui.button("Export JSON").clicked() {
+            let json = ui_state.attachment_calib.export_json();
+            ui.ctx().copy_text(json.clone());
+            ui_state.attachment_calib.last_export = json;
+            ui_state.note_dev_action_flash("Attachment calib JSON copied");
+        }
+    });
+    if !ui_state.attachment_calib.last_export.is_empty() {
+        ui.collapsing("Last export", |ui| {
+            ui.monospace(&ui_state.attachment_calib.last_export);
+        });
+    }
+}
+
 fn draw_skeleton_tab(ui: &mut egui::Ui, frame: &DiagnosticsFrame, ui_state: &mut DebugUiState) {
     if debug_section(ui, &mut ui_state.sections, SEC_SK_VIEW, true, "View", None) {
         ui.indent(SEC_SK_VIEW, |ui| {
@@ -1560,6 +1668,7 @@ fn draw_skeleton_tab(ui: &mut egui::Ui, frame: &DiagnosticsFrame, ui_state: &mut
                     &mut ui_state.arm_depth_sample,
                     "Depth sample (near upper arm 60°)",
                 );
+                draw_attachment_calib_panel(ui, ui_state);
             }
             ui.add_enabled_ui(!full_body_active, |ui| {
                 ui.label("Weighted arm prototype");

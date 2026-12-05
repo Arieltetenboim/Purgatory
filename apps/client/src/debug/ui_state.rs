@@ -186,6 +186,8 @@ pub struct DebugUiState {
     pub full_body_limb: crate::character_presentation::LimbTarget,
     pub full_body_connection_boundaries: bool,
     pub full_body_isolate_limb: bool,
+    /// Temporary DEV rigid attachment calibration (does not write authored assets).
+    pub attachment_calib: crate::character_presentation::AttachmentCalibSession,
     /// Expensive triangle validation. Off unless requested.
     pub arm_validate_geometry: bool,
     pub prototype_correct_us: u32,
@@ -317,6 +319,7 @@ impl Default for DebugUiState {
             full_body_limb: crate::character_presentation::LimbTarget::NearArm,
             full_body_connection_boundaries: false,
             full_body_isolate_limb: false,
+            attachment_calib: crate::character_presentation::AttachmentCalibSession::default(),
             arm_validate_geometry: false,
             prototype_correct_us: 0,
             prototype_shade_us: 0,

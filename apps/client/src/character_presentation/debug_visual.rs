@@ -210,6 +210,33 @@ pub(crate) fn presentation_draw_with_assets(
     headwear_cell: u8,
     params: ArmPrototypeParams,
 ) -> CharacterDraw {
+    presentation_draw_with_assets_calib(
+        bone_map,
+        entry,
+        assets,
+        visual_pack,
+        preview_scale,
+        draw_body,
+        view,
+        headwear_cell,
+        params,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn presentation_draw_with_assets_calib(
+    bone_map: BoneTargetMap,
+    entry: &CharacterPresentationEntry,
+    assets: &AssetRuntime,
+    visual_pack: &CharacterVisualPack,
+    preview_scale: f32,
+    draw_body: bool,
+    view: PresentationView,
+    headwear_cell: u8,
+    params: ArmPrototypeParams,
+    calib: Option<&super::attachment_calib::AttachmentCalibSnapshot>,
+) -> CharacterDraw {
     let started = Instant::now();
     if !draw_body {
         return empty_draw(started, 0);
@@ -218,12 +245,13 @@ pub(crate) fn presentation_draw_with_assets(
     let owned = overridden_world(entry, params);
     let world = owned.as_ref().unwrap_or(prepared.world);
     if params.full_body != super::full_body::FullBodyAppearance::Legacy {
-        let Some(mut full) = super::full_body::draw(
+        let Some(mut full) = super::full_body::draw_with_calib(
             assets,
             world,
             preview_scale,
             entry.state().facing,
             params.full_body,
+            calib,
         ) else {
             return empty_draw(started, 0);
         };
@@ -238,6 +266,14 @@ pub(crate) fn presentation_draw_with_assets(
                 params.limb_target,
                 params.landmarks,
                 params.connection_boundaries,
+            ));
+        }
+        if let Some(calib) = calib.filter(|c| c.enabled) {
+            full.quads.extend(super::attachment_calib::calib_markers(
+                world,
+                preview_scale,
+                entry.state().facing,
+                calib.resolve(calib.selected),
             ));
         }
         let mut wireframe_skipped = false;
