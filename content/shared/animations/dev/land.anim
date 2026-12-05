@@ -3,10 +3,10 @@ duration 0.36
 loop Once
 
 track pelvis
-ty 0.00 0.350 Linear
-ty 0.10 0.270 Linear
-ty 0.22 0.271 Linear
-ty 0.36 0.350 Linear
+ty 0.00 0.370 Linear
+ty 0.10 0.290 Linear
+ty 0.22 0.291 Linear
+ty 0.36 0.370 Linear
 rot 0.00 0.000 Linear
 rot 0.10 -0.080 Linear
 rot 0.22 0.040 Linear

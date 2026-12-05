@@ -3,9 +3,9 @@ duration 3.00
 loop Loop
 
 track pelvis
-ty 0.00 0.160 Linear
-ty 1.50 0.140 Linear
-ty 3.00 0.160 Linear
+ty 0.00 0.180 Linear
+ty 1.50 0.160 Linear
+ty 3.00 0.180 Linear
 endtrack
 
 track torso

@@ -128,13 +128,13 @@ Exact rest-pose measurements are **not** a frozen gameplay contract. Humanoid v0
 Current art-first bind locals (parent-relative, rotation 0 unless noted):
 
 - `root` `(0, 0)`
-- `pelvis` `(0, 0.35)` — plant height = hip offset + thigh + shin
-- `torso` `(0, 0.22)` — pelvis→chest; authored torso neck→waist is 0.258 wu
-- `head` `(0.00, 0.10)` — short neck on the torso axis under the large chibi head
-- `upper_arm_front` `(-0.09, 0.10)` / `lower_arm_front` `(0, -0.123)` / `hand_front` `(0, -0.132)` — near chain; spans from `arm_near` landmarks
-- `upper_arm_back` `(0.09, 0.10)` / `lower_arm_back` `(0, -0.123)` rotation `+0.50` (~29°, peeks +X) / `hand_back` `(0, -0.132)` — far chain; same lengths
-- `upper_leg_front` `(-0.05, -0.04)` / `lower_leg_front` `(0, -0.140)` / `foot_front` `(0, -0.167)`
-- `upper_leg_back` `(0.05, -0.04)` / `lower_leg_back` `(0, -0.140)` / `foot_back` `(0, -0.167)`
+- `pelvis` `(0, 0.37)` — plant height = hip offset + thigh + shin
+- `torso` `(0, 0.20)` — pelvis→chest so authored waist landmarks kiss
+- `head` `(0.00, 0.20)` — torso neck + head neck landmarks meet at the cervical join
+- `upper_arm_front` `(-0.09, 0.06)` / `lower_arm_front` `(0, -0.123)` / `hand_front` `(0, -0.132)` — near chain; shoulder Y from torso paint
+- `upper_arm_back` `(0.09, 0.06)` / `lower_arm_back` `(0, -0.123)` rotation `+0.50` (~29°, peeks +X) / `hand_back` `(0, -0.132)` — far chain; same lengths
+- `upper_leg_front` `(-0.05, -0.06)` / `lower_leg_front` `(0, -0.140)` / `foot_front` `(0, -0.167)` — hip Y from pelvis paint
+- `upper_leg_back` `(0.05, -0.06)` / `lower_leg_back` `(0, -0.140)` / `foot_back` `(0, -0.167)`
 
 Slot rest transforms are full 2D **translation + rotation**, not translation-only. Most v0 slots use identity rest. S1 uses a non-identity rest on `shoe_front` and `weapon` so slot compose is observable in tests.
 

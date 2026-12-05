@@ -55,32 +55,33 @@ const fn tr(x: f32, y: f32) -> BoneTransform {
 /// `Graphic/character/authoring/full_body_v1` landmarks at 600 px/wu.
 /// Topology is frozen; rest translations may change with approved art.
 pub const BIND_ROOT: BoneTransform = tr(0.0, 0.0);
-/// Plant height: hip offset 0.04 + thigh 0.140 + shin 0.167 ≈ 0.347 → 0.35.
-pub const BIND_PELVIS: BoneTransform = tr(0.0, 0.35);
-/// Pelvis→torso. Authored torso neck→waist is 0.258 wu; bone origin sits in the chest.
-pub const BIND_TORSO: BoneTransform = tr(0.0, 0.22);
-/// Short neck under the large chibi head (torso neck landmark → head joint).
-pub const BIND_HEAD: BoneTransform = tr(0.0, 0.10);
+/// Plant height: hip offset 0.06 + thigh 0.140 + shin 0.167 = 0.367 → 0.37.
+pub const BIND_PELVIS: BoneTransform = tr(0.0, 0.37);
+/// Pelvis→torso so authored waist landmarks kiss (torso waist + pelvis waist).
+pub const BIND_TORSO: BoneTransform = tr(0.0, 0.20);
+/// Torso neck landmark + head neck landmark meet at the cervical join.
+pub const BIND_HEAD: BoneTransform = tr(0.0, 0.20);
 /// Near arm chain (Front). Shoulder width matches authored 0.178 wu (±0.09).
-pub const BIND_UPPER_ARM_FRONT: BoneTransform = tr(-0.09, 0.10);
+/// Shoulder Y matches torso `shoulder_*` landmarks (≈0.057 wu above torso).
+pub const BIND_UPPER_ARM_FRONT: BoneTransform = tr(-0.09, 0.06);
 /// Upper-arm span (shoulder→elbow) from `arm_near` landmarks.
 pub const BIND_LOWER_ARM_FRONT: BoneTransform = tr(0.0, -0.123);
 /// Forearm span (elbow→wrist) from `arm_near` landmarks.
 pub const BIND_HAND_FRONT: BoneTransform = tr(0.0, -0.132);
 /// Far arm chain (Back). Shoulder X mirrors the near chain for 3/4 read.
-pub const BIND_UPPER_ARM_BACK: BoneTransform = tr(0.09, 0.10);
+pub const BIND_UPPER_ARM_BACK: BoneTransform = tr(0.09, 0.06);
 /// Mild +CCW elbow bend (~29°) so the far forearm peeks toward +X (RIGHT).
 pub const BIND_LOWER_ARM_BACK: BoneTransform =
     BoneTransform::from_translation_rotation([0.0, -0.123], 0.50);
 pub const BIND_HAND_BACK: BoneTransform = tr(0.0, -0.132);
-/// Near hip. X only: farther toward −X than the far hip.
-pub const BIND_UPPER_LEG_FRONT: BoneTransform = tr(-0.05, -0.04);
+/// Near hip. Y matches pelvis `hip_*` landmarks (≈0.063 wu below pelvis).
+pub const BIND_UPPER_LEG_FRONT: BoneTransform = tr(-0.05, -0.06);
 /// Hip→knee thigh span from `leg_near` landmarks.
 pub const BIND_LOWER_LEG_FRONT: BoneTransform = tr(0.0, -0.140);
 /// Knee→ankle shin span (vertical in bind). Forward foot length is a visual, not this T.
 pub const BIND_FOOT_FRONT: BoneTransform = tr(0.0, -0.167);
 /// Far hip. Width matches authored 0.102 wu.
-pub const BIND_UPPER_LEG_BACK: BoneTransform = tr(0.05, -0.04);
+pub const BIND_UPPER_LEG_BACK: BoneTransform = tr(0.05, -0.06);
 pub const BIND_LOWER_LEG_BACK: BoneTransform = tr(0.0, -0.140);
 pub const BIND_FOOT_BACK: BoneTransform = tr(0.0, -0.167);
 

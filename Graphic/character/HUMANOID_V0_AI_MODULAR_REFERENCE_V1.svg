@@ -10,43 +10,43 @@
 </g>
   <g id="assembled-side">
     <line x1="139.20" y1="800.00" x2="420.80" y2="800.00" stroke="#a8a29e" stroke-width="2"/>
-    <polygon points="290.96,628.48 315.12,628.48 315.12,659.97 290.96,659.97" fill="#78716c" stroke="#292524" stroke-width="1.25"/>
-    <polygon points="292.44,665.76 313.64,654.18 329.84,683.83 308.64,695.42" fill="#78716c" stroke="#292524" stroke-width="1.25"/>
-    <polygon points="309.81,694.78 328.68,684.47 340.46,706.04 321.59,716.35" fill="#78716c" stroke="#292524" stroke-width="1.25"/>
+    <polygon points="290.96,638.72 315.12,638.72 315.12,670.21 290.96,670.21" fill="#78716c" stroke="#292524" stroke-width="1.25"/>
+    <polygon points="292.44,676.00 313.64,664.42 329.84,694.07 308.64,705.66" fill="#78716c" stroke="#292524" stroke-width="1.25"/>
+    <polygon points="309.81,705.02 328.68,694.71 340.46,716.28 321.59,726.59" fill="#78716c" stroke="#292524" stroke-width="1.25"/>
     <polygon points="280.31,720.64 305.29,720.64 305.29,756.48 280.31,756.48" fill="#78716c" stroke="#292524" stroke-width="1.25"/>
     <polygon points="280.31,756.48 305.29,756.48 305.29,799.23 280.31,799.23" fill="#78716c" stroke="#292524" stroke-width="1.25"/>
     <polygon points="292.80,808.06 323.52,808.06 323.52,790.40 292.80,790.40" fill="#78716c" stroke="#292524" stroke-width="1.25"/>
-    <polygon points="249.92,720.64 266.56,720.64 267.84,628.48 247.36,628.48" fill="#57534e" stroke="#292524" stroke-width="1.25"/>
-    <polygon points="249.92,720.64 303.68,720.64 319.04,628.48 247.36,628.48" fill="#a8a29e" stroke="#292524" stroke-width="1.25"/>
+    <polygon points="249.92,720.64 266.56,720.64 267.84,602.88 247.36,602.88" fill="#57534e" stroke="#292524" stroke-width="1.25"/>
+    <polygon points="249.92,720.64 303.68,720.64 319.04,602.88 247.36,602.88" fill="#a8a29e" stroke="#292524" stroke-width="1.25"/>
     <polygon points="254.71,720.64 279.69,720.64 279.69,756.48 254.71,756.48" fill="#d6d3d1" stroke="#292524" stroke-width="1.25"/>
     <polygon points="254.71,756.48 279.69,756.48 279.69,799.23 254.71,799.23" fill="#d6d3d1" stroke="#292524" stroke-width="1.25"/>
     <polygon points="267.20,808.06 297.92,808.06 297.92,790.40 267.20,790.40" fill="#d6d3d1" stroke="#292524" stroke-width="1.25"/>
-    <polygon points="250.04,628.48 309.96,628.48 324.15,546.56 262.65,546.56" fill="#f5f5f4" stroke="#292524" stroke-width="1.25"/>
-    <polygon points="244.88,628.48 269.04,628.48 269.04,659.97 244.88,659.97" fill="#d6d3d1" stroke="#292524" stroke-width="1.25"/>
-    <polygon points="244.88,659.97 269.04,659.97 269.04,693.76 244.88,693.76" fill="#d6d3d1" stroke="#292524" stroke-width="1.25"/>
-    <polygon points="246.21,693.76 267.71,693.76 267.71,718.34 246.21,718.34" fill="#d6d3d1" stroke="#292524" stroke-width="1.25"/>
-    <polygon points="280.00,635.28 286.00,641.28 280.00,647.28 274.00,641.28" fill="#b91c1c"/>
-<text x="289.00" y="633.28" font-family="Segoe UI,Arial,sans-serif" font-size="11" font-weight="700" fill="#b91c1c">Chest</text>
-    <polygon points="277.44,687.76 283.44,693.76 277.44,699.76 271.44,693.76" fill="#b91c1c"/>
-<text x="286.44" y="685.76" font-family="Segoe UI,Arial,sans-serif" font-size="11" font-weight="700" fill="#b91c1c">Grip</text>
+    <polygon points="250.04,602.88 309.96,602.88 324.15,520.96 262.65,520.96" fill="#f5f5f4" stroke="#292524" stroke-width="1.25"/>
+    <polygon points="244.88,638.72 269.04,638.72 269.04,670.21 244.88,670.21" fill="#d6d3d1" stroke="#292524" stroke-width="1.25"/>
+    <polygon points="244.88,670.21 269.04,670.21 269.04,704.00 244.88,704.00" fill="#d6d3d1" stroke="#292524" stroke-width="1.25"/>
+    <polygon points="246.21,704.00 267.71,704.00 267.71,728.58 246.21,728.58" fill="#d6d3d1" stroke="#292524" stroke-width="1.25"/>
+    <polygon points="280.00,622.48 286.00,628.48 280.00,634.48 274.00,628.48" fill="#b91c1c"/>
+<text x="289.00" y="620.48" font-family="Segoe UI,Arial,sans-serif" font-size="11" font-weight="700" fill="#b91c1c">Chest</text>
+    <polygon points="277.44,698.00 283.44,704.00 277.44,710.00 271.44,704.00" fill="#b91c1c"/>
+<text x="286.44" y="696.00" font-family="Segoe UI,Arial,sans-serif" font-size="11" font-weight="700" fill="#b91c1c">Grip</text>
     <polygon points="282.56,793.23 288.56,799.23 282.56,805.23 276.56,799.23" fill="#b91c1c"/>
 <text x="291.56" y="791.23" font-family="Segoe UI,Arial,sans-serif" font-size="11" font-weight="700" fill="#b91c1c">Foot</text>
-    <ellipse cx="280.00" cy="599.43" rx="16.64" ry="9.86" fill="none" stroke="#b91c1c" stroke-width="1.75" stroke-dasharray="5 4"/>
-    <polygon points="280.00,596.88 286.00,602.88 280.00,608.88 274.00,602.88" fill="#b91c1c"/>
-<text x="289.00" y="594.88" font-family="Segoe UI,Arial,sans-serif" font-size="11" font-weight="700" fill="#b91c1c">Crown</text>
+    <ellipse cx="280.00" cy="548.23" rx="16.64" ry="9.86" fill="none" stroke="#b91c1c" stroke-width="1.75" stroke-dasharray="5 4"/>
+    <polygon points="280.00,545.68 286.00,551.68 280.00,557.68 274.00,551.68" fill="#b91c1c"/>
+<text x="289.00" y="543.68" font-family="Segoe UI,Arial,sans-serif" font-size="11" font-weight="700" fill="#b91c1c">Crown</text>
   </g>
   <g id="exploded-parts">
     <polygon points="690.04,200.00 749.96,200.00 764.15,118.08 702.65,118.08" fill="#f5f5f4" stroke="#292524" stroke-width="1.25"/>
     <circle cx="720.00" cy="200.00" r="3.5" fill="#292524"/>
-    <ellipse cx="720.00" cy="170.95" rx="16.64" ry="9.86" fill="none" stroke="#b91c1c" stroke-width="1.75" stroke-dasharray="5 4"/>
-    <polygon points="720.00,168.40 726.00,174.40 720.00,180.40 714.00,174.40" fill="#b91c1c"/>
-<text x="729.00" y="166.40" font-family="Segoe UI,Arial,sans-serif" font-size="11" font-weight="700" fill="#b91c1c">Crown</text>
+    <ellipse cx="720.00" cy="145.35" rx="16.64" ry="9.86" fill="none" stroke="#b91c1c" stroke-width="1.75" stroke-dasharray="5 4"/>
+    <polygon points="720.00,142.80 726.00,148.80 720.00,154.80 714.00,148.80" fill="#b91c1c"/>
+<text x="729.00" y="140.80" font-family="Segoe UI,Arial,sans-serif" font-size="11" font-weight="700" fill="#b91c1c">Crown</text>
     <text x="734.00" y="204.00" font-family="Segoe UI,Arial,sans-serif" font-size="12" fill="#44403c">Head</text>
-    <polygon points="1049.92,306.56 1066.56,306.56 1067.84,214.40 1047.36,214.40" fill="#57534e" stroke="#292524" stroke-width="1.25"/>
-    <polygon points="1049.92,306.56 1103.68,306.56 1119.04,214.40 1047.36,214.40" fill="#a8a29e" stroke="#292524" stroke-width="1.25"/>
+    <polygon points="1049.92,306.56 1066.56,306.56 1067.84,188.80 1047.36,188.80" fill="#57534e" stroke="#292524" stroke-width="1.25"/>
+    <polygon points="1049.92,306.56 1103.68,306.56 1119.04,188.80 1047.36,188.80" fill="#a8a29e" stroke="#292524" stroke-width="1.25"/>
     <circle cx="1080.00" cy="240.00" r="3.5" fill="#292524"/>
-    <polygon points="1080.00,221.20 1086.00,227.20 1080.00,233.20 1074.00,227.20" fill="#b91c1c"/>
-<text x="1089.00" y="219.20" font-family="Segoe UI,Arial,sans-serif" font-size="11" font-weight="700" fill="#b91c1c">Chest</text>
+    <polygon points="1080.00,208.40 1086.00,214.40 1080.00,220.40 1074.00,214.40" fill="#b91c1c"/>
+<text x="1089.00" y="206.40" font-family="Segoe UI,Arial,sans-serif" font-size="11" font-weight="700" fill="#b91c1c">Chest</text>
     <text x="1094.00" y="244.00" font-family="Segoe UI,Arial,sans-serif" font-size="12" fill="#44403c">Torso</text>
     <polygon points="707.92,430.00 732.08,430.00 732.08,461.49 707.92,461.49" fill="#d6d3d1" stroke="#292524" stroke-width="1.25"/>
     <polygon points="707.92,461.49 732.08,461.49 732.08,495.28 707.92,495.28" fill="#d6d3d1" stroke="#292524" stroke-width="1.25"/>

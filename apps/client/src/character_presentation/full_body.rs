@@ -19,15 +19,13 @@ use crate::skeleton_debug::{sanitize_preview_scale, scale_about_root};
 use super::smooth_chain::{self, SmoothChainSpec};
 use super::state::Facing;
 
+/// Manifest / chain / rigid extremities share one art PPU so limbs and cuffs
+/// stay in proportion. Core stretch was previously faked with lower Y PPUs;
+/// neck/waist continuity is owned by BIND spacing + pivots instead.
 const PPU: f32 = 600.0;
-/// Rigid core/equipment stay slightly denser than landmark PPU so authored
-/// neck/waist/cuff paint overlaps instead of leaving hollow openings.
-const RIGID_PPU: f32 = 480.0;
-const CORE_PPU_X: f32 = 460.0;
-const TORSO_PPU_Y: f32 = 360.0;
-const PELVIS_PPU_Y: f32 = 400.0;
 const CHAIN_TRANSITION_FRAC: f32 = 0.35;
-const CHAIN_CUFF_KEEP: f32 = 0.85;
+/// Keep the full authored wrist/ankle cuff so the chain overlaps the rigid tip.
+const CHAIN_CUFF_KEEP: f32 = 1.0;
 
 const PREFIX: &str = "character.full_body_v1.";
 
@@ -254,7 +252,7 @@ pub(crate) fn draw(
         "hand_far",
         HAND_BACK,
         [48.0, 12.0],
-        [RIGID_PPU, RIGID_PPU],
+        [PPU, PPU],
     )?;
     rigid_regions += 1;
     let chain_started = Instant::now();
@@ -274,7 +272,7 @@ pub(crate) fn draw(
         "base_torso",
         TORSO,
         [75.0, 88.0],
-        [CORE_PPU_X, TORSO_PPU_Y],
+        [PPU, PPU],
     )?;
     push_rigid(
         &mut quads,
@@ -285,7 +283,7 @@ pub(crate) fn draw(
         "base_pelvis",
         PELVIS,
         [80.0, 55.0],
-        [CORE_PPU_X, PELVIS_PPU_Y],
+        [PPU, PPU],
     )?;
     rigid_regions += 2;
     if appearance != FullBodyAppearance::Base {
@@ -298,7 +296,7 @@ pub(crate) fn draw(
             "cloth_vest",
             TORSO,
             [56.0, 74.0],
-            [CORE_PPU_X, TORSO_PPU_Y],
+            [PPU, PPU],
         )?;
         push_rigid(
             &mut quads,
@@ -309,7 +307,7 @@ pub(crate) fn draw(
             "trousers",
             PELVIS,
             [69.0, 48.0],
-            [CORE_PPU_X, PELVIS_PPU_Y],
+            [PPU, PPU],
         )?;
         rigid_regions += 2;
     }
@@ -323,7 +321,7 @@ pub(crate) fn draw(
             "leather_chest",
             TORSO,
             [64.0, 68.0],
-            [CORE_PPU_X, TORSO_PPU_Y],
+            [PPU, PPU],
         )?;
         push_rigid(
             &mut quads,
@@ -334,7 +332,7 @@ pub(crate) fn draw(
             "belt_tunic",
             PELVIS,
             [70.0, 48.0],
-            [CORE_PPU_X, PELVIS_PPU_Y],
+            [PPU, PPU],
         )?;
         rigid_regions += 2;
     }
@@ -355,7 +353,7 @@ pub(crate) fn draw(
             "hair_back",
             HEAD,
             [126.0, 118.0],
-            [RIGID_PPU, RIGID_PPU],
+            [PPU, PPU],
         )?;
         rigid_regions += 1;
     }
@@ -368,7 +366,7 @@ pub(crate) fn draw(
         "base_head",
         HEAD,
         [94.0, 138.0],
-        [RIGID_PPU, RIGID_PPU],
+        [PPU, PPU],
     )?;
     rigid_regions += 1;
     if appearance != FullBodyAppearance::Base {
@@ -382,7 +380,7 @@ pub(crate) fn draw(
             "hair_front",
             HEAD,
             [126.0, 118.0],
-            [RIGID_PPU, RIGID_PPU],
+            [PPU, PPU],
         )?;
         rigid_regions += 1;
     }
@@ -399,7 +397,7 @@ pub(crate) fn draw(
             "bracer",
             LOWER_ARM_FRONT,
             [34.0, 69.0],
-            [RIGID_PPU, RIGID_PPU],
+            [PPU, PPU],
         )?;
         rigid_regions += 1;
     }
@@ -412,7 +410,7 @@ pub(crate) fn draw(
         "hand_near",
         HAND_FRONT,
         [48.0, 10.0],
-        [RIGID_PPU, RIGID_PPU],
+        [PPU, PPU],
     )?;
     rigid_regions += 1;
     if appearance == FullBodyAppearance::Armored {
@@ -425,7 +423,7 @@ pub(crate) fn draw(
             "pauldron",
             UPPER_ARM_FRONT,
             [57.0, 55.0],
-            [RIGID_PPU, RIGID_PPU],
+            [PPU, PPU],
         )?;
         rigid_regions += 1;
     }
@@ -471,7 +469,7 @@ fn push_foot(
         id,
         bone,
         pivot,
-        [RIGID_PPU, RIGID_PPU],
+        [PPU, PPU],
     )
 }
 
@@ -742,17 +740,66 @@ mod tests {
         let pelvis = aabb_of_named(&assets, &draw.quads, "base_pelvis");
         let head = aabb_of_named(&assets, &draw.quads, "base_head");
         assert!(
-            torso.max_y > pelvis.min_y + 0.05,
-            "torso/pelvis gap: torso_max_y={} pelvis_min_y={}",
-            torso.max_y,
-            pelvis.min_y
+            torso.min_y < pelvis.max_y - 0.01,
+            "torso/pelvis waist gap: torso_min_y={} pelvis_max_y={}",
+            torso.min_y,
+            pelvis.max_y
         );
         assert!(
-            head.min_y < torso.max_y - 0.02,
+            head.min_y < torso.max_y - 0.01,
             "head/torso neck gap: head_min_y={} torso_max_y={}",
             head.min_y,
             torso.max_y
         );
+    }
+
+    #[test]
+    fn wrist_and_ankle_cuffs_reach_rigid_tips() {
+        let assets = assets();
+        let world = world();
+        let draw = draw(
+            &assets,
+            &world,
+            1.0,
+            Facing::Right,
+            FullBodyAppearance::Base,
+        )
+        .unwrap();
+        // Near arm is meshes[3]; near leg is meshes[2] (far arm, far leg, near leg, near arm).
+        let near_arm = &draw.meshes[3];
+        let near_leg = &draw.meshes[2];
+        let arm_tip = near_arm.vertices[(ROWS - 1) * COLS + COLS / 2].position;
+        let leg_tip = near_leg.vertices[(ROWS - 1) * COLS + COLS / 2].position;
+        let hand = world.get(HAND_FRONT).unwrap().translation;
+        let foot = world.get(FOOT_FRONT).unwrap().translation;
+        assert!(
+            distance(arm_tip, hand) < 0.03,
+            "wrist cuff must reach the hand pivot: tip={arm_tip:?} hand={hand:?}"
+        );
+        assert!(
+            distance(leg_tip, foot) < 0.03,
+            "ankle cuff must reach the foot pivot: tip={leg_tip:?} foot={foot:?}"
+        );
+    }
+
+    #[test]
+    fn shared_smooth_chain_kernel_skins_all_four_limbs() {
+        let assets = assets();
+        let world = world();
+        let draw = draw(
+            &assets,
+            &world,
+            1.0,
+            Facing::Right,
+            FullBodyAppearance::Base,
+        )
+        .unwrap();
+        assert_eq!(draw.smooth_regions, 4);
+        assert_eq!(draw.meshes.len(), 4);
+        for mesh in &draw.meshes {
+            assert_eq!(mesh.vertices.len(), COLS * ROWS);
+            assert_eq!(mesh.indices.len(), (COLS - 1) * (ROWS - 1) * 6);
+        }
     }
 
     #[derive(Clone, Copy)]

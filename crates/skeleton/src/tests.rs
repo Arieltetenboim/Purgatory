@@ -426,8 +426,8 @@ fn humanoid_v0_bind_world_matches_composed_bind_locals() {
 fn humanoid_v0_hip_bind_x_is_widened_neutral_stance() {
     assert!((BIND_UPPER_LEG_FRONT.translation[0] + 0.05).abs() < EPS);
     assert!((BIND_UPPER_LEG_BACK.translation[0] - 0.05).abs() < EPS);
-    assert!((BIND_UPPER_LEG_FRONT.translation[1] + 0.04).abs() < EPS);
-    assert!((BIND_UPPER_LEG_BACK.translation[1] + 0.04).abs() < EPS);
+    assert!((BIND_UPPER_LEG_FRONT.translation[1] + 0.06).abs() < EPS);
+    assert!((BIND_UPPER_LEG_BACK.translation[1] + 0.06).abs() < EPS);
     assert!(BIND_UPPER_LEG_FRONT.rotation.abs() < EPS);
     assert!(BIND_UPPER_LEG_BACK.rotation.abs() < EPS);
     assert!(BIND_LOWER_LEG_FRONT.translation[0].abs() < EPS);
@@ -442,8 +442,8 @@ fn humanoid_v0_hip_bind_x_is_widened_neutral_stance() {
 fn humanoid_v0_shoulder_bind_x_is_three_quarter_right() {
     assert!((BIND_UPPER_ARM_FRONT.translation[0] + 0.09).abs() < EPS);
     assert!((BIND_UPPER_ARM_BACK.translation[0] - 0.09).abs() < EPS);
-    assert!((BIND_UPPER_ARM_FRONT.translation[1] - 0.10).abs() < EPS);
-    assert!((BIND_UPPER_ARM_BACK.translation[1] - 0.10).abs() < EPS);
+    assert!((BIND_UPPER_ARM_FRONT.translation[1] - 0.06).abs() < EPS);
+    assert!((BIND_UPPER_ARM_BACK.translation[1] - 0.06).abs() < EPS);
     assert!(BIND_UPPER_ARM_FRONT.rotation.abs() < EPS);
     assert!(BIND_UPPER_ARM_BACK.rotation.abs() < EPS);
     assert!(BIND_LOWER_ARM_FRONT.translation[0].abs() < EPS);
@@ -523,13 +523,13 @@ fn torso_placeholder_is_authored_in_torso_bone_local() {
 #[test]
 fn humanoid_v0_head_bind_is_vertical_on_the_torso() {
     assert!(BIND_HEAD.translation[0].abs() < EPS);
-    assert!((BIND_HEAD.translation[1] - 0.10).abs() < EPS);
+    assert!((BIND_HEAD.translation[1] - 0.20).abs() < EPS);
     let central = BIND_TORSO.translation[1] + BIND_HEAD.translation[1];
     assert!(
-        (central - 0.32).abs() < EPS,
+        (central - 0.40).abs() < EPS,
         "pelvis→head span must match art-first torso+neck"
     );
-    assert!((BIND_PELVIS.translation[1] - 0.35).abs() < EPS);
+    assert!((BIND_PELVIS.translation[1] - 0.37).abs() < EPS);
     assert!(BIND_HEAD.rotation.abs() < EPS);
 }
 

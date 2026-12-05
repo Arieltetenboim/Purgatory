@@ -96,20 +96,22 @@ Art lengths at manifest PPU with feet planted:
 
 | Bind | Local T |
 |---|---|
-| `BIND_PELVIS` | (0, 0.35) |
-| `BIND_TORSO` | (0, 0.22) |
-| `BIND_HEAD` | (0, 0.10) |
-| `BIND_UPPER_ARM_FRONT` | (−0.09, 0.10) |
+| `BIND_PELVIS` | (0, 0.37) |
+| `BIND_TORSO` | (0, 0.20) |
+| `BIND_HEAD` | (0, 0.20) |
+| `BIND_UPPER_ARM_FRONT` | (−0.09, 0.06) |
 | `BIND_LOWER_ARM_FRONT` | (0, −0.123) |
 | `BIND_HAND_FRONT` | (0, −0.132) |
-| `BIND_UPPER_ARM_BACK` | (0.09, 0.10) |
+| `BIND_UPPER_ARM_BACK` | (0.09, 0.06) |
 | `BIND_LOWER_ARM_BACK` | (0, −0.123) rot +0.50 |
 | `BIND_HAND_BACK` | (0, −0.132) |
-| `BIND_UPPER_LEG_FRONT` | (−0.05, −0.04) |
+| `BIND_UPPER_LEG_FRONT` | (−0.05, −0.06) |
 | `BIND_LOWER_LEG_FRONT` | (0, −0.140) |
 | `BIND_FOOT_FRONT` | (0, −0.167) |
-| `BIND_UPPER_LEG_BACK` | (0.05, −0.04) |
+| `BIND_UPPER_LEG_BACK` | (0.05, −0.06) |
 | `BIND_LOWER_LEG_BACK` | (0, −0.140) |
 | `BIND_FOOT_BACK` | (0, −0.167) |
 
 Topology, bone identities, and slots remain frozen.
+
+Retune diagnosis and fit notes: [`ANATOMY_RETUNE_V1.md`](ANATOMY_RETUNE_V1.md).

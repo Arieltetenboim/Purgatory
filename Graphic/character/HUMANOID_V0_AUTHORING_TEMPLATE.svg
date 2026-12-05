@@ -12,8 +12,8 @@
 <text x="1000.00" y="688.00" font-family="Consolas,monospace" font-size="14" fill="#1d4ed8" transform="rotate(90 1000.00 688.00)">BACK (far)</text>
 </g>
   <g id="safe-bounds" fill="none" stroke="#38bdf8" stroke-width="1.5" stroke-dasharray="8 6">
-<rect x="448.64" y="540.16" width="151.29" height="258.56"/>
-<text x="454.64" y="534.16" font-family="Consolas,monospace" font-size="11" fill="#0369a1">safe bounds (+0.12 wu)</text>
+<rect x="448.64" y="488.96" width="151.29" height="309.76"/>
+<text x="454.64" y="482.96" font-family="Consolas,monospace" font-size="11" fill="#0369a1">safe bounds (+0.12 wu)</text>
 </g>
   <g id="ground-line" fill="none" stroke="#059669" stroke-width="2">
 <line x1="0.00" y1="768.00" x2="1024.00" y2="768.00"/>
@@ -26,46 +26,46 @@
 <text x="524.00" y="796.00" font-family="Consolas,monospace" font-size="12" fill="#b91c1c">center / root (0,0)</text>
 </g>
   <g id="bind-body">
-<polygon points="481.92,688.64 535.68,688.64 551.04,596.48 479.36,596.48" fill="#d6d3d1" fill-opacity="0.55" stroke="#44403c" stroke-width="1.5"/>
+<polygon points="481.92,688.64 535.68,688.64 551.04,570.88 479.36,570.88" fill="#d6d3d1" fill-opacity="0.55" stroke="#44403c" stroke-width="1.5"/>
 </g>
   <g id="skeleton" fill="none" stroke-linecap="round">
-    <line x1="512.00" y1="768.00" x2="512.00" y2="678.40" stroke="#44403c" stroke-width="3"/>
-    <line x1="512.00" y1="678.40" x2="512.00" y2="622.08" stroke="#44403c" stroke-width="3"/>
-    <line x1="512.00" y1="622.08" x2="512.00" y2="596.48" stroke="#44403c" stroke-width="3"/>
-    <line x1="512.00" y1="622.08" x2="488.96" y2="596.48" stroke="#b45309" stroke-width="3"/>
-    <line x1="488.96" y1="596.48" x2="488.96" y2="627.97" stroke="#b45309" stroke-width="3"/>
-    <line x1="488.96" y1="627.97" x2="488.96" y2="661.76" stroke="#b45309" stroke-width="3"/>
-    <line x1="512.00" y1="622.08" x2="535.04" y2="596.48" stroke="#1d4ed8" stroke-width="3" stroke-dasharray="5 4"/>
-    <line x1="535.04" y1="596.48" x2="535.04" y2="627.97" stroke="#1d4ed8" stroke-width="3" stroke-dasharray="5 4"/>
-    <line x1="535.04" y1="627.97" x2="551.24" y2="657.62" stroke="#1d4ed8" stroke-width="3" stroke-dasharray="5 4"/>
-    <line x1="512.00" y1="678.40" x2="499.20" y2="688.64" stroke="#b45309" stroke-width="3"/>
+    <line x1="512.00" y1="768.00" x2="512.00" y2="673.28" stroke="#44403c" stroke-width="3"/>
+    <line x1="512.00" y1="673.28" x2="512.00" y2="622.08" stroke="#44403c" stroke-width="3"/>
+    <line x1="512.00" y1="622.08" x2="512.00" y2="570.88" stroke="#44403c" stroke-width="3"/>
+    <line x1="512.00" y1="622.08" x2="488.96" y2="606.72" stroke="#b45309" stroke-width="3"/>
+    <line x1="488.96" y1="606.72" x2="488.96" y2="638.21" stroke="#b45309" stroke-width="3"/>
+    <line x1="488.96" y1="638.21" x2="488.96" y2="672.00" stroke="#b45309" stroke-width="3"/>
+    <line x1="512.00" y1="622.08" x2="535.04" y2="606.72" stroke="#1d4ed8" stroke-width="3" stroke-dasharray="5 4"/>
+    <line x1="535.04" y1="606.72" x2="535.04" y2="638.21" stroke="#1d4ed8" stroke-width="3" stroke-dasharray="5 4"/>
+    <line x1="535.04" y1="638.21" x2="551.24" y2="667.86" stroke="#1d4ed8" stroke-width="3" stroke-dasharray="5 4"/>
+    <line x1="512.00" y1="673.28" x2="499.20" y2="688.64" stroke="#b45309" stroke-width="3"/>
     <line x1="499.20" y1="688.64" x2="499.20" y2="724.48" stroke="#b45309" stroke-width="3"/>
     <line x1="499.20" y1="724.48" x2="499.20" y2="767.23" stroke="#b45309" stroke-width="3"/>
-    <line x1="512.00" y1="678.40" x2="524.80" y2="688.64" stroke="#1d4ed8" stroke-width="3" stroke-dasharray="5 4"/>
+    <line x1="512.00" y1="673.28" x2="524.80" y2="688.64" stroke="#1d4ed8" stroke-width="3" stroke-dasharray="5 4"/>
     <line x1="524.80" y1="688.64" x2="524.80" y2="724.48" stroke="#1d4ed8" stroke-width="3" stroke-dasharray="5 4"/>
     <line x1="524.80" y1="724.48" x2="524.80" y2="767.23" stroke="#1d4ed8" stroke-width="3" stroke-dasharray="5 4"/>
   </g>
   <g id="bone-pivots">
     <circle cx="512.00" cy="768.00" r="4" fill="#111827"/>
 <text x="519.00" y="761.00" font-family="Consolas,monospace" font-size="10" fill="#111827">root</text>
-    <circle cx="512.00" cy="678.40" r="4" fill="#111827"/>
-<text x="519.00" y="671.40" font-family="Consolas,monospace" font-size="10" fill="#111827">pelvis</text>
+    <circle cx="512.00" cy="673.28" r="4" fill="#111827"/>
+<text x="519.00" y="666.28" font-family="Consolas,monospace" font-size="10" fill="#111827">pelvis</text>
     <circle cx="512.00" cy="622.08" r="4" fill="#111827"/>
 <text x="519.00" y="615.08" font-family="Consolas,monospace" font-size="10" fill="#111827">torso</text>
-    <circle cx="512.00" cy="596.48" r="4" fill="#111827"/>
-<text x="519.00" y="589.48" font-family="Consolas,monospace" font-size="10" fill="#111827">head</text>
-    <circle cx="488.96" cy="596.48" r="4" fill="#111827"/>
-<text x="495.96" y="589.48" font-family="Consolas,monospace" font-size="10" fill="#111827">upper_arm_front</text>
-    <circle cx="488.96" cy="627.97" r="4" fill="#111827"/>
-<text x="495.96" y="620.97" font-family="Consolas,monospace" font-size="10" fill="#111827">lower_arm_front</text>
-    <circle cx="488.96" cy="661.76" r="4" fill="#111827"/>
-<text x="495.96" y="654.76" font-family="Consolas,monospace" font-size="10" fill="#111827">hand_front</text>
-    <circle cx="535.04" cy="596.48" r="4" fill="#111827"/>
-<text x="542.04" y="589.48" font-family="Consolas,monospace" font-size="10" fill="#111827">upper_arm_back</text>
-    <circle cx="535.04" cy="627.97" r="4" fill="#111827"/>
-<text x="542.04" y="620.97" font-family="Consolas,monospace" font-size="10" fill="#111827">lower_arm_back</text>
-    <circle cx="551.24" cy="657.62" r="4" fill="#111827"/>
-<text x="558.24" y="650.62" font-family="Consolas,monospace" font-size="10" fill="#111827">hand_back</text>
+    <circle cx="512.00" cy="570.88" r="4" fill="#111827"/>
+<text x="519.00" y="563.88" font-family="Consolas,monospace" font-size="10" fill="#111827">head</text>
+    <circle cx="488.96" cy="606.72" r="4" fill="#111827"/>
+<text x="495.96" y="599.72" font-family="Consolas,monospace" font-size="10" fill="#111827">upper_arm_front</text>
+    <circle cx="488.96" cy="638.21" r="4" fill="#111827"/>
+<text x="495.96" y="631.21" font-family="Consolas,monospace" font-size="10" fill="#111827">lower_arm_front</text>
+    <circle cx="488.96" cy="672.00" r="4" fill="#111827"/>
+<text x="495.96" y="665.00" font-family="Consolas,monospace" font-size="10" fill="#111827">hand_front</text>
+    <circle cx="535.04" cy="606.72" r="4" fill="#111827"/>
+<text x="542.04" y="599.72" font-family="Consolas,monospace" font-size="10" fill="#111827">upper_arm_back</text>
+    <circle cx="535.04" cy="638.21" r="4" fill="#111827"/>
+<text x="542.04" y="631.21" font-family="Consolas,monospace" font-size="10" fill="#111827">lower_arm_back</text>
+    <circle cx="551.24" cy="667.86" r="4" fill="#111827"/>
+<text x="558.24" y="660.86" font-family="Consolas,monospace" font-size="10" fill="#111827">hand_back</text>
     <circle cx="499.20" cy="688.64" r="4" fill="#111827"/>
 <text x="506.20" y="681.64" font-family="Consolas,monospace" font-size="10" fill="#111827">upper_leg_front</text>
     <circle cx="499.20" cy="724.48" r="4" fill="#111827"/>
@@ -80,40 +80,40 @@
 <text x="531.80" y="760.23" font-family="Consolas,monospace" font-size="10" fill="#111827">foot_back</text>
   </g>
   <g id="anchors">
-    <polygon points="512.00,563.88 519.00,570.88 512.00,577.88 505.00,570.88" fill="#c2410c" fill-opacity="0.9"/>
-<text x="522.00" y="560.88" font-family="Consolas,monospace" font-size="11" font-weight="700" fill="#c2410c">CROWN</text>
-    <polygon points="512.00,602.28 519.00,609.28 512.00,616.28 505.00,609.28" fill="#c2410c" fill-opacity="0.9"/>
-<text x="522.00" y="599.28" font-family="Consolas,monospace" font-size="11" font-weight="700" fill="#c2410c">CHEST</text>
-    <polygon points="509.44,654.76 516.44,661.76 509.44,668.76 502.44,661.76" fill="#c2410c" fill-opacity="0.9"/>
-<text x="519.44" y="651.76" font-family="Consolas,monospace" font-size="11" font-weight="700" fill="#c2410c">GRIP</text>
-    <polygon points="569.21,640.80 576.21,647.80 569.21,654.80 562.21,647.80" fill="#c2410c" fill-opacity="0.9"/>
-<text x="579.21" y="637.80" font-family="Consolas,monospace" font-size="11" font-weight="700" fill="#c2410c">GRIP</text>
+    <polygon points="512.00,512.68 519.00,519.68 512.00,526.68 505.00,519.68" fill="#c2410c" fill-opacity="0.9"/>
+<text x="522.00" y="509.68" font-family="Consolas,monospace" font-size="11" font-weight="700" fill="#c2410c">CROWN</text>
+    <polygon points="512.00,589.48 519.00,596.48 512.00,603.48 505.00,596.48" fill="#c2410c" fill-opacity="0.9"/>
+<text x="522.00" y="586.48" font-family="Consolas,monospace" font-size="11" font-weight="700" fill="#c2410c">CHEST</text>
+    <polygon points="509.44,665.00 516.44,672.00 509.44,679.00 502.44,672.00" fill="#c2410c" fill-opacity="0.9"/>
+<text x="519.44" y="662.00" font-family="Consolas,monospace" font-size="11" font-weight="700" fill="#c2410c">GRIP</text>
+    <polygon points="569.21,651.04 576.21,658.04 569.21,665.04 562.21,658.04" fill="#c2410c" fill-opacity="0.9"/>
+<text x="579.21" y="648.04" font-family="Consolas,monospace" font-size="11" font-weight="700" fill="#c2410c">GRIP</text>
     <polygon points="514.56,760.23 521.56,767.23 514.56,774.23 507.56,767.23" fill="#c2410c" fill-opacity="0.9"/>
 <text x="524.56" y="757.23" font-family="Consolas,monospace" font-size="11" font-weight="700" fill="#c2410c">FOOT</text>
     <polygon points="540.16,760.23 547.16,767.23 540.16,774.23 533.16,767.23" fill="#c2410c" fill-opacity="0.9"/>
 <text x="550.16" y="757.23" font-family="Consolas,monospace" font-size="11" font-weight="700" fill="#c2410c">FOOT</text>
   </g>
   <g id="slots">
-    <rect x="508.50" y="592.98" width="7" height="7" fill="#2563eb" fill-opacity="0.85"/>
-<text x="520.00" y="610.48" font-family="Consolas,monospace" font-size="9" fill="#1e40af">slot:head</text>
-    <rect x="508.50" y="592.98" width="7" height="7" fill="#2563eb" fill-opacity="0.85"/>
-<text x="520.00" y="610.48" font-family="Consolas,monospace" font-size="9" fill="#1e40af">slot:hair_back</text>
-    <rect x="508.50" y="592.98" width="7" height="7" fill="#2563eb" fill-opacity="0.85"/>
-<text x="520.00" y="610.48" font-family="Consolas,monospace" font-size="9" fill="#1e40af">slot:hair_front</text>
+    <rect x="508.50" y="567.38" width="7" height="7" fill="#2563eb" fill-opacity="0.85"/>
+<text x="520.00" y="584.88" font-family="Consolas,monospace" font-size="9" fill="#1e40af">slot:head</text>
+    <rect x="508.50" y="567.38" width="7" height="7" fill="#2563eb" fill-opacity="0.85"/>
+<text x="520.00" y="584.88" font-family="Consolas,monospace" font-size="9" fill="#1e40af">slot:hair_back</text>
+    <rect x="508.50" y="567.38" width="7" height="7" fill="#2563eb" fill-opacity="0.85"/>
+<text x="520.00" y="584.88" font-family="Consolas,monospace" font-size="9" fill="#1e40af">slot:hair_front</text>
     <rect x="508.50" y="618.58" width="7" height="7" fill="#2563eb" fill-opacity="0.85"/>
 <text x="520.00" y="636.08" font-family="Consolas,monospace" font-size="9" fill="#1e40af">slot:torso</text>
-    <rect x="531.54" y="592.98" width="7" height="7" fill="#2563eb" fill-opacity="0.85"/>
-<text x="543.04" y="610.48" font-family="Consolas,monospace" font-size="9" fill="#1e40af">slot:upper_arm_back</text>
-    <rect x="531.54" y="624.47" width="7" height="7" fill="#2563eb" fill-opacity="0.85"/>
-<text x="543.04" y="641.97" font-family="Consolas,monospace" font-size="9" fill="#1e40af">slot:lower_arm_back</text>
-    <rect x="547.74" y="654.12" width="7" height="7" fill="#2563eb" fill-opacity="0.85"/>
-<text x="559.24" y="671.62" font-family="Consolas,monospace" font-size="9" fill="#1e40af">slot:hand_back</text>
-    <rect x="485.46" y="592.98" width="7" height="7" fill="#2563eb" fill-opacity="0.85"/>
-<text x="496.96" y="610.48" font-family="Consolas,monospace" font-size="9" fill="#1e40af">slot:upper_arm_front</text>
-    <rect x="485.46" y="624.47" width="7" height="7" fill="#2563eb" fill-opacity="0.85"/>
-<text x="496.96" y="641.97" font-family="Consolas,monospace" font-size="9" fill="#1e40af">slot:lower_arm_front</text>
-    <rect x="485.46" y="658.26" width="7" height="7" fill="#2563eb" fill-opacity="0.85"/>
-<text x="496.96" y="675.76" font-family="Consolas,monospace" font-size="9" fill="#1e40af">slot:hand_front</text>
+    <rect x="531.54" y="603.22" width="7" height="7" fill="#2563eb" fill-opacity="0.85"/>
+<text x="543.04" y="620.72" font-family="Consolas,monospace" font-size="9" fill="#1e40af">slot:upper_arm_back</text>
+    <rect x="531.54" y="634.71" width="7" height="7" fill="#2563eb" fill-opacity="0.85"/>
+<text x="543.04" y="652.21" font-family="Consolas,monospace" font-size="9" fill="#1e40af">slot:lower_arm_back</text>
+    <rect x="547.74" y="664.36" width="7" height="7" fill="#2563eb" fill-opacity="0.85"/>
+<text x="559.24" y="681.86" font-family="Consolas,monospace" font-size="9" fill="#1e40af">slot:hand_back</text>
+    <rect x="485.46" y="603.22" width="7" height="7" fill="#2563eb" fill-opacity="0.85"/>
+<text x="496.96" y="620.72" font-family="Consolas,monospace" font-size="9" fill="#1e40af">slot:upper_arm_front</text>
+    <rect x="485.46" y="634.71" width="7" height="7" fill="#2563eb" fill-opacity="0.85"/>
+<text x="496.96" y="652.21" font-family="Consolas,monospace" font-size="9" fill="#1e40af">slot:lower_arm_front</text>
+    <rect x="485.46" y="668.50" width="7" height="7" fill="#2563eb" fill-opacity="0.85"/>
+<text x="496.96" y="686.00" font-family="Consolas,monospace" font-size="9" fill="#1e40af">slot:hand_front</text>
     <rect x="521.30" y="685.14" width="7" height="7" fill="#2563eb" fill-opacity="0.85"/>
 <text x="532.80" y="702.64" font-family="Consolas,monospace" font-size="9" fill="#1e40af">slot:upper_leg_back</text>
     <rect x="521.30" y="720.98" width="7" height="7" fill="#2563eb" fill-opacity="0.85"/>
@@ -126,8 +126,8 @@
 <text x="507.20" y="738.48" font-family="Consolas,monospace" font-size="9" fill="#1e40af">slot:lower_leg_front</text>
     <rect x="511.06" y="763.73" width="7" height="7" fill="#2563eb" fill-opacity="0.85"/>
 <text x="522.56" y="781.23" font-family="Consolas,monospace" font-size="9" fill="#1e40af">slot:shoe_front</text>
-    <rect x="505.94" y="658.26" width="7" height="7" fill="#2563eb" fill-opacity="0.85"/>
-<text x="517.44" y="675.76" font-family="Consolas,monospace" font-size="9" fill="#1e40af">slot:weapon</text>
+    <rect x="505.94" y="668.50" width="7" height="7" fill="#2563eb" fill-opacity="0.85"/>
+<text x="517.44" y="686.00" font-family="Consolas,monospace" font-size="9" fill="#1e40af">slot:weapon</text>
   </g>
   <g id="mapping" font-family="Consolas,monospace" font-size="11" fill="#374151">
 <text x="24" y="992">canvas 1024×1024 px · origin top-left · 1 wu = 256.00 px · origin px (512.00, 768.00) = world (0,0)</text>
