@@ -234,6 +234,7 @@ pub(crate) fn presentation_draw_with_assets(
             full.quads.extend(full_body_connection_markers(
                 world,
                 preview_scale,
+                entry.state().facing,
                 params.limb_target,
                 params.landmarks,
                 params.connection_boundaries,
@@ -726,10 +727,12 @@ fn isolate_full_body_limb(
 fn full_body_connection_markers(
     world: &purgatory_skeleton::WorldPose,
     preview_scale: f32,
+    facing: Facing,
     limb: super::weighted_mesh::LimbTarget,
     landmarks: bool,
     boundaries: bool,
 ) -> Vec<DrawQuad> {
+    use super::full_body::connect;
     use purgatory_skeleton::{
         FOOT_BACK, FOOT_FRONT, HAND_BACK, HAND_FRONT, LOWER_ARM_BACK, LOWER_ARM_FRONT,
         LOWER_LEG_BACK, LOWER_LEG_FRONT, ROOT, UPPER_ARM_BACK, UPPER_ARM_FRONT, UPPER_LEG_BACK,
@@ -737,36 +740,147 @@ fn full_body_connection_markers(
     };
     let scale = crate::skeleton_debug::sanitize_preview_scale(preview_scale);
     let root = world.get(ROOT).map(|t| t.translation).unwrap_or([0.0, 0.0]);
-    let bones = match limb {
-        super::weighted_mesh::LimbTarget::NearArm => [UPPER_ARM_FRONT, LOWER_ARM_FRONT, HAND_FRONT],
-        super::weighted_mesh::LimbTarget::FarArm => [UPPER_ARM_BACK, LOWER_ARM_BACK, HAND_BACK],
-        super::weighted_mesh::LimbTarget::NearLeg => [UPPER_LEG_FRONT, LOWER_LEG_FRONT, FOOT_FRONT],
-        super::weighted_mesh::LimbTarget::FarLeg => [UPPER_LEG_BACK, LOWER_LEG_BACK, FOOT_BACK],
+    let ppu = 600.0_f32;
+    // Tip pivot + painted cuff lip (art px) + measured opaque width at the lip.
+    // Lip Y is shallower than the pivot so the shaft overlap is visible.
+    let (bones, tip_pivot, cuff_lip, tip_width_px) = match limb {
+        super::weighted_mesh::LimbTarget::NearArm => (
+            [UPPER_ARM_FRONT, LOWER_ARM_FRONT, HAND_FRONT],
+            connect::HAND_NEAR,
+            [56.0_f32, 6.0],
+            connect::HAND_NEAR_WIDTH_PX,
+        ),
+        super::weighted_mesh::LimbTarget::FarArm => (
+            [UPPER_ARM_BACK, LOWER_ARM_BACK, HAND_BACK],
+            connect::HAND_FAR,
+            [50.0, 10.0],
+            connect::HAND_FAR_WIDTH_PX,
+        ),
+        super::weighted_mesh::LimbTarget::NearLeg => (
+            [UPPER_LEG_FRONT, LOWER_LEG_FRONT, FOOT_FRONT],
+            connect::FOOT_NEAR,
+            [40.0, 6.0],
+            connect::FOOT_NEAR_WIDTH_PX,
+        ),
+        super::weighted_mesh::LimbTarget::FarLeg => (
+            [UPPER_LEG_BACK, LOWER_LEG_BACK, FOOT_BACK],
+            connect::FOOT_FAR,
+            [39.0, 6.0],
+            connect::FOOT_FAR_WIDTH_PX,
+        ),
     };
-    let colors = [
-        [0.2, 0.85, 1.0, 0.95],
-        [1.0, 0.85, 0.2, 0.95],
-        [1.0, 0.35, 0.75, 0.95],
-    ];
+    let joint_color = [0.2, 0.85, 1.0, 0.95];
+    let authored_color = [1.0, 0.85, 0.2, 0.95];
+    let boundary_color = [1.0, 0.35, 0.75, 0.70];
+    let overlap_color = [0.35, 1.0, 0.45, 0.75];
     let mut quads = Vec::new();
-    for (bone, color) in bones.into_iter().zip(colors) {
+
+    let mirror = |p: [f32; 2]| -> [f32; 2] {
+        if facing == Facing::Left {
+            [root[0] * 2.0 - p[0], p[1]]
+        } else {
+            p
+        }
+    };
+
+    // Rigid-art pixel → world, matching `full_body::push_rigid` local axes:
+    // +X right in texture, +Y toward texture top (pivot_y - py).
+    let art_to_world = |xf: &purgatory_skeleton::BoneTransform, pivot: [f32; 2], px: [f32; 2]| {
+        let local = [
+            (px[0] - pivot[0]) / ppu * scale,
+            (pivot[1] - px[1]) / ppu * scale,
+        ];
+        let (s, c) = xf.rotation.sin_cos();
+        let rotated = [local[0] * c - local[1] * s, local[0] * s + local[1] * c];
+        let bone = scale_about_root(xf.translation, root, scale);
+        mirror([bone[0] + rotated[0], bone[1] + rotated[1]])
+    };
+
+    // 1) Skeletal joint positions + local orientation (renderer bones).
+    for bone in bones {
         let Some(xf) = world.get(bone) else {
             continue;
         };
-        let center = scale_about_root(xf.translation, root, scale);
+        let center = mirror(scale_about_root(xf.translation, root, scale));
         if landmarks {
             quads.push(DrawQuad::rect(
                 center,
-                [0.028 * scale, 0.028 * scale],
-                color,
+                [0.022 * scale, 0.022 * scale],
+                joint_color,
             ));
         }
         if boundaries {
-            // Connection width marker: authored tip overlap band (~0.04 wu).
-            quads.push(DrawQuad::rect(
+            let angle = if facing == Facing::Left {
+                std::f32::consts::PI - xf.rotation
+            } else {
+                xf.rotation
+            };
+            quads.push(DrawQuad::oriented(
                 center,
-                [0.06 * scale, 0.012 * scale],
-                [color[0], color[1], color[2], 0.55],
+                [0.045 * scale, 0.006 * scale],
+                [0.0, 0.0],
+                angle,
+                [joint_color[0], joint_color[1], joint_color[2], 0.85],
+            ));
+        }
+    }
+
+    let tip_bone = bones[2];
+    let Some(xf) = world.get(tip_bone) else {
+        return quads;
+    };
+    let joint = mirror(scale_about_root(xf.translation, root, scale));
+    // 2) Transformed authored cuff landmark (lip pixel through the same rigid xform).
+    let lip_world = art_to_world(&xf, tip_pivot, cuff_lip);
+    if landmarks {
+        quads.push(DrawQuad::rect(
+            lip_world,
+            [0.016 * scale, 0.016 * scale],
+            authored_color,
+        ));
+    }
+
+    let angle = if facing == Facing::Left {
+        std::f32::consts::PI - xf.rotation
+    } else {
+        xf.rotation
+    };
+    if boundaries {
+        // 3) Measured opaque connection width at the cuff lip, bone-oriented.
+        let width_wu = (tip_width_px / ppu) * scale;
+        quads.push(DrawQuad::oriented(
+            lip_world,
+            [width_wu, 0.010 * scale],
+            [0.0, 0.0],
+            angle + std::f32::consts::FRAC_PI_2,
+            boundary_color,
+        ));
+        // 4) Intended overlap along the tip tangent (chain covers this span).
+        let overlap = connect::TIP_OVERLAP_WU * scale;
+        quads.push(DrawQuad::oriented(
+            joint,
+            [overlap, 0.008 * scale],
+            [0.0, 0.0],
+            angle,
+            overlap_color,
+        ));
+    }
+
+    // 5) Measured displacement: skeletal tip joint → transformed cuff landmark.
+    if landmarks {
+        let dx = lip_world[0] - joint[0];
+        let dy = lip_world[1] - joint[1];
+        let dist = dx.hypot(dy);
+        if dist > 1.0e-5 {
+            quads.push(DrawQuad::oriented(
+                [
+                    (joint[0] + lip_world[0]) * 0.5,
+                    (joint[1] + lip_world[1]) * 0.5,
+                ],
+                [dist, 0.005 * scale],
+                [0.0, 0.0],
+                dy.atan2(dx),
+                [1.0, 0.55, 0.15, 0.9],
             ));
         }
     }

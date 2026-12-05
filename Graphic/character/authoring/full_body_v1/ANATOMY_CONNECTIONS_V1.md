@@ -6,16 +6,18 @@ Follows [`ANATOMY_RETUNE_V1.md`](ANATOMY_RETUNE_V1.md). No second general bind r
 
 ## Connection convention
 
-Shared owner: `apps/client/src/character_presentation/full_body.rs` (`connect` module) + SmoothChain landmarks in `manifest.json`.
+Superseded for calibration detail by [`ANATOMY_TRANSFORM_AUDIT_V1.md`](ANATOMY_TRANSFORM_AUDIT_V1.md).
+
+Shared owner: `manifest.json` → `runtime_fit` (mirrored by `full_body::connect` + ChainSpec landmarks).
 
 | Field | Meaning |
 |---|---|
-| Parent landmark | SmoothChain shoulder/hip, elbow/knee, wrist/ankle rows |
-| Child pivot | Rigid tip pivot in art pixels at PPU 600 |
+| Parent landmark | SmoothChain opaque shaft midlines at shoulder/hip, elbow/knee, wrist/ankle |
+| Child pivot | Measured painted cup / opening mid at PPU 600 |
 | Local orientation | Child follows evaluated tip-bone rotation |
-| Connection width | Opaque span at the parent tip row vs child cuff row |
-| Overlap | Child pivot Y deepened past painted hollow openings so the chain shaft covers the tip cup |
-| Boundary ownership | Outer silhouette: limb shaft; tip opening: covered, not faded |
+| Connection width | Measured opaque span at the child cuff lip |
+| Overlap | Tip-then-chain painter order; modest pivot depth past the lip |
+| Boundary ownership | Outer silhouette: limb shaft; painted cup: covered by shaft, not faded |
 
 ## Diagnosed causes and fixes
 

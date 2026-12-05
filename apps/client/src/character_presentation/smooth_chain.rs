@@ -242,7 +242,7 @@ mod tests {
     fn arm_spec() -> SmoothChainSpec {
         SmoothChainSpec {
             dimensions: [96.0, 172.0],
-            landmarks: [[48.0, 11.0], [38.0, 84.0], [47.0, 163.0]],
+            landmarks: [[59.0, 11.0], [37.0, 84.0], [67.0, 163.0]],
             ppu: 600.0,
             transition_frac: 0.35,
             cuff_keep: 1.0,

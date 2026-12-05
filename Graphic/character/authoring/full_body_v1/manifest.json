@@ -210,15 +210,15 @@
       ],
       "landmarks_px": {
         "shoulder": [
-          48,
+          59,
           11
         ],
         "elbow": [
-          38,
+          37,
           84
         ],
         "wrist": [
-          47,
+          67,
           163
         ]
       },
@@ -252,15 +252,15 @@
       ],
       "landmarks_px": {
         "shoulder": [
-          49,
+          52,
           9
         ],
         "elbow": [
-          52,
+          35,
           83
         ],
         "wrist": [
-          51,
+          72,
           160
         ]
       },
@@ -294,8 +294,8 @@
       ],
       "landmarks_px": {
         "wrist": [
-          48,
-          10
+          56,
+          14
         ]
       },
       "region": "hand",
@@ -328,8 +328,8 @@
       ],
       "landmarks_px": {
         "wrist": [
-          48,
-          12
+          50,
+          18
         ]
       },
       "region": "hand",
@@ -361,15 +361,15 @@
       ],
       "landmarks_px": {
         "hip": [
-          48,
+          47,
           7
         ],
         "knee": [
-          48,
+          41,
           91
         ],
         "ankle": [
-          48,
+          31,
           191
         ]
       },
@@ -403,7 +403,7 @@
       ],
       "landmarks_px": {
         "hip": [
-          46,
+          48,
           7
         ],
         "knee": [
@@ -411,7 +411,7 @@
           91
         ],
         "ankle": [
-          46,
+          37,
           191
         ]
       },
@@ -445,8 +445,8 @@
       ],
       "landmarks_px": {
         "ankle": [
-          55,
-          10
+          40,
+          14
         ]
       },
       "region": "foot",
@@ -479,8 +479,8 @@
       ],
       "landmarks_px": {
         "ankle": [
-          55,
-          10
+          39,
+          14
         ]
       },
       "region": "foot",
@@ -514,7 +514,7 @@
       "landmarks_px": {
         "head": [
           126,
-          118
+          138
         ]
       },
       "region": "hair",
@@ -657,15 +657,15 @@
       ],
       "landmarks_px": {
         "shoulder": [
-          44,
+          55,
           9
         ],
         "elbow": [
-          35,
+          33,
           67
         ],
         "wrist": [
-          44,
+          49,
           127
         ]
       },
@@ -704,11 +704,11 @@
           8
         ],
         "elbow": [
-          44,
+          29,
           65
         ],
         "wrist": [
-          40,
+          52,
           124
         ]
       },
@@ -777,15 +777,15 @@
       ],
       "landmarks_px": {
         "hip": [
-          46,
+          52,
           7
         ],
         "knee": [
-          46,
+          43,
           65
         ],
         "ankle": [
-          46,
+          35,
           132
         ]
       },
@@ -819,15 +819,15 @@
       ],
       "landmarks_px": {
         "hip": [
-          41,
+          43,
           7
         ],
         "knee": [
-          41,
+          39,
           65
         ],
         "ankle": [
-          41,
+          35,
           130
         ]
       },
@@ -861,7 +861,7 @@
       ],
       "landmarks_px": {
         "ankle": [
-          44,
+          35,
           10
         ]
       },
@@ -894,8 +894,8 @@
       ],
       "landmarks_px": {
         "ankle": [
-          43,
-          9
+          32,
+          10
         ]
       },
       "region": "foot",
@@ -996,7 +996,7 @@
       "landmarks_px": {
         "head": [
           126,
-          118
+          138
         ]
       },
       "region": "hair",
@@ -1029,7 +1029,7 @@
       "landmarks_px": {
         "head": [
           126,
-          118
+          138
         ]
       },
       "region": "hair",
@@ -1041,5 +1041,232 @@
       ],
       "note": "SLOT_HAIR_FRONT fringe (split from hair.png)."
     }
-  ]
+  ],
+  "runtime_fit": {
+    "owner": "apps/client/src/character_presentation/full_body.rs::connect + ChainSpec landmarks",
+    "pixels_per_unit": 600,
+    "convention": {
+      "source_landmark": "opaque shaft midline or painted cuff lip mid of extracted PNG",
+      "target": "Humanoid v0 bone or SmoothChain slot",
+      "bind_orientation": "authored_right_three_quarter; Facing::Left mirrors about ROOT",
+      "scale": "preview_scale / PPU",
+      "connection_boundary": "measured opaque width at cuff lip (px)",
+      "intended_overlap_wu": 0.02,
+      "painter_order": "rigid tip then SmoothChain so shaft covers painted cup"
+    },
+    "attachments": [
+      {
+        "id": "hand_near",
+        "source_landmark": "wrist_cup_mid",
+        "target_bone": "HAND_FRONT",
+        "pivot_px": [
+          56,
+          14
+        ],
+        "bind_orientation": "tip_bone",
+        "scale_ppu": 600,
+        "connection_width_px": 24,
+        "intended_overlap_wu": 0.02,
+        "painter": "before_near_arm_chain"
+      },
+      {
+        "id": "hand_far",
+        "source_landmark": "wrist_cup_mid",
+        "target_bone": "HAND_BACK",
+        "pivot_px": [
+          50,
+          18
+        ],
+        "bind_orientation": "tip_bone",
+        "scale_ppu": 600,
+        "connection_width_px": 23,
+        "intended_overlap_wu": 0.02,
+        "painter": "before_far_arm_chain"
+      },
+      {
+        "id": "foot_near",
+        "source_landmark": "ankle_cup_mid",
+        "target_bone": "FOOT_FRONT",
+        "pivot_px": [
+          40,
+          14
+        ],
+        "bind_orientation": "tip_bone",
+        "scale_ppu": 600,
+        "connection_width_px": 26,
+        "intended_overlap_wu": 0.02,
+        "painter": "before_near_leg_chain"
+      },
+      {
+        "id": "foot_far",
+        "source_landmark": "ankle_cup_mid",
+        "target_bone": "FOOT_BACK",
+        "pivot_px": [
+          39,
+          14
+        ],
+        "bind_orientation": "tip_bone",
+        "scale_ppu": 600,
+        "connection_width_px": 22,
+        "intended_overlap_wu": 0.02,
+        "painter": "before_far_leg_chain"
+      },
+      {
+        "id": "boot_near",
+        "source_landmark": "boot_opening_mid",
+        "target_bone": "FOOT_FRONT",
+        "pivot_px": [
+          35,
+          10
+        ],
+        "bind_orientation": "tip_bone",
+        "scale_ppu": 600,
+        "connection_width_px": 26,
+        "intended_overlap_wu": 0.02,
+        "painter": "before_near_leg_chain"
+      },
+      {
+        "id": "boot_far",
+        "source_landmark": "boot_opening_mid",
+        "target_bone": "FOOT_BACK",
+        "pivot_px": [
+          32,
+          10
+        ],
+        "bind_orientation": "tip_bone",
+        "scale_ppu": 600,
+        "connection_width_px": 25,
+        "intended_overlap_wu": 0.02,
+        "painter": "before_far_leg_chain"
+      },
+      {
+        "id": "hair",
+        "source_landmark": "crown_aligned_head",
+        "target_bone": "HEAD",
+        "pivot_px": [
+          126,
+          138
+        ],
+        "bind_orientation": "head",
+        "scale_ppu": 600,
+        "connection_width_px": null,
+        "intended_overlap_wu": 0.0,
+        "painter": "back_before_head_front_after"
+      },
+      {
+        "id": "base_head",
+        "source_landmark": "presentation_pivot",
+        "target_bone": "HEAD",
+        "pivot_px": [
+          94,
+          138
+        ],
+        "bind_orientation": "head",
+        "scale_ppu": 600,
+        "connection_width_px": null,
+        "intended_overlap_wu": 0.0,
+        "painter": "after_hair_back"
+      },
+      {
+        "id": "arm_near",
+        "source_landmark": "opaque_midlines",
+        "target_bones": [
+          "UPPER_ARM_FRONT",
+          "LOWER_ARM_FRONT",
+          "HAND_FRONT"
+        ],
+        "landmarks_px": [
+          [
+            59,
+            11
+          ],
+          [
+            37,
+            84
+          ],
+          [
+            67,
+            163
+          ]
+        ],
+        "deformation": "smooth_chain",
+        "painter": "after_hand_near"
+      },
+      {
+        "id": "arm_far",
+        "source_landmark": "opaque_midlines",
+        "target_bones": [
+          "UPPER_ARM_BACK",
+          "LOWER_ARM_BACK",
+          "HAND_BACK"
+        ],
+        "landmarks_px": [
+          [
+            52,
+            9
+          ],
+          [
+            35,
+            83
+          ],
+          [
+            72,
+            160
+          ]
+        ],
+        "deformation": "smooth_chain",
+        "painter": "after_hand_far"
+      },
+      {
+        "id": "leg_near",
+        "source_landmark": "opaque_midlines",
+        "target_bones": [
+          "UPPER_LEG_FRONT",
+          "LOWER_LEG_FRONT",
+          "FOOT_FRONT"
+        ],
+        "landmarks_px": [
+          [
+            47,
+            7
+          ],
+          [
+            41,
+            91
+          ],
+          [
+            31,
+            191
+          ]
+        ],
+        "deformation": "smooth_chain",
+        "painter": "after_foot_near"
+      },
+      {
+        "id": "leg_far",
+        "source_landmark": "opaque_midlines",
+        "target_bones": [
+          "UPPER_LEG_BACK",
+          "LOWER_LEG_BACK",
+          "FOOT_BACK"
+        ],
+        "landmarks_px": [
+          [
+            48,
+            7
+          ],
+          [
+            46,
+            91
+          ],
+          [
+            37,
+            191
+          ]
+        ],
+        "deformation": "smooth_chain",
+        "painter": "after_foot_far"
+      }
+    ]
+  }
 }

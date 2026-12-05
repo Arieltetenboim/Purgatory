@@ -27,25 +27,41 @@ const CHAIN_TRANSITION_FRAC: f32 = 0.35;
 /// Keep the full authored wrist/ankle cuff so the chain overlaps the rigid tip.
 const CHAIN_CUFF_KEEP: f32 = 1.0;
 
-/// Anatomical connection convention (art-space pivots at `PPU`).
-/// Parent = SmoothChain end landmark; child = rigid tip pivot. Child pivot Y is
-/// deepened past the painted hollow cuff so the chain shaft owns the outer
-/// contour and covers the tip opening without alpha fades.
-mod connect {
-    pub const HAND_NEAR: [f32; 2] = [48.0, 24.0];
-    pub const HAND_FAR: [f32; 2] = [48.0, 26.0];
-    pub const FOOT_NEAR: [f32; 2] = [55.0, 28.0];
-    pub const FOOT_FAR: [f32; 2] = [55.0, 28.0];
-    pub const BOOT_NEAR: [f32; 2] = [44.0, 26.0];
-    pub const BOOT_FAR: [f32; 2] = [43.0, 24.0];
-    /// Bracer art wrist landmark is near the image bottom; pin the elbow end
-    /// (near image top) to `LOWER_ARM_FRONT` so the piece spans elbow→wrist.
+/// Authoritative attachment calibration (art pixels at `PPU`).
+///
+/// Source of truth mirrors `manifest.json` → `runtime_fit`. Values are the
+/// measured opaque midline / painted-cup centers of the extracted PNGs — not
+/// fist centers or fabricated fixed widths. Chain landmarks follow the same
+/// opaque shaft midlines so tip art and tip bones coincide.
+pub(crate) mod connect {
+    /// Wrist opening centers (painted cup mid), modest depth past the lip.
+    pub const HAND_NEAR: [f32; 2] = [56.0, 14.0];
+    pub const HAND_FAR: [f32; 2] = [50.0, 18.0];
+    /// Ankle opening centers (painted hollow cup mid). Shaft covers the cup via
+    /// painter order (rigid tip, then chain), not by burying the pivot.
+    pub const FOOT_NEAR: [f32; 2] = [40.0, 14.0];
+    pub const FOOT_FAR: [f32; 2] = [39.0, 14.0];
+    /// Boot openings (legitimate gear lips — not skin cups).
+    pub const BOOT_NEAR: [f32; 2] = [35.0, 10.0];
+    pub const BOOT_FAR: [f32; 2] = [32.0, 10.0];
+    /// Bracer art: elbow-end pivot on `LOWER_ARM_FRONT` (spans elbow→wrist).
     pub const BRACER: [f32; 2] = [34.0, 10.0];
     pub const PAULDRON: [f32; 2] = [57.0, 55.0];
-    pub const HAIR: [f32; 2] = [126.0, 118.0];
+    /// Crown-aligned with `HEAD` so hair canvas top meets head canvas top.
+    pub const HAIR: [f32; 2] = [126.0, 138.0];
     pub const HEAD: [f32; 2] = [94.0, 138.0];
     pub const TORSO: [f32; 2] = [75.0, 88.0];
     pub const PELVIS: [f32; 2] = [80.0, 55.0];
+
+    /// Opaque connection widths (px) at the child cuff lip — for diagnostics.
+    pub const HAND_NEAR_WIDTH_PX: f32 = 24.0;
+    pub const HAND_FAR_WIDTH_PX: f32 = 23.0;
+    pub const FOOT_NEAR_WIDTH_PX: f32 = 26.0;
+    pub const FOOT_FAR_WIDTH_PX: f32 = 22.0;
+    pub const BOOT_NEAR_WIDTH_PX: f32 = 26.0;
+    pub const BOOT_FAR_WIDTH_PX: f32 = 25.0;
+    /// Intended tip overlap along the chain tangent (world units at scale=1).
+    pub const TIP_OVERLAP_WU: f32 = 0.02;
 }
 
 const PREFIX: &str = "character.full_body_v1.";
@@ -212,58 +228,57 @@ pub(crate) fn draw(
     let mut rigid_regions = 0u32;
     let mut deform_us = 0u32;
 
+    // SmoothChain landmarks = measured opaque shaft midlines (see runtime_fit).
     let (arm_near, arm_far, leg_near, leg_far) = match appearance {
         FullBodyAppearance::Base => (
             ChainSpec::near_arm(
                 "arm_near",
                 [96.0, 172.0],
-                [[48.0, 11.0], [38.0, 84.0], [47.0, 163.0]],
+                [[59.0, 11.0], [37.0, 84.0], [67.0, 163.0]],
             ),
             ChainSpec::far_arm(
                 "arm_far",
                 [99.0, 169.0],
-                [[49.0, 9.0], [52.0, 83.0], [51.0, 160.0]],
+                [[52.0, 9.0], [35.0, 83.0], [72.0, 160.0]],
             ),
             ChainSpec::near_leg(
                 "leg_near",
                 [94.0, 200.0],
-                [[48.0, 7.0], [48.0, 91.0], [48.0, 191.0]],
+                [[47.0, 7.0], [41.0, 91.0], [31.0, 191.0]],
             ),
             ChainSpec::far_leg(
                 "leg_far",
                 [92.0, 200.0],
-                [[46.0, 7.0], [46.0, 91.0], [46.0, 191.0]],
+                [[48.0, 7.0], [46.0, 91.0], [37.0, 191.0]],
             ),
         ),
         FullBodyAppearance::Cloth | FullBodyAppearance::Armored => (
             ChainSpec::near_arm(
                 "sleeve_near",
                 [87.0, 136.0],
-                [[44.0, 9.0], [35.0, 67.0], [44.0, 127.0]],
+                [[55.0, 9.0], [33.0, 67.0], [49.0, 127.0]],
             ),
             ChainSpec::far_arm(
                 "sleeve_far",
                 [79.0, 133.0],
-                [[40.0, 8.0], [44.0, 65.0], [40.0, 124.0]],
+                [[40.0, 8.0], [29.0, 65.0], [52.0, 124.0]],
             ),
             ChainSpec::near_leg(
                 "trouser_leg_near",
                 [92.0, 141.0],
-                [[46.0, 7.0], [46.0, 65.0], [46.0, 132.0]],
+                [[52.0, 7.0], [43.0, 65.0], [35.0, 132.0]],
             ),
             ChainSpec::far_leg(
                 "trouser_leg_far",
                 [81.0, 139.0],
-                [[41.0, 7.0], [41.0, 65.0], [41.0, 130.0]],
+                [[43.0, 7.0], [39.0, 65.0], [35.0, 130.0]],
             ),
         ),
         FullBodyAppearance::Legacy => unreachable!(),
     };
 
-    // Canonical three-quarter painter order: far limbs, core, near limbs.
-    let chain_started = Instant::now();
-    push_chain(&mut meshes, &quads, assets, world, scale, facing, arm_far)?;
-    deform_us = deform_us.saturating_add(elapsed_us(chain_started));
+    // Far→core→near. Rigid tip first, then SmoothChain so the shaft covers the
+    // painted cuff/cup (assets use opaque painted hollows, not alpha holes).
     push_rigid(
         &mut quads,
         assets,
@@ -277,10 +292,13 @@ pub(crate) fn draw(
     )?;
     rigid_regions += 1;
     let chain_started = Instant::now();
-    push_chain(&mut meshes, &quads, assets, world, scale, facing, leg_far)?;
+    push_chain(&mut meshes, &quads, assets, world, scale, facing, arm_far)?;
     deform_us = deform_us.saturating_add(elapsed_us(chain_started));
     push_foot(&mut quads, assets, world, scale, facing, appearance, false)?;
     rigid_regions += 1;
+    let chain_started = Instant::now();
+    push_chain(&mut meshes, &quads, assets, world, scale, facing, leg_far)?;
+    deform_us = deform_us.saturating_add(elapsed_us(chain_started));
 
     // Core fit: stretch torso across Humanoid v0 torso→head and torso→pelvis spans
     // so neck/waist landmarks meet head and pelvis instead of floating mid-air.
@@ -358,11 +376,11 @@ pub(crate) fn draw(
         rigid_regions += 2;
     }
 
+    push_foot(&mut quads, assets, world, scale, facing, appearance, true)?;
+    rigid_regions += 1;
     let chain_started = Instant::now();
     push_chain(&mut meshes, &quads, assets, world, scale, facing, leg_near)?;
     deform_us = deform_us.saturating_add(elapsed_us(chain_started));
-    push_foot(&mut quads, assets, world, scale, facing, appearance, true)?;
-    rigid_regions += 1;
     if appearance != FullBodyAppearance::Base {
         // SLOT_HAIR_BACK: rear volume behind the head disk.
         push_rigid(
@@ -391,7 +409,7 @@ pub(crate) fn draw(
     )?;
     rigid_regions += 1;
     if appearance != FullBodyAppearance::Base {
-        // SLOT_HAIR_FRONT: forehead locks after the head disk.
+        // SLOT_HAIR_FRONT: crown + forehead fringe after the head disk.
         push_rigid(
             &mut quads,
             assets,
@@ -405,6 +423,18 @@ pub(crate) fn draw(
         )?;
         rigid_regions += 1;
     }
+    push_rigid(
+        &mut quads,
+        assets,
+        world,
+        scale,
+        facing,
+        "hand_near",
+        HAND_FRONT,
+        connect::HAND_NEAR,
+        [PPU, PPU],
+    )?;
+    rigid_regions += 1;
     let chain_started = Instant::now();
     push_chain(&mut meshes, &quads, assets, world, scale, facing, arm_near)?;
     deform_us = deform_us.saturating_add(elapsed_us(chain_started));
@@ -422,20 +452,6 @@ pub(crate) fn draw(
             [PPU, PPU],
         )?;
         rigid_regions += 1;
-    }
-    push_rigid(
-        &mut quads,
-        assets,
-        world,
-        scale,
-        facing,
-        "hand_near",
-        HAND_FRONT,
-        connect::HAND_NEAR,
-        [PPU, PPU],
-    )?;
-    rigid_regions += 1;
-    if appearance == FullBodyAppearance::Armored {
         push_rigid(
             &mut quads,
             assets,
@@ -794,14 +810,70 @@ mod tests {
         let leg_tip = near_leg.vertices[(ROWS - 1) * COLS + COLS / 2].position;
         let hand = world.get(HAND_FRONT).unwrap().translation;
         let foot = world.get(FOOT_FRONT).unwrap().translation;
+        // Cuff extends past the tip bone by authored end-cap × segment ratio
+        // (~0.015–0.04 wu); keep well under a missing-cuff failure (~0.1 wu).
         assert!(
-            distance(arm_tip, hand) < 0.03,
+            distance(arm_tip, hand) < 0.05,
             "wrist cuff must reach the hand pivot: tip={arm_tip:?} hand={hand:?}"
         );
         assert!(
-            distance(leg_tip, foot) < 0.03,
+            distance(leg_tip, foot) < 0.05,
             "ankle cuff must reach the foot pivot: tip={leg_tip:?} foot={foot:?}"
         );
+    }
+
+    #[test]
+    fn rigid_tips_draw_before_covering_chains() {
+        let assets = assets();
+        let world = world();
+        let draw = draw(
+            &assets,
+            &world,
+            1.0,
+            Facing::Right,
+            FullBodyAppearance::Base,
+        )
+        .unwrap();
+        // Quads: hand_far(0), foot_far(1), torso, pelvis, foot_near, head, hand_near.
+        let hand_far = texture(&assets, "hand_far").unwrap();
+        let foot_far = texture(&assets, "foot_far").unwrap();
+        let hand_near = texture(&assets, "hand_near").unwrap();
+        let foot_near = texture(&assets, "foot_near").unwrap();
+        let idx = |want| {
+            draw.quads
+                .iter()
+                .position(|q| q.sprite_texture_id() == Some(want))
+                .unwrap()
+        };
+        assert!(draw.meshes[0].before_quad > idx(hand_far));
+        assert!(draw.meshes[1].before_quad > idx(foot_far));
+        assert!(draw.meshes[2].before_quad > idx(foot_near));
+        assert!(draw.meshes[3].before_quad > idx(hand_near));
+    }
+
+    #[test]
+    fn runtime_fit_manifest_matches_connect_pivots() {
+        let manifest: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../Graphic/character/authoring/full_body_v1/manifest.json"
+        ))
+        .unwrap();
+        let attachments = manifest["runtime_fit"]["attachments"].as_array().unwrap();
+        let pivot = |id: &str| -> [f32; 2] {
+            let entry = attachments
+                .iter()
+                .find(|a| a["id"] == id)
+                .unwrap_or_else(|| panic!("missing {id}"));
+            let p = entry["pivot_px"].as_array().unwrap();
+            [p[0].as_f64().unwrap() as f32, p[1].as_f64().unwrap() as f32]
+        };
+        assert_eq!(pivot("hand_near"), connect::HAND_NEAR);
+        assert_eq!(pivot("hand_far"), connect::HAND_FAR);
+        assert_eq!(pivot("foot_near"), connect::FOOT_NEAR);
+        assert_eq!(pivot("foot_far"), connect::FOOT_FAR);
+        assert_eq!(pivot("boot_near"), connect::BOOT_NEAR);
+        assert_eq!(pivot("boot_far"), connect::BOOT_FAR);
+        assert_eq!(pivot("hair"), connect::HAIR);
+        assert_eq!(pivot("base_head"), connect::HEAD);
     }
 
     #[test]
