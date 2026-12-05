@@ -1,4 +1,4 @@
-//! Temporary DEV-only rigid attachment calibration for Full-Body V1.
+//! Temporary DEV-only attachment and layer calibration for Full-Body V1.
 //!
 //! Offsets are attachment-local **source pixels** (+X texture right, +Y toward
 //! texture top). Effective pivot:
@@ -87,7 +87,7 @@ impl RigidAttachId {
     }
 
     pub(crate) fn visible_in(self, appearance: FullBodyAppearance) -> bool {
-        FullBodyLayer::Rigid(self).visible_in(appearance)
+        FullBodyLayer::Rigid(self).available_in(appearance)
     }
 
     pub(crate) const fn bone_name(self) -> &'static str {
@@ -185,6 +185,7 @@ pub(crate) struct AttachmentCalibSession {
     pub overrides: BTreeMap<RigidAttachId, AttachOverride>,
     pub selected_layer: Option<FullBodyLayer>,
     layer_orders: BTreeMap<FullBodyAppearance, Vec<FullBodyLayer>>,
+    layer_visibility: BTreeMap<(FullBodyAppearance, FullBodyLayer), bool>,
     pub last_export: String,
 }
 
@@ -217,7 +218,7 @@ impl AttachmentCalibSession {
                 FullBodyLayer::DEFAULT_ORDER
                     .iter()
                     .copied()
-                    .filter(|layer| layer.visible_in(appearance))
+                    .filter(|layer| layer.available_in(appearance))
                     .collect()
             })
     }
@@ -230,7 +231,7 @@ impl AttachmentCalibSession {
             if order.iter().copied().eq(FullBodyLayer::DEFAULT_ORDER
                 .iter()
                 .copied()
-                .filter(|layer| layer.visible_in(appearance)))
+                .filter(|layer| layer.available_in(appearance)))
             {
                 self.reset_layer_order(appearance);
             } else {
@@ -243,12 +244,43 @@ impl AttachmentCalibSession {
         self.layer_orders.remove(&appearance);
     }
 
+    pub(crate) fn layer_visible(
+        &self,
+        appearance: FullBodyAppearance,
+        layer: FullBodyLayer,
+    ) -> bool {
+        self.layer_visibility
+            .get(&(appearance, layer))
+            .copied()
+            .unwrap_or_else(|| layer.visible_by_default())
+    }
+
+    pub(crate) fn set_layer_visible(
+        &mut self,
+        appearance: FullBodyAppearance,
+        layer: FullBodyLayer,
+        visible: bool,
+    ) {
+        let key = (appearance, layer);
+        if visible == layer.visible_by_default() {
+            self.layer_visibility.remove(&key);
+        } else {
+            self.layer_visibility.insert(key, visible);
+        }
+    }
+
+    pub(crate) fn reset_layer_visibility(&mut self, appearance: FullBodyAppearance) {
+        self.layer_visibility
+            .retain(|(mode, _), _| *mode != appearance);
+    }
+
     pub(crate) fn snapshot(&self) -> AttachmentCalibSnapshot {
         AttachmentCalibSnapshot {
             enabled: self.enabled,
             selected: self.selected,
             overrides: self.overrides.clone(),
             layer_orders: self.layer_orders.clone(),
+            layer_visibility: self.layer_visibility.clone(),
         }
     }
 
@@ -264,6 +296,7 @@ pub(crate) struct AttachmentCalibSnapshot {
     pub selected: RigidAttachId,
     pub overrides: BTreeMap<RigidAttachId, AttachOverride>,
     layer_orders: BTreeMap<FullBodyAppearance, Vec<FullBodyLayer>>,
+    layer_visibility: BTreeMap<(FullBodyAppearance, FullBodyLayer), bool>,
 }
 
 impl AttachmentCalibSnapshot {
@@ -273,6 +306,19 @@ impl AttachmentCalibSnapshot {
         } else {
             None
         }
+    }
+
+    pub(crate) fn layer_visible(
+        &self,
+        appearance: FullBodyAppearance,
+        layer: FullBodyLayer,
+    ) -> bool {
+        if self.enabled
+            && let Some(&visible) = self.layer_visibility.get(&(appearance, layer))
+        {
+            return visible;
+        }
+        layer.visible_by_default()
     }
 
     pub(crate) fn resolve(&self, id: RigidAttachId) -> ResolvedAttach {
@@ -458,8 +504,19 @@ fn export_json(session: &AttachmentCalibSession) -> String {
         })
         .collect();
     lines.push(format!(
-        "  \"draw_order_back_to_front\": {}",
+        "  \"draw_order_back_to_front\": {},",
         serde_json::to_string(&layer_orders).expect("layer IDs are serializable")
+    ));
+    let mut visibility = BTreeMap::<_, BTreeMap<_, _>>::new();
+    for (&(appearance, layer), &visible) in &session.layer_visibility {
+        visibility
+            .entry(appearance.calibration_key())
+            .or_default()
+            .insert(layer.asset_id(appearance), visible);
+    }
+    lines.push(format!(
+        "  \"layer_visibility\": {}",
+        serde_json::to_string(&visibility).expect("layer visibility is serializable")
     ));
     lines.push("}".to_string());
     lines.join("\n")

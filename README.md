@@ -8,7 +8,7 @@ This README is intentionally small. It is the project entry point, not the proje
 
 ## Current
 
-- **Version:** `12.1.7` (root [`VERSION`](VERSION); see [`docs/VERSIONING.md`](docs/VERSIONING.md))
+- **Version:** `12.1.9` (root [`VERSION`](VERSION); see [`docs/VERSIONING.md`](docs/VERSIONING.md))
 - **Branches:** `DEV` = newest development; `master` = PROD stable cut (currently same tip as `DEV`)
 - **Phase:** `12.12C` — 12A, 12B, and 12C are accepted; the separate Phase 12 exit remains open
 - **FORGE M:** M4 implementation is merged; GitHub Issue #75 remains open for the recorded manual two-Monster visual smoke and final M4/M5 closeout evidence
@@ -49,7 +49,7 @@ DEV.BAT
 cargo run -p purgatory-client
 ```
 
-In a local game, open the DEV overlay with the backquote key. Under **Skeleton → View**, select a **Full-body** appearance and enable live calibration. Adjust the rigid attachments under **Attachment calibration**, or reorder any visible body or clothing layer under **Draw order**. The JSON export includes changed pivots and any per-appearance draw orders. Live edits reset when the client closes.
+In a local game, open the DEV overlay with the backquote key. Under **Skeleton → View**, select a **Full-body** appearance and enable live calibration. Adjust rigid attachment pivots and rotations in the same panel. Open **Layer calibration** to show, hide, or reorder body and equipment layers per appearance. Hair is hidden by default and can be previewed in Cloth and Armored. The JSON export includes changed pivots, draw orders, and visibility. Live edits reset when the client closes.
 
 ### Direct server
 

@@ -31,8 +31,6 @@
     ],
     "cloth": [
       "base_head",
-      "hair_back",
-      "hair_front",
       "base_torso",
       "cloth_vest",
       "trousers",
@@ -47,8 +45,6 @@
     ],
     "armored": [
       "base_head",
-      "hair_back",
-      "hair_front",
       "cloth_vest",
       "leather_chest",
       "belt_tunic",
@@ -74,15 +70,15 @@
         280,
         12,
         190,
-        180
+        192
       ],
       "original_dimensions_px": [
         190,
-        180
+        192
       ],
       "cleaned_dimensions_px": [
         190,
-        180
+        192
       ],
       "landmarks_px": {
         "neck": [
@@ -524,7 +520,7 @@
       "coverage_relationships": [
         "head"
       ],
-      "note": "Source combined hair; runtime uses hair_back + hair_front."
+      "note": "Source combined hair; split layers are available in DEV calibration."
     },
     {
       "id": "cloth_vest",
@@ -1052,7 +1048,7 @@
       "scale": "preview_scale / PPU",
       "connection_boundary": "measured opaque width at cuff lip (px)",
       "intended_overlap_wu": 0.02,
-      "painter_order": "rigid tip then SmoothChain; legs behind the waist; both hair cuts over the head; armor over cloth"
+      "painter_order": "rigid tip then SmoothChain; legs behind the waist; hair hidden by default; in calibration the rear cut starts behind the head and the front cut above it; armor over cloth"
     },
     "attachments": [
       {
@@ -1157,7 +1153,7 @@
         "scale_ppu": 600,
         "connection_width_px": null,
         "intended_overlap_wu": 0.0,
-        "painter": "back_cut_then_front_cut_over_head"
+        "painter": "calibration_only_rear_behind_head_front_above"
       },
       {
         "id": "base_head",
@@ -1171,7 +1167,7 @@
         "scale_ppu": 600,
         "connection_width_px": null,
         "intended_overlap_wu": 0.0,
-        "painter": "before_both_hair_cuts"
+        "painter": "between_rear_and_front_hair_cuts_in_calibration"
       },
       {
         "id": "arm_near",

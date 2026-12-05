@@ -1466,6 +1466,59 @@ fn draw_attachment_calib_panel(ui: &mut egui::Ui, ui_state: &mut DebugUiState) {
         "Markers: cyan = bone joint, green = effective pivot, amber = anatomical landmark. pivot = authored −/+ offset (Y toward top).",
     );
     let appearance = ui_state.full_body_appearance;
+    ui.collapsing("Layer calibration (back to front)", |ui| {
+        let session = &mut ui_state.attachment_calib;
+        let order = session.layer_order(appearance);
+        if !session
+            .selected_layer
+            .is_some_and(|part| order.contains(&part))
+        {
+            session.selected_layer = order.first().copied();
+        }
+        if let Some(selected) = session.selected_layer {
+            egui::ComboBox::from_id_salt("skeleton.full_body.calib.layer")
+                .selected_text(selected.asset_id(appearance))
+                .show_ui(ui, |ui| {
+                    for (index, &part) in order.iter().enumerate() {
+                        ui.selectable_value(
+                            &mut session.selected_layer,
+                            Some(part),
+                            format!("{}. {}", index + 1, part.asset_id(appearance)),
+                        );
+                    }
+                });
+        }
+        if let Some(index) = order
+            .iter()
+            .position(|part| Some(*part) == session.selected_layer)
+        {
+            let layer = order[index];
+            let mut visible = session.layer_visible(appearance, layer);
+            if ui.checkbox(&mut visible, "Show selected layer").changed() {
+                session.set_layer_visible(appearance, layer, visible);
+            }
+            ui.small(format!("Layer {} of {}", index + 1, order.len()));
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(index > 0, egui::Button::new("Send backward"))
+                    .clicked()
+                {
+                    session.move_layer(appearance, index, index - 1);
+                }
+                if ui
+                    .add_enabled(index + 1 < order.len(), egui::Button::new("Bring forward"))
+                    .clicked()
+                {
+                    session.move_layer(appearance, index, index + 1);
+                }
+                if ui.button("Reset layers").clicked() {
+                    session.reset_layer_order(appearance);
+                    session.reset_layer_visibility(appearance);
+                }
+            });
+        }
+    });
+
     if !ui_state.attachment_calib.selected.visible_in(appearance) {
         ui_state.attachment_calib.selected = Default::default();
     }
@@ -1538,54 +1591,6 @@ fn draw_attachment_calib_panel(ui: &mut egui::Ui, ui_state: &mut DebugUiState) {
     nudge_row(ui, "offset_y (src px)", &mut ov.offset_y_px, "px");
     nudge_row(ui, "rot Δ", &mut ov.rot_deg_delta, "°");
     ui_state.attachment_calib.set_override(selected, ov);
-
-    ui.collapsing("Draw order (back to front)", |ui| {
-        let appearance = ui_state.full_body_appearance;
-        let session = &mut ui_state.attachment_calib;
-        let order = session.layer_order(appearance);
-        if !session
-            .selected_layer
-            .is_some_and(|part| order.contains(&part))
-        {
-            session.selected_layer = order.first().copied();
-        }
-        if let Some(selected) = session.selected_layer {
-            egui::ComboBox::from_id_salt("skeleton.full_body.calib.layer")
-                .selected_text(selected.asset_id(appearance))
-                .show_ui(ui, |ui| {
-                    for (index, &part) in order.iter().enumerate() {
-                        ui.selectable_value(
-                            &mut session.selected_layer,
-                            Some(part),
-                            format!("{}. {}", index + 1, part.asset_id(appearance)),
-                        );
-                    }
-                });
-        }
-        if let Some(index) = order
-            .iter()
-            .position(|part| Some(*part) == session.selected_layer)
-        {
-            ui.small(format!("Layer {} of {}", index + 1, order.len()));
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_enabled(index > 0, egui::Button::new("Send backward"))
-                    .clicked()
-                {
-                    session.move_layer(appearance, index, index - 1);
-                }
-                if ui
-                    .add_enabled(index + 1 < order.len(), egui::Button::new("Bring forward"))
-                    .clicked()
-                {
-                    session.move_layer(appearance, index, index + 1);
-                }
-                if ui.button("Reset draw order").clicked() {
-                    session.reset_layer_order(appearance);
-                }
-            });
-        }
-    });
 
     ui.horizontal(|ui| {
         if ui.button("Reset selected").clicked() {

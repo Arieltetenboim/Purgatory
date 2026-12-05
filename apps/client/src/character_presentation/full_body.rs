@@ -107,8 +107,8 @@ impl FullBodyAppearance {
 
 /// Drawn from back to front. Rigid cuffs are painted before the matching
 /// deforming limb so the shaft covers the artwork's painted opening. Legs
-/// tuck behind the waist. Both matching hair cuts sit together over the head.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// tuck behind the waist. During hair preview, the head covers the rear cut.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub(crate) enum FullBodyLayer {
     Rigid(RigidAttachId),
     FarArm,
@@ -136,8 +136,8 @@ impl FullBodyLayer {
             Rigid(Trousers),
             Rigid(LeatherChest),
             Rigid(BeltTunic),
-            Rigid(Head),
             Rigid(HairBack),
+            Rigid(Head),
             Rigid(HairFront),
             Rigid(HandNear),
             NearArm,
@@ -156,7 +156,7 @@ impl FullBodyLayer {
         }
     }
 
-    pub(crate) fn visible_in(self, appearance: FullBodyAppearance) -> bool {
+    pub(crate) fn available_in(self, appearance: FullBodyAppearance) -> bool {
         use FullBodyAppearance::{Armored, Base, Cloth, Legacy};
         use RigidAttachId::*;
         match self {
@@ -167,6 +167,13 @@ impl FullBodyLayer {
             Self::Rigid(LeatherChest | BeltTunic | Bracer | Pauldron) => appearance == Armored,
             _ => appearance != Legacy,
         }
+    }
+
+    pub(crate) fn visible_by_default(self) -> bool {
+        !matches!(
+            self,
+            Self::Rigid(RigidAttachId::HairBack | RigidAttachId::HairFront)
+        )
     }
 
     pub(crate) fn asset_id(self, appearance: FullBodyAppearance) -> &'static str {
@@ -351,7 +358,12 @@ pub(crate) fn draw_with_calib(
         .and_then(|calib| calib.layer_order(appearance))
         .unwrap_or(FullBodyLayer::DEFAULT_ORDER);
     for &layer in layer_order {
-        if !layer.visible_in(appearance) {
+        if !layer.available_in(appearance)
+            || !calib.map_or_else(
+                || layer.visible_by_default(),
+                |calib| calib.layer_visible(appearance, layer),
+            )
+        {
             continue;
         }
         let chain = match layer {
@@ -400,6 +412,7 @@ pub(crate) fn draw_with_calib(
     let vertices = meshes.iter().map(|mesh| mesh.vertices.len() as u32).sum();
     let indices = meshes.iter().map(|mesh| mesh.indices.len() as u32).sum();
     let draw_runs_upper_bound = quads.len() as u32 + meshes.len() as u32;
+    let smooth_regions = meshes.len() as u32;
     Some(FullBodyDraw {
         quads,
         meshes,
@@ -408,7 +421,7 @@ pub(crate) fn draw_with_calib(
         vertices,
         indices,
         rigid_regions,
-        smooth_regions: 4,
+        smooth_regions,
         draw_runs_upper_bound,
     })
 }
@@ -629,7 +642,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(base.quads.len(), 7);
-        assert_eq!(armored.quads.len(), 15);
+        assert_eq!(armored.quads.len(), 13);
         let expected = [
             "sleeve_far",
             "trouser_leg_far",
@@ -665,6 +678,12 @@ mod tests {
             FullBodyAppearance::Armored,
         ] {
             let default_order = session.layer_order(appearance);
+            for hair in [RigidAttachId::HairBack, RigidAttachId::HairFront] {
+                let layer = FullBodyLayer::Rigid(hair);
+                if layer.available_in(appearance) {
+                    session.set_layer_visible(appearance, layer, true);
+                }
+            }
             let front = default_order.len() - 1;
             let rear_chain = default_order
                 .iter()
@@ -720,6 +739,72 @@ mod tests {
             session.reset_layer_order(appearance);
             assert_eq!(session.layer_order(appearance), default_order);
         }
+    }
+
+    #[test]
+    fn live_visibility_controls_emitted_layers_per_appearance() {
+        use super::super::attachment_calib::AttachmentCalibSession;
+        use FullBodyAppearance::{Armored, Cloth};
+
+        let assets = assets();
+        let world = world();
+        let hair = FullBodyLayer::Rigid(RigidAttachId::HairBack);
+        let head = FullBodyLayer::Rigid(RigidAttachId::Head);
+        let arm = FullBodyLayer::NearArm;
+        let mut session = AttachmentCalibSession::default();
+        let render = |mode, session: &AttachmentCalibSession| {
+            draw_with_calib(
+                &assets,
+                &world,
+                1.0,
+                Facing::Right,
+                mode,
+                Some(&session.snapshot()),
+            )
+            .unwrap()
+        };
+        let has_quad = |draw: &FullBodyDraw, layer: FullBodyLayer| {
+            let id = texture(&assets, layer.asset_id(Cloth));
+            draw.quads.iter().any(|quad| quad.sprite_texture_id() == id)
+        };
+
+        session.enabled = true;
+        session.set_layer_visible(Cloth, hair, true);
+        session.set_layer_visible(Cloth, head, false);
+        session.set_layer_visible(Cloth, arm, false);
+        let cloth = render(Cloth, &session);
+        assert!(has_quad(&cloth, hair));
+        assert!(!has_quad(&cloth, head));
+        assert_eq!(cloth.smooth_regions, 3);
+        assert_eq!(cloth.draw_runs_upper_bound, cloth.rigid_regions + 3);
+        assert!(
+            !cloth
+                .meshes
+                .iter()
+                .any(|mesh| { Some(mesh.texture) == texture(&assets, arm.asset_id(Cloth)) })
+        );
+
+        let armored = render(Armored, &session);
+        assert!(!has_quad(&armored, hair));
+        assert!(has_quad(&armored, head));
+        assert_eq!(armored.smooth_regions, 4);
+
+        let export: serde_json::Value = serde_json::from_str(&session.export_json()).unwrap();
+        assert_eq!(export["layer_visibility"]["cloth"]["hair_back"], true);
+        assert_eq!(export["layer_visibility"]["cloth"]["sleeve_near"], false);
+
+        session.enabled = false;
+        let defaults = render(Cloth, &session);
+        assert!(!has_quad(&defaults, hair));
+        assert!(has_quad(&defaults, head));
+        assert_eq!(defaults.smooth_regions, 4);
+
+        session.enabled = true;
+        session.reset_layer_visibility(Cloth);
+        let reset = render(Cloth, &session);
+        assert!(!has_quad(&reset, hair));
+        assert!(has_quad(&reset, head));
+        assert_eq!(reset.smooth_regions, 4);
     }
 
     #[test]
@@ -1066,6 +1151,6 @@ mod tests {
         assert_eq!(draw.vertices, 660);
         assert_eq!(draw.indices, 3072);
         assert_eq!(draw.smooth_regions, 4);
-        assert_eq!(draw.rigid_regions, 15);
+        assert_eq!(draw.rigid_regions, 13);
     }
 }

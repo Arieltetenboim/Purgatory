@@ -22,7 +22,8 @@ EXTRACTED = PACKAGE / "extracted"
 # x, y, width, height. Landmarks are crop-local source pixels.
 ASSETS = [
     # Connected anatomical source.
-    ("base_head", "full_body_connections_v1.png", (280, 12, 190, 180),
+    # Keep the complete chin through source row 202 and padding before the torso.
+    ("base_head", "full_body_connections_v1.png", (280, 12, 190, 192),
      "head", "shared", "rigid", {"neck": [94, 177]},
      ["torso"], "Owner-supplied three-quarter head."),
     ("base_torso", "full_body_connections_v1.png", (289, 202, 150, 164),
@@ -66,7 +67,7 @@ ASSETS = [
     # Clothing and equipment source.
     ("hair", "owner_modular_source.png", (536, 8, 253, 193),
      "hair", "shared", "rigid", {"head": [126, 118]},
-     ["head"], "Source combined hair; runtime uses hair_back + hair_front."),
+     ["head"], "Source combined hair; split layers are available in DEV calibration."),
     ("cloth_vest", "owner_modular_source.png", (497, 210, 112, 140),
      "torso", "shared", "rigid", {"neck": [56, 6], "waist": [56, 134]},
      ["torso", "belt"], "Flexible cloth represented rigidly in V1."),
@@ -186,10 +187,10 @@ def main() -> None:
         "appearance": {
             "base": ["base_head", "base_torso", "base_pelvis", "arm_far", "hand_far",
                      "leg_far", "foot_far", "leg_near", "foot_near", "arm_near", "hand_near"],
-            "cloth": ["base_head", "hair_back", "hair_front", "base_torso", "cloth_vest",
+            "cloth": ["base_head", "base_torso", "cloth_vest",
                       "trousers", "sleeve_far", "hand_far", "trouser_leg_far", "boot_far",
                       "trouser_leg_near", "boot_near", "sleeve_near", "hand_near"],
-            "armored": ["base_head", "hair_back", "hair_front", "cloth_vest", "leather_chest",
+            "armored": ["base_head", "cloth_vest", "leather_chest",
                         "belt_tunic", "trousers", "sleeve_far", "hand_far", "trouser_leg_far",
                         "boot_far", "trouser_leg_near", "boot_near", "sleeve_near", "bracer",
                         "hand_near", "pauldron"],
