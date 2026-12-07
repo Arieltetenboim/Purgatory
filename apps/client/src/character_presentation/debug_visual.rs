@@ -193,7 +193,11 @@ pub fn presentation_debug_quads_with_assets(
         draw_body,
         view,
         headwear_cell,
-        ArmPrototypeParams::default(),
+        // Base-pack / equipment debug quads — not Master V1 (requires its own assets).
+        ArmPrototypeParams {
+            full_body: super::full_body::FullBodyAppearance::Legacy,
+            ..ArmPrototypeParams::default()
+        },
     )
     .quads
 }
@@ -1539,6 +1543,13 @@ mod tests {
         }
     }
 
+    fn legacy_arm_params() -> super::super::weighted_mesh::ArmPrototypeParams {
+        super::super::weighted_mesh::ArmPrototypeParams {
+            full_body: super::super::full_body::FullBodyAppearance::Legacy,
+            ..super::super::weighted_mesh::ArmPrototypeParams::default()
+        }
+    }
+
     #[test]
     fn baseline_bind_character_bounds_and_prototype_toggle() {
         use purgatory_content::{LoadMode, default_content_root, load_registry};
@@ -1668,7 +1679,7 @@ mod tests {
                 mode: ArmPrototypeMode::Weighted,
                 mesh: crate::character_presentation::ArmMeshKind::Diagnostic,
                 diagnostic: Some(texture),
-                ..ArmPrototypeParams::default()
+                ..legacy_arm_params()
             },
         );
         let rigid = presentation_draw_with_assets(
@@ -1683,7 +1694,7 @@ mod tests {
             ArmPrototypeParams {
                 mode: ArmPrototypeMode::DiagnosticRigid,
                 diagnostic: Some(texture),
-                ..ArmPrototypeParams::default()
+                ..legacy_arm_params()
             },
         );
         let original = presentation_draw_with_assets(
@@ -1695,7 +1706,7 @@ mod tests {
             true,
             PresentationView::Side,
             0,
-            ArmPrototypeParams::default(),
+            legacy_arm_params(),
         );
         assert!(weighted.mesh.is_some());
         assert!(rigid.mesh.is_none());
@@ -1713,7 +1724,7 @@ mod tests {
             true,
             PresentationView::Side,
             0,
-            ArmPrototypeParams::default(),
+            legacy_arm_params(),
         );
         assert!(again.mesh.is_none());
         assert_eq!(again.quads.len(), original.quads.len());
@@ -1731,7 +1742,7 @@ mod tests {
                 mesh: crate::character_presentation::ArmMeshKind::Diagnostic,
                 diagnostic: Some(texture),
                 equipment: ArmEquipment::Full,
-                ..ArmPrototypeParams::default()
+                ..legacy_arm_params()
             },
         );
         assert!(equipped.mesh.is_some());
@@ -1748,7 +1759,7 @@ mod tests {
             0,
             ArmPrototypeParams {
                 equipment: ArmEquipment::Full,
-                ..ArmPrototypeParams::default()
+                ..legacy_arm_params()
             },
         );
         assert!(rigid_equipped.mesh.is_none());
@@ -1765,7 +1776,7 @@ mod tests {
             ArmPrototypeParams {
                 mode: ArmPrototypeMode::Weighted,
                 diagnostic: Some(texture),
-                ..ArmPrototypeParams::default()
+                ..legacy_arm_params()
             },
         );
         assert!(smooth.mesh.is_some());
@@ -1796,7 +1807,7 @@ mod tests {
                 mode: ArmPrototypeMode::Weighted,
                 diagnostic: Some(texture),
                 equipment: ArmEquipment::Full,
-                ..ArmPrototypeParams::default()
+                ..legacy_arm_params()
             },
         );
         assert_eq!(smooth_equipped.mesh_vertices, smooth.mesh_vertices);
@@ -1864,7 +1875,7 @@ mod tests {
         let scale = CHARACTER_VISUAL_SCALE_115;
         let elbow = crate::character_presentation::ElbowInspect::Deg90;
 
-        let rigid = ArmPrototypeParams::default();
+        let rigid = legacy_arm_params();
         let diagnostic = ArmPrototypeParams {
             mode: ArmPrototypeMode::Weighted,
             mesh: ArmMeshKind::Diagnostic,
@@ -1873,7 +1884,7 @@ mod tests {
             validate_geometry: true,
             diagnostic: Some(texture),
             quad_budget: MAX_QUADS,
-            ..ArmPrototypeParams::default()
+            ..legacy_arm_params()
         };
         let smooth = ArmPrototypeParams {
             mode: ArmPrototypeMode::Weighted,
@@ -1883,7 +1894,7 @@ mod tests {
             validate_geometry: true,
             diagnostic: Some(texture),
             quad_budget: MAX_QUADS,
-            ..ArmPrototypeParams::default()
+            ..legacy_arm_params()
         };
         let smooth_wire = ArmPrototypeParams {
             wireframe: true,

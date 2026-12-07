@@ -302,7 +302,7 @@ impl Default for DebugUiState {
             debug_tuning_send_speed_next: true,
             headwear_side_cell: 0,
             arm_prototype_mode: crate::character_presentation::ArmPrototypeMode::Original,
-            full_body_appearance: crate::character_presentation::FullBodyAppearance::Legacy,
+            full_body_appearance: crate::character_presentation::FullBodyAppearance::MasterV1,
             arm_prototype_wireframe: false,
             arm_elbow_inspect: crate::character_presentation::ElbowInspect::Off,
             arm_depth_sample: false,

@@ -158,7 +158,7 @@ S3+ adapter tests (client): bind to a presented root without ticking `World` bon
 
 ## Relationship to current presentation
 
-S2 evaluates **one** Humanoid v0 on the **local presented pose** (same `frame_local.presented` used by the player AABB). The adapter maps AABB center → skeleton root near the body feet (`center.y - PLAYER_HALF_EXTENTS[1] + CHARACTER_COLLISION_FOOT_OVERLAP`). The positive overlap (currently `0.141` world units) is presentation-only and is calibrated so the current base character sole aligns with the player AABB bottom at the normal 1.15 presentation scale; skeleton rest proportions stay independent of collision.
+S2 evaluates **one** Humanoid v0 on the **local presented pose** (same `frame_local.presented` used by the player AABB). The adapter maps AABB center → skeleton root near the body feet (`center.y - PLAYER_HALF_EXTENTS[1] + CHARACTER_COLLISION_FOOT_OVERLAP`). The positive overlap (currently `0.008` world units) is presentation-only and is calibrated so the **Development Master V1** opaque sole aligns with the player AABB bottom at the normal 1.15 presentation scale (tolerance `SOLE_GROUND_ALIGN_TOLERANCE` = `0.02` wu). Skeleton rest proportions and gameplay `PLAYER_HALF_EXTENTS` stay independent of collision. The prior Full-Body V1 value (`0.141`) was retired with that presentation.
 
 Evaluate runs whenever that presented pose exists. Debug-draw is a separate client flag (`show_skeleton`); it is not an animation eligibility contract. Overlay `~` is not required to evaluate.
 
@@ -209,7 +209,9 @@ Deformation method is chosen per interface: rigid attachment, weighted linear bl
 
 **Master V1 candidate:** `base_torso` is densified at load and weighted across `PELVIS`↔`TORSO` so the demonstrated waist separation under torso twist is owned by skinning, not by a runtime offset. Other Master V1 layers keep their package method (limb LBS, rigid tips) when that method already meets the contract.
 
-**Visual rig vs gameplay rig:** `BIND_*` rest translations are the canonical visual anatomy. They are presentation units, not collision extents. Foot grounding uses presentation-only `CHARACTER_COLLISION_FOOT_OVERLAP`. Standing locomotion clips that key absolute `pelvis.ty` track the plant height. Weapon grip stays `ANCHOR_GRIP` / `SLOT_REST_WEAPON` on the hand. Equipment fits the corrected body; it does not define proportions.
+**Visual rig vs gameplay rig:** `BIND_*` rest translations are the canonical visual anatomy. They are presentation units, not collision extents. Foot grounding uses presentation-only `CHARACTER_COLLISION_FOOT_OVERLAP` for Master V1. Standing locomotion clips that key absolute `pelvis.ty` track the plant height. Weapon grip stays `ANCHOR_GRIP` / `SLOT_REST_WEAPON` on the hand. Equipment fits the corrected body; it does not define proportions. Do not resize gameplay collision to hide sole misalignment.
+
+**Active presentation:** Development Master V1 is the default selectable character presentation. Retired Full-Body V1 appearances (Base / Cloth / Armored) and the Legacy arm-prototype selector entry remain in code for shared SmoothChain / harness tests but are not offered in the developer appearance combo.
 
 **Hair layering:** use existing `SLOT_HAIR_BACK` then head then `SLOT_HAIR_FRONT`. Runtime draws `hair_back` behind `base_head` and `hair_front` fringe after it. Do not invent a parallel hair system.
 

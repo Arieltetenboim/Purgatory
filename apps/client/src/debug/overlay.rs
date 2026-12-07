@@ -1652,7 +1652,8 @@ fn draw_skeleton_tab(ui: &mut egui::Ui, frame: &DiagnosticsFrame, ui_state: &mut
             egui::ComboBox::from_id_salt("skeleton.full_body.appearance")
                 .selected_text(ui_state.full_body_appearance.as_str())
                 .show_ui(ui, |ui| {
-                    for appearance in crate::character_presentation::FullBodyAppearance::ALL {
+                    for appearance in crate::character_presentation::FullBodyAppearance::SELECTABLE
+                    {
                         ui.selectable_value(
                             &mut ui_state.full_body_appearance,
                             appearance,
@@ -1660,15 +1661,23 @@ fn draw_skeleton_tab(ui: &mut egui::Ui, frame: &DiagnosticsFrame, ui_state: &mut
                         );
                     }
                 });
+            if !ui_state.full_body_appearance.is_selectable() {
+                ui_state.full_body_appearance =
+                    crate::character_presentation::FullBodyAppearance::MasterV1;
+            }
             let full_body_active = ui_state.full_body_appearance
                 != crate::character_presentation::FullBodyAppearance::Legacy;
+            let master_v1 = ui_state.full_body_appearance
+                == crate::character_presentation::FullBodyAppearance::MasterV1;
             if full_body_active {
-                ui.label(
-                    "Far sleeve is provisional: depth/shading/elbow wrinkles remain ambiguous and resemble the near sleeve. Mirroring does not fix that artwork.",
-                );
+                if master_v1 {
+                    ui.small(
+                        "Development Master V1 is the active character. Sole ↔ collision ground uses CHARACTER_COLLISION_FOOT_OVERLAP (presentation-only).",
+                    );
+                }
                 ui.checkbox(
                     &mut ui_state.arm_prototype_wireframe,
-                    "Full-body mesh wireframe",
+                    "Character mesh wireframe",
                 );
                 ui.horizontal(|ui| {
                     ui.label("Limb:");
@@ -1728,7 +1737,10 @@ fn draw_skeleton_tab(ui: &mut egui::Ui, frame: &DiagnosticsFrame, ui_state: &mut
                     &mut ui_state.arm_depth_sample,
                     "Depth sample (near upper arm 60°)",
                 );
-                draw_attachment_calib_panel(ui, ui_state);
+                // Rigid Full-Body V1 attachment calib does not apply to Master V1 meshes.
+                if !master_v1 {
+                    draw_attachment_calib_panel(ui, ui_state);
+                }
             }
             ui.add_enabled_ui(!full_body_active, |ui| {
                 ui.label("Weighted arm prototype");

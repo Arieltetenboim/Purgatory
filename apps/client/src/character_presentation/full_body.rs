@@ -77,23 +77,31 @@ const PREFIX: &str = "character.full_body_v1.";
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd)]
 pub(crate) enum FullBodyAppearance {
-    #[default]
+    /// Retired from the active selector. Kept for arm-prototype / harness paths.
     Legacy,
+    /// Retired Full-Body V1 anatomical set. Code retained for shared SmoothChain tests.
     Base,
+    /// Retired Full-Body V1 cloth set.
     Cloth,
+    /// Retired Full-Body V1 armored set.
     Armored,
-    /// DEV-only Development Character Master V1 candidate (art-space bind).
+    /// Development Character Master V1 — default active presentation.
+    #[default]
     MasterV1,
 }
 
 impl FullBodyAppearance {
+    /// Historical variants (including retired Full-Body V1). Prefer [`Self::SELECTABLE`].
     pub(crate) const ALL: [Self; 5] = [
+        Self::MasterV1,
         Self::Legacy,
         Self::Base,
         Self::Cloth,
         Self::Armored,
-        Self::MasterV1,
     ];
+
+    /// Active developer presentation selector. Master V1 only.
+    pub(crate) const SELECTABLE: [Self; 1] = [Self::MasterV1];
 
     pub(crate) const fn calibration_key(self) -> &'static str {
         match self {
@@ -107,12 +115,17 @@ impl FullBodyAppearance {
 
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
-            Self::Legacy => "Legacy / arm prototype",
-            Self::Base => "Full-body anatomical",
-            Self::Cloth => "Full-body cloth",
-            Self::Armored => "Full-body leather armor",
-            Self::MasterV1 => "DEV Master V1 candidate",
+            Self::Legacy => "Legacy / arm prototype (retired)",
+            Self::Base => "Full-body anatomical (retired)",
+            Self::Cloth => "Full-body cloth (retired)",
+            Self::Armored => "Full-body leather armor (retired)",
+            Self::MasterV1 => "Development Master V1",
         }
+    }
+
+    #[must_use]
+    pub(crate) const fn is_selectable(self) -> bool {
+        matches!(self, Self::MasterV1)
     }
 }
 

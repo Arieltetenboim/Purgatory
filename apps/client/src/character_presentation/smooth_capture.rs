@@ -257,8 +257,7 @@ impl CaptureApp {
         for shot in shots {
             self.save_shot(renderer, directory, &shot)?;
         }
-        let full_body_directory = directory.join("full-body-v1");
-        std::fs::create_dir_all(&full_body_directory).map_err(|err| err.to_string())?;
+        // Retired Full-Body V1 appearance captures are no longer maintained.
         let ref_shot = |name, appearance| FullBodyShot {
             name,
             appearance,
@@ -272,182 +271,6 @@ impl CaptureApp {
             knee_radians: None,
             torso_radians: None,
         };
-        let full_body_shots = [
-            ref_shot("base_reference_right", FullBodyAppearance::Base),
-            ref_shot("cloth_reference_right", FullBodyAppearance::Cloth),
-            ref_shot("armored_reference_right", FullBodyAppearance::Armored),
-            FullBodyShot {
-                name: "base_reference_skeleton_overlay",
-                skeleton_overlay: true,
-                ..ref_shot("base_reference_skeleton_overlay", FullBodyAppearance::Base)
-            },
-            FullBodyShot {
-                name: "cloth_reference_skeleton_overlay",
-                skeleton_overlay: true,
-                ..ref_shot(
-                    "cloth_reference_skeleton_overlay",
-                    FullBodyAppearance::Cloth,
-                )
-            },
-            FullBodyShot {
-                name: "armored_reference_skeleton_overlay",
-                skeleton_overlay: true,
-                ..ref_shot(
-                    "armored_reference_skeleton_overlay",
-                    FullBodyAppearance::Armored,
-                )
-            },
-            FullBodyShot {
-                name: "base_elbow_60",
-                elbow_radians: Some(60.0_f32.to_radians()),
-                ..ref_shot("base_elbow_60", FullBodyAppearance::Base)
-            },
-            FullBodyShot {
-                name: "base_elbow_90",
-                elbow_radians: Some(90.0_f32.to_radians()),
-                ..ref_shot("base_elbow_90", FullBodyAppearance::Base)
-            },
-            FullBodyShot {
-                name: "base_reference_left",
-                facing: Facing::Left,
-                ..ref_shot("base_reference_left", FullBodyAppearance::Base)
-            },
-            FullBodyShot {
-                name: "base_elbow_90_left",
-                facing: Facing::Left,
-                elbow_radians: Some(90.0_f32.to_radians()),
-                ..ref_shot("base_elbow_90_left", FullBodyAppearance::Base)
-            },
-            FullBodyShot {
-                name: "base_knee_60",
-                knee_radians: Some(60.0_f32.to_radians()),
-                ..ref_shot("base_knee_60", FullBodyAppearance::Base)
-            },
-            FullBodyShot {
-                name: "base_knee_90",
-                knee_radians: Some(90.0_f32.to_radians()),
-                ..ref_shot("base_knee_90", FullBodyAppearance::Base)
-            },
-            FullBodyShot {
-                name: "base_elbow_60_skeleton_overlay",
-                skeleton_overlay: true,
-                elbow_radians: Some(60.0_f32.to_radians()),
-                ..ref_shot("base_elbow_60_skeleton_overlay", FullBodyAppearance::Base)
-            },
-            FullBodyShot {
-                name: "base_knee_60_skeleton_overlay",
-                skeleton_overlay: true,
-                knee_radians: Some(60.0_f32.to_radians()),
-                ..ref_shot("base_knee_60_skeleton_overlay", FullBodyAppearance::Base)
-            },
-            FullBodyShot {
-                name: "armored_walk_right",
-                appearance: FullBodyAppearance::Armored,
-                facing: Facing::Right,
-                velocity: [1.0, 0.0],
-                grounded: true,
-                attack: false,
-                sample_t: 0.18,
-                skeleton_overlay: false,
-                elbow_radians: None,
-                knee_radians: None,
-                torso_radians: None,
-            },
-            FullBodyShot {
-                name: "armored_jump_right",
-                appearance: FullBodyAppearance::Armored,
-                facing: Facing::Right,
-                velocity: [0.0, 2.0],
-                grounded: false,
-                attack: false,
-                sample_t: 0.12,
-                skeleton_overlay: false,
-                elbow_radians: None,
-                knee_radians: None,
-                torso_radians: None,
-            },
-            FullBodyShot {
-                name: "armored_attack_right",
-                appearance: FullBodyAppearance::Armored,
-                facing: Facing::Right,
-                velocity: [0.0, 0.0],
-                grounded: true,
-                attack: true,
-                sample_t: 0.18,
-                skeleton_overlay: false,
-                elbow_radians: None,
-                knee_radians: None,
-                torso_radians: None,
-            },
-            FullBodyShot {
-                name: "armored_walk_left",
-                appearance: FullBodyAppearance::Armored,
-                facing: Facing::Left,
-                velocity: [-1.0, 0.0],
-                grounded: true,
-                attack: false,
-                sample_t: 0.18,
-                skeleton_overlay: false,
-                elbow_radians: None,
-                knee_radians: None,
-                torso_radians: None,
-            },
-            FullBodyShot {
-                name: "armored_walk_transition_a",
-                appearance: FullBodyAppearance::Armored,
-                facing: Facing::Right,
-                velocity: [1.0, 0.0],
-                grounded: true,
-                attack: false,
-                sample_t: 0.05,
-                skeleton_overlay: false,
-                elbow_radians: None,
-                knee_radians: None,
-                torso_radians: None,
-            },
-            FullBodyShot {
-                name: "armored_walk_transition_b",
-                appearance: FullBodyAppearance::Armored,
-                facing: Facing::Right,
-                velocity: [1.0, 0.0],
-                grounded: true,
-                attack: false,
-                sample_t: 0.35,
-                skeleton_overlay: false,
-                elbow_radians: None,
-                knee_radians: None,
-                torso_radians: None,
-            },
-            FullBodyShot {
-                name: "base_jump_bare_feet",
-                appearance: FullBodyAppearance::Base,
-                facing: Facing::Right,
-                velocity: [0.0, 2.0],
-                grounded: false,
-                attack: false,
-                sample_t: 0.12,
-                skeleton_overlay: false,
-                elbow_radians: None,
-                knee_radians: None,
-                torso_radians: None,
-            },
-            FullBodyShot {
-                name: "base_depth_right",
-                appearance: FullBodyAppearance::Base,
-                facing: Facing::Right,
-                velocity: [0.0, 0.0],
-                grounded: true,
-                attack: false,
-                sample_t: 0.0,
-                skeleton_overlay: false,
-                elbow_radians: None,
-                knee_radians: None,
-                torso_radians: None,
-            },
-        ];
-        for shot in full_body_shots {
-            self.save_full_body_shot(renderer, &full_body_directory, &shot)?;
-        }
         let master_directory = directory.join("master-v1");
         std::fs::create_dir_all(&master_directory).map_err(|err| err.to_string())?;
         let master_shots = [
@@ -521,6 +344,17 @@ impl CaptureApp {
                 facing: Facing::Left,
                 torso_radians: Some(35.0_f32.to_radians()),
                 ..ref_shot("master_torso_35_left", FullBodyAppearance::MasterV1)
+            },
+            FullBodyShot {
+                name: "master_ground_align_right",
+                skeleton_overlay: true,
+                ..ref_shot("master_ground_align_right", FullBodyAppearance::MasterV1)
+            },
+            FullBodyShot {
+                name: "master_ground_align_left",
+                facing: Facing::Left,
+                skeleton_overlay: true,
+                ..ref_shot("master_ground_align_left", FullBodyAppearance::MasterV1)
             },
         ];
         for shot in master_shots {

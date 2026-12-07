@@ -805,4 +805,41 @@ mod tests {
         assert!(torso_bones.contains(&PELVIS.as_u8()));
         assert!(torso_bones.contains(&TORSO.as_u8()));
     }
+
+    #[test]
+    fn grounded_sole_aligns_with_collision_aabb_bottom() {
+        use crate::character_presentation::{
+            CHARACTER_COLLISION_FOOT_OVERLAP, SOLE_GROUND_ALIGN_TOLERANCE, skeleton_root,
+        };
+        use crate::skeleton_debug::CHARACTER_VISUAL_SCALE_115;
+        use purgatory_simulation::PLAYER_HALF_EXTENTS;
+
+        let body_center = [0.0_f32, 1.0];
+        let aabb_bottom = body_center[1] - PLAYER_HALF_EXTENTS[1];
+        let root = skeleton_root(body_center);
+        assert!(
+            (root[1] - (aabb_bottom + CHARACTER_COLLISION_FOOT_OVERLAP)).abs() < 1.0e-5,
+            "skeleton_root must apply the presentation foot overlap"
+        );
+
+        let def = humanoid_v0();
+        let mut local = LocalPose::from_bind(def);
+        local.get_mut(ROOT).unwrap().translation = root;
+        let mut world = WorldPose::new(def);
+        evaluate(def, &local, &mut world).unwrap();
+
+        let assets = assets();
+        let drawn = draw(&assets, &world, CHARACTER_VISUAL_SCALE_115, Facing::Right).unwrap();
+        let sole_y = drawn
+            .meshes
+            .iter()
+            .flat_map(|mesh| mesh.vertices.iter())
+            .map(|v| v.position[1])
+            .fold(f32::INFINITY, f32::min);
+        let delta = sole_y - aabb_bottom;
+        assert!(
+            delta.abs() <= SOLE_GROUND_ALIGN_TOLERANCE,
+            "Master V1 sole vs AABB bottom: sole={sole_y} aabb_bottom={aabb_bottom} delta={delta} tol={SOLE_GROUND_ALIGN_TOLERANCE}"
+        );
+    }
 }

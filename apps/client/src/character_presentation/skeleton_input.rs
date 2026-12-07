@@ -9,9 +9,16 @@ use purgatory_skeleton::{
 use super::state::{CharacterPresentationState, Facing, PresentationActivity, PresentationView};
 
 /// Presentation-only offset from the collision body's bottom edge, in world units.
-/// Calibrated so the current base character's lowest sole sits on the AABB bottom
-/// at the normal 1.15 presentation scale. Recalibrate if the base foot art changes.
-pub const CHARACTER_COLLISION_FOOT_OVERLAP: f32 = 0.141;
+///
+/// Calibrated for **Development Master V1**: art-space near-foot mesh min Y is
+/// ≈ `-0.006667` wu below `ROOT`. At the normal `1.15×` presentation scale,
+/// `OVERLAP ≈ 0.006667 × 1.15 ≈ 0.008` places that sole on the AABB bottom.
+/// Previous Full-Body V1 value was `0.141` (retired with that artwork).
+/// Gameplay `PLAYER_HALF_EXTENTS` are not resized to compensate for art.
+pub const CHARACTER_COLLISION_FOOT_OVERLAP: f32 = 0.008;
+
+/// Allowed |sole_y − AABB_bottom| at `1.15×` for Master V1 ground alignment.
+pub const SOLE_GROUND_ALIGN_TOLERANCE: f32 = 0.02;
 
 /// Equipment-independent pose input. Skeleton math still sees only Definition + local Pose.
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -337,7 +337,7 @@ impl Default for ArmPrototypeParams {
     fn default() -> Self {
         Self {
             mode: ArmPrototypeMode::Original,
-            full_body: super::full_body::FullBodyAppearance::Legacy,
+            full_body: super::full_body::FullBodyAppearance::MasterV1,
             wireframe: false,
             elbow: ElbowInspect::Off,
             forearm_radians: None,
@@ -2178,8 +2178,12 @@ mod tests {
 
     #[test]
     fn disabling_the_prototype_stays_on_the_rigid_path() {
-        assert!(ArmPrototypeParams::default().is_passthrough());
+        assert!(
+            !ArmPrototypeParams::default().is_passthrough(),
+            "Master V1 is the default presentation"
+        );
         let mut params = ArmPrototypeParams {
+            full_body: super::super::full_body::FullBodyAppearance::Legacy,
             correction: ElbowCorrection::Anatomical,
             pose_shading: true,
             landmarks: true,

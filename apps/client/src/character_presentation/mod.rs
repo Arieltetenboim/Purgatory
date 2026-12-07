@@ -49,9 +49,9 @@ pub(crate) use debug_visual::{
 };
 pub(crate) use full_body::{FullBodyAppearance, register_assets as register_full_body_assets};
 pub(crate) use oneshot_table::PresentationOneShotTable;
-#[cfg(test)]
-pub(crate) use skeleton_input::CHARACTER_COLLISION_FOOT_OVERLAP;
 pub(crate) use skeleton_input::skeleton_root;
+#[cfg(test)]
+pub(crate) use skeleton_input::{CHARACTER_COLLISION_FOOT_OVERLAP, SOLE_GROUND_ALIGN_TOLERANCE};
 pub(crate) use smooth_arm::{register_smooth_skin_texture, register_smooth_sleeve_texture};
 pub(crate) use state::{Facing, PresentationActivity, PresentationView, immunity_flash_visible};
 pub(crate) use weighted_mesh::{

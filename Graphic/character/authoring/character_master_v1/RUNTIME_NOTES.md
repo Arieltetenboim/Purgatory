@@ -4,6 +4,13 @@ Branch: `character/development-master-v1`
 Hardware/build: Windows, NVIDIA GeForce RTX 4050 Laptop GPU, Vulkan, debug client test profile  
 Capture: `cargo test -p purgatory-client capture_smooth_arm_frames -- --ignored`
 
+## Presentation consolidation / ground alignment
+
+- Development Master V1 is the **default** and only selectable character presentation.
+- Retired Full-Body V1 appearances remain in code for shared SmoothChain tests; their exclusive capture shots are no longer maintained.
+- `CHARACTER_COLLISION_FOOT_OVERLAP` recalibrated from `0.141` (Full-Body V1) to `0.008` for Master V1 sole ↔ AABB bottom at `1.15×` (tolerance `0.02` wu). Gameplay `PLAYER_HALF_EXTENTS` unchanged.
+- Synthetic proof: `master_v1::tests::grounded_sole_aligns_with_collision_aabb_bottom`.
+
 ## Anatomical continuity (this pass)
 
 **Proven root cause (torso–pelvis):** `base_torso` and `base_pelvis` shipped as rigid 4-vert quads with single-bone weights (`TORSO` / `PELVIS`). Under torso rotation the lower torso edge orbited the torso joint and separated from the pelvis. Owner = mesh weights / missing waist blend — not bind retarget, hierarchy evaluation, artwork overlap alone, or draw order.
