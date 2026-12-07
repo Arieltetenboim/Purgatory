@@ -437,6 +437,70 @@ impl CaptureApp {
         for shot in full_body_shots {
             self.save_full_body_shot(renderer, &full_body_directory, &shot)?;
         }
+        let master_directory = directory.join("master-v1");
+        std::fs::create_dir_all(&master_directory).map_err(|err| err.to_string())?;
+        let master_shots = [
+            ref_shot("master_neutral_right", FullBodyAppearance::MasterV1),
+            FullBodyShot {
+                name: "master_neutral_left",
+                facing: Facing::Left,
+                ..ref_shot("master_neutral_left", FullBodyAppearance::MasterV1)
+            },
+            FullBodyShot {
+                name: "master_elbow_60",
+                elbow_radians: Some(60.0_f32.to_radians()),
+                ..ref_shot("master_elbow_60", FullBodyAppearance::MasterV1)
+            },
+            FullBodyShot {
+                name: "master_elbow_90",
+                elbow_radians: Some(90.0_f32.to_radians()),
+                ..ref_shot("master_elbow_90", FullBodyAppearance::MasterV1)
+            },
+            FullBodyShot {
+                name: "master_knee_90",
+                knee_radians: Some(90.0_f32.to_radians()),
+                ..ref_shot("master_knee_90", FullBodyAppearance::MasterV1)
+            },
+            FullBodyShot {
+                name: "master_walk_right",
+                appearance: FullBodyAppearance::MasterV1,
+                facing: Facing::Right,
+                velocity: [1.0, 0.0],
+                grounded: true,
+                attack: false,
+                sample_t: 0.18,
+                skeleton_overlay: false,
+                elbow_radians: None,
+                knee_radians: None,
+            },
+            FullBodyShot {
+                name: "master_jump",
+                appearance: FullBodyAppearance::MasterV1,
+                facing: Facing::Right,
+                velocity: [0.0, 2.0],
+                grounded: false,
+                attack: false,
+                sample_t: 0.12,
+                skeleton_overlay: false,
+                elbow_radians: None,
+                knee_radians: None,
+            },
+            FullBodyShot {
+                name: "master_attack",
+                appearance: FullBodyAppearance::MasterV1,
+                facing: Facing::Right,
+                velocity: [0.0, 0.0],
+                grounded: true,
+                attack: true,
+                sample_t: 0.20,
+                skeleton_overlay: false,
+                elbow_radians: None,
+                knee_radians: None,
+            },
+        ];
+        for shot in master_shots {
+            self.save_full_body_shot(renderer, &master_directory, &shot)?;
+        }
         Ok(())
     }
 

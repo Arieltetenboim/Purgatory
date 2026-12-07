@@ -17,6 +17,7 @@ use crate::renderer::{DrawQuad, MeshSplice, SpriteTextureId};
 use crate::skeleton_debug::{sanitize_preview_scale, scale_about_root};
 
 use super::attachment_calib::{AttachmentCalibSnapshot, RigidAttachId};
+use super::master_v1;
 use super::smooth_chain::{self, SmoothChainSpec};
 use super::state::Facing;
 
@@ -81,10 +82,18 @@ pub(crate) enum FullBodyAppearance {
     Base,
     Cloth,
     Armored,
+    /// DEV-only Development Character Master V1 candidate (art-space bind).
+    MasterV1,
 }
 
 impl FullBodyAppearance {
-    pub(crate) const ALL: [Self; 4] = [Self::Legacy, Self::Base, Self::Cloth, Self::Armored];
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Legacy,
+        Self::Base,
+        Self::Cloth,
+        Self::Armored,
+        Self::MasterV1,
+    ];
 
     pub(crate) const fn calibration_key(self) -> &'static str {
         match self {
@@ -92,6 +101,7 @@ impl FullBodyAppearance {
             Self::Base => "base",
             Self::Cloth => "cloth",
             Self::Armored => "armored",
+            Self::MasterV1 => "master_v1",
         }
     }
 
@@ -101,6 +111,7 @@ impl FullBodyAppearance {
             Self::Base => "Full-body anatomical",
             Self::Cloth => "Full-body cloth",
             Self::Armored => "Full-body leather armor",
+            Self::MasterV1 => "DEV Master V1 candidate",
         }
     }
 }
@@ -157,15 +168,18 @@ impl FullBodyLayer {
     }
 
     pub(crate) fn available_in(self, appearance: FullBodyAppearance) -> bool {
-        use FullBodyAppearance::{Armored, Base, Cloth, Legacy};
+        use FullBodyAppearance::{Armored, Base, Cloth, Legacy, MasterV1};
         use RigidAttachId::*;
+        if appearance == MasterV1 || appearance == Legacy {
+            return false;
+        }
         match self {
             Self::Rigid(FootNear | FootFar) => appearance == Base,
             Self::Rigid(BootNear | BootFar | HairBack | HairFront | ClothVest | Trousers) => {
                 matches!(appearance, Cloth | Armored)
             }
             Self::Rigid(LeatherChest | BeltTunic | Bracer | Pauldron) => appearance == Armored,
-            _ => appearance != Legacy,
+            _ => true,
         }
     }
 
@@ -177,7 +191,10 @@ impl FullBodyLayer {
     }
 
     pub(crate) fn asset_id(self, appearance: FullBodyAppearance) -> &'static str {
-        let base = appearance == FullBodyAppearance::Base;
+        let base = matches!(
+            appearance,
+            FullBodyAppearance::Base | FullBodyAppearance::MasterV1
+        );
         match (self, base) {
             (Self::Rigid(id), _) => id.as_str(),
             (Self::FarArm, true) => "arm_far",
@@ -244,7 +261,7 @@ pub(crate) fn register_assets(assets: &mut AssetRuntime) -> Result<(), String> {
     for asset in ASSETS {
         assets.register_png(&format!("{PREFIX}{}", asset.id), asset.png)?;
     }
-    Ok(())
+    master_v1::register_assets(assets)
 }
 
 #[derive(Clone, Copy)]
@@ -331,6 +348,9 @@ pub(crate) fn draw_with_calib(
     if appearance == FullBodyAppearance::Legacy {
         return None;
     }
+    if appearance == FullBodyAppearance::MasterV1 {
+        return master_v1::draw(assets, world, preview_scale, facing);
+    }
     let started = Instant::now();
     let scale = sanitize_preview_scale(preview_scale);
     let mut quads = Vec::with_capacity(14);
@@ -351,7 +371,7 @@ pub(crate) fn draw_with_calib(
             ChainSpec::near_leg([92.0, 141.0], [[52.0, 7.0], [43.0, 65.0], [35.0, 132.0]]),
             ChainSpec::far_leg([81.0, 139.0], [[43.0, 7.0], [39.0, 65.0], [35.0, 130.0]]),
         ),
-        FullBodyAppearance::Legacy => unreachable!(),
+        FullBodyAppearance::Legacy | FullBodyAppearance::MasterV1 => unreachable!(),
     };
 
     let layer_order = calib
@@ -541,7 +561,11 @@ mod tests {
     #[test]
     fn extracted_assets_decode_and_have_clean_transparent_corners() {
         let assets = assets();
-        assert_eq!(assets.resource_count(), ASSETS.len());
+        // Full-body V1 assets plus the DEV Master V1 candidate textures.
+        assert_eq!(
+            assets.resource_count(),
+            ASSETS.len() + super::master_v1::ASSET_COUNT
+        );
         let manifest: serde_json::Value = serde_json::from_str(include_str!(
             "../../../../Graphic/character/authoring/full_body_v1/manifest.json"
         ))

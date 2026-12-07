@@ -742,8 +742,12 @@ fn isolate_full_body_limb(
     appearance: super::full_body::FullBodyAppearance,
     limb: super::weighted_mesh::LimbTarget,
 ) {
-    let layer = super::full_body::FullBodyLayer::for_limb(limb);
-    let texture = super::full_body::texture(assets, layer.asset_id(appearance));
+    let texture = if appearance == super::full_body::FullBodyAppearance::MasterV1 {
+        super::master_v1::texture(assets, super::master_v1::limb_asset_id(limb))
+    } else {
+        let layer = super::full_body::FullBodyLayer::for_limb(limb);
+        super::full_body::texture(assets, layer.asset_id(appearance))
+    };
     full.meshes.retain(|mesh| Some(mesh.texture) == texture);
     if let Some(mesh) = full.meshes.first_mut() {
         // The isolated mesh is now drawn without any of the original rigid quads.

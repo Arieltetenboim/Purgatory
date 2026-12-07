@@ -1,0 +1,582 @@
+{
+  "schema": "offline_poc_v1_NOT_engine_manifest",
+  "canvas_px": [
+    340,
+    660
+  ],
+  "source_crop_to_canvas_offset_px": [
+    25,
+    0
+  ],
+  "pixels_per_unit": 600,
+  "authored_facing": "right_three_quarter",
+  "root_px": [
+    176.0,
+    643.0
+  ],
+  "bones": [
+    {
+      "id": 0,
+      "name": "ROOT",
+      "parent": null,
+      "origin_px": [
+        176.0,
+        643.0
+      ],
+      "origin_wu": [
+        0.0,
+        -0.0
+      ]
+    },
+    {
+      "id": 1,
+      "name": "PELVIS",
+      "parent": 0,
+      "origin_px": [
+        191.0,
+        434.0
+      ],
+      "origin_wu": [
+        0.025,
+        0.34833333333333333
+      ]
+    },
+    {
+      "id": 2,
+      "name": "TORSO",
+      "parent": 1,
+      "origin_px": [
+        190.0,
+        320.0
+      ],
+      "origin_wu": [
+        0.023333333333333334,
+        0.5383333333333333
+      ]
+    },
+    {
+      "id": 3,
+      "name": "HEAD",
+      "parent": 2,
+      "origin_px": [
+        175.0,
+        258.0
+      ],
+      "origin_wu": [
+        -0.0016666666666666668,
+        0.6416666666666667
+      ]
+    },
+    {
+      "id": 4,
+      "name": "UPPER_ARM_FRONT",
+      "parent": 2,
+      "origin_px": [
+        136.0,
+        300.0
+      ],
+      "origin_wu": [
+        -0.06666666666666667,
+        0.5716666666666667
+      ]
+    },
+    {
+      "id": 5,
+      "name": "LOWER_ARM_FRONT",
+      "parent": 4,
+      "origin_px": [
+        106.0,
+        369.0
+      ],
+      "origin_wu": [
+        -0.11666666666666667,
+        0.45666666666666667
+      ]
+    },
+    {
+      "id": 6,
+      "name": "HAND_FRONT",
+      "parent": 5,
+      "origin_px": [
+        87.0,
+        439.0
+      ],
+      "origin_wu": [
+        -0.14833333333333334,
+        0.34
+      ]
+    },
+    {
+      "id": 7,
+      "name": "UPPER_ARM_BACK",
+      "parent": 2,
+      "origin_px": [
+        224.0,
+        297.0
+      ],
+      "origin_wu": [
+        0.08,
+        0.5766666666666667
+      ]
+    },
+    {
+      "id": 8,
+      "name": "LOWER_ARM_BACK",
+      "parent": 7,
+      "origin_px": [
+        243.0,
+        366.0
+      ],
+      "origin_wu": [
+        0.11166666666666666,
+        0.46166666666666667
+      ]
+    },
+    {
+      "id": 9,
+      "name": "HAND_BACK",
+      "parent": 8,
+      "origin_px": [
+        266.0,
+        439.0
+      ],
+      "origin_wu": [
+        0.15,
+        0.34
+      ]
+    },
+    {
+      "id": 10,
+      "name": "UPPER_LEG_FRONT",
+      "parent": 1,
+      "origin_px": [
+        168.0,
+        445.0
+      ],
+      "origin_wu": [
+        -0.013333333333333334,
+        0.33
+      ]
+    },
+    {
+      "id": 11,
+      "name": "LOWER_LEG_FRONT",
+      "parent": 10,
+      "origin_px": [
+        141.0,
+        524.0
+      ],
+      "origin_wu": [
+        -0.058333333333333334,
+        0.19833333333333333
+      ]
+    },
+    {
+      "id": 12,
+      "name": "FOOT_FRONT",
+      "parent": 11,
+      "origin_px": [
+        119.0,
+        605.0
+      ],
+      "origin_wu": [
+        -0.095,
+        0.06333333333333334
+      ]
+    },
+    {
+      "id": 13,
+      "name": "UPPER_LEG_BACK",
+      "parent": 1,
+      "origin_px": [
+        219.0,
+        445.0
+      ],
+      "origin_wu": [
+        0.07166666666666667,
+        0.33
+      ]
+    },
+    {
+      "id": 14,
+      "name": "LOWER_LEG_BACK",
+      "parent": 13,
+      "origin_px": [
+        222.0,
+        524.0
+      ],
+      "origin_wu": [
+        0.07666666666666666,
+        0.19833333333333333
+      ]
+    },
+    {
+      "id": 15,
+      "name": "FOOT_BACK",
+      "parent": 14,
+      "origin_px": [
+        221.0,
+        604.0
+      ],
+      "origin_wu": [
+        0.075,
+        0.065
+      ]
+    }
+  ],
+  "draw_order": [
+    "hand_far",
+    "arm_far",
+    "foot_far",
+    "leg_far",
+    "foot_near",
+    "leg_near",
+    "base_pelvis",
+    "base_torso",
+    "base_head",
+    "hand_near",
+    "arm_near"
+  ],
+  "components": {
+    "hand_far": {
+      "file": "textures/hand_far.png",
+      "crop_xywh": [
+        251,
+        424,
+        42,
+        47
+      ],
+      "draw_order": 0,
+      "deformation": "rigid",
+      "side": "far",
+      "bone_ids": [
+        9
+      ],
+      "pivot_px_crop": [
+        15.0,
+        15.0
+      ],
+      "landmarks_px_crop": {
+        "HAND_BACK": [
+          15.0,
+          15.0
+        ]
+      }
+    },
+    "arm_far": {
+      "file": "textures/arm_far.png",
+      "crop_xywh": [
+        200,
+        273,
+        80,
+        174
+      ],
+      "draw_order": 1,
+      "deformation": "weighted_two_bone",
+      "side": "far",
+      "bone_ids": [
+        7,
+        8,
+        9
+      ],
+      "pivot_px_crop": [
+        24.0,
+        24.0
+      ],
+      "landmarks_px_crop": {
+        "UPPER_ARM_BACK": [
+          24.0,
+          24.0
+        ],
+        "LOWER_ARM_BACK": [
+          43.0,
+          93.0
+        ],
+        "HAND_BACK": [
+          66.0,
+          166.0
+        ]
+      }
+    },
+    "foot_far": {
+      "file": "textures/foot_far.png",
+      "crop_xywh": [
+        191,
+        582,
+        94,
+        59
+      ],
+      "draw_order": 2,
+      "deformation": "rigid",
+      "side": "far",
+      "bone_ids": [
+        15
+      ],
+      "pivot_px_crop": [
+        30.0,
+        22.0
+      ],
+      "landmarks_px_crop": {
+        "FOOT_BACK": [
+          30.0,
+          22.0
+        ]
+      }
+    },
+    "leg_far": {
+      "file": "textures/leg_far.png",
+      "crop_xywh": [
+        186,
+        414,
+        70,
+        198
+      ],
+      "draw_order": 3,
+      "deformation": "weighted_two_bone",
+      "side": "far",
+      "bone_ids": [
+        13,
+        14,
+        15
+      ],
+      "pivot_px_crop": [
+        33.0,
+        31.0
+      ],
+      "landmarks_px_crop": {
+        "UPPER_LEG_BACK": [
+          33.0,
+          31.0
+        ],
+        "LOWER_LEG_BACK": [
+          36.0,
+          110.0
+        ],
+        "FOOT_BACK": [
+          35.0,
+          190.0
+        ]
+      }
+    },
+    "foot_near": {
+      "file": "textures/foot_near.png",
+      "crop_xywh": [
+        83,
+        584,
+        82,
+        63
+      ],
+      "draw_order": 4,
+      "deformation": "rigid",
+      "side": "near",
+      "bone_ids": [
+        12
+      ],
+      "pivot_px_crop": [
+        36.0,
+        21.0
+      ],
+      "landmarks_px_crop": {
+        "FOOT_FRONT": [
+          36.0,
+          21.0
+        ]
+      }
+    },
+    "leg_near": {
+      "file": "textures/leg_near.png",
+      "crop_xywh": [
+        92,
+        411,
+        109,
+        201
+      ],
+      "draw_order": 5,
+      "deformation": "weighted_two_bone",
+      "side": "near",
+      "bone_ids": [
+        10,
+        11,
+        12
+      ],
+      "pivot_px_crop": [
+        76.0,
+        34.0
+      ],
+      "landmarks_px_crop": {
+        "UPPER_LEG_FRONT": [
+          76.0,
+          34.0
+        ],
+        "LOWER_LEG_FRONT": [
+          49.0,
+          113.0
+        ],
+        "FOOT_FRONT": [
+          27.0,
+          194.0
+        ]
+      }
+    },
+    "base_pelvis": {
+      "file": "textures/base_pelvis.png",
+      "crop_xywh": [
+        135,
+        396,
+        109,
+        56
+      ],
+      "draw_order": 6,
+      "deformation": "rigid",
+      "side": "shared",
+      "bone_ids": [
+        1
+      ],
+      "pivot_px_crop": [
+        56.0,
+        38.0
+      ],
+      "landmarks_px_crop": {
+        "PELVIS": [
+          56.0,
+          38.0
+        ],
+        "UPPER_LEG_FRONT": [
+          33.0,
+          49.0
+        ],
+        "UPPER_LEG_BACK": [
+          84.0,
+          49.0
+        ]
+      }
+    },
+    "base_torso": {
+      "file": "textures/base_torso.png",
+      "crop_xywh": [
+        117,
+        231,
+        136,
+        222
+      ],
+      "draw_order": 7,
+      "deformation": "rigid",
+      "side": "shared",
+      "bone_ids": [
+        2
+      ],
+      "pivot_px_crop": [
+        73.0,
+        89.0
+      ],
+      "landmarks_px_crop": {
+        "TORSO": [
+          73.0,
+          89.0
+        ],
+        "PELVIS": [
+          74.0,
+          203.0
+        ],
+        "HEAD": [
+          58.0,
+          27.0
+        ],
+        "UPPER_ARM_FRONT": [
+          19.0,
+          69.0
+        ],
+        "UPPER_ARM_BACK": [
+          107.0,
+          66.0
+        ]
+      }
+    },
+    "base_head": {
+      "file": "textures/base_head.png",
+      "crop_xywh": [
+        57,
+        17,
+        246,
+        248
+      ],
+      "draw_order": 8,
+      "deformation": "rigid",
+      "side": "shared",
+      "bone_ids": [
+        3
+      ],
+      "pivot_px_crop": [
+        118.0,
+        241.0
+      ],
+      "landmarks_px_crop": {
+        "HEAD": [
+          118.0,
+          241.0
+        ]
+      }
+    },
+    "hand_near": {
+      "file": "textures/hand_near.png",
+      "crop_xywh": [
+        65,
+        427,
+        56,
+        57
+      ],
+      "draw_order": 9,
+      "deformation": "rigid",
+      "side": "near",
+      "bone_ids": [
+        6
+      ],
+      "pivot_px_crop": [
+        22.0,
+        12.0
+      ],
+      "landmarks_px_crop": {
+        "HAND_FRONT": [
+          22.0,
+          12.0
+        ]
+      }
+    },
+    "arm_near": {
+      "file": "textures/arm_near.png",
+      "crop_xywh": [
+        65,
+        271,
+        96,
+        175
+      ],
+      "draw_order": 10,
+      "deformation": "weighted_two_bone",
+      "side": "near",
+      "bone_ids": [
+        4,
+        5,
+        6
+      ],
+      "pivot_px_crop": [
+        71.0,
+        29.0
+      ],
+      "landmarks_px_crop": {
+        "UPPER_ARM_FRONT": [
+          71.0,
+          29.0
+        ],
+        "LOWER_ARM_FRONT": [
+          41.0,
+          98.0
+        ],
+        "HAND_FRONT": [
+          22.0,
+          168.0
+        ]
+      }
+    }
+  },
+  "source": "Manual vector reconstruction from original concept crop; hidden surfaces and neutral pose are inferred."
+}

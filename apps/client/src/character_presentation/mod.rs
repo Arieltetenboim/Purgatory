@@ -23,6 +23,7 @@ mod compose;
 mod debug_visual;
 mod draw_order;
 mod full_body;
+mod master_v1;
 mod oneshot_table;
 mod preview;
 mod resolve;

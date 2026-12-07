@@ -498,6 +498,21 @@ pub(crate) struct WeightedVertex {
 
 impl WeightedVertex {
     #[must_use]
+    pub(crate) fn new(
+        position: [f32; 2],
+        uv: [f32; 2],
+        influences: [Influence; MAX_INFLUENCES],
+        influence_count: u8,
+    ) -> Self {
+        Self {
+            position,
+            uv,
+            influences,
+            influence_count,
+        }
+    }
+
+    #[must_use]
     pub(crate) fn influence_slice(&self) -> &[Influence] {
         &self.influences[..usize::from(self.influence_count)]
     }

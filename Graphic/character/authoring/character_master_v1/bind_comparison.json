@@ -1,0 +1,245 @@
+{
+  "note": "Existing art-first branch bind differs from proposed source art rest. Existing far lower arm has +0.50 rad local rotation; proposed source bone axes use zero world rotations. Values not drop-in compatible. Do not replace engine bind automatically.",
+  "bones": [
+    {
+      "bone": "ROOT",
+      "proposed_art_local_translation_wu": [
+        0.0,
+        -0.0
+      ],
+      "inspected_repo_local_translation_wu": [
+        0,
+        0
+      ],
+      "difference_wu": [
+        0.0,
+        -0.0
+      ]
+    },
+    {
+      "bone": "PELVIS",
+      "proposed_art_local_translation_wu": [
+        0.025,
+        0.34833333333333333
+      ],
+      "inspected_repo_local_translation_wu": [
+        0,
+        0.37
+      ],
+      "difference_wu": [
+        0.025,
+        -0.021666666666666667
+      ]
+    },
+    {
+      "bone": "TORSO",
+      "proposed_art_local_translation_wu": [
+        -0.001666666666666667,
+        0.19
+      ],
+      "inspected_repo_local_translation_wu": [
+        0,
+        0.2
+      ],
+      "difference_wu": [
+        -0.001666666666666667,
+        -0.010000000000000009
+      ]
+    },
+    {
+      "bone": "HEAD",
+      "proposed_art_local_translation_wu": [
+        -0.025,
+        0.10333333333333339
+      ],
+      "inspected_repo_local_translation_wu": [
+        0,
+        0.2
+      ],
+      "difference_wu": [
+        -0.025,
+        -0.09666666666666662
+      ]
+    },
+    {
+      "bone": "UPPER_ARM_FRONT",
+      "proposed_art_local_translation_wu": [
+        -0.09,
+        0.033333333333333326
+      ],
+      "inspected_repo_local_translation_wu": [
+        -0.09,
+        0.06
+      ],
+      "difference_wu": [
+        0.0,
+        -0.026666666666666672
+      ]
+    },
+    {
+      "bone": "LOWER_ARM_FRONT",
+      "proposed_art_local_translation_wu": [
+        -0.05,
+        -0.11499999999999999
+      ],
+      "inspected_repo_local_translation_wu": [
+        0,
+        -0.123
+      ],
+      "difference_wu": [
+        -0.05,
+        0.008000000000000007
+      ]
+    },
+    {
+      "bone": "HAND_FRONT",
+      "proposed_art_local_translation_wu": [
+        -0.031666666666666676,
+        -0.11666666666666664
+      ],
+      "inspected_repo_local_translation_wu": [
+        0,
+        -0.132
+      ],
+      "difference_wu": [
+        -0.031666666666666676,
+        0.015333333333333365
+      ]
+    },
+    {
+      "bone": "UPPER_ARM_BACK",
+      "proposed_art_local_translation_wu": [
+        0.05666666666666667,
+        0.03833333333333333
+      ],
+      "inspected_repo_local_translation_wu": [
+        0.09,
+        0.06
+      ],
+      "difference_wu": [
+        -0.033333333333333326,
+        -0.021666666666666667
+      ]
+    },
+    {
+      "bone": "LOWER_ARM_BACK",
+      "proposed_art_local_translation_wu": [
+        0.03166666666666666,
+        -0.11499999999999999
+      ],
+      "inspected_repo_local_translation_wu": [
+        0,
+        -0.123
+      ],
+      "difference_wu": [
+        0.03166666666666666,
+        0.008000000000000007
+      ]
+    },
+    {
+      "bone": "HAND_BACK",
+      "proposed_art_local_translation_wu": [
+        0.03833333333333333,
+        -0.12166666666666665
+      ],
+      "inspected_repo_local_translation_wu": [
+        0,
+        -0.132
+      ],
+      "difference_wu": [
+        0.03833333333333333,
+        0.010333333333333361
+      ]
+    },
+    {
+      "bone": "UPPER_LEG_FRONT",
+      "proposed_art_local_translation_wu": [
+        -0.03833333333333334,
+        -0.018333333333333313
+      ],
+      "inspected_repo_local_translation_wu": [
+        -0.05,
+        -0.06
+      ],
+      "difference_wu": [
+        0.011666666666666665,
+        0.041666666666666685
+      ]
+    },
+    {
+      "bone": "LOWER_LEG_FRONT",
+      "proposed_art_local_translation_wu": [
+        -0.045,
+        -0.13166666666666668
+      ],
+      "inspected_repo_local_translation_wu": [
+        0,
+        -0.14
+      ],
+      "difference_wu": [
+        -0.045,
+        0.008333333333333331
+      ]
+    },
+    {
+      "bone": "FOOT_FRONT",
+      "proposed_art_local_translation_wu": [
+        -0.03666666666666667,
+        -0.135
+      ],
+      "inspected_repo_local_translation_wu": [
+        0,
+        -0.167
+      ],
+      "difference_wu": [
+        -0.03666666666666667,
+        0.032
+      ]
+    },
+    {
+      "bone": "UPPER_LEG_BACK",
+      "proposed_art_local_translation_wu": [
+        0.04666666666666667,
+        -0.018333333333333313
+      ],
+      "inspected_repo_local_translation_wu": [
+        0.05,
+        -0.06
+      ],
+      "difference_wu": [
+        -0.003333333333333334,
+        0.041666666666666685
+      ]
+    },
+    {
+      "bone": "LOWER_LEG_BACK",
+      "proposed_art_local_translation_wu": [
+        0.0049999999999999906,
+        -0.13166666666666668
+      ],
+      "inspected_repo_local_translation_wu": [
+        0,
+        -0.14
+      ],
+      "difference_wu": [
+        0.0049999999999999906,
+        0.008333333333333331
+      ]
+    },
+    {
+      "bone": "FOOT_BACK",
+      "proposed_art_local_translation_wu": [
+        -0.0016666666666666635,
+        -0.13333333333333333
+      ],
+      "inspected_repo_local_translation_wu": [
+        0,
+        -0.167
+      ],
+      "difference_wu": [
+        -0.0016666666666666635,
+        0.03366666666666668
+      ]
+    }
+  ]
+}
