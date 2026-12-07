@@ -59,6 +59,8 @@ struct FullBodyShot {
     elbow_radians: Option<f32>,
     /// Controlled near-knee flexion (radians). `None` leaves the sampled clip.
     knee_radians: Option<f32>,
+    /// Controlled torso twist (radians). `None` leaves the sampled clip.
+    torso_radians: Option<f32>,
 }
 
 struct CaptureApp {
@@ -268,6 +270,7 @@ impl CaptureApp {
             skeleton_overlay: false,
             elbow_radians: None,
             knee_radians: None,
+            torso_radians: None,
         };
         let full_body_shots = [
             ref_shot("base_reference_right", FullBodyAppearance::Base),
@@ -348,6 +351,7 @@ impl CaptureApp {
                 skeleton_overlay: false,
                 elbow_radians: None,
                 knee_radians: None,
+                torso_radians: None,
             },
             FullBodyShot {
                 name: "armored_jump_right",
@@ -360,6 +364,7 @@ impl CaptureApp {
                 skeleton_overlay: false,
                 elbow_radians: None,
                 knee_radians: None,
+                torso_radians: None,
             },
             FullBodyShot {
                 name: "armored_attack_right",
@@ -372,6 +377,7 @@ impl CaptureApp {
                 skeleton_overlay: false,
                 elbow_radians: None,
                 knee_radians: None,
+                torso_radians: None,
             },
             FullBodyShot {
                 name: "armored_walk_left",
@@ -384,6 +390,7 @@ impl CaptureApp {
                 skeleton_overlay: false,
                 elbow_radians: None,
                 knee_radians: None,
+                torso_radians: None,
             },
             FullBodyShot {
                 name: "armored_walk_transition_a",
@@ -396,6 +403,7 @@ impl CaptureApp {
                 skeleton_overlay: false,
                 elbow_radians: None,
                 knee_radians: None,
+                torso_radians: None,
             },
             FullBodyShot {
                 name: "armored_walk_transition_b",
@@ -408,6 +416,7 @@ impl CaptureApp {
                 skeleton_overlay: false,
                 elbow_radians: None,
                 knee_radians: None,
+                torso_radians: None,
             },
             FullBodyShot {
                 name: "base_jump_bare_feet",
@@ -420,6 +429,7 @@ impl CaptureApp {
                 skeleton_overlay: false,
                 elbow_radians: None,
                 knee_radians: None,
+                torso_radians: None,
             },
             FullBodyShot {
                 name: "base_depth_right",
@@ -432,6 +442,7 @@ impl CaptureApp {
                 skeleton_overlay: false,
                 elbow_radians: None,
                 knee_radians: None,
+                torso_radians: None,
             },
         ];
         for shot in full_body_shots {
@@ -472,6 +483,7 @@ impl CaptureApp {
                 skeleton_overlay: false,
                 elbow_radians: None,
                 knee_radians: None,
+                torso_radians: None,
             },
             FullBodyShot {
                 name: "master_jump",
@@ -484,6 +496,7 @@ impl CaptureApp {
                 skeleton_overlay: false,
                 elbow_radians: None,
                 knee_radians: None,
+                torso_radians: None,
             },
             FullBodyShot {
                 name: "master_attack",
@@ -496,6 +509,18 @@ impl CaptureApp {
                 skeleton_overlay: false,
                 elbow_radians: None,
                 knee_radians: None,
+                torso_radians: None,
+            },
+            FullBodyShot {
+                name: "master_torso_35",
+                torso_radians: Some(35.0_f32.to_radians()),
+                ..ref_shot("master_torso_35", FullBodyAppearance::MasterV1)
+            },
+            FullBodyShot {
+                name: "master_torso_35_left",
+                facing: Facing::Left,
+                torso_radians: Some(35.0_f32.to_radians()),
+                ..ref_shot("master_torso_35_left", FullBodyAppearance::MasterV1)
             },
         ];
         for shot in master_shots {
@@ -558,9 +583,11 @@ impl CaptureApp {
         }
         meshes.extend(draw.extra_meshes);
 
-        // Knee inspect: rebuild the near-leg chain from a flexed local pose when requested.
+        // Joint inspect: rebuild from a controlled local pose when requested.
         let mut overlay_world = None;
-        if shot.knee_radians.is_some() || shot.skeleton_overlay {
+        let needs_pose_override =
+            shot.knee_radians.is_some() || shot.torso_radians.is_some() || shot.skeleton_overlay;
+        if needs_pose_override {
             let def = purgatory_skeleton::humanoid_v0();
             let mut local = entry.prepared().local.clone();
             if let Some(knee) = shot.knee_radians {
@@ -575,10 +602,16 @@ impl CaptureApp {
                     .ok_or("lower_arm_front")?
                     .rotation = elbow;
             }
+            if let Some(torso) = shot.torso_radians {
+                local
+                    .get_mut(purgatory_skeleton::TORSO)
+                    .ok_or("torso")?
+                    .rotation = torso;
+            }
             let mut world = purgatory_skeleton::WorldPose::new(def);
             purgatory_skeleton::evaluate(def, &local, &mut world)
                 .map_err(|err| format!("{} evaluate: {err:?}", shot.name))?;
-            if shot.knee_radians.is_some() {
+            if shot.knee_radians.is_some() || shot.torso_radians.is_some() {
                 let flexed = super::full_body::draw(
                     &self.assets,
                     &world,

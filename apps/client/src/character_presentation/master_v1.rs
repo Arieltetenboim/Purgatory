@@ -3,12 +3,17 @@
 //! Vertices are authored in art-space bind-world. Skinning uses art-space
 //! inverse binds plus local pose deltas retargeted from the live Humanoid V0
 //! pose. This does not replace the frozen engine bind or Full-Body V1 art.
+//!
+//! Anatomical continuity: `base_torso` is densified at load and weighted across
+//! `PELVIS`↔`TORSO` so the waist stays attached under torso twist. See
+//! `docs/CHARACTER_SKELETON_ARCHITECTURE.md`.
 
 use std::sync::OnceLock;
 use std::time::Instant;
 
 use purgatory_skeleton::{
-    BONE_COUNT, BoneIndex, BoneTransform, LocalPose, ROOT, WorldPose, evaluate, humanoid_v0,
+    BONE_COUNT, BoneIndex, BoneTransform, LocalPose, PELVIS, ROOT, TORSO, WorldPose, evaluate,
+    humanoid_v0,
 };
 
 use crate::asset_runtime::AssetRuntime;
@@ -37,6 +42,10 @@ const DRAW_ORDER: &[&str] = &[
     "hand_near",
     "arm_near",
 ];
+
+/// Vertical densify rows for `base_torso` so waist vertices can blend PELVIS↔TORSO.
+/// Source package ships a rigid 4-vert torso quad; continuity is a runtime contract.
+const TORSO_WAIST_ROWS: usize = 8;
 
 /// Art-space local bind translations (wu). All rotations are zero; far forearm
 /// does **not** carry the engine's +0.50 rad bind twist. Source:
@@ -177,16 +186,143 @@ fn load_catalog() -> Result<Catalog, String> {
         .get("components")
         .and_then(|value| value.as_object())
         .ok_or_else(|| "master_v1 mesh.json missing components".to_string())?;
+    let bind = art_bind_world();
+    let y_pelvis = bind
+        .get(PELVIS)
+        .ok_or_else(|| "art bind missing PELVIS".to_string())?
+        .translation[1];
+    let y_torso = bind
+        .get(TORSO)
+        .ok_or_else(|| "art bind missing TORSO".to_string())?
+        .translation[1];
     let mut layers = Vec::with_capacity(DRAW_ORDER.len());
     for &id in DRAW_ORDER {
         let component = components
             .get(id)
             .ok_or_else(|| format!("master_v1 missing component {id}"))?;
-        let mesh =
+        let mut mesh =
             parse_component(component).map_err(|err| format!("master_v1 component {id}: {err}"))?;
+        if id == "base_torso" {
+            mesh = densify_torso_waist_blend(&mesh, y_pelvis, y_torso)
+                .map_err(|err| format!("master_v1 torso waist blend: {err}"))?;
+        }
         layers.push(LayerMesh { id, mesh });
     }
     Ok(Catalog { layers })
+}
+
+/// Replace a rigid torso quad with a vertically densified strip whose lower
+/// vertices follow PELVIS and upper vertices follow TORSO. No per-frame offsets.
+fn densify_torso_waist_blend(
+    source: &WeightedMesh,
+    y_pelvis: f32,
+    y_torso: f32,
+) -> Result<WeightedMesh, String> {
+    if source.vertices().len() != 4 {
+        return Err(format!(
+            "expected rigid torso quad, got {} verts",
+            source.vertices().len()
+        ));
+    }
+    let mut x_min = f32::INFINITY;
+    let mut x_max = f32::NEG_INFINITY;
+    let mut y_min = f32::INFINITY;
+    let mut y_max = f32::NEG_INFINITY;
+    for vertex in source.vertices() {
+        x_min = x_min.min(vertex.position[0]);
+        x_max = x_max.max(vertex.position[0]);
+        y_min = y_min.min(vertex.position[1]);
+        y_max = y_max.max(vertex.position[1]);
+    }
+    if !(x_max > x_min && y_max > y_min) {
+        return Err("degenerate torso bounds".to_string());
+    }
+    let rows = TORSO_WAIST_ROWS.max(2);
+    let mut vertices = Vec::with_capacity(rows * 2);
+    for row in 0..rows {
+        let v = row as f32 / (rows - 1) as f32;
+        let y = y_max + (y_min - y_max) * v;
+        let (w_torso, w_pelvis) = torso_pelvis_weights(y, y_pelvis, y_torso);
+        for &(x, u) in &[(x_min, 0.0_f32), (x_max, 1.0_f32)] {
+            vertices.push(dual_influence_vertex(
+                [x, y],
+                [u, v],
+                TORSO,
+                w_torso,
+                PELVIS,
+                w_pelvis,
+            ));
+        }
+    }
+    let mut indices = Vec::with_capacity((rows - 1) * 6);
+    for row in 0..(rows - 1) {
+        let i0 = (row * 2) as u16;
+        let i1 = i0 + 1;
+        let i2 = i0 + 2;
+        let i3 = i0 + 3;
+        // Match parse_component winding (CCW in +Y-up after offline flip).
+        indices.extend_from_slice(&[i0, i2, i1, i1, i2, i3]);
+    }
+    WeightedMesh::try_new(vertices, indices, usize::from(BONE_COUNT))
+        .map_err(|err| format!("{err:?}"))
+}
+
+fn torso_pelvis_weights(y: f32, y_pelvis: f32, y_torso: f32) -> (f32, f32) {
+    if y_torso <= y_pelvis {
+        return (1.0, 0.0);
+    }
+    // Keep the painted waist / lower shirt on PELVIS. Blend only in the upper
+    // third of the pelvis→torso span so the chest can twist without opening a
+    // silhouette notch above the hips.
+    let span = y_torso - y_pelvis;
+    let blend_lo = y_pelvis + span * 0.62;
+    let blend_hi = y_torso;
+    if y <= blend_lo {
+        return (0.0, 1.0);
+    }
+    if y >= blend_hi {
+        return (1.0, 0.0);
+    }
+    let t = ((y - blend_lo) / (blend_hi - blend_lo)).clamp(0.0, 1.0);
+    let t = t * t * (3.0 - 2.0 * t);
+    (t, 1.0 - t)
+}
+
+fn dual_influence_vertex(
+    position: [f32; 2],
+    uv: [f32; 2],
+    bone_a: BoneIndex,
+    weight_a: f32,
+    bone_b: BoneIndex,
+    weight_b: f32,
+) -> WeightedVertex {
+    let mut stored = [Influence {
+        bone: BoneIndex::from_u8(0),
+        weight: 0.0,
+    }; MAX_INFLUENCES];
+    if weight_b <= f32::EPSILON {
+        stored[0] = Influence {
+            bone: bone_a,
+            weight: 1.0,
+        };
+        return WeightedVertex::new(position, uv, stored, 1);
+    }
+    if weight_a <= f32::EPSILON {
+        stored[0] = Influence {
+            bone: bone_b,
+            weight: 1.0,
+        };
+        return WeightedVertex::new(position, uv, stored, 1);
+    }
+    stored[0] = Influence {
+        bone: bone_a,
+        weight: weight_a,
+    };
+    stored[1] = Influence {
+        bone: bone_b,
+        weight: weight_b,
+    };
+    WeightedVertex::new(position, uv, stored, 2)
 }
 
 fn parse_component(component: &serde_json::Value) -> Result<WeightedMesh, String> {
@@ -402,7 +538,13 @@ fn elapsed_us(started: Instant) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use purgatory_skeleton::{LOWER_ARM_FRONT, LocalPose, evaluate, humanoid_v0};
+    use purgatory_skeleton::{
+        HAND_FRONT, HEAD, LOWER_ARM_FRONT, LOWER_LEG_FRONT, LocalPose, UPPER_ARM_FRONT,
+        UPPER_LEG_FRONT, evaluate, humanoid_v0,
+    };
+
+    /// Source package verts (1596) replace rigid torso 4 with densified strip.
+    const EXPECTED_VERTS: u32 = (1596 - 4 + TORSO_WAIST_ROWS * 2) as u32;
 
     fn assets() -> AssetRuntime {
         let mut assets = AssetRuntime::new();
@@ -416,6 +558,56 @@ mod tests {
         let mut world = WorldPose::new(def);
         evaluate(def, &local, &mut world).unwrap();
         world
+    }
+
+    fn layer_index(id: &str) -> usize {
+        DRAW_ORDER.iter().position(|layer| *layer == id).unwrap()
+    }
+
+    fn skinned_aabb(vertices: &[MeshVertex]) -> ([f32; 2], [f32; 2]) {
+        let mut min = [f32::INFINITY, f32::INFINITY];
+        let mut max = [f32::NEG_INFINITY, f32::NEG_INFINITY];
+        for vertex in vertices {
+            min[0] = min[0].min(vertex.position[0]);
+            min[1] = min[1].min(vertex.position[1]);
+            max[0] = max[0].max(vertex.position[0]);
+            max[1] = max[1].max(vertex.position[1]);
+        }
+        (min, max)
+    }
+
+    /// Horizontal gap between torso bottom-edge midpoint and pelvis top-edge midpoint.
+    fn waist_seam_gap(draw: &FullBodyDraw) -> f32 {
+        let torso = &draw.meshes[layer_index("base_torso")].vertices;
+        let pelvis = &draw.meshes[layer_index("base_pelvis")].vertices;
+        let torso_bottom_y = torso
+            .iter()
+            .map(|v| v.position[1])
+            .fold(f32::INFINITY, f32::min);
+        let pelvis_top_y = pelvis
+            .iter()
+            .map(|v| v.position[1])
+            .fold(f32::NEG_INFINITY, f32::max);
+        let torso_bottom: Vec<[f32; 2]> = torso
+            .iter()
+            .filter(|v| (v.position[1] - torso_bottom_y).abs() < 1.0e-4)
+            .map(|v| v.position)
+            .collect();
+        let pelvis_top: Vec<[f32; 2]> = pelvis
+            .iter()
+            .filter(|v| (v.position[1] - pelvis_top_y).abs() < 1.0e-4)
+            .map(|v| v.position)
+            .collect();
+        assert!(!torso_bottom.is_empty() && !pelvis_top.is_empty());
+        let torso_mid = [
+            torso_bottom.iter().map(|p| p[0]).sum::<f32>() / torso_bottom.len() as f32,
+            torso_bottom_y,
+        ];
+        let pelvis_mid = [
+            pelvis_top.iter().map(|p| p[0]).sum::<f32>() / pelvis_top.len() as f32,
+            pelvis_top_y,
+        ];
+        ((torso_mid[0] - pelvis_mid[0]).powi(2) + (torso_mid[1] - pelvis_mid[1]).powi(2)).sqrt()
     }
 
     #[test]
@@ -434,8 +626,18 @@ mod tests {
             .iter()
             .map(|layer| layer.mesh.indices().len())
             .sum();
-        assert_eq!(total_verts, 1596);
-        assert_eq!(total_idx, 1848 * 3);
+        assert_eq!(total_verts, EXPECTED_VERTS as usize);
+        // Source 1848 tris − 2 torso tris + (rows-1)*2 densified tris.
+        assert_eq!(total_idx, (1848 - 2 + (TORSO_WAIST_ROWS - 1) * 2) * 3);
+        let torso = &catalog.layers[layer_index("base_torso")].mesh;
+        assert_eq!(torso.vertices().len(), TORSO_WAIST_ROWS * 2);
+        assert!(
+            torso.vertices().iter().any(|v| v
+                .influence_slice()
+                .iter()
+                .any(|i| i.bone == PELVIS && i.weight > 0.1)),
+            "torso waist must carry PELVIS influence"
+        );
         for layer in &catalog.layers {
             assert!(
                 layer
@@ -485,7 +687,7 @@ mod tests {
         let bind = engine_bind_world();
         let bind_draw = draw(&assets, &bind, 1.0, Facing::Right).unwrap();
         let bent_draw = draw(&assets, &bent, 1.0, Facing::Right).unwrap();
-        let arm_near = DRAW_ORDER.iter().position(|id| *id == "arm_near").unwrap();
+        let arm_near = layer_index("arm_near");
         let bind_mesh = &bind_draw.meshes[arm_near];
         let bent_mesh = &bent_draw.meshes[arm_near];
         let moved = bind_mesh
@@ -497,7 +699,7 @@ mod tests {
             });
         assert!(moved, "90° elbow should displace near-arm mesh");
         assert_eq!(bind_draw.meshes.len(), DRAW_ORDER.len());
-        assert_eq!(bent_draw.vertices, 1596);
+        assert_eq!(bent_draw.vertices, EXPECTED_VERTS);
     }
 
     #[test]
@@ -514,5 +716,93 @@ mod tests {
                 assert!((rv.position[1] - lv.position[1]).abs() < 1.0e-4);
             }
         }
+    }
+
+    #[test]
+    fn torso_rotation_keeps_waist_on_pelvis() {
+        let assets = assets();
+        let def = humanoid_v0();
+        let bind = engine_bind_world();
+        let bind_gap = waist_seam_gap(&draw(&assets, &bind, 1.0, Facing::Right).unwrap());
+
+        let mut local = LocalPose::from_bind(def);
+        local.get_mut(TORSO).unwrap().rotation = 35.0_f32.to_radians();
+        let mut twisted = WorldPose::new(def);
+        evaluate(def, &local, &mut twisted).unwrap();
+        let twisted_draw = draw(&assets, &twisted, 1.0, Facing::Right).unwrap();
+        let twisted_gap = waist_seam_gap(&twisted_draw);
+
+        // Rigid single-bone torso previously swung the waist ~0.15+ wu sideways.
+        assert!(
+            twisted_gap < bind_gap + 0.03,
+            "waist seam gap grew under torso twist: bind={bind_gap} twisted={twisted_gap}"
+        );
+
+        let torso = &twisted_draw.meshes[layer_index("base_torso")].vertices;
+        let pelvis = &twisted_draw.meshes[layer_index("base_pelvis")].vertices;
+        let (t_min, t_max) = skinned_aabb(torso);
+        let (p_min, p_max) = skinned_aabb(pelvis);
+        let x_overlap = (t_max[0].min(p_max[0]) - t_min[0].max(p_min[0])).max(0.0);
+        let y_overlap = (t_max[1].min(p_max[1]) - t_min[1].max(p_min[1])).max(0.0);
+        assert!(
+            x_overlap > 0.02 && y_overlap > 0.0,
+            "torso/pelvis AABBs must keep waist overlap under twist (x={x_overlap}, y={y_overlap})"
+        );
+
+        // Chest (densify row 0) must still move with TORSO — not locked to PELVIS.
+        let bind_torso = &draw(&assets, &bind, 1.0, Facing::Right).unwrap().meshes
+            [layer_index("base_torso")]
+        .vertices;
+        let bind_top = [
+            (bind_torso[0].position[0] + bind_torso[1].position[0]) * 0.5,
+            (bind_torso[0].position[1] + bind_torso[1].position[1]) * 0.5,
+        ];
+        let twisted_top = [
+            (torso[0].position[0] + torso[1].position[0]) * 0.5,
+            (torso[0].position[1] + torso[1].position[1]) * 0.5,
+        ];
+        let top_travel = ((twisted_top[0] - bind_top[0]).powi(2)
+            + (twisted_top[1] - bind_top[1]).powi(2))
+        .sqrt();
+        assert!(
+            top_travel > 0.04,
+            "upper torso should rotate with TORSO (travel={top_travel})"
+        );
+    }
+
+    #[test]
+    fn anatomical_interfaces_use_expected_owners() {
+        let catalog = catalog().expect("catalog");
+        let bone_primary = |id: &str| -> Vec<u8> {
+            let mut bones = Vec::new();
+            for vertex in catalog.layers[layer_index(id)].mesh.vertices() {
+                let top = vertex
+                    .influence_slice()
+                    .iter()
+                    .max_by(|a, b| a.weight.partial_cmp(&b.weight).unwrap())
+                    .unwrap();
+                if !bones.contains(&top.bone.as_u8()) {
+                    bones.push(top.bone.as_u8());
+                }
+            }
+            bones.sort_unstable();
+            bones
+        };
+
+        // Flexible regions already carry adjacent-bone blends in the package.
+        assert!(bone_primary("arm_near").contains(&UPPER_ARM_FRONT.as_u8()));
+        assert!(bone_primary("arm_near").contains(&LOWER_ARM_FRONT.as_u8()));
+        assert!(bone_primary("leg_near").contains(&UPPER_LEG_FRONT.as_u8()));
+        assert!(bone_primary("leg_near").contains(&LOWER_LEG_FRONT.as_u8()));
+
+        // Rigid tips stay single-bone; continuity is pivot/hierarchy ownership.
+        assert_eq!(bone_primary("hand_near"), vec![HAND_FRONT.as_u8()]);
+        assert_eq!(bone_primary("base_head"), vec![HEAD.as_u8()]);
+        assert_eq!(bone_primary("base_pelvis"), vec![PELVIS.as_u8()]);
+
+        // Demonstrated defect owner: torso must bridge PELVIS and TORSO.
+        let torso_bones = bone_primary("base_torso");
+        assert!(torso_bones.contains(&PELVIS.as_u8()));
+        assert!(torso_bones.contains(&TORSO.as_u8()));
     }
 }

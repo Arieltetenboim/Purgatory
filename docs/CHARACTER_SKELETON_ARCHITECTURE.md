@@ -190,7 +190,24 @@ Durable read of that reference:
 - Shading stays restrained and mostly matte. Volume comes from the form, a local authored color, and a subtle pose-dependent shade. Those three stay distinct.
 - Clothing follows the anatomy. Cloth, leather, and rigid armor stay visually distinct. Rigid armor does not deform like skin.
 
-This note does not move mesh deformation into `purgatory-skeleton`. Character presentation stays in the client. One path keeps three deformation strategies: rigid pieces, a shared SmoothChain kernel, and weighted linear blend skinning for the 7×3 diagnostic mesh. The optimized arm proof remains the accepted 5×33 baseline. Full-Body Art-First V1 uses that same calibrated 5×33 SmoothChain for each independently illustrated arm and leg (`smooth_chain.rs`). Calibration removes the source illustration's reference bend, then a smoothstep mid-joint heading applies the live pose once. The torso, pelvis, head, hair layers, hands, bare feet, boots, and rigid equipment use authored pivots at **600 px/wu**. The torso and pelvis remain rigid with controlled overlap; V1 does not force limb deformation onto the core.
+This note does not move mesh deformation into `purgatory-skeleton`. Character presentation stays in the client. One path keeps three deformation strategies: rigid pieces, a shared SmoothChain kernel, and weighted linear blend skinning for the 7×3 diagnostic mesh. The optimized arm proof remains the accepted 5×33 baseline. Full-Body Art-First V1 uses that same calibrated 5×33 SmoothChain for each independently illustrated arm and leg (`smooth_chain.rs`). Calibration removes the source illustration's reference bend, then a smoothstep mid-joint heading applies the live pose once. The torso, pelvis, head, hair layers, hands, bare feet, boots, and rigid equipment use authored pivots at **600 px/wu**. Full-Body Art-First V1 still keeps the torso and pelvis as rigid overlapping cutouts; that is an appearance-path choice, not a license to let anatomical seams separate under pose.
+
+### Anatomical continuity contract
+
+Character presentation must behave as **one connected anatomical structure**, not as independently rotating sprites. Every body-region interface must keep its attachment coherent through translation, rotation, and deformation. Evaluate motion through the skeletal hierarchy, pivots, bind / inverse-bind transforms, and mesh weights. Do **not** hide incorrect joint behavior with per-frame translation offsets, fade, blur, or pose-specific patches.
+
+| Interface | Expected owner |
+|---|---|
+| Head–Neck / Neck–Torso | Head (and painted neck) follow the cervical join on `head` under `torso`. Humanoid v0 has no neck bone. |
+| Torso–Pelvis | Lower torso follows `pelvis`; upper torso follows `torso`; intermediate vertices blend. Waist stays connected while the chest rotates. |
+| Near/Far shoulder | Arm deformation preserves shoulder attachment volume on the upper-arm bone chain. |
+| Elbow / Knee | Adjacent-bone weighted blend or SmoothChain keeps continuous limb volume. |
+| Wrist / Ankle | Hands and feet remain attached about the anatomical tip joints. |
+| Near/Far hip | Legs remain connected to the pelvis through hierarchy + authored overlap / weights. |
+
+Deformation method is chosen per interface: rigid attachment, weighted linear blend, or SmoothChain are all valid when they satisfy the contract. Future clothing and Paper Doll equipment meshes must follow the same region deformation as the underlying body (shirt with torso–pelvis, sleeves with arms, trousers with hips/knees) without a separate offset system. Do not redesign the frozen Humanoid v0 topology to compensate for incorrect artwork, and do not rewrite artwork to conceal an incorrect transform.
+
+**Master V1 candidate:** `base_torso` is densified at load and weighted across `PELVIS`↔`TORSO` so the demonstrated waist separation under torso twist is owned by skinning, not by a runtime offset. Other Master V1 layers keep their package method (limb LBS, rigid tips) when that method already meets the contract.
 
 **Visual rig vs gameplay rig:** `BIND_*` rest translations are the canonical visual anatomy. They are presentation units, not collision extents. Foot grounding uses presentation-only `CHARACTER_COLLISION_FOOT_OVERLAP`. Standing locomotion clips that key absolute `pelvis.ty` track the plant height. Weapon grip stays `ANCHOR_GRIP` / `SLOT_REST_WEAPON` on the hand. Equipment fits the corrected body; it does not define proportions.
 
