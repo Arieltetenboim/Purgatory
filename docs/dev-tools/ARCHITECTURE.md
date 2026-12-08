@@ -84,7 +84,7 @@ Workspace `target\` scans are **recovery-only**: startup adopt, duplicate detect
 
 Closing Developer Tools / the Hub does not stop the dedicated server. Cargo and probes may die with the Hub (session-owned). The next open **discovers** a workspace `target\` server (exe path under this repo, not a raw PID), **adopts** it, and **verifies** with `--probe` before Ready.
 
-The operational Hub launch is `DEV_HUB.BAT` → independent `purgatory-dev-hub.exe`. Do not leave the Hub under `cargo run` (Windows job / console process group).
+The operational Hub launch is `DEV_HUB_GUI.vbs` → `tools/dev/hub_splash.ps1` → independent `purgatory-dev-hub.exe`. `DEV_HUB.BAT` remains the diagnostic console fallback. Do not leave the Hub under `cargo run` (Windows job / console process group).
 
 ## Connection probe
 

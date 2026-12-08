@@ -6,6 +6,7 @@ mod ai_modular_reference;
 mod app;
 mod assets;
 mod authoring_template;
+mod bootstrap_signal;
 mod headwear_side_master;
 mod navigation;
 mod sound;

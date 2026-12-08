@@ -2,7 +2,7 @@
 
 PURGATORY Developer Tools is the development-side control surface for running, testing, and diagnosing the game. The launcher is one component of that product, not the whole product.
 
-Open it with [`DEV.BAT`](../../DEV.BAT) at the repository root (PowerShell fallback). The Rust Developer Hub is [`DEV_HUB.BAT`](../../DEV_HUB.BAT): it builds `purgatory-dev-hub` if needed, starts `target\debug\purgatory-dev-hub.exe` independently, and exits. The Hub loads git-ignored `config/local/database.env` on startup, including when `DEV_HUB.BAT` is double-clicked. See [`POSTGRESQL_LOCAL_RUN.md`](../POSTGRESQL_LOCAL_RUN.md). The Hub is a Windows GUI process (no bootstrap console). Do not use `cargo run -p purgatory-dev-hub` as the normal path — that leaves a console and can put the Hub (and a spawned server) in cargo’s job, so closing the shell kills them. The PowerShell bootstrap is not a Cargo build.
+Open it with [`DEV.BAT`](../../DEV.BAT) at the repository root (PowerShell fallback). The normal Rust Developer Hub entry is [`DEV_HUB_GUI.vbs`](../../DEV_HUB_GUI.vbs): a silent WinForms splash builds `purgatory-dev-hub` if needed, starts the executable independently, waits for Hub GUI readiness, then exits without terminating the Hub. [`DEV_HUB.BAT`](../../DEV_HUB.BAT) remains the explicit diagnostic console fallback. The Hub loads git-ignored `config/local/database.env` on startup, including when launched from either entry. See [`POSTGRESQL_LOCAL_RUN.md`](../POSTGRESQL_LOCAL_RUN.md). Do not use `cargo run -p purgatory-dev-hub` as the normal path — that leaves a console and can put the Hub (and a spawned server) in cargo’s job, so closing the shell kills them.
 
 This document describes **what exists now**. Planned editors and later tool areas are labeled PLANNED. Capability inventory and Hub migration slices: [`PARITY.md`](PARITY.md). Architecture: ADR-0050 (foundation) and ADR-0052 (Rust Hub).
 
@@ -83,10 +83,16 @@ DEV.BAT
 PowerShell fallback. Requires: Windows, PowerShell (STA), Rust/`cargo` on PATH for build/start. Python is optional (load-run analyzer).
 
 ```text
+DEV_HUB_GUI.vbs
+```
+
+Silent splash bootstrap (`tools/dev/hub_splash.ps1`). Builds if needed, launches `purgatory-dev-hub.exe` independently, waits for a per-launch readiness signal after Hub GUI presentation, then closes the splash without terminating the Hub or its children. Concurrent bootstraps are refused via `logs/dev-tools/hub-bootstrap.lock`. An actively held `logs/dev-tools/hub.lock` is treated as Hub already running (distinct from a stale lock file).
+
+```text
 DEV_HUB.BAT
 ```
 
-Builds if needed, launches `purgatory-dev-hub.exe`, then the bootstrap exits. Live pages: Dashboard, Runtime → Server / Clients, Validation, Performance, Logs, Settings, Content (Animation Lab, Character Lab, NPC Lab and Mob Lab launches plus the maintained character authoring exports). World remains a placeholder. Closing the Hub / Kill All does **not** stop Animation Lab. The Hub window is **fixed size** (1280×800, non-resizable) until a full responsive layout pass exists.
+Diagnostic console fallback: builds if needed, launches `purgatory-dev-hub.exe`, then exits. Live pages: Dashboard, Runtime → Server / Clients, Validation, Performance, Logs, Settings, Content (Animation Lab, Character Lab, NPC Lab and Mob Lab launches plus the maintained character authoring exports). World remains a placeholder. Closing the Hub / Kill All does **not** stop Animation Lab. The Hub window is **fixed size** (1280×800, non-resizable) until a full responsive layout pass exists.
 
 ### Hub UI presentation (current)
 

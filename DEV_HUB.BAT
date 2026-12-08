@@ -1,6 +1,8 @@
 @echo off
 cd /d "%~dp0"
 
+rem Diagnostic / console fallback entry for Developer Hub.
+rem Normal graphical entry: DEV_HUB_GUI.vbs (silent splash bootstrap).
 rem Slice 1.1: build, then launch purgatory-dev-hub.exe independently.
 rem cargo run is NOT used: it would keep this console alive and put the Hub
 rem (and its children) in cargo's process job, so closing the shell kills the Hub

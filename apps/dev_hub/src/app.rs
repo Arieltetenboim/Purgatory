@@ -6,6 +6,7 @@ use eframe::egui::{self, TextureHandle};
 use purgatory_dev_runtime::{HubCommand, LiveHubSession, LoadSpec, ServerState, ValidationSpec};
 
 use crate::assets;
+use crate::bootstrap_signal::BootstrapSignal;
 use crate::navigation::{HubPage, PageKind};
 use crate::sound;
 use crate::theme;
@@ -48,6 +49,9 @@ struct DevHubApp {
     authoring_export_status: Option<String>,
     logo: Option<TextureHandle>,
     last_server_state: Option<ServerState>,
+    bootstrap: BootstrapSignal,
+    /// True after the first GUI frame has been presented.
+    gui_presented: bool,
 }
 
 impl DevHubApp {
@@ -64,6 +68,22 @@ impl DevHubApp {
             authoring_export_status: None,
             logo: assets::load_logo(ctx),
             last_server_state: None,
+            bootstrap: BootstrapSignal::from_env(),
+            gui_presented: false,
+        }
+    }
+
+    fn signal_bootstrap_after_presentation(&mut self) {
+        if self.gui_presented {
+            return;
+        }
+        self.gui_presented = true;
+        if !self.bootstrap.active() {
+            return;
+        }
+        match &self.session {
+            Ok(_) => self.bootstrap.signal_ready(),
+            Err(err) => self.bootstrap.signal_fail(err),
         }
     }
 }
@@ -81,7 +101,7 @@ impl eframe::App for DevHubApp {
             Err(err) => {
                 egui::CentralPanel::default().show(ui, |ui| {
                     ui.heading("PURGATORY Developer Hub");
-                    ui.colored_label(theme::destructive(), err);
+                    ui.colored_label(theme::destructive(), err.as_str());
                 });
             }
             Ok(session) => {
@@ -316,6 +336,8 @@ impl eframe::App for DevHubApp {
                 }
             }
         }
+        // After first successful GUI presentation — not merely LiveHubSession::open.
+        self.signal_bootstrap_after_presentation();
     }
 }
 

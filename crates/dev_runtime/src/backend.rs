@@ -385,7 +385,9 @@ fn configure_child_env(cmd: &mut Command, spec: &SpawnSpec) {
     }
 }
 
-fn apply_session_flags(cmd: &mut Command) {
+/// Suppress a Windows console window for short-lived / session child processes.
+/// No-op on non-Windows. Used by Hub session spawns and Git identity probes.
+pub(crate) fn apply_session_flags(cmd: &mut Command) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

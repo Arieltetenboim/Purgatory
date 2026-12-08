@@ -61,10 +61,16 @@ fn phase_token(root: &Path) -> String {
         .unwrap_or_else(|| "?".to_string())
 }
 
+fn git_command(root: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(root);
+    // Same CREATE_NO_WINDOW path as Hub session children — avoids console flashes on Windows.
+    crate::backend::apply_session_flags(&mut cmd);
+    cmd
+}
+
 fn git_output(root: &Path, args: &[&str]) -> Option<String> {
-    Command::new("git")
-        .arg("-C")
-        .arg(root)
+    git_command(root)
         .args(args)
         .output()
         .ok()
@@ -80,15 +86,41 @@ fn git_stamp(root: &Path) -> String {
     };
     let branch =
         git_output(root, &["branch", "--show-current"]).unwrap_or_else(|| "detached".to_string());
-    let dirty = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["status", "--porcelain"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .is_some_and(|s| !s.trim().is_empty());
+    // Non-empty porcelain stdout means a dirty tree; empty success maps to None via git_output.
+    let dirty = git_output(root, &["status", "--porcelain"]).is_some();
     let dirty_suffix = if dirty { "*" } else { "" };
     format!("{branch} @ {hash}{dirty_suffix}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::paths::WorkspacePaths;
+    use std::path::PathBuf;
+
+    #[test]
+    fn git_stamp_matches_live_identity() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("workspace root")
+            .to_path_buf();
+        let paths = WorkspacePaths::from_root(root.clone()).expect("workspace root");
+        let identity = CodeIdentity::load(&paths);
+        assert!(
+            !identity.git.is_empty(),
+            "expected git stamp in a git checkout"
+        );
+        assert!(
+            identity.git.contains(" @ "),
+            "git stamp should include branch @ hash: {}",
+            identity.git
+        );
+        let hash = git_output(&root, &["rev-parse", "--short", "HEAD"]).expect("rev-parse");
+        assert!(
+            identity.git.contains(&hash),
+            "stamp {} should include hash {hash}",
+            identity.git
+        );
+    }
 }

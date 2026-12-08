@@ -143,6 +143,6 @@ Open +1/+2/+3, Stop All, F6, stagger 140 ms, skip client rebuild if exe locked, 
 - Validation/Performance completed UI shows a Result summary + expandable details from `run_summary.json`; live compact strip reads `capacity_live.json` when present (7.1 ownership; not a per-client wall). Dashboard uses a small shared design system (tokens, HubCard, button variants, status badges) with semantic wide/medium/narrow composition. Recent Activity is real `ActivityLog` only. No host CPU/Mem System Status row.
 - START VALIDATION / START LOAD that need a restart are consent via the button (no WinForms MessageBox).
 - Explicit `JobId` supersession is stricter internally than PowerShell flags; user-visible Start/Stop/Restart rules stay the same.
-- `DEV.BAT` remains PowerShell fallback. Hub: [`DEV_HUB.BAT`](../../DEV_HUB.BAT) (build, then independent `purgatory-dev-hub.exe`). `cargo run -p purgatory-dev-hub` is not the operational launch path.
+- `DEV.BAT` remains PowerShell fallback. Hub normal entry: [`DEV_HUB_GUI.vbs`](../../DEV_HUB_GUI.vbs) (silent splash build + independent `purgatory-dev-hub.exe`). Diagnostic console: [`DEV_HUB.BAT`](../../DEV_HUB.BAT). `cargo run -p purgatory-dev-hub` is not the operational launch path.
 
 If a timing, retry, or process-behavior difference is discovered later, add it here. Do not silently tune it.
