@@ -1298,7 +1298,8 @@ mod tests {
         assert!(forearm[1] < upper[1]);
         assert!(hand[1] < forearm[1]);
         assert!((forearm[0] - upper[0]).abs() < EPS);
-        assert!(hand[0] > forearm[0]);
+        // Far forearm rest rotation is 0 (Master V1-aligned); chain hangs vertical.
+        assert!((hand[0] - forearm[0]).abs() < EPS);
     }
 
     #[test]
@@ -2700,14 +2701,15 @@ mod tests {
     }
 
     #[test]
-    fn p42_back_forearm_peeks_toward_right() {
+    fn p42_back_forearm_rest_is_vertical_and_behind_torso() {
         let mut rig = HumanoidDebug::new();
         eval(&mut rig, [0.0, 0.0], FrontLegProof::Off, FrontArmProof::Off);
         let elbow = rig.world().get(LOWER_ARM_BACK).unwrap().translation;
         let wrist = rig.world().get(HAND_BACK).unwrap().translation;
         let shoulder = rig.world().get(UPPER_ARM_BACK).unwrap().translation;
         assert!((elbow[0] - shoulder[0]).abs() < EPS);
-        assert!(wrist[0] > elbow[0]);
+        // Retired P4.2 +0.50 peek; Master V1 art bind uses rotation 0.
+        assert!((wrist[0] - elbow[0]).abs() < EPS);
         assert!(wrist[1] < elbow[1]);
         assert!(purgatory_skeleton::BIND_LOWER_ARM_BACK.rotation.abs() < EPS);
         assert!(purgatory_skeleton::BIND_UPPER_ARM_BACK.rotation.abs() < EPS);
