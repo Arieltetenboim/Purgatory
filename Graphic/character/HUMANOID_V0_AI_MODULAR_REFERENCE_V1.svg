@@ -11,8 +11,8 @@
   <g id="assembled-side">
     <line x1="139.20" y1="800.00" x2="420.80" y2="800.00" stroke="#a8a29e" stroke-width="2"/>
     <polygon points="290.96,638.72 315.12,638.72 315.12,670.21 290.96,670.21" fill="#78716c" stroke="#292524" stroke-width="1.25"/>
-    <polygon points="292.44,676.00 313.64,664.42 329.84,694.07 308.64,705.66" fill="#78716c" stroke="#292524" stroke-width="1.25"/>
-    <polygon points="309.81,705.02 328.68,694.71 340.46,716.28 321.59,726.59" fill="#78716c" stroke="#292524" stroke-width="1.25"/>
+    <polygon points="290.96,670.21 315.12,670.21 315.12,704.00 290.96,704.00" fill="#78716c" stroke="#292524" stroke-width="1.25"/>
+    <polygon points="292.29,704.00 313.79,704.00 313.79,728.58 292.29,728.58" fill="#78716c" stroke="#292524" stroke-width="1.25"/>
     <polygon points="280.31,720.64 305.29,720.64 305.29,756.48 280.31,756.48" fill="#78716c" stroke="#292524" stroke-width="1.25"/>
     <polygon points="280.31,756.48 305.29,756.48 305.29,799.23 280.31,799.23" fill="#78716c" stroke="#292524" stroke-width="1.25"/>
     <polygon points="292.80,808.06 323.52,808.06 323.52,790.40 292.80,790.40" fill="#78716c" stroke="#292524" stroke-width="1.25"/>
@@ -53,7 +53,7 @@
     <circle cx="720.00" cy="430.00" r="3.5" fill="#292524"/>
     <text x="734.00" y="434.00" font-family="Segoe UI,Arial,sans-serif" font-size="12" fill="#44403c">ArmFront</text>
     <polygon points="1067.92,430.00 1092.08,430.00 1092.08,461.49 1067.92,461.49" fill="#78716c" stroke="#292524" stroke-width="1.25"/>
-    <polygon points="1069.40,467.28 1090.60,455.70 1106.80,485.35 1085.60,496.94" fill="#78716c" stroke="#292524" stroke-width="1.25"/>
+    <polygon points="1067.92,461.49 1092.08,461.49 1092.08,495.28 1067.92,495.28" fill="#78716c" stroke="#292524" stroke-width="1.25"/>
     <circle cx="1080.00" cy="430.00" r="3.5" fill="#292524"/>
     <text x="1094.00" y="434.00" font-family="Segoe UI,Arial,sans-serif" font-size="12" fill="#44403c">ArmBack</text>
     <polygon points="709.25,600.00 730.75,600.00 730.75,624.58 709.25,624.58" fill="#f5f5f4" stroke="#292524" stroke-width="1.25"/>
@@ -61,10 +61,10 @@
     <polygon points="740.48,594.00 746.48,600.00 740.48,606.00 734.48,600.00" fill="#b91c1c"/>
 <text x="749.48" y="592.00" font-family="Segoe UI,Arial,sans-serif" font-size="11" font-weight="700" fill="#b91c1c">Grip</text>
     <text x="734.00" y="604.00" font-family="Segoe UI,Arial,sans-serif" font-size="12" fill="#44403c">HandFront</text>
-    <polygon points="1070.56,605.15 1089.44,594.85 1101.22,616.41 1082.35,626.72" fill="#f5f5f4" stroke="#292524" stroke-width="1.25"/>
+    <polygon points="1069.25,600.00 1090.75,600.00 1090.75,624.58 1069.25,624.58" fill="#f5f5f4" stroke="#292524" stroke-width="1.25"/>
     <circle cx="1080.00" cy="600.00" r="3.5" fill="#292524"/>
-    <polygon points="1097.97,584.18 1103.97,590.18 1097.97,596.18 1091.97,590.18" fill="#b91c1c"/>
-<text x="1106.97" y="582.18" font-family="Segoe UI,Arial,sans-serif" font-size="11" font-weight="700" fill="#b91c1c">Grip</text>
+    <polygon points="1100.48,594.00 1106.48,600.00 1100.48,606.00 1094.48,600.00" fill="#b91c1c"/>
+<text x="1109.48" y="592.00" font-family="Segoe UI,Arial,sans-serif" font-size="11" font-weight="700" fill="#b91c1c">Grip</text>
     <text x="1094.00" y="604.00" font-family="Segoe UI,Arial,sans-serif" font-size="12" fill="#44403c">HandBack</text>
     <polygon points="707.51,780.00 732.49,780.00 732.49,815.84 707.51,815.84" fill="#d6d3d1" stroke="#292524" stroke-width="1.25"/>
     <polygon points="707.51,815.84 732.49,815.84 732.49,858.59 707.51,858.59" fill="#d6d3d1" stroke="#292524" stroke-width="1.25"/>
