@@ -16,8 +16,11 @@ use crate::io::{
     animation_dev_dir, clip_path_in_dev, find_workspace_root, list_anim_files, load_anim_file,
     sanitize_clip_stem, save_anim_file,
 };
-use crate::preview::{EvaluatedPreview, apply_direct_rotation, evaluate_preview_at};
-use crate::snap::{JointSnapSettings, SnapSettings, snap_joint_rotation, snap_time};
+use crate::preview::{
+    EvaluatedPreview, apply_direct_rotation, apply_direct_translation, evaluate_preview_at,
+};
+use crate::snap::{JointSnapSettings, SnapSettings, snap_time};
+use crate::viewport::{ROTATE_MOVE_EPS_RAD, TRANSLATE_MOVE_EPS};
 
 #[derive(Clone, Debug)]
 pub struct EditTransaction {
@@ -65,6 +68,10 @@ pub struct LabSession {
     pub duration_draft: String,
     pub key_time_draft: String,
     pub key_value_draft: String,
+    /// Transform inspector drafts (rotation in degrees; tx/ty engine-local).
+    pub xf_rot_draft: String,
+    pub xf_tx_draft: String,
+    pub xf_ty_draft: String,
     pub marker_name_draft: String,
     pub marker_type_draft: String,
     pub marker_time_draft: String,
@@ -138,6 +145,9 @@ impl LabSession {
             duration_draft,
             key_time_draft: String::new(),
             key_value_draft: String::new(),
+            xf_rot_draft: String::new(),
+            xf_tx_draft: String::new(),
+            xf_ty_draft: String::new(),
             marker_name_draft: "marker".to_string(),
             marker_type_draft: "notify".to_string(),
             marker_time_draft: "0.00".to_string(),
@@ -384,17 +394,183 @@ impl LabSession {
         self.status = "Drag cancelled".to_string();
     }
 
+    /// Write a live rotation into the open transaction.
+    ///
+    /// Restores `working` from `before` first so returning to `start_local` (or a
+    /// sub-threshold move) never leaves a new key behind. Caller applies snap/fine.
     pub fn apply_direct_rotation_working(
         &mut self,
         bone: BoneIndex,
         local_rotation: f32,
+        start_local: f32,
     ) -> Result<(), String> {
         let t = self.playhead;
-        let snapped = snap_joint_rotation(local_rotation, self.joint_snap);
-        let working = self
-            .transaction_working_mut()
-            .ok_or_else(|| "no active edit transaction".to_string())?;
-        apply_direct_rotation(working, bone, t, snapped)
+        let Some(tx) = self.transaction.as_mut() else {
+            return Err("no active edit transaction".to_string());
+        };
+        tx.working = tx.before.clone();
+        if (local_rotation - start_local).abs() < ROTATE_MOVE_EPS_RAD {
+            return Ok(());
+        }
+        apply_direct_rotation(&mut tx.working, bone, t, local_rotation)
+    }
+
+    /// Write live translation into the open transaction (same no-op / restore rules).
+    pub fn apply_direct_translation_working(
+        &mut self,
+        bone: BoneIndex,
+        local_xy: [f32; 2],
+        start_xy: [f32; 2],
+        set_x: bool,
+        set_y: bool,
+    ) -> Result<(), String> {
+        let t = self.playhead;
+        let Some(tx) = self.transaction.as_mut() else {
+            return Err("no active edit transaction".to_string());
+        };
+        tx.working = tx.before.clone();
+        let dx = if set_x {
+            (local_xy[0] - start_xy[0]).abs()
+        } else {
+            0.0
+        };
+        let dy = if set_y {
+            (local_xy[1] - start_xy[1]).abs()
+        } else {
+            0.0
+        };
+        if dx < TRANSLATE_MOVE_EPS && dy < TRANSLATE_MOVE_EPS {
+            return Ok(());
+        }
+        let write_x = set_x && dx >= TRANSLATE_MOVE_EPS;
+        let write_y = set_y && dy >= TRANSLATE_MOVE_EPS;
+        // If only one axis moved past threshold, still write both when free-handle
+        // requested both — but skip axes that did not change meaningfully so we do
+        // not create needless sibling keys.
+        apply_direct_translation(&mut tx.working, bone, t, local_xy, write_x, write_y)
+    }
+
+    /// Numeric inspector: set one channel at the playhead. No-op when unchanged.
+    pub fn set_channel_value_at_playhead(
+        &mut self,
+        bone: BoneIndex,
+        kind: ChannelKind,
+        value: f32,
+    ) -> Result<(), String> {
+        if !value.is_finite() {
+            return Err("non-finite value".to_string());
+        }
+        let t = clamp_key_time(self.playhead, self.document.duration);
+        let comparable = self
+            .document()
+            .track(bone)
+            .and_then(|tr| {
+                tr.channel(kind)
+                    .iter()
+                    .find(|k| times_equal(k.time, t))
+                    .map(|k| k.value)
+            })
+            .or_else(|| sampled_channel_value(self.document(), bone, kind, t))
+            .unwrap_or_else(|| self.default_key_value(bone, kind, t));
+        if (comparable - value).abs() < 1.0e-6 {
+            return Ok(());
+        }
+        let label = format!(
+            "Set {} — {}.{} @ {t:.2}",
+            kind.label(),
+            bone_label(bone),
+            kind.token()
+        );
+        self.mutate(label, |doc| {
+            let interp = doc
+                .track(bone)
+                .and_then(|tr| {
+                    tr.channel(kind)
+                        .iter()
+                        .find(|k| times_equal(k.time, t))
+                        .map(|k| k.interpolation)
+                })
+                .unwrap_or(Interpolation::Linear);
+            doc.upsert_key(
+                bone,
+                kind,
+                Keyframe {
+                    time: t,
+                    value,
+                    interpolation: interp,
+                },
+            )
+        })
+    }
+
+    /// Reset a channel at the playhead to the skeleton bind/rest value.
+    pub fn reset_channel_to_bind(
+        &mut self,
+        bone: BoneIndex,
+        kind: ChannelKind,
+    ) -> Result<(), String> {
+        let def = humanoid_v0();
+        let bind = def
+            .bind_local(bone)
+            .unwrap_or(purgatory_skeleton::BoneTransform::IDENTITY);
+        let value = match kind {
+            ChannelKind::Rotation => bind.rotation,
+            ChannelKind::TranslationX => bind.translation[0],
+            ChannelKind::TranslationY => bind.translation[1],
+            ChannelKind::DepthAngle => 0.0,
+        };
+        let label = format!(
+            "Reset {} — {}.{} to bind",
+            kind.label(),
+            bone_label(bone),
+            kind.token()
+        );
+        let t = clamp_key_time(self.playhead, self.document.duration);
+        // If there is no key and evaluated already matches bind, no-op.
+        let has_key = self
+            .document()
+            .track(bone)
+            .and_then(|tr| tr.channel(kind).iter().find(|k| times_equal(k.time, t)))
+            .is_some();
+        let current = sampled_channel_value(self.document(), bone, kind, t).unwrap_or(value);
+        if !has_key && (current - value).abs() < 1.0e-6 {
+            return Ok(());
+        }
+        if has_key {
+            let key_val = self
+                .document()
+                .track(bone)
+                .and_then(|tr| {
+                    tr.channel(kind)
+                        .iter()
+                        .find(|k| times_equal(k.time, t))
+                        .map(|k| k.value)
+                })
+                .unwrap_or(current);
+            if (key_val - value).abs() < 1.0e-6 {
+                return Ok(());
+            }
+        }
+        self.mutate(label, |doc| {
+            let interp = doc
+                .track(bone)
+                .and_then(|tr| {
+                    tr.channel(kind)
+                        .iter()
+                        .find(|k| times_equal(k.time, t))
+                        .map(|k| k.interpolation)
+                })
+                .unwrap_or(Interpolation::Linear);
+            doc.upsert_key(
+                bone,
+                kind,
+                Keyframe {
+                    time: t,
+                    value,
+                    interpolation: interp,
+                },
+            )
+        })
     }
 
     /// Live-preview a key-time move inside the open edit transaction.
@@ -627,6 +803,7 @@ impl LabSession {
     pub fn set_playhead(&mut self, t: f32) {
         let duration = self.document().duration.max(0.0);
         self.playhead = t.clamp(0.0, duration);
+        self.sync_transform_drafts();
     }
 
     pub fn preview_pose(&self) -> Result<EvaluatedPreview, String> {
@@ -652,6 +829,7 @@ impl LabSession {
         self.selected_keys.clear();
         self.selection_anchor = None;
         self.sync_key_drafts();
+        self.sync_transform_drafts();
     }
 
     pub fn set_selected_channel(&mut self, kind: ChannelKind) {
@@ -869,6 +1047,7 @@ impl LabSession {
     pub fn sync_drafts_from_document(&mut self) {
         self.duration_draft = format!("{:.2}", self.document.duration);
         self.sync_key_drafts();
+        self.sync_transform_drafts();
         if self.playhead > self.document.duration {
             self.playhead = self.document.duration;
         }
@@ -897,6 +1076,51 @@ impl LabSession {
         };
         self.key_time_draft = format!("{:.2}", key.time);
         self.key_value_draft = format!("{:.4}", key.value);
+    }
+
+    pub fn sync_transform_drafts(&mut self) {
+        let Some(bone) = self.selected_bone else {
+            self.xf_rot_draft.clear();
+            self.xf_tx_draft.clear();
+            self.xf_ty_draft.clear();
+            return;
+        };
+        let t = self.playhead;
+        let rot = sampled_channel_value(self.document(), bone, ChannelKind::Rotation, t)
+            .unwrap_or_else(|| self.default_key_value(bone, ChannelKind::Rotation, t));
+        self.xf_rot_draft = format!("{:.2}", rot.to_degrees());
+        let tx = sampled_channel_value(self.document(), bone, ChannelKind::TranslationX, t)
+            .unwrap_or_else(|| self.default_key_value(bone, ChannelKind::TranslationX, t));
+        self.xf_tx_draft = format!("{:.4}", tx);
+        let ty = sampled_channel_value(self.document(), bone, ChannelKind::TranslationY, t)
+            .unwrap_or_else(|| self.default_key_value(bone, ChannelKind::TranslationY, t));
+        self.xf_ty_draft = format!("{:.4}", ty);
+    }
+
+    pub fn commit_transform_draft(
+        &mut self,
+        bone: BoneIndex,
+        kind: ChannelKind,
+    ) -> Result<(), String> {
+        let draft = match kind {
+            ChannelKind::Rotation => self.xf_rot_draft.trim(),
+            ChannelKind::TranslationX => self.xf_tx_draft.trim(),
+            ChannelKind::TranslationY => self.xf_ty_draft.trim(),
+            ChannelKind::DepthAngle => {
+                return Err("depth uses the channel key editor".to_string());
+            }
+        };
+        let raw: f32 = draft
+            .parse()
+            .map_err(|_| format!("invalid {}", kind.label()))?;
+        let value = if kind == ChannelKind::Rotation {
+            raw.to_radians()
+        } else {
+            raw
+        };
+        self.set_channel_value_at_playhead(bone, kind, value)?;
+        self.sync_transform_drafts();
+        Ok(())
     }
 }
 

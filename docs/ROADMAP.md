@@ -250,7 +250,7 @@ A7.0 established the standalone authoring loop: New/Open/Save/Save As, timeline/
 
 A7.1 added copy/paste, pose copy/paste, multi-select, batch key operations, snapping, facing preview, A→B transition preview and authored `depth_angle` foreshortening.
 
-Editor version (independent of root game `VERSION`): **`0.1.0`** — see `tools/animation_lab/VERSION` and [`VERSIONING.md`](VERSIONING.md).
+Editor version (independent of root game `VERSION`): **`0.2.0`** — see `tools/animation_lab/VERSION`, [`CHARACTER_ANIMATION_ROADMAP.md`](CHARACTER_ANIMATION_ROADMAP.md) (product releases), and [`VERSIONING.md`](VERSIONING.md).
 
 **Current stop:** do not start A7.2 automatically. Global A7 is not complete.
 

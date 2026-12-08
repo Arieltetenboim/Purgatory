@@ -65,7 +65,7 @@ Standalone authoring tools (starting with Animation Lab) carry an **independent*
 |---|---|
 | Animation Lab | `tools/animation_lab/VERSION` (`MAJOR.MINOR.PATCH`), shown in the lab window title/chrome; notes in `tools/animation_lab/CHANGELOG.md` |
 
-**First declared Animation Lab version is `0.1.0`.** Do not invent earlier Lab versions. Reserve **`1.0.0`** for a future explicitly defined maturity milestone.
+**First declared Animation Lab version is `0.1.0`.** Current Lab label is tracked in `tools/animation_lab/VERSION` (see product releases in [`CHARACTER_ANIMATION_ROADMAP.md`](CHARACTER_ANIMATION_ROADMAP.md)). Do not invent earlier Lab versions. Reserve **`1.0.0`** for a future explicitly defined maturity milestone.
 
 **Bump the editor version** when landing delivered changes that affect that editor's functionality, UI, behavior, compatibility, or generated output — including relevant shared-dependency changes consumed by the editor.
 

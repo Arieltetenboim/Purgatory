@@ -11,6 +11,7 @@ pub mod preview;
 pub mod session;
 pub mod snap;
 pub mod timeline;
+pub mod viewport;
 
 #[cfg(test)]
 mod tests;

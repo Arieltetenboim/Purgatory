@@ -17,7 +17,7 @@ use purgatory_skeleton::{
 };
 
 use crate::facing::Facing;
-use crate::scale::{sanitize_preview_scale, scale_about_root};
+use crate::scale::{sanitize_preview_scale, scale_about_root, unscale_about_root};
 use crate::weighted_mesh::{Influence, MAX_INFLUENCES, WeightedMesh, WeightedVertex};
 
 const MESH_JSON: &str =
@@ -493,6 +493,57 @@ pub fn present_point(
     position
 }
 
+/// Inverse of [`present_point`] (un-mirror, then un-scale about root).
+#[must_use]
+pub fn unpresent_point(
+    point: [f32; 2],
+    root: [f32; 2],
+    preview_scale: f32,
+    facing: Facing,
+) -> [f32; 2] {
+    let mut position = point;
+    if facing == Facing::Left {
+        position[0] = root[0] * 2.0 - position[0];
+    }
+    unscale_about_root(position, root, preview_scale)
+}
+
+/// Art-space bind local for a Humanoid v0 bone (Master V1 retarget source).
+#[must_use]
+pub fn art_bind_local(bone: BoneIndex) -> Option<BoneTransform> {
+    ART_BIND_LOCALS.get(bone.as_usize()).copied()
+}
+
+/// Recover engine-local translation so the bone's art-world joint matches `art_world_target`.
+///
+/// Inverts Master V1 retarget (art bind ∘ engine bind-delta) and the parent art-world
+/// rigid transform. Local rotation is taken from `engine_local` and left unchanged.
+#[must_use]
+pub fn engine_local_translation_for_art_world_joint(
+    engine_local: &LocalPose,
+    bone: BoneIndex,
+    art_world_target: [f32; 2],
+) -> Option<[f32; 2]> {
+    let def = humanoid_v0();
+    let art_world = retarget_art_world(engine_local)?;
+    let parent_art = match def.parent(bone) {
+        Some(parent) => art_world.get(parent)?,
+        None => BoneTransform::IDENTITY,
+    };
+    let desired_art_local_t = parent_art.inverse().transform_point(art_world_target);
+    let art_bind = art_bind_local(bone)?;
+    let engine_bind = def.bind_local(bone)?;
+    let (sin_a, cos_a) = (-art_bind.rotation).sin_cos();
+    let dx = desired_art_local_t[0] - art_bind.translation[0];
+    let dy = desired_art_local_t[1] - art_bind.translation[1];
+    let delta_t = [cos_a * dx - sin_a * dy, sin_a * dx + cos_a * dy];
+    let (sin_e, cos_e) = engine_bind.rotation.sin_cos();
+    Some([
+        engine_bind.translation[0] + cos_e * delta_t[0] - sin_e * delta_t[1],
+        engine_bind.translation[1] + sin_e * delta_t[0] + cos_e * delta_t[1],
+    ])
+}
+
 /// Retarget engine locals to art world, then return per-bone presentation
 /// joint positions (same scale/facing path as Master V1 mesh deform).
 #[must_use]
@@ -939,6 +990,27 @@ mod tests {
             dist(pelvis_c, pelvis_j) < 0.10,
             "base_pelvis centroid {pelvis_c:?} vs PELVIS {pelvis_j:?}"
         );
+    }
+
+    #[test]
+    fn present_unpresent_round_trip_and_engine_local_from_art_world() {
+        let def = humanoid_v0();
+        let mut local = LocalPose::from_bind(def);
+        local.get_mut(PELVIS).unwrap().rotation = 0.4;
+        local.get_mut(TORSO).unwrap().translation = [0.03, 0.19];
+        let art = retarget_art_world(&local).unwrap();
+        let root = art.get(ROOT).unwrap().translation;
+        let art_torso = art.get(TORSO).unwrap().translation;
+        for facing in [Facing::Right, Facing::Left] {
+            let presented = present_point(art_torso, root, 1.15, facing);
+            let back = unpresent_point(presented, root, 1.15, facing);
+            assert!((back[0] - art_torso[0]).abs() < 1e-5);
+            assert!((back[1] - art_torso[1]).abs() < 1e-5);
+            let recovered =
+                engine_local_translation_for_art_world_joint(&local, TORSO, art_torso).unwrap();
+            assert!((recovered[0] - 0.03).abs() < 1e-4);
+            assert!((recovered[1] - 0.19).abs() < 1e-4);
+        }
     }
 
     #[test]

@@ -2,6 +2,21 @@
 
 Independent editor version for `purgatory-animation-lab`. See `docs/VERSIONING.md` (Authoring editor versions). This track is separate from the root game `VERSION`.
 
+Product release roadmap (provisional targets): [`docs/CHARACTER_ANIMATION_ROADMAP.md`](../../docs/CHARACTER_ANIMATION_ROADMAP.md) — Animation Lab product releases.
+
+## 0.2.0
+
+Precision Authoring Controls.
+
+- Select / Rotate / Translate viewport tools with toolbar + Q / W / E shortcuts
+- Screen-space rotation ring and translate axis/free gizmos; only gizmo handles start transforms
+- Shift fine adjustment and Ctrl 5° angle snap during drags (no retroactive rescale)
+- Escape cancel; no-op / return-to-start drags create neither keys nor undo entries
+- Transform inspector (degrees / tx / ty) with bind resets; authored vs evaluated labels
+- Viewport wheel zoom, MMB / Alt+LMB pan, Frame Character / Reset View
+- Full Art Rig translation pipeline (camera → facing → scale → retarget → parent inverse)
+- Permanent Animation Lab product release roadmap section (0.1.0–1.0.0 + Future)
+
 ## 0.1.0
 
 First declared Animation Lab editor version. Reflects current development maturity (A7.0–A7.1 authoring loop plus Master V1 Character preview).

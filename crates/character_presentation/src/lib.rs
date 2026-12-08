@@ -10,4 +10,4 @@ pub mod scale;
 pub mod weighted_mesh;
 
 pub use facing::Facing;
-pub use scale::{sanitize_preview_scale, scale_about_root};
+pub use scale::{sanitize_preview_scale, scale_about_root, unscale_about_root};

@@ -80,4 +80,67 @@ Notify Runtime
 
 A7.0 recorded: `./scripts/check.ps1` GREEN 2026-09-03. A7.1 recorded: `./scripts/check.ps1` (see [`TEST_GATES.md`](TEST_GATES.md) Gate A7.1). Visual Jump/Fall / depth motion after Save + client rebuild still needs owner confirmation. Do not start A7.2.
 
-Animation Lab editor version is independent of the root game `VERSION`. First declared label: **`0.1.0`** (`tools/animation_lab/VERSION`; policy in [`VERSIONING.md`](VERSIONING.md)).
+Animation Lab editor version is independent of the root game `VERSION`. Current declared label: **`0.2.0`** (`tools/animation_lab/VERSION`; policy in [`VERSIONING.md`](VERSIONING.md); changelog [`tools/animation_lab/CHANGELOG.md`](../tools/animation_lab/CHANGELOG.md)).
+
+## Animation Lab product releases
+
+Provisional product release targets for the standalone Animation Lab editor. These are **not** commitments to fixed scope or delivery dates, and they are **not** A-track slice boundaries (A7.2 Curves remains separately gated). Do not change root `PHASE` for editor-only work.
+
+| Version | Development milestone | Status |
+|---|---|---|
+| 0.1.0 | Master V1 integration, shared presentation, Engine/Art Rig, anatomical alignment, independent editor versioning | **Verified** |
+| 0.2.0 | Precision Authoring: Select/Rotate/Translate gizmos, numeric inspector, precision modifiers, Undo/Redo hardening, viewport navigation | **Verified** |
+| 0.3.0 | Timeline Authoring: Dope Sheet expansion, multi-keyframe editing polish, Auto Key, Copy/Paste Pose (beyond current A7.1 baseline) | Planned |
+| 0.4.0 | Motion Refinement: Onion Skin, loop/seam tools, improved interpolation controls | Planned |
+| 0.5.0 | Advanced Authoring: Graph Editor, reusable pose library | Planned |
+| Future | Inverse Kinematics, Paper Doll integration, advanced constraints where justified | Planned |
+| 1.0.0 | Production-ready authoring milestone; maturity criteria to be defined explicitly | Planned |
+
+### 0.1.0 — Master V1 + dual rig — **verified**
+
+- **Objective:** Ship a Hub-launched Lab that authors A6 `.anim` with Master V1 Character preview and dual Engine/Art Rig overlays.
+- **Planned capabilities:** Shared `purgatory-character-presentation` paint; Art Rig pick with engine-local writes; Facing Left preview; independent `tools/animation_lab/VERSION`.
+- **Status:** Verified on `character/development-master-v1` (editor `0.1.0`).
+- **Dependencies / limitations:** Runtime still consumes baked A6 assets; no hot reload; A7.2 curves not started.
+
+### 0.2.0 — Precision Authoring — **verified**
+
+- **Objective:** Make bone selection and transformation distinct, predictable viewport tools with precision editing and reliable history.
+- **Planned capabilities:** Select / Rotate / Translate tools + gizmos; Shift fine / Ctrl snap; Esc cancel; numeric Transform inspector; viewport zoom/pan/frame; no-op transforms create neither keys nor undo entries; Art Rig translation through camera → facing → scale → retarget → parent inverse.
+- **Status:** Verified as editor `0.2.0` (this release).
+- **Dependencies / limitations:** `tx`/`ty` remain pelvis/torso/head only; no Auto Key; no Dope Sheet redesign; playback blocks transform drags.
+
+### 0.3.0 — Timeline Authoring — **planned**
+
+- **Objective:** Strengthen multi-keyframe timeline workflows.
+- **Planned capabilities:** Dope Sheet expansion; multi-keyframe editing polish; Auto Key; Copy/Paste Pose improvements where not already covered by A7.1.
+- **Status:** Planned. Do not implement under 0.2.0.
+- **Dependencies / limitations:** Builds on 0.2.0 tools; keep distinct from A7.2 Bezier curve editor unless explicitly merged by owner decision.
+
+### 0.4.0 — Motion Refinement — **planned**
+
+- **Objective:** Improve motion continuity and loop authoring.
+- **Planned capabilities:** Onion Skin; loop/seam tools; improved interpolation controls (still short of a full graph editor).
+- **Status:** Planned.
+- **Dependencies / limitations:** May overlap A7.2 curve work; owner must choose sequencing.
+
+### 0.5.0 — Advanced Authoring — **planned**
+
+- **Objective:** Professional curve and pose reuse workflows.
+- **Planned capabilities:** Graph Editor; reusable pose library.
+- **Status:** Planned.
+- **Dependencies / limitations:** Requires stable 0.3/0.4 timeline foundations.
+
+### Future — **planned**
+
+- **Objective:** Optional advanced posing systems when justified by content needs.
+- **Planned capabilities:** IK; Paper Doll mesh bridge; advanced constraints.
+- **Status:** Planned / not scheduled.
+- **Dependencies / limitations:** Must not silently expand runtime animation contracts.
+
+### 1.0.0 — Production-ready — **planned**
+
+- **Objective:** Explicit maturity milestone for production character animation authoring.
+- **Planned capabilities:** To be defined when approaching readiness (stability, content pipeline, documentation, acceptance suite).
+- **Status:** Reserved label per [`VERSIONING.md`](VERSIONING.md).
+- **Dependencies / limitations:** Criteria must be written before the bump.

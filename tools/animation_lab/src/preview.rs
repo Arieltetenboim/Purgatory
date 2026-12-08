@@ -7,6 +7,7 @@ use purgatory_skeleton::{BoneIndex, LocalPose, WorldPose, evaluate, humanoid_v0}
 
 use crate::document::{
     AnimDocument, ChannelKind, clamp_key_time, rotation_authorable, times_equal,
+    translation_authorable,
 };
 
 /// World window shown in the preview. Padding leaves room for jump / reach.
@@ -215,4 +216,66 @@ pub fn apply_direct_rotation(
             interpolation: interp,
         },
     )
+}
+
+/// Upsert engine-local translation channels at the playhead.
+///
+/// `set_x` / `set_y` select which authored channels are written. Only bones that
+/// pass [`translation_authorable`] are accepted.
+pub fn apply_direct_translation(
+    document: &mut AnimDocument,
+    bone: BoneIndex,
+    playhead: f32,
+    local_xy: [f32; 2],
+    set_x: bool,
+    set_y: bool,
+) -> Result<(), String> {
+    if !translation_authorable(bone) {
+        return Err("tx/ty is limited to pelvis / torso / head".to_string());
+    }
+    if !local_xy[0].is_finite() || !local_xy[1].is_finite() {
+        return Err("non-finite translation".to_string());
+    }
+    let time = clamp_key_time(playhead, document.duration);
+    if set_x {
+        let interp = document
+            .track(bone)
+            .and_then(|t| {
+                t.translation_x
+                    .iter()
+                    .find(|k| times_equal(k.time, time))
+                    .map(|k| k.interpolation)
+            })
+            .unwrap_or(purgatory_animation::Interpolation::Linear);
+        document.upsert_key(
+            bone,
+            ChannelKind::TranslationX,
+            purgatory_animation::Keyframe {
+                time,
+                value: local_xy[0],
+                interpolation: interp,
+            },
+        )?;
+    }
+    if set_y {
+        let interp = document
+            .track(bone)
+            .and_then(|t| {
+                t.translation_y
+                    .iter()
+                    .find(|k| times_equal(k.time, time))
+                    .map(|k| k.interpolation)
+            })
+            .unwrap_or(purgatory_animation::Interpolation::Linear);
+        document.upsert_key(
+            bone,
+            ChannelKind::TranslationY,
+            purgatory_animation::Keyframe {
+                time,
+                value: local_xy[1],
+                interpolation: interp,
+            },
+        )?;
+    }
+    Ok(())
 }

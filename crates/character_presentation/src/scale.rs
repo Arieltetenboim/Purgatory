@@ -34,3 +34,16 @@ pub fn scale_about_root(point: [f32; 2], root: [f32; 2], scale: f32) -> [f32; 2]
         root[1] + (point[1] - root[1]) * s,
     ]
 }
+
+/// Inverse of [`scale_about_root`].
+#[must_use]
+pub fn unscale_about_root(point: [f32; 2], root: [f32; 2], scale: f32) -> [f32; 2] {
+    let s = sanitize_preview_scale(scale);
+    if s.abs() < 1.0e-8 {
+        return root;
+    }
+    [
+        root[0] + (point[0] - root[0]) / s,
+        root[1] + (point[1] - root[1]) / s,
+    ]
+}

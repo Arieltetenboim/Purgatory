@@ -5,21 +5,26 @@ use eframe::egui::{
 use purgatory_animation::{Interpolation, LoopPolicy};
 use purgatory_animation_lab::debug_vis::{body_panels, root_translation};
 use purgatory_animation_lab::document::{
-    ChannelKind, KeyRef, bone_label, channel_authorable, times_equal,
+    ChannelKind, KeyRef, bone_label, channel_authorable, times_equal, translation_authorable,
 };
 use purgatory_animation_lab::headwear_proof;
 use purgatory_animation_lab::master_v1_preview::{
     MasterV1Textures, art_rig_joints, deform_for_preview, paint_master_v1,
 };
 use purgatory_animation_lab::preview::{
-    VIEW_X0, VIEW_X1, VIEW_Y0, VIEW_Y1, angle_about, fit_preview_camera, mirror_x, pick_bone,
-    pick_bone_at_joints,
+    VIEW_X0, VIEW_X1, VIEW_Y0, VIEW_Y1, angle_about, mirror_x, pick_bone, pick_bone_at_joints,
 };
 use purgatory_animation_lab::session::LabSession;
 use purgatory_animation_lab::snap::{GRID_STEPS, JOINT_SNAP_STEPS_DEG};
 use purgatory_animation_lab::timeline::{
     MARKER_ROW_H, ROW_H, RULER_H, TimelineStrip, channel_rows, hit_channel_key, hit_marker,
     keys_in_range, keys_in_rect,
+};
+use purgatory_animation_lab::viewport::{
+    GizmoHandle, ROTATE_RING_RADIUS_PX, TRANSLATE_AXIS_LEN_PX, ViewportNav, ViewportTool,
+    apply_rotation_snap, constrain_translation_delta, engine_local_translation_from_engine_world,
+    engine_local_translation_from_presentation, hit_gizmo, normalize_angle_delta, precision_step,
+    precision_step2,
 };
 use purgatory_skeleton::{
     BONE_COUNT, BoneIndex, HEAD, HUMANOID_V0_BONE_LABELS, ROOT, SkeletonDef, WorldPose, humanoid_v0,
@@ -42,10 +47,16 @@ pub struct AnimationLabApp {
     session: Result<LabSession, String>,
     drag: Option<ActiveDrag>,
     overlays: PreviewOverlays,
+    tool: ViewportTool,
+    nav: ViewportNav,
+    /// Live readout while transforming (degrees or world units).
+    transform_readout: Option<String>,
 }
 
 enum ActiveDrag {
     Rotate(RotationDrag),
+    Translate(TranslationDrag),
+    PanView { last_canvas: [f32; 2] },
     MoveKeys(KeyTimeDrag),
     ScrubPlayhead,
     BoxSelect(BoxSelectDrag),
@@ -53,9 +64,22 @@ enum ActiveDrag {
 
 struct RotationDrag {
     bone: BoneIndex,
+    /// Pivot in the space used for angle math (engine or un-mirrored art).
     joint: [f32; 2],
-    start_mouse_angle: f32,
+    last_mouse_angle: f32,
+    accum_delta: f32,
     start_local: f32,
+    use_art: bool,
+}
+
+struct TranslationDrag {
+    bone: BoneIndex,
+    handle: GizmoHandle,
+    /// Last pointer in presentation (art) or engine-world space.
+    last_pointer: [f32; 2],
+    accum_delta: [f32; 2],
+    start_local: [f32; 2],
+    use_art: bool,
 }
 
 struct KeyTimeDrag {
@@ -89,6 +113,9 @@ impl AnimationLabApp {
                 headwear_texture: None,
                 master_v1_textures: None,
             },
+            tool: ViewportTool::Select,
+            nav: ViewportNav::default(),
+            transform_readout: None,
         }
     }
 }
@@ -116,21 +143,53 @@ impl eframe::App for AnimationLabApp {
             }
             Ok(session) => {
                 let ctx = ui.ctx().clone();
-                handle_shortcuts(&ctx, session, &mut self.drag);
-                paint(ui, session, &mut self.drag, &mut self.overlays);
+                handle_shortcuts(
+                    &ctx,
+                    session,
+                    &mut self.drag,
+                    &mut self.tool,
+                    &mut self.transform_readout,
+                );
+                paint(
+                    ui,
+                    session,
+                    &mut self.drag,
+                    &mut self.overlays,
+                    &mut self.tool,
+                    &mut self.nav,
+                    &mut self.transform_readout,
+                );
             }
         }
     }
 }
 
-fn handle_shortcuts(ctx: &egui::Context, session: &mut LabSession, drag: &mut Option<ActiveDrag>) {
+fn handle_shortcuts(
+    ctx: &egui::Context,
+    session: &mut LabSession,
+    drag: &mut Option<ActiveDrag>,
+    tool: &mut ViewportTool,
+    transform_readout: &mut Option<String>,
+) {
     ctx.input(|i| {
         if i.key_pressed(egui::Key::Escape) && session.transaction.is_some() {
             session.cancel_transaction();
             *drag = None;
+            *transform_readout = None;
         }
     });
     let modifiers = ctx.input(|i| i.modifiers);
+    if !typing_in_text(ctx) && !modifiers.ctrl && !modifiers.alt {
+        if ctx.input(|i| i.key_pressed(egui::Key::Q)) {
+            *tool = ViewportTool::Select;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::W)) {
+            *tool = ViewportTool::Translate;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::E)) {
+            *tool = ViewportTool::Rotate;
+        }
+    }
     if modifiers.ctrl && ctx.input(|i| i.key_pressed(egui::Key::Z)) {
         if modifiers.shift {
             session.redo();
@@ -199,6 +258,9 @@ fn paint(
     session: &mut LabSession,
     drag: &mut Option<ActiveDrag>,
     overlays: &mut PreviewOverlays,
+    tool: &mut ViewportTool,
+    nav: &mut ViewportNav,
+    transform_readout: &mut Option<String>,
 ) {
     egui::Panel::top("lab_top").show(ui, |ui| {
         ui.horizontal(|ui| {
@@ -274,8 +336,58 @@ fn paint(
         });
 
     egui::CentralPanel::default().show(ui, |ui| {
-        preview_panel(ui, session, drag, overlays);
+        preview_panel(ui, session, drag, overlays, tool, nav, transform_readout);
     });
+}
+
+fn transform_inspector_row(
+    ui: &mut Ui,
+    session: &mut LabSession,
+    bone: BoneIndex,
+    kind: ChannelKind,
+) {
+    let t = session.playhead;
+    let has_key = session
+        .document()
+        .track(bone)
+        .and_then(|tr| tr.channel(kind).iter().find(|k| times_equal(k.time, t)))
+        .is_some();
+    let source = if has_key { "key" } else { "evaluated" };
+    let mut apply = false;
+    let mut reset = false;
+    ui.horizontal(|ui| {
+        ui.label(format!("{} ({source})", kind.label()));
+        let draft = match kind {
+            ChannelKind::Rotation => &mut session.xf_rot_draft,
+            ChannelKind::TranslationX => &mut session.xf_tx_draft,
+            ChannelKind::TranslationY => &mut session.xf_ty_draft,
+            ChannelKind::DepthAngle => return,
+        };
+        let resp = ui.add(
+            egui::TextEdit::singleline(draft)
+                .desired_width(72.0)
+                .id_salt(format!("xf_{}_{}", bone.as_u8(), kind.token())),
+        );
+        if kind == ChannelKind::Rotation {
+            ui.label("°");
+        }
+        apply = ui.button("Set").clicked()
+            || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+        reset = ui
+            .button("Reset")
+            .on_hover_text("Reset channel to bind/rest at playhead")
+            .clicked();
+    });
+    if apply && let Err(e) = session.commit_transform_draft(bone, kind) {
+        session.set_error(e);
+    }
+    if reset {
+        if let Err(e) = session.reset_channel_to_bind(bone, kind) {
+            session.set_error(e);
+        } else {
+            session.sync_transform_drafts();
+        }
+    }
 }
 
 fn files_panel(ui: &mut Ui, session: &mut LabSession) {
@@ -383,6 +495,17 @@ fn inspector_panel(ui: &mut Ui, session: &mut LabSession) {
         });
 
     if let Some(bone) = session.selected_bone {
+        ui.separator();
+        ui.heading("Transform");
+        ui.label(format!("Bone: {}", bone_label(bone)));
+        transform_inspector_row(ui, session, bone, ChannelKind::Rotation);
+        if translation_authorable(bone) {
+            transform_inspector_row(ui, session, bone, ChannelKind::TranslationX);
+            transform_inspector_row(ui, session, bone, ChannelKind::TranslationY);
+        } else {
+            ui.weak("Translation: pelvis / torso / head only");
+        }
+
         ui.separator();
         ui.heading("Channel");
         ui.horizontal(|ui| {
@@ -1061,11 +1184,50 @@ fn preview_panel(
     session: &mut LabSession,
     drag: &mut Option<ActiveDrag>,
     overlays: &mut PreviewOverlays,
+    tool: &mut ViewportTool,
+    nav: &mut ViewportNav,
+    transform_readout: &mut Option<String>,
 ) {
     ui.horizontal(|ui| {
         ui.heading("Preview");
-        ui.label("sample + evaluate  ·  drag a joint to rotate");
         ui.separator();
+        for candidate in [
+            ViewportTool::Select,
+            ViewportTool::Rotate,
+            ViewportTool::Translate,
+        ] {
+            let selected = *tool == candidate;
+            let shortcut = match candidate {
+                ViewportTool::Select => "Q",
+                ViewportTool::Translate => "W",
+                ViewportTool::Rotate => "E",
+            };
+            if ui
+                .selectable_label(selected, format!("{} ({shortcut})", candidate.label()))
+                .on_hover_text(match candidate {
+                    ViewportTool::Select => "Pick bones without editing transforms",
+                    ViewportTool::Rotate => "Drag the rotation ring gizmo",
+                    ViewportTool::Translate => "Drag axis / free translation handles",
+                })
+                .clicked()
+            {
+                *tool = candidate;
+            }
+        }
+        ui.separator();
+        if ui
+            .button("Frame")
+            .on_hover_text("Frame Character / Fit View")
+            .clicked()
+        {
+            nav.frame_character();
+        }
+        if ui.button("Reset View").clicked() {
+            nav.reset();
+        }
+        ui.weak("Wheel zoom · MMB / Alt+LMB pan · Shift fine · Ctrl angle snap · Esc cancel");
+    });
+    ui.horizontal(|ui| {
         ui.checkbox(&mut session.mirror_left, "Facing Left");
         ui.checkbox(&mut overlays.show_master_v1, "Character")
             .on_hover_text("Development Master V1 (shared presentation path)");
@@ -1083,7 +1245,7 @@ fn preview_panel(
         ui.separator();
         ui.checkbox(&mut session.joint_snap.enabled, "Joint Snap")
             .on_hover_text(
-                "Snap viewport joint rotation to an angle increment. Independent of Timeline Snap.",
+                "Sticky angle snap while rotating (Ctrl forces 5°). Independent of Timeline Snap.",
             );
         for step in JOINT_SNAP_STEPS_DEG {
             let selected = (session.joint_snap.step_deg - step).abs() < 1e-6;
@@ -1093,6 +1255,10 @@ fn preview_panel(
             {
                 session.joint_snap.step_deg = step;
             }
+        }
+        if let Some(text) = transform_readout.as_ref() {
+            ui.separator();
+            ui.colored_label(Color32::from_rgb(120, 200, 255), text);
         }
     });
     ui.horizontal(|ui| {
@@ -1173,7 +1339,7 @@ fn preview_panel(
     if overlays.show_headwear_proof {
         ensure_headwear_texture(ui.ctx(), &mut overlays.headwear_texture);
     }
-    let cam = fit_preview_camera(rect.left(), rect.top(), rect.width(), rect.height());
+    let cam = nav.compose(rect.left(), rect.top(), rect.width(), rect.height());
     let root_x = root_translation(&pose.world)[0];
     let mirror = session.mirror_left;
     let to_screen = |xy: [f32; 2]| {
@@ -1185,7 +1351,6 @@ fn preview_panel(
         let w = cam.to_world([p.x, p.y]);
         if mirror { mirror_x(w, root_x) } else { w }
     };
-    // Art presentation joints already include facing; map with camera only (no double-mirror).
     let to_present_screen = |xy: [f32; 2]| {
         let p = cam.to_canvas(xy);
         Pos2::new(p[0], p[1])
@@ -1197,17 +1362,32 @@ fn preview_panel(
     } else {
         None
     };
-    // When Art Rig is visible, pick/drag must hit the displayed joints (presentation space).
-    // Authored rotation values remain engine-local via apply_direct_rotation_working.
     let use_art_pick = overlays.show_art_rig;
     let art_root_x = art_joints
         .as_ref()
         .and_then(|joints| joints.get(ROOT.as_u8() as usize).map(|xy| xy[0]))
         .unwrap_or(root_x);
-    // Facing mirrors display space; un-mirror before angle math so drag deltas keep engine sense.
     let art_angle_point = |xy: [f32; 2]| {
         if mirror { mirror_x(xy, art_root_x) } else { xy }
     };
+
+    // Navigation: wheel zoom + middle-mouse / Alt+LMB pan (not document history).
+    if response.hovered() {
+        let scroll = ui.ctx().input(|i| i.smooth_scroll_delta.y);
+        if scroll.abs() > 0.0
+            && let Some(pos) = ui.ctx().pointer_interact_pos()
+        {
+            let factor = if scroll > 0.0 { 1.1 } else { 1.0 / 1.1 };
+            nav.zoom_at_cursor(
+                rect.left(),
+                rect.top(),
+                rect.width(),
+                rect.height(),
+                [pos.x, pos.y],
+                factor,
+            );
+        }
+    }
 
     if overlays.show_guides {
         draw_guides(&painter, rect, to_screen);
@@ -1274,7 +1454,46 @@ fn preview_panel(
         );
     }
 
+    // Selected joint in the active pick space (for gizmos).
+    let selected_joint_present = session.selected_bone.and_then(|bone| {
+        if use_art_pick {
+            art_joints
+                .as_ref()
+                .and_then(|j| j.get(bone.as_usize()).copied())
+        } else {
+            pose.world.get(bone).map(|xf| {
+                let t = xf.translation;
+                if mirror { mirror_x(t, root_x) } else { t }
+            })
+        }
+    });
+    if let Some(joint_xy) = selected_joint_present {
+        let joint_canvas = if use_art_pick {
+            to_present_screen(joint_xy)
+        } else {
+            // joint_xy already mirrored for display when Engine + Facing Left
+            let p = cam.to_canvas(joint_xy);
+            Pos2::new(p[0], p[1])
+        };
+        let translation_ok = session.selected_bone.is_some_and(translation_authorable);
+        draw_transform_gizmo(
+            &painter,
+            joint_canvas,
+            *tool,
+            translation_ok,
+            session.selected_bone,
+        );
+    }
+
+    let editing_blocked = session.playing || session.transition_playing;
+    let modifiers = ui.ctx().input(|i| i.modifiers);
+
+    // Click: bone select only (never starts a transform).
     if response.clicked()
+        && !matches!(
+            drag,
+            Some(ActiveDrag::Rotate(_)) | Some(ActiveDrag::Translate(_))
+        )
         && let Some(pos) = response.interact_pointer_pos()
     {
         let picked = if use_art_pick {
@@ -1289,69 +1508,292 @@ fn preview_panel(
         }
     }
 
+    // Drag start: pan, or gizmo handle only.
     if drag.is_none()
         && response.drag_started()
         && let Some(pos) = response.interact_pointer_pos()
     {
-        let (picked, pointer_xy, joint_xy) = if use_art_pick {
-            let pointer = to_present(pos);
-            let bone = art_joints
-                .as_ref()
-                .and_then(|joints| pick_bone_at_joints(joints, pointer, 0.11));
-            let joint = bone.and_then(|b| {
-                art_joints
-                    .as_ref()
-                    .and_then(|joints| joints.get(b.as_u8() as usize).copied())
+        let middle = ui
+            .ctx()
+            .input(|i| i.pointer.button_down(egui::PointerButton::Middle));
+        let alt_pan = modifiers.alt;
+        if middle || alt_pan {
+            *drag = Some(ActiveDrag::PanView {
+                last_canvas: [pos.x, pos.y],
             });
-            let pointer = art_angle_point(pointer);
-            let joint = joint.map(art_angle_point);
-            (bone, pointer, joint)
-        } else {
-            let pointer = to_skel(pos);
-            let bone = pick_bone(&pose.world, pointer, 0.10);
-            let joint = bone.and_then(|b| pose.world.get(b).map(|xf| xf.translation));
-            (bone, pointer, joint)
-        };
-        if let Some(bone) = picked
-            && let Some(joint) = joint_xy
-            && channel_authorable(bone, ChannelKind::Rotation)
-            && let Some(local) = pose.local.get(bone)
+        } else if !editing_blocked
+            && *tool != ViewportTool::Select
+            && let Some(bone) = session.selected_bone
+            && let Some(joint_xy) = selected_joint_present
         {
-            session.select_bone(bone);
-            session.begin_transaction(format!("Rotate bone — {}", bone_label(bone)));
-            *drag = Some(ActiveDrag::Rotate(RotationDrag {
-                bone,
-                joint,
-                start_mouse_angle: angle_about(joint, pointer_xy),
-                start_local: local.rotation,
-            }));
-        } else if let Some(bone) = picked {
-            session.select_bone(bone);
+            let joint_canvas = if use_art_pick {
+                let p = to_present_screen(joint_xy);
+                [p.x, p.y]
+            } else {
+                let p = cam.to_canvas(joint_xy);
+                [p[0], p[1]]
+            };
+            let handle = hit_gizmo(
+                *tool,
+                joint_canvas,
+                [pos.x, pos.y],
+                translation_authorable(bone),
+            );
+            match handle {
+                Some(GizmoHandle::RotateRing)
+                    if channel_authorable(bone, ChannelKind::Rotation)
+                        && let Some(local) = pose.local.get(bone) =>
+                {
+                    let pointer_space = if use_art_pick {
+                        art_angle_point(to_present(pos))
+                    } else {
+                        to_skel(pos)
+                    };
+                    let joint_space = if use_art_pick {
+                        art_angle_point(joint_xy)
+                    } else if mirror {
+                        // joint_xy display-mirrored; angle math needs engine space.
+                        mirror_x(joint_xy, root_x)
+                    } else {
+                        joint_xy
+                    };
+                    session.begin_transaction(format!("Rotate bone — {}", bone_label(bone)));
+                    *drag = Some(ActiveDrag::Rotate(RotationDrag {
+                        bone,
+                        joint: joint_space,
+                        last_mouse_angle: angle_about(joint_space, pointer_space),
+                        accum_delta: 0.0,
+                        start_local: local.rotation,
+                        use_art: use_art_pick,
+                    }));
+                }
+                Some(
+                    handle @ (GizmoHandle::TranslateX
+                    | GizmoHandle::TranslateY
+                    | GizmoHandle::TranslateFree),
+                ) if translation_authorable(bone)
+                    && let Some(local) = pose.local.get(bone) =>
+                {
+                    let pointer_space = if use_art_pick {
+                        to_present(pos)
+                    } else {
+                        to_skel(pos)
+                    };
+                    session.begin_transaction(format!("Translate bone — {}", bone_label(bone)));
+                    *drag = Some(ActiveDrag::Translate(TranslationDrag {
+                        bone,
+                        handle,
+                        last_pointer: pointer_space,
+                        accum_delta: [0.0, 0.0],
+                        start_local: local.translation,
+                        use_art: use_art_pick,
+                    }));
+                }
+                _ => {}
+            }
         }
     }
 
     if response.dragged()
-        && let Some(ActiveDrag::Rotate(drag_state)) = drag.as_ref()
         && let Some(pos) = response.interact_pointer_pos()
     {
-        let pointer = if use_art_pick {
-            art_angle_point(to_present(pos))
-        } else {
-            to_skel(pos)
-        };
-        let angle = angle_about(drag_state.joint, pointer);
-        let delta = angle - drag_state.start_mouse_angle;
-        let local = drag_state.start_local + delta;
-        if let Err(e) = session.apply_direct_rotation_working(drag_state.bone, local) {
-            session.set_error(e);
+        let fine = modifiers.shift;
+        let ctrl = modifiers.ctrl;
+        match drag.as_mut() {
+            Some(ActiveDrag::PanView { last_canvas }) => {
+                let delta = [pos.x - last_canvas[0], pos.y - last_canvas[1]];
+                nav.pan_by_pixels(delta);
+                *last_canvas = [pos.x, pos.y];
+            }
+            Some(ActiveDrag::Rotate(state)) => {
+                let pointer = if state.use_art {
+                    art_angle_point(to_present(pos))
+                } else {
+                    to_skel(pos)
+                };
+                let angle = angle_about(state.joint, pointer);
+                let step = normalize_angle_delta(angle - state.last_mouse_angle);
+                state.last_mouse_angle = angle;
+                state.accum_delta += precision_step(step, fine);
+                let continuous = state.start_local + state.accum_delta;
+                let local = apply_rotation_snap(continuous, ctrl, session.joint_snap);
+                *transform_readout = Some(format!("{:.1}°", local.to_degrees()));
+                if let Err(e) =
+                    session.apply_direct_rotation_working(state.bone, local, state.start_local)
+                {
+                    session.set_error(e);
+                }
+            }
+            Some(ActiveDrag::Translate(state)) => {
+                let pointer = if state.use_art {
+                    to_present(pos)
+                } else {
+                    to_skel(pos)
+                };
+                let raw = [
+                    pointer[0] - state.last_pointer[0],
+                    pointer[1] - state.last_pointer[1],
+                ];
+                state.last_pointer = pointer;
+                let stepped = precision_step2(raw, fine);
+                let constrained = constrain_translation_delta(state.handle, stepped);
+                state.accum_delta[0] += constrained[0];
+                state.accum_delta[1] += constrained[1];
+                // Desired presentation / engine-world joint = start joint + accum_delta.
+                let start_joint_display = if state.use_art {
+                    art_joints
+                        .as_ref()
+                        .and_then(|j| j.get(state.bone.as_usize()).copied())
+                        .unwrap_or([0.0, 0.0])
+                } else {
+                    pose.world
+                        .get(state.bone)
+                        .map(|xf| xf.translation)
+                        .unwrap_or([0.0, 0.0])
+                };
+                // During drag, pose.local already reflects working doc — use start from transaction.
+                // Prefer converting start_local → current desired by applying accum in display space
+                // onto the joint position implied by start (before).
+                let before_eval = session.transaction.as_ref().and_then(|tx| {
+                    purgatory_animation_lab::preview::evaluate_document(
+                        &tx.before,
+                        session.playhead,
+                    )
+                    .ok()
+                });
+                let (start_display, before_local, before_world) = match before_eval {
+                    Some(p) => {
+                        let display = if state.use_art {
+                            art_rig_joints(&p.local, session.mirror_left)
+                                .and_then(|j| j.get(state.bone.as_usize()).copied())
+                                .unwrap_or(start_joint_display)
+                        } else {
+                            p.world
+                                .get(state.bone)
+                                .map(|xf| xf.translation)
+                                .unwrap_or(start_joint_display)
+                        };
+                        (display, p.local, p.world)
+                    }
+                    None => (
+                        [
+                            start_joint_display[0] - state.accum_delta[0],
+                            start_joint_display[1] - state.accum_delta[1],
+                        ],
+                        pose.local.clone(),
+                        pose.world.clone(),
+                    ),
+                };
+                let desired_display = [
+                    start_display[0] + state.accum_delta[0],
+                    start_display[1] + state.accum_delta[1],
+                ];
+                let set_x = matches!(
+                    state.handle,
+                    GizmoHandle::TranslateX | GizmoHandle::TranslateFree
+                );
+                let set_y = matches!(
+                    state.handle,
+                    GizmoHandle::TranslateY | GizmoHandle::TranslateFree
+                );
+                let local_xy = if state.use_art {
+                    engine_local_translation_from_presentation(
+                        &before_local,
+                        state.bone,
+                        desired_display,
+                        session.mirror_left,
+                    )
+                } else {
+                    engine_local_translation_from_engine_world(
+                        &before_world,
+                        state.bone,
+                        desired_display,
+                    )
+                };
+                if let Some(local_xy) = local_xy {
+                    *transform_readout =
+                        Some(format!("tx {:.3}  ty {:.3}", local_xy[0], local_xy[1]));
+                    if let Err(e) = session.apply_direct_translation_working(
+                        state.bone,
+                        local_xy,
+                        state.start_local,
+                        set_x,
+                        set_y,
+                    ) {
+                        session.set_error(e);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
-    if response.drag_stopped() && matches!(drag, Some(ActiveDrag::Rotate(_))) {
-        if let Err(e) = session.commit_transaction() {
-            session.set_error(e);
+    if response.drag_stopped() {
+        match drag.take() {
+            Some(ActiveDrag::Rotate(_)) | Some(ActiveDrag::Translate(_)) => {
+                if let Err(e) = session.commit_transaction() {
+                    session.set_error(e);
+                }
+                *transform_readout = None;
+            }
+            Some(ActiveDrag::PanView { .. }) => {}
+            other => *drag = other,
         }
-        *drag = None;
+    }
+}
+
+fn draw_transform_gizmo(
+    painter: &egui::Painter,
+    joint: Pos2,
+    tool: ViewportTool,
+    translation_ok: bool,
+    selected: Option<BoneIndex>,
+) {
+    let highlight = Color32::from_rgb(80, 200, 255);
+    painter.circle_stroke(joint, 6.0, Stroke::new(2.0, highlight));
+    if selected.is_some() {
+        painter.circle_filled(joint, 3.5, highlight);
+    }
+    match tool {
+        ViewportTool::Select => {}
+        ViewportTool::Rotate => {
+            painter.circle_stroke(
+                joint,
+                ROTATE_RING_RADIUS_PX,
+                Stroke::new(2.0, Color32::from_rgb(230, 200, 80)),
+            );
+            painter.circle_stroke(
+                joint,
+                ROTATE_RING_RADIUS_PX - 3.0,
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(230, 200, 80, 100)),
+            );
+        }
+        ViewportTool::Translate => {
+            if !translation_ok {
+                painter.text(
+                    Pos2::new(joint.x + 10.0, joint.y - 10.0),
+                    egui::Align2::LEFT_CENTER,
+                    "tx/ty N/A",
+                    egui::FontId::proportional(11.0),
+                    Color32::from_rgb(160, 160, 170),
+                );
+                return;
+            }
+            let x_end = Pos2::new(joint.x + TRANSLATE_AXIS_LEN_PX, joint.y);
+            let y_end = Pos2::new(joint.x, joint.y - TRANSLATE_AXIS_LEN_PX);
+            painter.line_segment(
+                [joint, x_end],
+                Stroke::new(2.5, Color32::from_rgb(220, 70, 70)),
+            );
+            painter.circle_filled(x_end, 4.0, Color32::from_rgb(220, 70, 70));
+            painter.line_segment(
+                [joint, y_end],
+                Stroke::new(2.5, Color32::from_rgb(70, 200, 90)),
+            );
+            painter.circle_filled(y_end, 4.0, Color32::from_rgb(70, 200, 90));
+            painter.circle_filled(joint, 5.0, Color32::from_rgb(230, 230, 240));
+            painter.circle_stroke(joint, 5.0, Stroke::new(1.5, Color32::from_rgb(40, 40, 50)));
+        }
     }
 }
 

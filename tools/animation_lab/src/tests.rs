@@ -24,8 +24,8 @@ use crate::history::EditHistory;
 use crate::io::{load_anim_file, save_anim_file, write_validated};
 use crate::master_v1_preview::{art_rig_joints, deform_for_preview};
 use crate::preview::{
-    apply_direct_rotation, evaluate_preview, fit_preview_camera, mirror_x, pick_bone,
-    pick_bone_at_joints,
+    apply_direct_rotation, apply_direct_translation, evaluate_preview, fit_preview_camera,
+    mirror_x, pick_bone, pick_bone_at_joints,
 };
 use crate::session::LabSession;
 use crate::snap::{JointSnapSettings, SnapSettings, snap_joint_rotation, snap_time};
@@ -40,9 +40,9 @@ fn head_key(time: f32, value: f32) -> Keyframe {
 }
 
 #[test]
-fn editor_version_is_declared_0_1_0() {
+fn editor_version_is_declared_0_2_0() {
     let v = crate::editor_version();
-    assert_eq!(v, "0.1.0");
+    assert_eq!(v, "0.2.0");
     let parts: Vec<_> = v.split('.').collect();
     assert_eq!(parts.len(), 3);
     assert!(parts.iter().all(|p| p.chars().all(|c| c.is_ascii_digit())));
@@ -1238,4 +1238,70 @@ fn write_art_rig_alignment_verification_png() {
     contrast.save(&contrast_path).expect("write contrast png");
     assert!(art_path.is_file());
     assert!(contrast_path.is_file());
+}
+
+#[test]
+fn subthreshold_rotation_working_leaves_no_key_or_history() {
+    let mut session = LabSession::open_workspace().expect("workspace root");
+    session.begin_transaction("Rotate bone — head");
+    let start = 0.0;
+    session
+        .apply_direct_rotation_working(HEAD, start + 1.0e-5, start)
+        .unwrap();
+    session.commit_transaction().unwrap();
+    assert!(session.committed_document().track(HEAD).is_none());
+    assert_eq!(session.history.entries().len(), 1);
+}
+
+#[test]
+fn return_to_start_rotation_during_drag_leaves_no_key() {
+    let mut session = LabSession::open_workspace().expect("workspace root");
+    session.begin_transaction("Rotate bone — head");
+    session
+        .apply_direct_rotation_working(HEAD, 0.40, 0.0)
+        .unwrap();
+    assert!(session.document().track(HEAD).is_some());
+    session
+        .apply_direct_rotation_working(HEAD, 0.0, 0.0)
+        .unwrap();
+    session.commit_transaction().unwrap();
+    assert!(session.committed_document().track(HEAD).is_none());
+    assert_eq!(session.history.entries().len(), 1);
+}
+
+#[test]
+fn unchanged_numeric_set_does_not_add_history() {
+    let mut session = LabSession::open_workspace().expect("workspace root");
+    session.select_bone(HEAD);
+    let before_len = session.history.entries().len();
+    session
+        .set_channel_value_at_playhead(HEAD, ChannelKind::Rotation, 0.0)
+        .unwrap();
+    assert_eq!(session.history.entries().len(), before_len);
+    assert_eq!(session.committed_document(), session.document());
+}
+
+#[test]
+fn apply_direct_translation_respects_authoring_policy() {
+    let mut doc = AnimDocument::empty(1.0, LoopPolicy::Loop).unwrap();
+    apply_direct_translation(&mut doc, PELVIS, 0.0, [0.01, 0.02], true, true).unwrap();
+    assert!(doc.track(PELVIS).is_some());
+    let err = apply_direct_translation(&mut doc, UPPER_LEG_FRONT, 0.0, [0.01, 0.0], true, false);
+    assert!(err.is_err());
+}
+
+#[test]
+fn translation_working_transaction_is_single_undo_entry() {
+    let mut session = LabSession::open_workspace().expect("workspace root");
+    session.begin_transaction("Translate bone — pelvis");
+    session
+        .apply_direct_translation_working(PELVIS, [0.05, 0.37], [0.0, 0.37], true, false)
+        .unwrap();
+    session
+        .apply_direct_translation_working(PELVIS, [0.08, 0.37], [0.0, 0.37], true, false)
+        .unwrap();
+    session.commit_transaction().unwrap();
+    assert_eq!(session.history.entries().len(), 2);
+    session.undo();
+    assert!(session.committed_document().track(PELVIS).is_none());
 }
