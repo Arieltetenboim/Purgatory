@@ -40,9 +40,9 @@ fn head_key(time: f32, value: f32) -> Keyframe {
 }
 
 #[test]
-fn editor_version_is_declared_0_2_0() {
+fn editor_version_is_declared_0_2_1() {
     let v = crate::editor_version();
-    assert_eq!(v, "0.2.0");
+    assert_eq!(v, "0.2.1");
     let parts: Vec<_> = v.split('.').collect();
     assert_eq!(parts.len(), 3);
     assert!(parts.iter().all(|p| p.chars().all(|c| c.is_ascii_digit())));

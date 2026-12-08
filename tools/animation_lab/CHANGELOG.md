@@ -4,9 +4,18 @@ Independent editor version for `purgatory-animation-lab`. See `docs/VERSIONING.m
 
 Product release roadmap (provisional targets): [`docs/CHARACTER_ANIMATION_ROADMAP.md`](../../docs/CHARACTER_ANIMATION_ROADMAP.md) — Animation Lab product releases.
 
+## 0.2.1
+
+Interaction regression repair and layout fixes after failed owner acceptance of 0.2.0.
+
+- Capture gizmo handles at pointer-down / press origin (not post-threshold drag position)
+- Make Select highlight distinct from Rotate/Translate gizmos; prompt to switch tools
+- Keep timeline in the central column between side panels (no inspector overlap)
+- Stack Channel Time / Value vertically; clearer Copy/Paste Keys/Pose labels and shortcuts
+
 ## 0.2.0
 
-Precision Authoring Controls.
+Precision Authoring Controls. **Owner manual acceptance failed** (viewport rotate/translate did not respond to mouse; selection halo looked like an active gizmo). Superseded by 0.2.1 for interaction.
 
 - Select / Rotate / Translate viewport tools with toolbar + Q / W / E shortcuts
 - Screen-space rotation ring and translate axis/free gizmos; only gizmo handles start transforms

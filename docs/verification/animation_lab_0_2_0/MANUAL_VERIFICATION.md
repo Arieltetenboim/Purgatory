@@ -1,5 +1,7 @@
 # Animation Lab 0.2.0 — manual verification notes
 
+**Owner acceptance: FAILED.** Mouse rotate/translate did not work; selection blue circle was not an active gizmo. Fixed in **0.2.1**.
+
 Branch: `character/development-master-v1`
 
 ## Previous gap (Art Rig × Facing Left)

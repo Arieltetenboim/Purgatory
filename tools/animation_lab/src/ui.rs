@@ -24,7 +24,7 @@ use purgatory_animation_lab::viewport::{
     GizmoHandle, ROTATE_RING_RADIUS_PX, TRANSLATE_AXIS_LEN_PX, ViewportNav, ViewportTool,
     apply_rotation_snap, constrain_translation_delta, engine_local_translation_from_engine_world,
     engine_local_translation_from_presentation, hit_gizmo, normalize_angle_delta, precision_step,
-    precision_step2,
+    precision_step2, resolve_gizmo_press,
 };
 use purgatory_skeleton::{
     BONE_COUNT, BoneIndex, HEAD, HUMANOID_V0_BONE_LABELS, ROOT, SkeletonDef, WorldPose, humanoid_v0,
@@ -43,14 +43,20 @@ struct PreviewOverlays {
     master_v1_textures: Option<MasterV1Textures>,
 }
 
-pub struct AnimationLabApp {
-    session: Result<LabSession, String>,
-    drag: Option<ActiveDrag>,
-    overlays: PreviewOverlays,
+struct ViewportEditState {
     tool: ViewportTool,
     nav: ViewportNav,
     /// Live readout while transforming (degrees or world units).
     transform_readout: Option<String>,
+    /// Gizmo handle captured on pointer-down (before egui drag threshold).
+    pending_gizmo: Option<GizmoHandle>,
+}
+
+pub struct AnimationLabApp {
+    session: Result<LabSession, String>,
+    drag: Option<ActiveDrag>,
+    overlays: PreviewOverlays,
+    viewport: ViewportEditState,
 }
 
 enum ActiveDrag {
@@ -113,9 +119,12 @@ impl AnimationLabApp {
                 headwear_texture: None,
                 master_v1_textures: None,
             },
-            tool: ViewportTool::Select,
-            nav: ViewportNav::default(),
-            transform_readout: None,
+            viewport: ViewportEditState {
+                tool: ViewportTool::Select,
+                nav: ViewportNav::default(),
+                transform_readout: None,
+                pending_gizmo: None,
+            },
         }
     }
 }
@@ -143,21 +152,13 @@ impl eframe::App for AnimationLabApp {
             }
             Ok(session) => {
                 let ctx = ui.ctx().clone();
-                handle_shortcuts(
-                    &ctx,
-                    session,
-                    &mut self.drag,
-                    &mut self.tool,
-                    &mut self.transform_readout,
-                );
+                handle_shortcuts(&ctx, session, &mut self.drag, &mut self.viewport);
                 paint(
                     ui,
                     session,
                     &mut self.drag,
                     &mut self.overlays,
-                    &mut self.tool,
-                    &mut self.nav,
-                    &mut self.transform_readout,
+                    &mut self.viewport,
                 );
             }
         }
@@ -168,26 +169,29 @@ fn handle_shortcuts(
     ctx: &egui::Context,
     session: &mut LabSession,
     drag: &mut Option<ActiveDrag>,
-    tool: &mut ViewportTool,
-    transform_readout: &mut Option<String>,
+    viewport: &mut ViewportEditState,
 ) {
     ctx.input(|i| {
         if i.key_pressed(egui::Key::Escape) && session.transaction.is_some() {
             session.cancel_transaction();
             *drag = None;
-            *transform_readout = None;
+            viewport.transform_readout = None;
+            viewport.pending_gizmo = None;
         }
     });
     let modifiers = ctx.input(|i| i.modifiers);
     if !typing_in_text(ctx) && !modifiers.ctrl && !modifiers.alt {
         if ctx.input(|i| i.key_pressed(egui::Key::Q)) {
-            *tool = ViewportTool::Select;
+            viewport.tool = ViewportTool::Select;
+            viewport.pending_gizmo = None;
         }
         if ctx.input(|i| i.key_pressed(egui::Key::W)) {
-            *tool = ViewportTool::Translate;
+            viewport.tool = ViewportTool::Translate;
+            viewport.pending_gizmo = None;
         }
         if ctx.input(|i| i.key_pressed(egui::Key::E)) {
-            *tool = ViewportTool::Rotate;
+            viewport.tool = ViewportTool::Rotate;
+            viewport.pending_gizmo = None;
         }
     }
     if modifiers.ctrl && ctx.input(|i| i.key_pressed(egui::Key::Z)) {
@@ -258,9 +262,7 @@ fn paint(
     session: &mut LabSession,
     drag: &mut Option<ActiveDrag>,
     overlays: &mut PreviewOverlays,
-    tool: &mut ViewportTool,
-    nav: &mut ViewportNav,
-    transform_readout: &mut Option<String>,
+    viewport: &mut ViewportEditState,
 ) {
     egui::Panel::top("lab_top").show(ui, |ui| {
         ui.horizontal(|ui| {
@@ -313,30 +315,47 @@ fn paint(
         }
     });
 
+    // Side panels first so the central column (viewport + timeline) stays between them
+    // while either side is resized. Timeline must not sit under the inspector.
     egui::Panel::left("lab_files")
         .resizable(true)
-        .default_size(260.0)
+        .default_size(240.0)
+        .min_size(160.0)
         .show(ui, |ui| {
             files_panel(ui, session);
         });
 
     egui::Panel::right("lab_inspector")
         .resizable(true)
-        .default_size(300.0)
-        .show(ui, |ui| {
-            inspector_panel(ui, session);
-        });
-
-    egui::Panel::bottom("lab_timeline")
-        .resizable(true)
         .default_size(280.0)
-        .min_size(220.0)
+        .min_size(200.0)
         .show(ui, |ui| {
-            timeline_panel(ui, session, drag);
+            egui::ScrollArea::vertical()
+                .id_salt("lab_inspector_scroll")
+                .show(ui, |ui| {
+                    inspector_panel(ui, session);
+                });
         });
 
     egui::CentralPanel::default().show(ui, |ui| {
-        preview_panel(ui, session, drag, overlays, tool, nav, transform_readout);
+        let total = ui.available_height();
+        let timeline_h = (total * 0.34).clamp(180.0, 320.0);
+        let preview_h = (total - timeline_h - 6.0).max(160.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width(), preview_h),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                preview_panel(ui, session, drag, overlays, viewport);
+            },
+        );
+        ui.add_space(4.0);
+        ui.separator();
+        egui::ScrollArea::vertical()
+            .id_salt("lab_timeline_scroll")
+            .max_height(timeline_h)
+            .show(ui, |ui| {
+                timeline_panel(ui, session, drag);
+            });
     });
 }
 
@@ -567,22 +586,23 @@ fn inspector_panel(ui: &mut Ui, session: &mut LabSession) {
                 .copied()
         });
         if let Some(key) = selected_key {
+            let mut commit_draft = false;
             ui.horizontal(|ui| {
                 ui.label("Time");
                 let time_resp = ui.text_edit_singleline(&mut session.key_time_draft);
+                let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                commit_draft |= enter && (time_resp.has_focus() || time_resp.lost_focus());
+            });
+            ui.horizontal(|ui| {
                 ui.label("Value");
                 let value_resp = ui.text_edit_singleline(&mut session.key_value_draft);
                 let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
-                let commit_draft = ui.button("Apply key").clicked()
-                    || (enter
-                        && (time_resp.has_focus()
-                            || value_resp.has_focus()
-                            || time_resp.lost_focus()
-                            || value_resp.lost_focus()));
-                if commit_draft && let Err(e) = session.commit_key_drafts() {
-                    session.set_error(e);
-                }
+                commit_draft |= ui.button("Apply key").clicked()
+                    || (enter && (value_resp.has_focus() || value_resp.lost_focus()));
             });
+            if commit_draft && let Err(e) = session.commit_key_drafts() {
+                session.set_error(e);
+            }
             ui.horizontal(|ui| {
                 ui.label("Interp");
                 let mut interp = key.interpolation;
@@ -722,24 +742,40 @@ fn timeline_panel(ui: &mut Ui, session: &mut LabSession, drag: &mut Option<Activ
                 }
             },
         );
-        if ui.button("Copy").clicked()
+        if ui
+            .button("Copy Keys")
+            .on_hover_text("Copy selected keyframes (Ctrl+C)")
+            .clicked()
             && let Err(e) = session.copy_selection()
         {
             session.set_error(e);
         }
-        if ui.button("Paste").clicked()
+        if ui
+            .button("Paste Keys")
+            .on_hover_text("Paste keys at playhead (Ctrl+V)")
+            .clicked()
             && let Err(e) = session.paste_clipboard()
         {
             session.set_error(e);
         }
-        if ui.button("Copy Pose").clicked() {
+        if ui
+            .button("Copy Pose")
+            .on_hover_text("Copy all authorable channels at playhead (Ctrl+Shift+C)")
+            .clicked()
+        {
             session.copy_current_pose();
         }
-        if ui.button("Paste Pose").clicked()
+        if ui
+            .button("Paste Pose")
+            .on_hover_text(
+                "Paste pose at playhead (Ctrl+Shift+V). Use to close a cycle: copy at t=0, scrub late, paste.",
+            )
+            .clicked()
             && let Err(e) = session.paste_pose()
         {
             session.set_error(e);
         }
+        ui.weak("Ctrl+C/V keys · Ctrl+Shift+C/V pose");
         if ui
             .button("Set Current Pose as Clip Start")
             .on_hover_text("Capture the displayed pose into keys at t = 0.")
@@ -1184,9 +1220,7 @@ fn preview_panel(
     session: &mut LabSession,
     drag: &mut Option<ActiveDrag>,
     overlays: &mut PreviewOverlays,
-    tool: &mut ViewportTool,
-    nav: &mut ViewportNav,
-    transform_readout: &mut Option<String>,
+    viewport: &mut ViewportEditState,
 ) {
     ui.horizontal(|ui| {
         ui.heading("Preview");
@@ -1196,7 +1230,7 @@ fn preview_panel(
             ViewportTool::Rotate,
             ViewportTool::Translate,
         ] {
-            let selected = *tool == candidate;
+            let selected = viewport.tool == candidate;
             let shortcut = match candidate {
                 ViewportTool::Select => "Q",
                 ViewportTool::Translate => "W",
@@ -1211,7 +1245,8 @@ fn preview_panel(
                 })
                 .clicked()
             {
-                *tool = candidate;
+                viewport.tool = candidate;
+                viewport.pending_gizmo = None;
             }
         }
         ui.separator();
@@ -1220,12 +1255,18 @@ fn preview_panel(
             .on_hover_text("Frame Character / Fit View")
             .clicked()
         {
-            nav.frame_character();
+            viewport.nav.frame_character();
         }
         if ui.button("Reset View").clicked() {
-            nav.reset();
+            viewport.nav.reset();
         }
         ui.weak("Wheel zoom · MMB / Alt+LMB pan · Shift fine · Ctrl angle snap · Esc cancel");
+        if session.selected_bone.is_some() && viewport.tool == ViewportTool::Select {
+            ui.colored_label(
+                Color32::from_rgb(230, 200, 80),
+                "Bone selected — press E to Rotate or W to Translate, then drag the gizmo",
+            );
+        }
     });
     ui.horizontal(|ui| {
         ui.checkbox(&mut session.mirror_left, "Facing Left");
@@ -1256,7 +1297,7 @@ fn preview_panel(
                 session.joint_snap.step_deg = step;
             }
         }
-        if let Some(text) = transform_readout.as_ref() {
+        if let Some(text) = viewport.transform_readout.as_ref() {
             ui.separator();
             ui.colored_label(Color32::from_rgb(120, 200, 255), text);
         }
@@ -1339,7 +1380,9 @@ fn preview_panel(
     if overlays.show_headwear_proof {
         ensure_headwear_texture(ui.ctx(), &mut overlays.headwear_texture);
     }
-    let cam = nav.compose(rect.left(), rect.top(), rect.width(), rect.height());
+    let cam = viewport
+        .nav
+        .compose(rect.left(), rect.top(), rect.width(), rect.height());
     let root_x = root_translation(&pose.world)[0];
     let mirror = session.mirror_left;
     let to_screen = |xy: [f32; 2]| {
@@ -1378,7 +1421,7 @@ fn preview_panel(
             && let Some(pos) = ui.ctx().pointer_interact_pos()
         {
             let factor = if scroll > 0.0 { 1.1 } else { 1.0 / 1.1 };
-            nav.zoom_at_cursor(
+            viewport.nav.zoom_at_cursor(
                 rect.left(),
                 rect.top(),
                 rect.width(),
@@ -1479,7 +1522,7 @@ fn preview_panel(
         draw_transform_gizmo(
             &painter,
             joint_canvas,
-            *tool,
+            viewport.tool,
             translation_ok,
             session.selected_bone,
         );
@@ -1508,7 +1551,35 @@ fn preview_panel(
         }
     }
 
-    // Drag start: pan, or gizmo handle only.
+    // Capture gizmo on pointer-down — before egui's drag threshold moves the cursor.
+    if drag.is_none()
+        && !editing_blocked
+        && viewport.tool != ViewportTool::Select
+        && response.hovered()
+        && ui.ctx().input(|i| i.pointer.primary_pressed())
+        && let Some(bone) = session.selected_bone
+        && let Some(joint_xy) = selected_joint_present
+        && let Some(pos) = response.interact_pointer_pos()
+    {
+        let joint_canvas = if use_art_pick {
+            let p = to_present_screen(joint_xy);
+            [p.x, p.y]
+        } else {
+            let p = cam.to_canvas(joint_xy);
+            [p[0], p[1]]
+        };
+        viewport.pending_gizmo = hit_gizmo(
+            viewport.tool,
+            joint_canvas,
+            [pos.x, pos.y],
+            translation_authorable(bone),
+        );
+    }
+    if !ui.ctx().input(|i| i.pointer.primary_down()) && drag.is_none() {
+        viewport.pending_gizmo = None;
+    }
+
+    // Drag start: pan, or gizmo handle captured at pointer-down (not post-threshold pos).
     if drag.is_none()
         && response.drag_started()
         && let Some(pos) = response.interact_pointer_pos()
@@ -1518,11 +1589,12 @@ fn preview_panel(
             .input(|i| i.pointer.button_down(egui::PointerButton::Middle));
         let alt_pan = modifiers.alt;
         if middle || alt_pan {
+            viewport.pending_gizmo = None;
             *drag = Some(ActiveDrag::PanView {
                 last_canvas: [pos.x, pos.y],
             });
         } else if !editing_blocked
-            && *tool != ViewportTool::Select
+            && viewport.tool != ViewportTool::Select
             && let Some(bone) = session.selected_bone
             && let Some(joint_xy) = selected_joint_present
         {
@@ -1533,12 +1605,18 @@ fn preview_panel(
                 let p = cam.to_canvas(joint_xy);
                 [p[0], p[1]]
             };
-            let handle = hit_gizmo(
-                *tool,
-                joint_canvas,
-                [pos.x, pos.y],
-                translation_authorable(bone),
-            );
+            // Prefer press-time capture; fall back to egui press_origin hit-test.
+            let press = ui.ctx().input(|i| i.pointer.press_origin()).unwrap_or(pos);
+            let tool = viewport.tool;
+            let handle = viewport.pending_gizmo.take().or_else(|| {
+                resolve_gizmo_press(
+                    tool,
+                    joint_canvas,
+                    [press.x, press.y],
+                    [pos.x, pos.y],
+                    translation_authorable(bone),
+                )
+            });
             match handle {
                 Some(GizmoHandle::RotateRing)
                     if channel_authorable(bone, ChannelKind::Rotation)
@@ -1602,7 +1680,7 @@ fn preview_panel(
         match drag.as_mut() {
             Some(ActiveDrag::PanView { last_canvas }) => {
                 let delta = [pos.x - last_canvas[0], pos.y - last_canvas[1]];
-                nav.pan_by_pixels(delta);
+                viewport.nav.pan_by_pixels(delta);
                 *last_canvas = [pos.x, pos.y];
             }
             Some(ActiveDrag::Rotate(state)) => {
@@ -1617,7 +1695,7 @@ fn preview_panel(
                 state.accum_delta += precision_step(step, fine);
                 let continuous = state.start_local + state.accum_delta;
                 let local = apply_rotation_snap(continuous, ctrl, session.joint_snap);
-                *transform_readout = Some(format!("{:.1}°", local.to_degrees()));
+                viewport.transform_readout = Some(format!("{:.1}°", local.to_degrees()));
                 if let Err(e) =
                     session.apply_direct_rotation_working(state.bone, local, state.start_local)
                 {
@@ -1711,7 +1789,7 @@ fn preview_panel(
                     )
                 };
                 if let Some(local_xy) = local_xy {
-                    *transform_readout =
+                    viewport.transform_readout =
                         Some(format!("tx {:.3}  ty {:.3}", local_xy[0], local_xy[1]));
                     if let Err(e) = session.apply_direct_translation_working(
                         state.bone,
@@ -1729,12 +1807,13 @@ fn preview_panel(
     }
 
     if response.drag_stopped() {
+        viewport.pending_gizmo = None;
         match drag.take() {
             Some(ActiveDrag::Rotate(_)) | Some(ActiveDrag::Translate(_)) => {
                 if let Err(e) = session.commit_transaction() {
                     session.set_error(e);
                 }
-                *transform_readout = None;
+                viewport.transform_readout = None;
             }
             Some(ActiveDrag::PanView { .. }) => {}
             other => *drag = other,
@@ -1747,25 +1826,28 @@ fn draw_transform_gizmo(
     joint: Pos2,
     tool: ViewportTool,
     translation_ok: bool,
-    selected: Option<BoneIndex>,
+    _selected: Option<BoneIndex>,
 ) {
-    let highlight = Color32::from_rgb(80, 200, 255);
-    painter.circle_stroke(joint, 6.0, Stroke::new(2.0, highlight));
-    if selected.is_some() {
-        painter.circle_filled(joint, 3.5, highlight);
-    }
     match tool {
+        // Selection alone is shown on the rig overlay (cyan joint). Do not draw a
+        // transform-looking halo here — that made Select look like an active gizmo.
         ViewportTool::Select => {}
         ViewportTool::Rotate => {
+            let ring = Color32::from_rgb(255, 210, 60);
+            painter.circle_stroke(joint, ROTATE_RING_RADIUS_PX, Stroke::new(3.0, ring));
             painter.circle_stroke(
                 joint,
-                ROTATE_RING_RADIUS_PX,
-                Stroke::new(2.0, Color32::from_rgb(230, 200, 80)),
+                ROTATE_RING_RADIUS_PX - 4.0,
+                Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 210, 60, 120)),
             );
-            painter.circle_stroke(
-                joint,
-                ROTATE_RING_RADIUS_PX - 3.0,
-                Stroke::new(1.0, Color32::from_rgba_unmultiplied(230, 200, 80, 100)),
+            // Pivot marker distinct from selection cyan.
+            painter.circle_filled(joint, 4.0, ring);
+            painter.text(
+                Pos2::new(joint.x + ROTATE_RING_RADIUS_PX + 8.0, joint.y),
+                egui::Align2::LEFT_CENTER,
+                "drag ring",
+                egui::FontId::proportional(11.0),
+                ring,
             );
         }
         ViewportTool::Translate => {
@@ -1783,16 +1865,23 @@ fn draw_transform_gizmo(
             let y_end = Pos2::new(joint.x, joint.y - TRANSLATE_AXIS_LEN_PX);
             painter.line_segment(
                 [joint, x_end],
-                Stroke::new(2.5, Color32::from_rgb(220, 70, 70)),
+                Stroke::new(3.0, Color32::from_rgb(220, 70, 70)),
             );
-            painter.circle_filled(x_end, 4.0, Color32::from_rgb(220, 70, 70));
+            painter.circle_filled(x_end, 5.0, Color32::from_rgb(220, 70, 70));
             painter.line_segment(
                 [joint, y_end],
-                Stroke::new(2.5, Color32::from_rgb(70, 200, 90)),
+                Stroke::new(3.0, Color32::from_rgb(70, 200, 90)),
             );
-            painter.circle_filled(y_end, 4.0, Color32::from_rgb(70, 200, 90));
-            painter.circle_filled(joint, 5.0, Color32::from_rgb(230, 230, 240));
-            painter.circle_stroke(joint, 5.0, Stroke::new(1.5, Color32::from_rgb(40, 40, 50)));
+            painter.circle_filled(y_end, 5.0, Color32::from_rgb(70, 200, 90));
+            painter.circle_filled(joint, 6.0, Color32::from_rgb(240, 240, 250));
+            painter.circle_stroke(joint, 6.0, Stroke::new(2.0, Color32::from_rgb(40, 40, 50)));
+            painter.text(
+                Pos2::new(joint.x + 10.0, joint.y + 14.0),
+                egui::Align2::LEFT_CENTER,
+                "drag handles",
+                egui::FontId::proportional(11.0),
+                Color32::from_rgb(200, 200, 210),
+            );
         }
     }
 }

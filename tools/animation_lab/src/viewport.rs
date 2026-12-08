@@ -13,7 +13,7 @@ use crate::snap::{JointSnapSettings, snap_joint_rotation};
 /// Screen-space rotation ring radius (pixels).
 pub const ROTATE_RING_RADIUS_PX: f32 = 56.0;
 /// Half-width of the rotatable ring annulus (pixels).
-pub const ROTATE_RING_HIT_HALF_PX: f32 = 10.0;
+pub const ROTATE_RING_HIT_HALF_PX: f32 = 14.0;
 /// Translation axis handle length (pixels).
 pub const TRANSLATE_AXIS_LEN_PX: f32 = 48.0;
 /// Free-move handle hit radius (pixels).
@@ -176,6 +176,26 @@ pub fn apply_rotation_snap(radians: f32, ctrl: bool, joint_snap: JointSnapSettin
         );
     }
     snap_joint_rotation(radians, joint_snap)
+}
+
+/// Resolve which gizmo handle should own a drag.
+///
+/// egui reports `drag_started` only after the pointer has moved past a threshold.
+/// Hit-testing at that later position often misses a thin ring/axis that was under
+/// the **press** origin. Prefer `press_canvas` when available.
+#[must_use]
+pub fn resolve_gizmo_press(
+    tool: ViewportTool,
+    joint_canvas: [f32; 2],
+    press_canvas: [f32; 2],
+    drag_canvas: [f32; 2],
+    translation_ok: bool,
+) -> Option<GizmoHandle> {
+    hit_gizmo(tool, joint_canvas, press_canvas, translation_ok).or_else(|| {
+        // Fallback only if press was somehow unavailable; drag position alone is unreliable.
+        let _ = drag_canvas;
+        None
+    })
 }
 
 /// Hit-test gizmos in canvas pixels around `joint_canvas`.
@@ -354,5 +374,42 @@ mod tests {
         let world1 = cam1.to_world(cursor);
         assert!((world0[0] - world1[0]).abs() < 1e-3);
         assert!((world0[1] - world1[1]).abs() < 1e-3);
+    }
+
+    #[test]
+    fn gizmo_hit_uses_press_origin_not_post_threshold_drag_pos() {
+        // Regression: drag_started position has already left the thin ring.
+        let joint = [200.0, 200.0];
+        let press = [200.0 + ROTATE_RING_RADIUS_PX, 200.0];
+        let after_threshold = [200.0 + ROTATE_RING_RADIUS_PX - 18.0, 200.0];
+        assert_eq!(
+            hit_gizmo(ViewportTool::Rotate, joint, press, false),
+            Some(GizmoHandle::RotateRing)
+        );
+        assert_eq!(
+            hit_gizmo(ViewportTool::Rotate, joint, after_threshold, false),
+            None,
+            "post-threshold pointer is inside the ring and must not be required for hit"
+        );
+        assert_eq!(
+            resolve_gizmo_press(ViewportTool::Rotate, joint, press, after_threshold, false),
+            Some(GizmoHandle::RotateRing)
+        );
+    }
+
+    #[test]
+    fn translate_axis_hit_at_press_survives_inward_drag_threshold() {
+        let joint = [100.0, 100.0];
+        let press = [100.0 + TRANSLATE_AXIS_LEN_PX * 0.7, 100.0];
+        let after = [100.0 + 2.0, 100.0]; // near free handle after threshold travel
+        assert_eq!(
+            hit_gizmo(ViewportTool::Translate, joint, press, true),
+            Some(GizmoHandle::TranslateX)
+        );
+        // After moving toward the joint, drag position alone may resolve Free instead of X.
+        assert_eq!(
+            resolve_gizmo_press(ViewportTool::Translate, joint, press, after, true),
+            Some(GizmoHandle::TranslateX)
+        );
     }
 }
