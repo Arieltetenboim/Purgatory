@@ -6,6 +6,7 @@ pub mod document;
 pub mod headwear_proof;
 pub mod history;
 pub mod io;
+pub mod master_v1_preview;
 pub mod preview;
 pub mod session;
 pub mod snap;

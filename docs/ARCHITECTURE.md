@@ -659,9 +659,15 @@ skeleton
 animation
   ↑
 animation_lab   (eframe; Hub-launched; ADR-0058)
+
+skeleton
+  ↑
+character_presentation   (Master V1 retarget + CPU LBS; no GPU)
+  ↑
+client / animation_lab
 ```
 
-`purgatory-skeleton` is client presentation math (Definition + local Pose → world Pose). `purgatory-client` depends on it. Simulation, server, protocol, content, common, and `purgatory-dev-runtime` must not. Animation sampling and playback live in `purgatory-animation` (depends only on `purgatory-skeleton`; sample Clip → LocalPose; A7.1 `depth_angle` projects child translation after sample; A2 `AnimationPlayer` projects Once/Loop). Client, Animation Lab, and Developer Hub (authoring-template export) may depend on it; simulation/server/protocol/content/common/`purgatory-dev-runtime` must not. See [`CHARACTER_ANIMATION_ARCHITECTURE.md`](CHARACTER_ANIMATION_ARCHITECTURE.md). Animation Lab is a Hub-launched eframe binary (`tools/animation_lab`); it does not enter the game client. The Hub Content page can export [`Graphic/character/HUMANOID_V0_AUTHORING_TEMPLATE.svg`](../Graphic/character/HUMANOID_V0_AUTHORING_TEMPLATE.svg) from live Humanoid v0 contracts (not a runtime asset; mapping in [`HUMANOID_RIG_SPEC.md`](HUMANOID_RIG_SPEC.md)).
+`purgatory-skeleton` is client presentation math (Definition + local Pose → world Pose). `purgatory-client` depends on it. Simulation, server, protocol, content, common, and `purgatory-dev-runtime` must not. Animation sampling and playback live in `purgatory-animation` (depends only on `purgatory-skeleton`; sample Clip → LocalPose; A7.1 `depth_angle` projects child translation after sample; A2 `AnimationPlayer` projects Once/Loop). Client, Animation Lab, and Developer Hub (authoring-template export) may depend on it; simulation/server/protocol/content/common/`purgatory-dev-runtime` must not. See [`CHARACTER_ANIMATION_ARCHITECTURE.md`](CHARACTER_ANIMATION_ARCHITECTURE.md). `purgatory-character-presentation` owns Development Master V1 art-space retarget and CPU linear-blend skinning so the client and Animation Lab share one assembly path without Lab→client coupling (ADR-0058). GPU upload and authoring UI stay with their binaries. Animation Lab is a Hub-launched eframe binary (`tools/animation_lab`); it does not enter the game client. The Hub Content page can export [`Graphic/character/HUMANOID_V0_AUTHORING_TEMPLATE.svg`](../Graphic/character/HUMANOID_V0_AUTHORING_TEMPLATE.svg) from live Humanoid v0 contracts (not a runtime asset; mapping in [`HUMANOID_RIG_SPEC.md`](HUMANOID_RIG_SPEC.md)).
 
 `purgatory-content` may depend on `purgatory-simulation` to build typed spawn plans. JSON stays in the content crate. `purgatory-simulation` must not depend on `purgatory-content`, serde, or JSON.
 

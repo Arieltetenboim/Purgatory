@@ -8,6 +8,9 @@ use purgatory_animation_lab::document::{
     ChannelKind, KeyRef, bone_label, channel_authorable, times_equal,
 };
 use purgatory_animation_lab::headwear_proof;
+use purgatory_animation_lab::master_v1_preview::{
+    MasterV1Textures, deform_for_preview, paint_master_v1,
+};
 use purgatory_animation_lab::preview::{
     VIEW_X0, VIEW_X1, VIEW_Y0, VIEW_Y1, angle_about, fit_preview_camera, mirror_x, pick_bone,
 };
@@ -21,13 +24,20 @@ use purgatory_skeleton::{
     BONE_COUNT, BoneIndex, HEAD, HUMANOID_V0_BONE_LABELS, ROOT, SkeletonDef, WorldPose, humanoid_v0,
 };
 
+struct PreviewOverlays {
+    show_master_v1: bool,
+    show_debug_placeholders: bool,
+    show_guides: bool,
+    show_skeleton: bool,
+    show_headwear_proof: bool,
+    headwear_texture: Option<TextureHandle>,
+    master_v1_textures: Option<MasterV1Textures>,
+}
+
 pub struct AnimationLabApp {
     session: Result<LabSession, String>,
     drag: Option<ActiveDrag>,
-    show_placeholders: bool,
-    show_guides: bool,
-    show_headwear_proof: bool,
-    headwear_texture: Option<TextureHandle>,
+    overlays: PreviewOverlays,
 }
 
 enum ActiveDrag {
@@ -65,10 +75,15 @@ impl AnimationLabApp {
         Self {
             session: LabSession::open_workspace(),
             drag: None,
-            show_placeholders: true,
-            show_guides: true,
-            show_headwear_proof: true,
-            headwear_texture: None,
+            overlays: PreviewOverlays {
+                show_master_v1: true,
+                show_debug_placeholders: false,
+                show_guides: true,
+                show_skeleton: true,
+                show_headwear_proof: false,
+                headwear_texture: None,
+                master_v1_textures: None,
+            },
         }
     }
 }
@@ -94,15 +109,7 @@ impl eframe::App for AnimationLabApp {
             Ok(session) => {
                 let ctx = ui.ctx().clone();
                 handle_shortcuts(&ctx, session, &mut self.drag);
-                paint(
-                    ui,
-                    session,
-                    &mut self.drag,
-                    &mut self.show_placeholders,
-                    &mut self.show_guides,
-                    &mut self.show_headwear_proof,
-                    &mut self.headwear_texture,
-                );
+                paint(ui, session, &mut self.drag, &mut self.overlays);
             }
         }
     }
@@ -183,10 +190,7 @@ fn paint(
     ui: &mut Ui,
     session: &mut LabSession,
     drag: &mut Option<ActiveDrag>,
-    show_placeholders: &mut bool,
-    show_guides: &mut bool,
-    show_headwear_proof: &mut bool,
-    headwear_texture: &mut Option<TextureHandle>,
+    overlays: &mut PreviewOverlays,
 ) {
     egui::Panel::top("lab_top").show(ui, |ui| {
         ui.horizontal(|ui| {
@@ -259,15 +263,7 @@ fn paint(
         });
 
     egui::CentralPanel::default().show(ui, |ui| {
-        preview_panel(
-            ui,
-            session,
-            drag,
-            show_placeholders,
-            show_guides,
-            show_headwear_proof,
-            headwear_texture,
-        );
+        preview_panel(ui, session, drag, overlays);
     });
 }
 
@@ -1053,20 +1049,21 @@ fn preview_panel(
     ui: &mut Ui,
     session: &mut LabSession,
     drag: &mut Option<ActiveDrag>,
-    show_placeholders: &mut bool,
-    show_guides: &mut bool,
-    show_headwear_proof: &mut bool,
-    headwear_texture: &mut Option<TextureHandle>,
+    overlays: &mut PreviewOverlays,
 ) {
     ui.horizontal(|ui| {
         ui.heading("Preview");
         ui.label("sample + evaluate  ·  drag a joint to rotate");
         ui.separator();
         ui.checkbox(&mut session.mirror_left, "Facing Left");
-        ui.checkbox(show_placeholders, "Body");
-        ui.checkbox(show_headwear_proof, "Headwear proof")
+        ui.checkbox(&mut overlays.show_master_v1, "Character")
+            .on_hover_text("Development Master V1 (shared presentation path)");
+        ui.checkbox(&mut overlays.show_debug_placeholders, "Debug body")
+            .on_hover_text("Phase-4 colored placeholders (authoring diagnostic only)");
+        ui.checkbox(&mut overlays.show_skeleton, "Skeleton");
+        ui.checkbox(&mut overlays.show_headwear_proof, "Headwear proof")
             .on_hover_text(headwear_proof::VISUAL_KEY);
-        ui.checkbox(show_guides, "Guides");
+        ui.checkbox(&mut overlays.show_guides, "Guides");
         ui.separator();
         ui.checkbox(&mut session.joint_snap.enabled, "Joint Snap")
             .on_hover_text(
@@ -1154,8 +1151,11 @@ fn preview_panel(
     painter.rect_filled(rect, 4.0, Color32::from_rgb(11, 14, 20));
 
     let def = humanoid_v0();
-    if *show_headwear_proof {
-        ensure_headwear_texture(ui.ctx(), headwear_texture);
+    if overlays.show_master_v1 {
+        MasterV1Textures::ensure(ui.ctx(), &mut overlays.master_v1_textures);
+    }
+    if overlays.show_headwear_proof {
+        ensure_headwear_texture(ui.ctx(), &mut overlays.headwear_texture);
     }
     let cam = fit_preview_camera(rect.left(), rect.top(), rect.width(), rect.height());
     let root_x = root_translation(&pose.world)[0];
@@ -1170,30 +1170,55 @@ fn preview_panel(
         if mirror { mirror_x(w, root_x) } else { w }
     };
 
-    if *show_guides {
+    if overlays.show_guides {
         draw_guides(&painter, rect, to_screen);
     }
-    if *show_placeholders {
+    if overlays.show_master_v1 {
+        match (
+            deform_for_preview(&pose.world, session.mirror_left),
+            overlays.master_v1_textures.as_ref(),
+        ) {
+            (Some(drawn), Some(textures)) => paint_master_v1(&painter, &cam, &drawn, textures),
+            (None, _) => {
+                painter.text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "Master V1 deform failed",
+                    egui::FontId::proportional(14.0),
+                    Color32::from_rgb(210, 80, 80),
+                );
+            }
+            _ => {}
+        }
+    }
+    if overlays.show_debug_placeholders {
         draw_placeholders(
             &painter,
             def,
             &pose.world,
             to_screen,
             session.selected_bone,
-            *show_headwear_proof,
-            headwear_texture.as_ref(),
+            overlays.show_headwear_proof,
+            overlays.headwear_texture.as_ref(),
         );
-    } else if *show_headwear_proof {
-        draw_headwear_sprite(&painter, &pose.world, to_screen, headwear_texture.as_ref());
+    } else if overlays.show_headwear_proof {
+        draw_headwear_sprite(
+            &painter,
+            &pose.world,
+            to_screen,
+            overlays.headwear_texture.as_ref(),
+        );
     }
-    draw_skeleton(
-        &painter,
-        def,
-        &pose.world,
-        to_screen,
-        session.selected_bone,
-        *show_placeholders,
-    );
+    if overlays.show_skeleton {
+        draw_skeleton(
+            &painter,
+            def,
+            &pose.world,
+            to_screen,
+            session.selected_bone,
+            overlays.show_master_v1 || overlays.show_debug_placeholders,
+        );
+    }
 
     if response.clicked()
         && let Some(pos) = response.interact_pointer_pos()

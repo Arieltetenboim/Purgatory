@@ -2670,6 +2670,7 @@ dependencies = [
  "egui",
  "image",
  "purgatory-animation",
+ "purgatory-character-presentation",
  "purgatory-skeleton",
 ]
 
@@ -2690,6 +2691,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "purgatory-character-presentation"
+version = "0.1.0"
+dependencies = [
+ "purgatory-skeleton",
+ "serde_json",
+]
+
+[[package]]
 name = "purgatory-client"
 version = "0.1.0"
 dependencies = [
@@ -2701,6 +2710,7 @@ dependencies = [
  "image",
  "pollster",
  "purgatory-animation",
+ "purgatory-character-presentation",
  "purgatory-common",
  "purgatory-content",
  "purgatory-protocol",

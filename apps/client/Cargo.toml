@@ -33,6 +33,7 @@ purgatory-protocol = { path = "../../crates/protocol" }
 purgatory-simulation = { path = "../../crates/simulation" }
 purgatory-animation = { path = "../../crates/animation" }
 purgatory-skeleton = { path = "../../crates/skeleton" }
+purgatory-character-presentation = { path = "../../crates/character_presentation" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 quinn = { workspace = true }
