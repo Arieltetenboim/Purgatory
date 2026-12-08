@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use purgatory_animation::{Interpolation, Keyframe, LoopPolicy};
 use purgatory_skeleton::{BoneIndex, humanoid_v0};
 
-use crate::clipboard::{Clipboard, copy_keys, copy_pose, paste_keys};
+use crate::clipboard::{
+    Clipboard, clipboard_with_reversed_timing, copy_keys, copy_pose, paste_keys,
+};
 use crate::document::{
     AnimDocument, ChannelKind, KeyRef, bone_label, clamp_key_time, sampled_channel_value,
     times_equal,
@@ -926,6 +928,28 @@ impl LabSession {
 
     pub fn paste_pose(&mut self) -> Result<(), String> {
         self.apply_clipboard_paste(true)
+    }
+
+    /// Paste the current clipboard with relative times reversed (`D - t`).
+    /// Leaves the original clipboard unchanged.
+    pub fn paste_clipboard_reversed(&mut self) -> Result<(), String> {
+        if self.clipboard.is_empty() {
+            return Err("clipboard is empty".to_string());
+        }
+        let reversed = clipboard_with_reversed_timing(&self.clipboard);
+        let keys = paste_keys(self.document(), &reversed, self.playhead)?;
+        let n = keys.len();
+        self.mutate(format!("Paste reversed {n} key(s)"), |doc| {
+            doc.upsert_keys(&keys)
+        })?;
+        let pasted_refs: Vec<KeyRef> = keys
+            .iter()
+            .map(|(bone, kind, key)| KeyRef::from_key(*bone, *kind, key.time))
+            .collect();
+        self.replace_selection(pasted_refs, None);
+        self.status = format!("Pasted reversed {n} key(s)");
+        self.last_error = None;
+        Ok(())
     }
 
     fn apply_clipboard_paste(&mut self, pose: bool) -> Result<(), String> {

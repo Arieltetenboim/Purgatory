@@ -13,7 +13,9 @@ use purgatory_skeleton::{
     torso_local_corners,
 };
 
-use crate::clipboard::{Clipboard, ClipboardKey, copy_keys, copy_pose, paste_keys};
+use crate::clipboard::{
+    Clipboard, ClipboardKey, clipboard_with_reversed_timing, copy_keys, copy_pose, paste_keys,
+};
 use crate::debug_vis::{
     HAND_PLACEHOLDER_COLOR, HEAD_PLACEHOLDER_COLOR, TORSO_PLACEHOLDER_COLOR,
     UPPER_ARM_BACK_PLACEHOLDER_COLOR, UPPER_ARM_PLACEHOLDER_COLOR, body_panels, is_back_bone,
@@ -40,9 +42,9 @@ fn head_key(time: f32, value: f32) -> Keyframe {
 }
 
 #[test]
-fn editor_version_is_declared_0_2_1() {
+fn editor_version_is_declared_0_3_0() {
     let v = crate::editor_version();
-    assert_eq!(v, "0.2.1");
+    assert_eq!(v, "0.3.0");
     let parts: Vec<_> = v.split('.').collect();
     assert_eq!(parts.len(), 3);
     assert!(parts.iter().all(|p| p.chars().all(|c| c.is_ascii_digit())));
@@ -1304,4 +1306,139 @@ fn translation_working_transaction_is_single_undo_entry() {
     assert_eq!(session.history.entries().len(), 2);
     session.undo();
     assert!(session.committed_document().track(PELVIS).is_none());
+}
+
+#[test]
+fn clipboard_reversed_timing_matches_breathing_example() {
+    let clip = Clipboard {
+        keys: vec![
+            ClipboardKey {
+                bone: HEAD,
+                kind: ChannelKind::Rotation,
+                rel_time: 0.0,
+                value: 0.0,
+                interpolation: Interpolation::Linear,
+            },
+            ClipboardKey {
+                bone: HEAD,
+                kind: ChannelKind::Rotation,
+                rel_time: 0.3,
+                value: 0.1,
+                interpolation: Interpolation::Linear,
+            },
+            ClipboardKey {
+                bone: HEAD,
+                kind: ChannelKind::Rotation,
+                rel_time: 1.0,
+                value: 0.4,
+                interpolation: Interpolation::Step,
+            },
+        ],
+    };
+    let original_len = clip.keys.len();
+    let rev = clipboard_with_reversed_timing(&clip);
+    assert_eq!(
+        clip.keys.len(),
+        original_len,
+        "original clipboard preserved"
+    );
+    assert!((rev.keys[0].rel_time - 0.0).abs() < 1e-5);
+    assert!((rev.keys[0].value - 0.4).abs() < 1e-5);
+    assert_eq!(rev.keys[0].interpolation, Interpolation::Step);
+    assert!((rev.keys[1].rel_time - 0.7).abs() < 1e-5);
+    assert!((rev.keys[1].value - 0.1).abs() < 1e-5);
+    assert!((rev.keys[2].rel_time - 1.0).abs() < 1e-5);
+    assert!((rev.keys[2].value - 0.0).abs() < 1e-5);
+}
+
+#[test]
+fn paste_reversed_is_one_undo_and_preserves_clipboard() {
+    let mut session = LabSession::open_workspace().expect("workspace root");
+    session.mutate("dur", |doc| doc.set_duration(2.0)).unwrap();
+    session
+        .mutate("seed", |doc| {
+            doc.upsert_key(HEAD, ChannelKind::Rotation, head_key(0.0, 0.0))?;
+            doc.upsert_key(HEAD, ChannelKind::Rotation, head_key(0.3, 0.1))?;
+            doc.upsert_key(HEAD, ChannelKind::Rotation, head_key(1.0, 0.4))?;
+            Ok(())
+        })
+        .unwrap();
+    session.select_bone(HEAD);
+    session.set_selected_channel(ChannelKind::Rotation);
+    let refs = session.document().keys_at_time(0.0);
+    let all: Vec<_> = session
+        .document()
+        .track(HEAD)
+        .unwrap()
+        .rotation
+        .iter()
+        .map(|k| KeyRef::from_key(HEAD, ChannelKind::Rotation, k.time))
+        .collect();
+    let _ = refs;
+    session.replace_selection(all, None);
+    session.copy_selection().unwrap();
+    let clip_before = session.clipboard.keys.clone();
+    session.set_playhead(1.0);
+    let hist = session.history.entries().len();
+    session.paste_clipboard_reversed().unwrap();
+    assert_eq!(session.history.entries().len(), hist + 1);
+    assert_eq!(session.clipboard.keys.len(), clip_before.len());
+    for (a, b) in session.clipboard.keys.iter().zip(clip_before.iter()) {
+        assert!((a.rel_time - b.rel_time).abs() < 1e-5);
+        assert!((a.value - b.value).abs() < 1e-5);
+    }
+    let track = session.document().track(HEAD).unwrap();
+    let at_1 = track
+        .rotation
+        .iter()
+        .find(|k| (k.time - 1.0).abs() < 1e-3)
+        .unwrap();
+    let at_17 = track
+        .rotation
+        .iter()
+        .find(|k| (k.time - 1.7).abs() < 1e-3)
+        .unwrap();
+    let at_2 = track
+        .rotation
+        .iter()
+        .find(|k| (k.time - 2.0).abs() < 1e-3)
+        .unwrap();
+    assert!((at_1.value - 0.4).abs() < 1e-5);
+    assert!((at_17.value - 0.1).abs() < 1e-5);
+    assert!((at_2.value - 0.0).abs() < 1e-5);
+    session.undo();
+    assert!(
+        session
+            .document()
+            .track(HEAD)
+            .unwrap()
+            .rotation
+            .iter()
+            .all(|k| k.time <= 1.0 + 1e-3)
+    );
+}
+
+#[test]
+fn paste_reversed_errors_on_duration_overflow() {
+    let mut session = LabSession::open_workspace().expect("workspace root");
+    session
+        .mutate("seed", |doc| {
+            doc.upsert_key(HEAD, ChannelKind::Rotation, head_key(0.0, 0.0))?;
+            doc.upsert_key(HEAD, ChannelKind::Rotation, head_key(1.0, 0.4))?;
+            Ok(())
+        })
+        .unwrap();
+    let refs: Vec<_> = session
+        .document()
+        .track(HEAD)
+        .unwrap()
+        .rotation
+        .iter()
+        .map(|k| KeyRef::from_key(HEAD, ChannelKind::Rotation, k.time))
+        .collect();
+    session.replace_selection(refs, None);
+    session.copy_selection().unwrap();
+    session.set_playhead(0.5); // 0.5 + 1.0 > duration 1.0
+    let err = session.paste_clipboard_reversed().unwrap_err();
+    assert!(err.contains("duration"), "{err}");
 }

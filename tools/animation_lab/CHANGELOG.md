@@ -4,6 +4,12 @@ Independent editor version for `purgatory-animation-lab`. See `docs/VERSIONING.m
 
 Product release roadmap (provisional targets): [`docs/CHARACTER_ANIMATION_ROADMAP.md`](../../docs/CHARACTER_ANIMATION_ROADMAP.md) — Animation Lab product releases.
 
+## 0.3.0
+
+Early 0.3.0 timeline-authoring progress (milestone otherwise still open).
+
+- **Paste Reversed**: paste clipboard with relative times flipped (`D − t`); values/channels/bones preserved; original clipboard unchanged; one undo entry; explicit errors on duration overflow / key collapse
+
 ## 0.2.1
 
 Interaction regression repair and layout fixes after failed owner acceptance of 0.2.0.

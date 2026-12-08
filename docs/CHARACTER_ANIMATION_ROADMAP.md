@@ -80,7 +80,7 @@ Notify Runtime
 
 A7.0 recorded: `./scripts/check.ps1` GREEN 2026-09-03. A7.1 recorded: `./scripts/check.ps1` (see [`TEST_GATES.md`](TEST_GATES.md) Gate A7.1). Visual Jump/Fall / depth motion after Save + client rebuild still needs owner confirmation. Do not start A7.2.
 
-Animation Lab editor version is independent of the root game `VERSION`. Current declared label: **`0.2.1`** (`tools/animation_lab/VERSION`; policy in [`VERSIONING.md`](VERSIONING.md); changelog [`tools/animation_lab/CHANGELOG.md`](../tools/animation_lab/CHANGELOG.md)).
+Animation Lab editor version is independent of the root game `VERSION`. Current declared label: **`0.3.0`** (`tools/animation_lab/VERSION`; policy in [`VERSIONING.md`](VERSIONING.md); changelog [`tools/animation_lab/CHANGELOG.md`](../tools/animation_lab/CHANGELOG.md)).
 
 ## Animation Lab product releases
 
@@ -90,8 +90,8 @@ Provisional product release targets for the standalone Animation Lab editor. The
 |---|---|---|
 | 0.1.0 | Master V1 integration, shared presentation, Engine/Art Rig, anatomical alignment, independent editor versioning | **Verified** |
 | 0.2.0 | Precision Authoring: Select/Rotate/Translate gizmos, numeric inspector, precision modifiers, Undo/Redo hardening, viewport navigation | **Shipped; owner acceptance failed** (mouse gizmo drag) |
-| 0.2.1 | Interaction regression: press-origin gizmo capture, unambiguous gizmos, timeline layout between side panels, copy/paste discoverability | **Verified** (interaction repair) |
-| 0.3.0 | Timeline Authoring: Dope Sheet expansion, multi-keyframe editing polish, Auto Key, Copy/Paste Pose polish, Paste Reversed | Planned / in progress |
+| 0.2.1 | Interaction regression: press-origin gizmo capture, unambiguous gizmos, timeline layout between side panels, copy/paste discoverability | **Shipped** (owner pointer feel-check still recommended) |
+| 0.3.0 | Timeline Authoring: Dope Sheet expansion, multi-keyframe editing polish, Auto Key, Copy/Paste Pose polish, Paste Reversed | **In progress** (Paste Reversed landed) |
 | 0.4.0 | Motion Refinement: Onion Skin, loop/seam tools, improved interpolation controls | Planned |
 | 0.5.0 | Advanced Authoring: Graph Editor, reusable pose library | Planned |
 | Future | Inverse Kinematics, Paper Doll integration, advanced constraints where justified | Planned |
@@ -118,11 +118,11 @@ Provisional product release targets for the standalone Animation Lab editor. The
 - **Status:** Editor `0.2.1`.
 - **Dependencies / limitations:** Still requires owner feel-check of drag under Facing Left at multiple zooms.
 
-### 0.3.0 — Timeline Authoring — **planned / in progress**
+### 0.3.0 — Timeline Authoring — **in progress**
 
 - **Objective:** Strengthen multi-keyframe timeline workflows.
 - **Planned capabilities:** Dope Sheet expansion; multi-keyframe editing polish; Auto Key; Copy/Paste Pose polish; **Paste Reversed** (temporal reverse of clipboard selection).
-- **Status:** Planned. Paste Reversed may land as early progress without completing the full milestone.
+- **Status:** Editor label `0.3.0` with **Paste Reversed** implemented and unit-tested. Dope Sheet expansion / Auto Key / remaining QoL still open — do not treat the milestone as complete.
 - **Dependencies / limitations:** Builds on 0.2.1 tools; keep distinct from A7.2 Bezier curve editor unless explicitly merged by owner decision.
 
 ### 0.4.0 — Motion Refinement — **planned**

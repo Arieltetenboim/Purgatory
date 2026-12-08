@@ -775,7 +775,17 @@ fn timeline_panel(ui: &mut Ui, session: &mut LabSession, drag: &mut Option<Activ
         {
             session.set_error(e);
         }
-        ui.weak("Ctrl+C/V keys · Ctrl+Shift+C/V pose");
+        if ui
+            .button("Paste Reversed")
+            .on_hover_text(
+                "Paste clipboard with relative times flipped (D−t). Values unchanged — for return/breathing motion.",
+            )
+            .clicked()
+            && let Err(e) = session.paste_clipboard_reversed()
+        {
+            session.set_error(e);
+        }
+        ui.weak("Ctrl+C/V keys · Ctrl+Shift+C/V pose · Paste Reversed = temporal flip");
         if ui
             .button("Set Current Pose as Clip Start")
             .on_hover_text("Capture the displayed pose into keys at t = 0.")
