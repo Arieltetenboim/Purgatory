@@ -40,6 +40,15 @@ fn head_key(time: f32, value: f32) -> Keyframe {
 }
 
 #[test]
+fn editor_version_is_declared_0_1_0() {
+    let v = crate::editor_version();
+    assert_eq!(v, "0.1.0");
+    let parts: Vec<_> = v.split('.').collect();
+    assert_eq!(parts.len(), 3);
+    assert!(parts.iter().all(|p| p.chars().all(|c| c.is_ascii_digit())));
+}
+
+#[test]
 fn new_clip_is_valid_empty_document() {
     let doc = AnimDocument::empty(1.0, LoopPolicy::Loop).unwrap();
     let asset = doc.to_asset(humanoid_v0()).unwrap();

@@ -14,3 +14,11 @@ pub mod timeline;
 
 #[cfg(test)]
 mod tests;
+
+/// Human-facing Animation Lab editor version (`tools/animation_lab/VERSION`).
+///
+/// Independent of the root game `VERSION`. See `docs/VERSIONING.md`.
+#[must_use]
+pub fn editor_version() -> &'static str {
+    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/VERSION")).trim()
+}

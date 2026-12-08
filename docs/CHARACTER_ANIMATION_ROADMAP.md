@@ -79,3 +79,5 @@ Notify Runtime
 ## Quality gate
 
 A7.0 recorded: `./scripts/check.ps1` GREEN 2026-09-03. A7.1 recorded: `./scripts/check.ps1` (see [`TEST_GATES.md`](TEST_GATES.md) Gate A7.1). Visual Jump/Fall / depth motion after Save + client rebuild still needs owner confirmation. Do not start A7.2.
+
+Animation Lab editor version is independent of the root game `VERSION`. First declared label: **`0.1.0`** (`tools/animation_lab/VERSION`; policy in [`VERSIONING.md`](VERSIONING.md)).

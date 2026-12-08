@@ -872,11 +872,10 @@ mod tests {
         let joints = art_presentation_joints(&local, 1.15, Facing::Left).unwrap();
         let art = retarget_art_world(&local).unwrap();
         let root = art.get(ROOT).unwrap().translation;
-        for index in 0..def.bone_count() {
+        for (index, got) in joints.iter().enumerate() {
             let bone = BoneIndex::from_u8(index as u8);
             let expected =
                 present_point(art.get(bone).unwrap().translation, root, 1.15, Facing::Left);
-            let got = joints[index];
             assert!(
                 (got[0] - expected[0]).abs() < 1.0e-5 && (got[1] - expected[1]).abs() < 1.0e-5,
                 "joint {index} presentation mismatch"
@@ -952,7 +951,7 @@ mod tests {
         let art_joints = art_presentation_joints(&local, 1.15, Facing::Right).unwrap();
         let engine_root = engine.get(ROOT).unwrap().translation;
         let mut max_delta = 0.0_f32;
-        for index in 1..def.bone_count() {
+        for (index, art) in art_joints.iter().enumerate().skip(1) {
             let bone = BoneIndex::from_u8(index as u8);
             let scaled = present_point(
                 engine.get(bone).unwrap().translation,
@@ -960,7 +959,6 @@ mod tests {
                 1.15,
                 Facing::Right,
             );
-            let art = art_joints[index];
             let d = ((scaled[0] - art[0]).powi(2) + (scaled[1] - art[1]).powi(2)).sqrt();
             max_delta = max_delta.max(d);
         }

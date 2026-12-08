@@ -107,7 +107,10 @@ impl eframe::App for AnimationLabApp {
         match &mut self.session {
             Err(err) => {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    ui.heading("PURGATORY Animation Lab");
+                    ui.heading(format!(
+                        "PURGATORY Animation Lab {}",
+                        purgatory_animation_lab::editor_version()
+                    ));
                     ui.colored_label(Color32::from_rgb(210, 80, 80), err.as_str());
                 });
             }
@@ -199,7 +202,10 @@ fn paint(
 ) {
     egui::Panel::top("lab_top").show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.heading("Animation Lab");
+            ui.heading(format!(
+                "Animation Lab {}",
+                purgatory_animation_lab::editor_version()
+            ));
             ui.separator();
             ui.label(session.asset_name());
             if session.is_dirty() {
@@ -1254,18 +1260,18 @@ fn preview_panel(
             RigOverlayStyle::Engine,
         );
     }
-    if overlays.show_art_rig {
-        if let Some(joints) = art_joints.as_ref() {
-            draw_skeleton_joints(
-                &painter,
-                def,
-                joints,
-                to_present_screen,
-                session.selected_bone,
-                body_on || overlays.show_engine_rig,
-                RigOverlayStyle::Art,
-            );
-        }
+    if overlays.show_art_rig
+        && let Some(joints) = art_joints.as_ref()
+    {
+        draw_skeleton_joints(
+            &painter,
+            def,
+            joints,
+            to_present_screen,
+            session.selected_bone,
+            body_on || overlays.show_engine_rig,
+            RigOverlayStyle::Art,
+        );
     }
 
     if response.clicked()
