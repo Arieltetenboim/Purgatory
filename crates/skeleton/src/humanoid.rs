@@ -70,9 +70,10 @@ pub const BIND_LOWER_ARM_FRONT: BoneTransform = tr(0.0, -0.123);
 pub const BIND_HAND_FRONT: BoneTransform = tr(0.0, -0.132);
 /// Far arm chain (Back). Shoulder X mirrors the near chain for 3/4 read.
 pub const BIND_UPPER_ARM_BACK: BoneTransform = tr(0.09, 0.06);
-/// Mild +CCW elbow bend (~29°) so the far forearm peeks toward +X (RIGHT).
-pub const BIND_LOWER_ARM_BACK: BoneTransform =
-    BoneTransform::from_translation_rotation([0.0, -0.123], 0.50);
+/// Far forearm. Rest rotation is 0 to match Development Master V1 art bind.
+/// The former +0.50 rad P4.2 "peek" twist was a placeholder depth cue and
+/// inverted Master V1 retarget deltas when clips wrote absolute mild bends.
+pub const BIND_LOWER_ARM_BACK: BoneTransform = tr(0.0, -0.123);
 pub const BIND_HAND_BACK: BoneTransform = tr(0.0, -0.132);
 /// Near hip. Y matches pelvis `hip_*` landmarks (≈0.063 wu below pelvis).
 pub const BIND_UPPER_LEG_FRONT: BoneTransform = tr(-0.05, -0.06);

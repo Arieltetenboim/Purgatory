@@ -11,7 +11,7 @@ window.PURGATORY_HUMANOID_V0_CONTRACT = {
     'lower_arm_front': { parent: 'upper_arm_front', t: [0.00, -0.12], r: 0.00 },
     'hand_front': { parent: 'lower_arm_front', t: [0.00, -0.13], r: 0.00 },
     'upper_arm_back': { parent: 'torso', t: [0.09, 0.06], r: 0.00 },
-    'lower_arm_back': { parent: 'upper_arm_back', t: [0.00, -0.12], r: 0.50 },
+    'lower_arm_back': { parent: 'upper_arm_back', t: [0.00, -0.12], r: 0.00 },
     'hand_back': { parent: 'lower_arm_back', t: [0.00, -0.13], r: 0.00 },
     'upper_leg_front': { parent: 'pelvis', t: [-0.05, -0.06], r: 0.00 },
     'lower_leg_front': { parent: 'upper_leg_front', t: [0.00, -0.14], r: 0.00 },

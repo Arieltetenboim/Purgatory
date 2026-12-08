@@ -132,7 +132,7 @@ Current art-first bind locals (parent-relative, rotation 0 unless noted):
 - `torso` `(0, 0.20)` — pelvis→chest so authored waist landmarks kiss
 - `head` `(0.00, 0.20)` — torso neck + head neck landmarks meet at the cervical join
 - `upper_arm_front` `(-0.09, 0.06)` / `lower_arm_front` `(0, -0.123)` / `hand_front` `(0, -0.132)` — near chain; shoulder Y from torso paint
-- `upper_arm_back` `(0.09, 0.06)` / `lower_arm_back` `(0, -0.123)` rotation `+0.50` (~29°, peeks +X) / `hand_back` `(0, -0.132)` — far chain; same lengths
+- `upper_arm_back` `(0.09, 0.06)` / `lower_arm_back` `(0, -0.123)` / `hand_back` `(0, -0.132)` — far chain; same lengths; rest rotation 0 (aligned with Master V1 art bind; former P4.2 +0.50 peek retired)
 - `upper_leg_front` `(-0.05, -0.06)` / `lower_leg_front` `(0, -0.140)` / `foot_front` `(0, -0.167)` — hip Y from pelvis paint
 - `upper_leg_back` `(0.05, -0.06)` / `lower_leg_back` `(0, -0.140)` / `foot_back` `(0, -0.167)`
 

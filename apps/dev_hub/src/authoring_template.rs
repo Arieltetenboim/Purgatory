@@ -695,7 +695,7 @@ mod tests {
     fn character_lab_contract_is_generated_from_live_bind() {
         let js = render_character_lab_contract_js();
         assert!(js.contains("'lower_arm_back'"));
-        assert!(js.contains("r: 0.50"));
+        assert!(js.contains("r: 0.00"));
         for bone in HUMANOID_V0_BONE_LABELS {
             assert!(js.contains(&format!("'{bone}'")), "missing {bone}");
         }

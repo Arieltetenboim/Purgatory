@@ -450,7 +450,7 @@ fn humanoid_v0_shoulder_bind_x_is_three_quarter_right() {
     assert!((BIND_LOWER_ARM_FRONT.translation[1] + 0.123).abs() < EPS);
     assert!(BIND_LOWER_ARM_BACK.translation[0].abs() < EPS);
     assert!((BIND_LOWER_ARM_BACK.translation[1] + 0.123).abs() < EPS);
-    assert!((BIND_LOWER_ARM_BACK.rotation - 0.50).abs() < EPS);
+    assert!(BIND_LOWER_ARM_BACK.rotation.abs() < EPS);
     assert!(BIND_HAND_BACK.rotation.abs() < EPS);
     let sep = BIND_UPPER_ARM_BACK.translation[0] - BIND_UPPER_ARM_FRONT.translation[0];
     assert!((sep - 0.18).abs() < EPS);

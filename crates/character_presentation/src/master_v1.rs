@@ -42,8 +42,8 @@ const DRAW_ORDER: &[&str] = &[
 /// Source package ships a rigid 4-vert torso quad; continuity is a runtime contract.
 const TORSO_WAIST_ROWS: usize = 8;
 
-/// Art-space local bind translations (wu). All rotations are zero; far forearm
-/// does **not** carry the engine's +0.50 rad bind twist. Source:
+/// Art-space local bind translations (wu). All rotations are zero. Engine
+/// Humanoid v0 far-forearm rest is also 0 (aligned with this art bind). Source:
 /// `checks/bind_comparison.json` → `proposed_art_local_translation_wu`.
 const ART_BIND_LOCALS: [BoneTransform; BONE_COUNT as usize] = [
     tr(0.0, 0.0),
@@ -786,5 +786,41 @@ mod tests {
         let torso_bones = bone_primary("base_torso");
         assert!(torso_bones.contains(&PELVIS.as_u8()));
         assert!(torso_bones.contains(&TORSO.as_u8()));
+    }
+
+    #[test]
+    fn idle_like_far_forearm_keeps_positive_art_delta() {
+        use purgatory_skeleton::LOWER_ARM_BACK;
+
+        let def = humanoid_v0();
+        let mut local = LocalPose::from_bind(def);
+        // a3_idle absolute mild bend on both forearms.
+        local.get_mut(LOWER_ARM_FRONT).unwrap().rotation = 0.08;
+        local.get_mut(LOWER_ARM_BACK).unwrap().rotation = 0.08;
+        let art = retarget_art_world(&local).unwrap();
+        let mut art_local = LocalPose::with_identity(def.bone_count());
+        for index in 0..def.bone_count() {
+            let bone = BoneIndex::from_u8(index as u8);
+            let world_xf = art.get(bone).unwrap();
+            let local_xf = match def.parent(bone) {
+                None => world_xf,
+                Some(parent) => art.get(parent).unwrap().inverse().compose(world_xf),
+            };
+            *art_local.get_mut(bone).unwrap() = local_xf;
+        }
+        let near = art_local.get(LOWER_ARM_FRONT).unwrap().rotation;
+        let far = art_local.get(LOWER_ARM_BACK).unwrap().rotation;
+        assert!(
+            (near - 0.08).abs() < 1.0e-4,
+            "near forearm art local should keep +0.08, got {near}"
+        );
+        assert!(
+            (far - 0.08).abs() < 1.0e-4,
+            "far forearm art local should keep +0.08 (not inverted), got {far}"
+        );
+        assert!(
+            near.signum() == far.signum(),
+            "IDLE-like mild bends must share sign after retarget"
+        );
     }
 }

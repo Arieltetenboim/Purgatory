@@ -2631,7 +2631,7 @@ mod tests {
         assert!(purgatory_skeleton::BIND_UPPER_LEG_BACK.rotation.abs() < EPS);
         assert!(BIND_LOWER_ARM_FRONT.translation[0].abs() < EPS);
         assert!(BIND_LOWER_LEG_FRONT.translation[0].abs() < EPS);
-        assert!((purgatory_skeleton::BIND_LOWER_ARM_BACK.rotation - 0.50).abs() < EPS);
+        assert!(purgatory_skeleton::BIND_LOWER_ARM_BACK.rotation.abs() < EPS);
         assert!(purgatory_skeleton::BIND_HAND_BACK.rotation.abs() < EPS);
     }
 
@@ -2709,7 +2709,7 @@ mod tests {
         assert!((elbow[0] - shoulder[0]).abs() < EPS);
         assert!(wrist[0] > elbow[0]);
         assert!(wrist[1] < elbow[1]);
-        assert!((purgatory_skeleton::BIND_LOWER_ARM_BACK.rotation - 0.50).abs() < EPS);
+        assert!(purgatory_skeleton::BIND_LOWER_ARM_BACK.rotation.abs() < EPS);
         assert!(purgatory_skeleton::BIND_UPPER_ARM_BACK.rotation.abs() < EPS);
         assert!(BIND_HAND_BACK.rotation.abs() < EPS);
         let root = rig.world().get(ROOT).unwrap().translation;

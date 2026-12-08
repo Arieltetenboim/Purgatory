@@ -58,7 +58,7 @@ Cold prepare includes one-time `mesh.json` parse. Steady deform remains ~2–3×
 ## Deviations vs offline package
 
 - 90° elbow/knee show expected volume compression on continuous limb meshes (offline min signed-area ratio ~0.06 at 90° knee). Not hidden with fade/blur.
-- Far-limb placement follows art bind (no engine far-forearm +0.50 rad rest twist on the candidate).
+- Far-limb placement follows art bind. Engine `BIND_LOWER_ARM_BACK` rest rotation is now 0 (aligned with art); the retired P4.2 +0.50 peek no longer inverts Master V1 retarget deltas for absolute mild bends.
 - Small wrist/ankle contour discontinuities from the offline package remain visible.
 - Waist is intentionally reweighted beyond the offline rigid torso package so torso twist keeps anatomical contact.
 - No multi-character Master V1 soak in this probe (budget note above).
