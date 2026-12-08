@@ -22,7 +22,11 @@ use crate::document::{AnimDocument, ChannelKind, EditableTrack, KeyRef};
 use crate::headwear_proof;
 use crate::history::EditHistory;
 use crate::io::{load_anim_file, save_anim_file, write_validated};
-use crate::preview::{apply_direct_rotation, evaluate_preview, fit_preview_camera, mirror_x};
+use crate::master_v1_preview::{art_rig_joints, deform_for_preview};
+use crate::preview::{
+    apply_direct_rotation, evaluate_preview, fit_preview_camera, mirror_x, pick_bone,
+    pick_bone_at_joints,
+};
 use crate::session::LabSession;
 use crate::snap::{JointSnapSettings, SnapSettings, snap_joint_rotation, snap_time};
 use crate::timeline::{ROW_H, TimelineStrip, channel_rows, hit_channel_key, hit_marker};
@@ -1114,4 +1118,115 @@ fn delete_keys_at_playhead_is_one_history_entry() {
     session.undo();
     assert_eq!(session.document().track(HEAD).unwrap().rotation.len(), 2);
     assert_eq!(session.document().track(TORSO).unwrap().rotation.len(), 1);
+}
+
+#[test]
+fn pick_bone_at_joints_selects_nearest_listed_joint() {
+    let joints = [[0.0, 0.0], [0.20, 0.0], [0.40, 0.0]];
+    let hit = pick_bone_at_joints(&joints, [0.21, 0.01], 0.05).unwrap();
+    assert_eq!(hit.as_u8(), 1);
+    assert!(pick_bone_at_joints(&joints, [1.0, 1.0], 0.05).is_none());
+}
+
+#[test]
+fn art_rig_pick_targets_differ_from_raw_engine_joints() {
+    let def = humanoid_v0();
+    let local = LocalPose::from_bind(def);
+    let mut world = WorldPose::new(def);
+    evaluate(def, &local, &mut world).unwrap();
+    let art = art_rig_joints(&local, false).unwrap();
+    let hand_art = art[HAND_FRONT.as_u8() as usize];
+    // Clicking the displayed Art Rig hand must not resolve to a different bone via engine pose.
+    let art_hit = pick_bone_at_joints(&art, hand_art, 0.05).unwrap();
+    assert_eq!(art_hit, HAND_FRONT);
+    let engine_at_art = pick_bone(&world, hand_art, 0.05);
+    assert!(
+        engine_at_art.is_none() || engine_at_art != Some(HAND_FRONT),
+        "art hand presentation should not coincide with engine hand pick target"
+    );
+}
+
+#[test]
+fn write_art_rig_alignment_verification_png() {
+    use image::{Rgba, RgbaImage};
+    use purgatory_character_presentation::Facing;
+    use purgatory_character_presentation::master_v1::present_point;
+    use purgatory_character_presentation::scale::CHARACTER_VISUAL_SCALE_115;
+
+    let def = humanoid_v0();
+    let local = LocalPose::from_bind(def);
+    let mut world = WorldPose::new(def);
+    evaluate(def, &local, &mut world).unwrap();
+    let drawn = deform_for_preview(&world, false).expect("deform");
+    let art = art_rig_joints(&local, false).expect("art joints");
+    let engine_root = world.get(ROOT).unwrap().translation;
+
+    let width = 512u32;
+    let height = 640u32;
+    let cam = fit_preview_camera(0.0, 0.0, width as f32, height as f32);
+    let put = |img: &mut RgbaImage, xy: [f32; 2], rgba: [u8; 4], r: i32| {
+        let c = cam.to_canvas(xy);
+        let cx = c[0].round() as i32;
+        let cy = c[1].round() as i32;
+        for dy in -r..=r {
+            for dx in -r..=r {
+                if dx * dx + dy * dy > r * r {
+                    continue;
+                }
+                let x = cx + dx;
+                let y = cy + dy;
+                if x >= 0 && y >= 0 && (x as u32) < width && (y as u32) < height {
+                    img.put_pixel(x as u32, y as u32, Rgba(rgba));
+                }
+            }
+        }
+    };
+    let paint_mesh = |img: &mut RgbaImage| {
+        for layer in &drawn.layers {
+            for v in &layer.vertices {
+                put(img, v.position, [180, 180, 190, 255], 1);
+            }
+        }
+    };
+
+    // A: Art Rig only — anatomical alignment with Character mesh.
+    let mut art_only = RgbaImage::from_pixel(width, height, Rgba([18, 22, 28, 255]));
+    paint_mesh(&mut art_only);
+    for (i, joint) in art.iter().enumerate() {
+        let back = (7..=9).contains(&i) || i >= 13;
+        let color = if back {
+            [60, 120, 100, 255]
+        } else {
+            [80, 230, 200, 255]
+        };
+        put(&mut art_only, *joint, color, 4);
+    }
+
+    // B: contrast — scaled engine joints (yellow) vs art joints (cyan) on same mesh.
+    let mut contrast = RgbaImage::from_pixel(width, height, Rgba([18, 22, 28, 255]));
+    paint_mesh(&mut contrast);
+    for i in 0..def.bone_count() {
+        let bone = purgatory_skeleton::BoneIndex::from_u8(i as u8);
+        if let Some(xf) = world.get(bone) {
+            let scaled = present_point(
+                xf.translation,
+                engine_root,
+                CHARACTER_VISUAL_SCALE_115,
+                Facing::Right,
+            );
+            put(&mut contrast, scaled, [230, 200, 70, 255], 3);
+        }
+    }
+    for joint in &art {
+        put(&mut contrast, *joint, [80, 230, 200, 255], 4);
+    }
+
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target");
+    let _ = fs::create_dir_all(&dir);
+    let art_path = dir.join("art_rig_alignment_verification.png");
+    let contrast_path = dir.join("art_vs_engine_rig_contrast.png");
+    art_only.save(&art_path).expect("write art alignment png");
+    contrast.save(&contrast_path).expect("write contrast png");
+    assert!(art_path.is_file());
+    assert!(contrast_path.is_file());
 }

@@ -454,7 +454,11 @@ fn locals_from_world(world: &WorldPose) -> Option<LocalPose> {
 }
 
 /// Apply engine local pose deltas onto the art-space bind, then evaluate.
-fn retarget_art_world(engine_local: &LocalPose) -> Option<WorldPose> {
+///
+/// Used by Master V1 deform and by authoring overlays that must show the same
+/// joints that drive skinning (not the raw engine bind/world pose).
+#[must_use]
+pub fn retarget_art_world(engine_local: &LocalPose) -> Option<WorldPose> {
     let def = humanoid_v0();
     if engine_local.bone_count() != def.bone_count() {
         return None;
@@ -470,6 +474,43 @@ fn retarget_art_world(engine_local: &LocalPose) -> Option<WorldPose> {
     let mut art_world = WorldPose::new(def);
     evaluate(def, &art_local, &mut art_world).ok()?;
     Some(art_world)
+}
+
+/// Map a world-space point through the same presentation scale and facing as
+/// [`deform`] (scale about art/engine root, then optional left X mirror).
+#[must_use]
+pub fn present_point(
+    point: [f32; 2],
+    root: [f32; 2],
+    preview_scale: f32,
+    facing: Facing,
+) -> [f32; 2] {
+    let scale = sanitize_preview_scale(preview_scale);
+    let mut position = scale_about_root(point, root, scale);
+    if facing == Facing::Left {
+        position[0] = root[0] * 2.0 - position[0];
+    }
+    position
+}
+
+/// Retarget engine locals to art world, then return per-bone presentation
+/// joint positions (same scale/facing path as Master V1 mesh deform).
+#[must_use]
+pub fn art_presentation_joints(
+    engine_local: &LocalPose,
+    preview_scale: f32,
+    facing: Facing,
+) -> Option<Vec<[f32; 2]>> {
+    let art_world = retarget_art_world(engine_local)?;
+    let root = art_world.get(ROOT)?.translation;
+    let def = humanoid_v0();
+    let mut out = Vec::with_capacity(def.bone_count());
+    for index in 0..def.bone_count() {
+        let bone = BoneIndex::from_u8(index as u8);
+        let translation = art_world.get(bone)?.translation;
+        out.push(present_point(translation, root, preview_scale, facing));
+    }
+    Some(out)
 }
 
 fn art_bind_world() -> WorldPose {
@@ -541,7 +582,7 @@ fn elapsed_us(started: Instant) -> u32 {
 mod tests {
     use super::*;
     use purgatory_skeleton::{
-        HAND_FRONT, HEAD, LOWER_ARM_FRONT, LOWER_LEG_FRONT, LocalPose, UPPER_ARM_FRONT,
+        HAND_FRONT, HEAD, LOWER_ARM_FRONT, LOWER_LEG_FRONT, LocalPose, PELVIS, UPPER_ARM_FRONT,
         UPPER_LEG_FRONT, evaluate, humanoid_v0,
     };
 
@@ -821,6 +862,111 @@ mod tests {
         assert!(
             near.signum() == far.signum(),
             "IDLE-like mild bends must share sign after retarget"
+        );
+    }
+
+    #[test]
+    fn art_presentation_joints_match_deform_scale_and_facing() {
+        let def = humanoid_v0();
+        let local = LocalPose::from_bind(def);
+        let joints = art_presentation_joints(&local, 1.15, Facing::Left).unwrap();
+        let art = retarget_art_world(&local).unwrap();
+        let root = art.get(ROOT).unwrap().translation;
+        for index in 0..def.bone_count() {
+            let bone = BoneIndex::from_u8(index as u8);
+            let expected =
+                present_point(art.get(bone).unwrap().translation, root, 1.15, Facing::Left);
+            let got = joints[index];
+            assert!(
+                (got[0] - expected[0]).abs() < 1.0e-5 && (got[1] - expected[1]).abs() < 1.0e-5,
+                "joint {index} presentation mismatch"
+            );
+        }
+    }
+
+    #[test]
+    fn art_joints_align_with_owned_mesh_anatomy() {
+        // Independent anatomical check: after overlay space is correct, joints must
+        // still sit on their owned mesh (not merely share a presentation scale).
+        let world = engine_bind_world();
+        let drawn = deform(&world, 1.15, Facing::Right).unwrap();
+        let def = humanoid_v0();
+        let local = LocalPose::from_bind(def);
+        let joints = art_presentation_joints(&local, 1.15, Facing::Right).unwrap();
+
+        let centroid = |layer_id: &str| -> [f32; 2] {
+            let verts = &drawn.layers[layer_index(layer_id)].vertices;
+            let mut c = [0.0_f32, 0.0_f32];
+            for v in verts {
+                c[0] += v.position[0];
+                c[1] += v.position[1];
+            }
+            c[0] /= verts.len() as f32;
+            c[1] /= verts.len() as f32;
+            c
+        };
+        let dist =
+            |a: [f32; 2], b: [f32; 2]| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt();
+
+        // Rigid tip: hand mesh centroid tracks the hand joint.
+        let hand_c = centroid("hand_near");
+        let hand_j = joints[HAND_FRONT.as_u8() as usize];
+        assert!(
+            dist(hand_c, hand_j) < 0.08,
+            "hand_near centroid {hand_c:?} vs HAND_FRONT {hand_j:?}"
+        );
+
+        // Head bone is a neck pivot; it must lie inside the head AABB near the bottom.
+        let head_verts = &drawn.layers[layer_index("base_head")].vertices;
+        let (h_min, h_max) = skinned_aabb(head_verts);
+        let head_j = joints[HEAD.as_u8() as usize];
+        assert!(
+            head_j[0] >= h_min[0] - 0.02
+                && head_j[0] <= h_max[0] + 0.02
+                && head_j[1] >= h_min[1] - 0.02
+                && head_j[1] <= h_max[1] + 0.02,
+            "HEAD joint {head_j:?} outside head AABB {h_min:?}..{h_max:?}"
+        );
+        assert!(
+            (head_j[1] - h_min[1]).abs() < (h_max[1] - h_min[1]) * 0.45,
+            "HEAD joint should sit in the lower half of the head mesh (y={})",
+            head_j[1]
+        );
+
+        // Pelvis joint near pelvis mesh centroid.
+        let pelvis_c = centroid("base_pelvis");
+        let pelvis_j = joints[PELVIS.as_u8() as usize];
+        assert!(
+            dist(pelvis_c, pelvis_j) < 0.10,
+            "base_pelvis centroid {pelvis_c:?} vs PELVIS {pelvis_j:?}"
+        );
+    }
+
+    #[test]
+    fn engine_bind_joints_do_not_match_art_presentation_without_retarget() {
+        // Guard: raw engine WorldPose (even scaled) is not the Character paint space.
+        let def = humanoid_v0();
+        let local = LocalPose::from_bind(def);
+        let mut engine = WorldPose::new(def);
+        evaluate(def, &local, &mut engine).unwrap();
+        let art_joints = art_presentation_joints(&local, 1.15, Facing::Right).unwrap();
+        let engine_root = engine.get(ROOT).unwrap().translation;
+        let mut max_delta = 0.0_f32;
+        for index in 1..def.bone_count() {
+            let bone = BoneIndex::from_u8(index as u8);
+            let scaled = present_point(
+                engine.get(bone).unwrap().translation,
+                engine_root,
+                1.15,
+                Facing::Right,
+            );
+            let art = art_joints[index];
+            let d = ((scaled[0] - art[0]).powi(2) + (scaled[1] - art[1]).powi(2)).sqrt();
+            max_delta = max_delta.max(d);
+        }
+        assert!(
+            max_delta > 0.05,
+            "expected measurable engine-vs-art bind mismatch; max_delta={max_delta}"
         );
     }
 }

@@ -11,7 +11,7 @@ use eframe::egui::{
 use purgatory_character_presentation::Facing;
 use purgatory_character_presentation::master_v1::{self, DeformResult};
 use purgatory_character_presentation::scale::CHARACTER_VISUAL_SCALE_115;
-use purgatory_skeleton::WorldPose;
+use purgatory_skeleton::{LocalPose, WorldPose};
 
 use crate::preview::PreviewCamera;
 
@@ -47,15 +47,33 @@ impl MasterV1Textures {
     }
 }
 
-/// Deform Master V1 for the current engine-space preview pose.
 #[must_use]
-pub fn deform_for_preview(world: &WorldPose, facing_left: bool) -> Option<DeformResult> {
-    let facing = if facing_left {
+pub fn preview_facing(facing_left: bool) -> Facing {
+    if facing_left {
         Facing::Left
     } else {
         Facing::Right
-    };
-    master_v1::deform(world, CHARACTER_VISUAL_SCALE_115, facing)
+    }
+}
+
+/// Deform Master V1 for the current engine-space preview pose.
+#[must_use]
+pub fn deform_for_preview(world: &WorldPose, facing_left: bool) -> Option<DeformResult> {
+    master_v1::deform(
+        world,
+        CHARACTER_VISUAL_SCALE_115,
+        preview_facing(facing_left),
+    )
+}
+
+/// Art-rig joint positions in the same presentation space as Master V1 mesh paint.
+#[must_use]
+pub fn art_rig_joints(engine_local: &LocalPose, facing_left: bool) -> Option<Vec<[f32; 2]>> {
+    master_v1::art_presentation_joints(
+        engine_local,
+        CHARACTER_VISUAL_SCALE_115,
+        preview_facing(facing_left),
+    )
 }
 
 /// Paint skinned Master V1 layers. Positions are already facing-mirrored by deform.

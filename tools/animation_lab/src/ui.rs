@@ -9,10 +9,11 @@ use purgatory_animation_lab::document::{
 };
 use purgatory_animation_lab::headwear_proof;
 use purgatory_animation_lab::master_v1_preview::{
-    MasterV1Textures, deform_for_preview, paint_master_v1,
+    MasterV1Textures, art_rig_joints, deform_for_preview, paint_master_v1,
 };
 use purgatory_animation_lab::preview::{
     VIEW_X0, VIEW_X1, VIEW_Y0, VIEW_Y1, angle_about, fit_preview_camera, mirror_x, pick_bone,
+    pick_bone_at_joints,
 };
 use purgatory_animation_lab::session::LabSession;
 use purgatory_animation_lab::snap::{GRID_STEPS, JOINT_SNAP_STEPS_DEG};
@@ -28,7 +29,10 @@ struct PreviewOverlays {
     show_master_v1: bool,
     show_debug_placeholders: bool,
     show_guides: bool,
-    show_skeleton: bool,
+    /// Engine WorldPose joints (authoring space).
+    show_engine_rig: bool,
+    /// Art-retargeted joints at Master V1 presentation scale (deform space).
+    show_art_rig: bool,
     show_headwear_proof: bool,
     headwear_texture: Option<TextureHandle>,
     master_v1_textures: Option<MasterV1Textures>,
@@ -79,7 +83,8 @@ impl AnimationLabApp {
                 show_master_v1: true,
                 show_debug_placeholders: false,
                 show_guides: true,
-                show_skeleton: true,
+                show_engine_rig: false,
+                show_art_rig: true,
                 show_headwear_proof: false,
                 headwear_texture: None,
                 master_v1_textures: None,
@@ -1060,7 +1065,12 @@ fn preview_panel(
             .on_hover_text("Development Master V1 (shared presentation path)");
         ui.checkbox(&mut overlays.show_debug_placeholders, "Debug body")
             .on_hover_text("Phase-4 colored placeholders (authoring diagnostic only)");
-        ui.checkbox(&mut overlays.show_skeleton, "Skeleton");
+        ui.checkbox(&mut overlays.show_engine_rig, "Engine Rig")
+            .on_hover_text("Engine WorldPose joints (authoring / stored transform space)");
+        ui.checkbox(&mut overlays.show_art_rig, "Art Rig")
+            .on_hover_text(
+                "Art-retargeted joints at Master V1 presentation scale (matches Character paint)",
+            );
         ui.checkbox(&mut overlays.show_headwear_proof, "Headwear proof")
             .on_hover_text(headwear_proof::VISUAL_KEY);
         ui.checkbox(&mut overlays.show_guides, "Guides");
@@ -1169,6 +1179,29 @@ fn preview_panel(
         let w = cam.to_world([p.x, p.y]);
         if mirror { mirror_x(w, root_x) } else { w }
     };
+    // Art presentation joints already include facing; map with camera only (no double-mirror).
+    let to_present_screen = |xy: [f32; 2]| {
+        let p = cam.to_canvas(xy);
+        Pos2::new(p[0], p[1])
+    };
+    let to_present = |p: Pos2| cam.to_world([p.x, p.y]);
+
+    let art_joints = if overlays.show_art_rig {
+        art_rig_joints(&pose.local, session.mirror_left)
+    } else {
+        None
+    };
+    // When Art Rig is visible, pick/drag must hit the displayed joints (presentation space).
+    // Authored rotation values remain engine-local via apply_direct_rotation_working.
+    let use_art_pick = overlays.show_art_rig;
+    let art_root_x = art_joints
+        .as_ref()
+        .and_then(|joints| joints.get(ROOT.as_u8() as usize).map(|xy| xy[0]))
+        .unwrap_or(root_x);
+    // Facing mirrors display space; un-mirror before angle math so drag deltas keep engine sense.
+    let art_angle_point = |xy: [f32; 2]| {
+        if mirror { mirror_x(xy, art_root_x) } else { xy }
+    };
 
     if overlays.show_guides {
         draw_guides(&painter, rect, to_screen);
@@ -1209,22 +1242,43 @@ fn preview_panel(
             overlays.headwear_texture.as_ref(),
         );
     }
-    if overlays.show_skeleton {
+    let body_on = overlays.show_master_v1 || overlays.show_debug_placeholders;
+    if overlays.show_engine_rig {
         draw_skeleton(
             &painter,
             def,
             &pose.world,
             to_screen,
             session.selected_bone,
-            overlays.show_master_v1 || overlays.show_debug_placeholders,
+            body_on || overlays.show_art_rig,
+            RigOverlayStyle::Engine,
         );
+    }
+    if overlays.show_art_rig {
+        if let Some(joints) = art_joints.as_ref() {
+            draw_skeleton_joints(
+                &painter,
+                def,
+                joints,
+                to_present_screen,
+                session.selected_bone,
+                body_on || overlays.show_engine_rig,
+                RigOverlayStyle::Art,
+            );
+        }
     }
 
     if response.clicked()
         && let Some(pos) = response.interact_pointer_pos()
     {
-        let skel = to_skel(pos);
-        if let Some(bone) = pick_bone(&pose.world, skel, 0.08) {
+        let picked = if use_art_pick {
+            art_joints
+                .as_ref()
+                .and_then(|joints| pick_bone_at_joints(joints, to_present(pos), 0.09))
+        } else {
+            pick_bone(&pose.world, to_skel(pos), 0.08)
+        };
+        if let Some(bone) = picked {
             session.select_bone(bone);
         }
     }
@@ -1233,21 +1287,40 @@ fn preview_panel(
         && response.drag_started()
         && let Some(pos) = response.interact_pointer_pos()
     {
-        let skel = to_skel(pos);
-        if let Some(bone) = pick_bone(&pose.world, skel, 0.10) {
+        let (picked, pointer_xy, joint_xy) = if use_art_pick {
+            let pointer = to_present(pos);
+            let bone = art_joints
+                .as_ref()
+                .and_then(|joints| pick_bone_at_joints(joints, pointer, 0.11));
+            let joint = bone.and_then(|b| {
+                art_joints
+                    .as_ref()
+                    .and_then(|joints| joints.get(b.as_u8() as usize).copied())
+            });
+            let pointer = art_angle_point(pointer);
+            let joint = joint.map(art_angle_point);
+            (bone, pointer, joint)
+        } else {
+            let pointer = to_skel(pos);
+            let bone = pick_bone(&pose.world, pointer, 0.10);
+            let joint = bone.and_then(|b| pose.world.get(b).map(|xf| xf.translation));
+            (bone, pointer, joint)
+        };
+        if let Some(bone) = picked
+            && let Some(joint) = joint_xy
+            && channel_authorable(bone, ChannelKind::Rotation)
+            && let Some(local) = pose.local.get(bone)
+        {
             session.select_bone(bone);
-            if channel_authorable(bone, ChannelKind::Rotation)
-                && let Some(xf) = pose.world.get(bone)
-                && let Some(local) = pose.local.get(bone)
-            {
-                session.begin_transaction(format!("Rotate bone — {}", bone_label(bone)));
-                *drag = Some(ActiveDrag::Rotate(RotationDrag {
-                    bone,
-                    joint: xf.translation,
-                    start_mouse_angle: angle_about(xf.translation, skel),
-                    start_local: local.rotation,
-                }));
-            }
+            session.begin_transaction(format!("Rotate bone — {}", bone_label(bone)));
+            *drag = Some(ActiveDrag::Rotate(RotationDrag {
+                bone,
+                joint,
+                start_mouse_angle: angle_about(joint, pointer_xy),
+                start_local: local.rotation,
+            }));
+        } else if let Some(bone) = picked {
+            session.select_bone(bone);
         }
     }
 
@@ -1255,8 +1328,12 @@ fn preview_panel(
         && let Some(ActiveDrag::Rotate(drag_state)) = drag.as_ref()
         && let Some(pos) = response.interact_pointer_pos()
     {
-        let skel = to_skel(pos);
-        let angle = angle_about(drag_state.joint, skel);
+        let pointer = if use_art_pick {
+            art_angle_point(to_present(pos))
+        } else {
+            to_skel(pos)
+        };
+        let angle = angle_about(drag_state.joint, pointer);
         let delta = angle - drag_state.start_mouse_angle;
         let local = drag_state.start_local + delta;
         if let Err(e) = session.apply_direct_rotation_working(drag_state.bone, local) {
@@ -1389,56 +1466,104 @@ fn rgba(c: [f32; 4]) -> Color32 {
     )
 }
 
+#[derive(Clone, Copy)]
+enum RigOverlayStyle {
+    Engine,
+    Art,
+}
+
 fn draw_skeleton(
     painter: &egui::Painter,
     def: &SkeletonDef,
     world: &WorldPose,
     to_screen: impl Fn([f32; 2]) -> Pos2,
     selected: Option<BoneIndex>,
-    placeholders_on: bool,
+    body_on: bool,
+    style: RigOverlayStyle,
 ) {
-    let line_w = if placeholders_on { 1.5 } else { 3.0 };
-    let joint_r = if placeholders_on { 3.5 } else { 5.5 };
+    let mut joints = Vec::with_capacity(def.bone_count());
     for i in 0..def.bone_count() {
         let bone = BoneIndex::from_u8(i as u8);
-        let Some(xf) = world.get(bone) else {
+        let translation = world
+            .get(bone)
+            .map(|xf| xf.translation)
+            .unwrap_or([f32::NAN, f32::NAN]);
+        joints.push(translation);
+    }
+    draw_skeleton_joints(painter, def, &joints, to_screen, selected, body_on, style);
+}
+
+fn draw_skeleton_joints(
+    painter: &egui::Painter,
+    def: &SkeletonDef,
+    joints: &[[f32; 2]],
+    to_screen: impl Fn([f32; 2]) -> Pos2,
+    selected: Option<BoneIndex>,
+    body_on: bool,
+    style: RigOverlayStyle,
+) {
+    let line_w = if body_on { 1.5 } else { 3.0 };
+    let joint_r = if body_on { 3.5 } else { 5.5 };
+    let (bone_line, back_line, joint_fill, root_fill) = match style {
+        RigOverlayStyle::Engine => (
+            Color32::from_rgb(200, 180, 70),
+            Color32::from_rgb(70, 80, 90),
+            Color32::from_rgb(230, 210, 90),
+            Color32::WHITE,
+        ),
+        RigOverlayStyle::Art => (
+            Color32::from_rgb(90, 200, 170),
+            Color32::from_rgb(50, 90, 80),
+            Color32::from_rgb(120, 230, 200),
+            Color32::from_rgb(220, 255, 240),
+        ),
+    };
+    for i in 0..def.bone_count() {
+        let bone = BoneIndex::from_u8(i as u8);
+        let Some(&translation) = joints.get(i) else {
             continue;
         };
-        let p = to_screen(xf.translation);
+        if !translation[0].is_finite() || !translation[1].is_finite() {
+            continue;
+        }
+        let p = to_screen(translation);
         if let Some(parent) = def.parent(bone)
-            && let Some(pxf) = world.get(parent)
+            && let Some(&parent_xy) = joints.get(parent.as_u8() as usize)
+            && parent_xy[0].is_finite()
+            && parent_xy[1].is_finite()
         {
             let back = (7..=9).contains(&i) || i >= 13;
-            let color = if back {
-                Color32::from_rgb(70, 80, 90)
-            } else {
-                Color32::from_rgb(200, 180, 70)
-            };
-            painter.line_segment([to_screen(pxf.translation), p], Stroke::new(line_w, color));
+            let color = if back { back_line } else { bone_line };
+            painter.line_segment([to_screen(parent_xy), p], Stroke::new(line_w, color));
         }
         let color = if selected == Some(bone) {
             Color32::from_rgb(80, 200, 255)
         } else if bone == ROOT {
-            Color32::WHITE
+            root_fill
         } else {
-            Color32::from_rgb(230, 210, 90)
+            joint_fill
         };
         painter.circle_filled(p, joint_r, color);
     }
-    let root = to_screen(root_translation(world));
-    let tick = 7.0;
-    painter.line_segment(
-        [
-            Pos2::new(root.x - tick, root.y),
-            Pos2::new(root.x + tick, root.y),
-        ],
-        Stroke::new(1.5, Color32::from_rgba_unmultiplied(230, 230, 240, 180)),
-    );
-    painter.line_segment(
-        [
-            Pos2::new(root.x, root.y - tick),
-            Pos2::new(root.x, root.y + tick),
-        ],
-        Stroke::new(1.5, Color32::from_rgba_unmultiplied(230, 230, 240, 180)),
-    );
+    if let Some(&root_xy) = joints.get(ROOT.as_u8() as usize)
+        && root_xy[0].is_finite()
+        && root_xy[1].is_finite()
+    {
+        let root = to_screen(root_xy);
+        let tick = 7.0;
+        painter.line_segment(
+            [
+                Pos2::new(root.x - tick, root.y),
+                Pos2::new(root.x + tick, root.y),
+            ],
+            Stroke::new(1.5, Color32::from_rgba_unmultiplied(230, 230, 240, 180)),
+        );
+        painter.line_segment(
+            [
+                Pos2::new(root.x, root.y - tick),
+                Pos2::new(root.x, root.y + tick),
+            ],
+            Stroke::new(1.5, Color32::from_rgba_unmultiplied(230, 230, 240, 180)),
+        );
+    }
 }

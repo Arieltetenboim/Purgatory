@@ -145,17 +145,38 @@ pub fn mirror_x(xy: [f32; 2], root_x: f32) -> [f32; 2] {
 #[must_use]
 pub fn pick_bone(world: &WorldPose, skeleton_xy: [f32; 2], radius: f32) -> Option<BoneIndex> {
     let def = humanoid_v0();
-    let mut best: Option<(f32, BoneIndex)> = None;
+    let mut joints = Vec::with_capacity(def.bone_count());
     for i in 0..def.bone_count() {
         let bone = BoneIndex::from_u8(i as u8);
-        let Some(xf) = world.get(bone) else {
+        let translation = world
+            .get(bone)
+            .map(|xf| xf.translation)
+            .unwrap_or([f32::INFINITY, f32::INFINITY]);
+        joints.push(translation);
+    }
+    pick_bone_at_joints(&joints, skeleton_xy, radius)
+}
+
+/// Pick the nearest bone whose joint is listed in `joints` (bone index order).
+///
+/// Use presentation-space joint positions (e.g. Art Rig) so selection targets
+/// match the displayed overlay. Authored values remain engine-local elsewhere.
+#[must_use]
+pub fn pick_bone_at_joints(
+    joints: &[[f32; 2]],
+    skeleton_xy: [f32; 2],
+    radius: f32,
+) -> Option<BoneIndex> {
+    let mut best: Option<(f32, BoneIndex)> = None;
+    for (index, joint) in joints.iter().enumerate() {
+        if !joint[0].is_finite() || !joint[1].is_finite() {
             continue;
-        };
-        let dx = xf.translation[0] - skeleton_xy[0];
-        let dy = xf.translation[1] - skeleton_xy[1];
+        }
+        let dx = joint[0] - skeleton_xy[0];
+        let dy = joint[1] - skeleton_xy[1];
         let d = (dx * dx + dy * dy).sqrt();
         if d <= radius && best.is_none_or(|(bd, _)| d < bd) {
-            best = Some((d, bone));
+            best = Some((d, BoneIndex::from_u8(index as u8)));
         }
     }
     best.map(|(_, b)| b)
