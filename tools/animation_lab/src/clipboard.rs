@@ -71,9 +71,15 @@ pub fn copy_keys(doc: &AnimDocument, refs: &[KeyRef]) -> Clipboard {
 /// Copy authorable channels at `t` as a pose (all relative times 0).
 #[must_use]
 pub fn copy_pose(doc: &AnimDocument, t: f32) -> Clipboard {
+    let bones: Vec<BoneIndex> = (0..BONE_COUNT).map(BoneIndex::from_u8).collect();
+    copy_pose_bones(doc, t, &bones)
+}
+
+/// Copy authorable channels at `t` for the given bones only (pose, rel_time 0).
+#[must_use]
+pub fn copy_pose_bones(doc: &AnimDocument, t: f32, bones: &[BoneIndex]) -> Clipboard {
     let mut keys = Vec::new();
-    for i in 0..BONE_COUNT {
-        let bone = BoneIndex::from_u8(i);
+    for &bone in bones {
         for kind in ChannelKind::ALL {
             if !channel_authorable(bone, kind) {
                 continue;

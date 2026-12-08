@@ -17,8 +17,8 @@ use purgatory_animation_lab::preview::{
 use purgatory_animation_lab::session::LabSession;
 use purgatory_animation_lab::snap::{GRID_STEPS, JOINT_SNAP_STEPS_DEG};
 use purgatory_animation_lab::timeline::{
-    MARKER_ROW_H, ROW_H, RULER_H, TimelineStrip, channel_rows, hit_channel_key, hit_marker,
-    keys_in_range, keys_in_rect,
+    MARKER_ROW_H, ROW_H, RULER_H, TimelineStrip, TrackFilter, channel_row_label, channel_rows,
+    hit_channel_key, hit_marker, keys_in_range, keys_in_rect,
 };
 use purgatory_animation_lab::viewport::{
     GizmoHandle, ROTATE_RING_RADIUS_PX, TRANSLATE_AXIS_LEN_PX, ViewportNav, ViewportTool,
@@ -63,6 +63,7 @@ enum ActiveDrag {
     Rotate(RotationDrag),
     Translate(TranslationDrag),
     PanView { last_canvas: [f32; 2] },
+    PanTimeline { last_x: f32 },
     MoveKeys(KeyTimeDrag),
     ScrubPlayhead,
     BoxSelect(BoxSelectDrag),
@@ -172,11 +173,15 @@ fn handle_shortcuts(
     viewport: &mut ViewportEditState,
 ) {
     ctx.input(|i| {
-        if i.key_pressed(egui::Key::Escape) && session.transaction.is_some() {
-            session.cancel_transaction();
-            *drag = None;
-            viewport.transform_readout = None;
-            viewport.pending_gizmo = None;
+        if i.key_pressed(egui::Key::Escape) {
+            if session.transaction.is_some() {
+                session.cancel_transaction();
+                *drag = None;
+                viewport.transform_readout = None;
+                viewport.pending_gizmo = None;
+            } else if session.has_pending_pose() {
+                session.discard_pending_pose();
+            }
         }
     });
     let modifiers = ctx.input(|i| i.modifiers);
@@ -193,6 +198,35 @@ fn handle_shortcuts(
             viewport.tool = ViewportTool::Rotate;
             viewport.pending_gizmo = None;
         }
+        if ctx.input(|i| i.key_pressed(egui::Key::Comma)) {
+            session.goto_prev_key();
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Period)) {
+            session.goto_next_key();
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::K))
+            && let Err(e) = session.set_key_explicit()
+        {
+            session.set_error(e);
+        }
+    }
+    if modifiers.ctrl && ctx.input(|i| i.key_pressed(egui::Key::A)) && !typing_in_text(ctx) {
+        session.select_all_visible_keys();
+    }
+    if modifiers.ctrl
+        && ctx.input(|i| i.key_pressed(egui::Key::D))
+        && !typing_in_text(ctx)
+        && let Err(e) = session.duplicate_selection()
+    {
+        session.set_error(e);
+    }
+    if modifiers.ctrl
+        && modifiers.shift
+        && ctx.input(|i| i.key_pressed(egui::Key::B))
+        && !typing_in_text(ctx)
+        && let Err(e) = session.copy_selected_bone_pose()
+    {
+        session.set_error(e);
     }
     if modifiers.ctrl && ctx.input(|i| i.key_pressed(egui::Key::Z)) {
         if modifiers.shift {
@@ -272,7 +306,9 @@ fn paint(
             ));
             ui.separator();
             ui.label(session.asset_name());
-            if session.is_dirty() {
+            if session.has_pending_pose() {
+                ui.colored_label(Color32::from_rgb(230, 180, 60), "uncommitted pose");
+            } else if session.is_dirty() {
                 ui.colored_label(Color32::from_rgb(220, 160, 60), "modified");
             } else {
                 ui.colored_label(Color32::from_rgb(63, 185, 120), "saved");
@@ -708,7 +744,21 @@ fn timeline_panel(ui: &mut Ui, session: &mut LabSession, drag: &mut Option<Activ
         {
             session.playing = !session.playing;
         }
-        ui.checkbox(&mut session.loop_preview, "Loop preview");
+        ui.checkbox(&mut session.loop_preview, "Loop");
+        if ui
+            .button("◀")
+            .on_hover_text("Previous key (,)")
+            .clicked()
+        {
+            session.goto_prev_key();
+        }
+        if ui
+            .button("▶")
+            .on_hover_text("Next key (.)")
+            .clicked()
+        {
+            session.goto_next_key();
+        }
         ui.label(format!("t = {:.2}", session.playhead));
         let duration = session.document().duration.max(0.01);
         let mut t = session.playhead;
@@ -720,13 +770,54 @@ fn timeline_panel(ui: &mut Ui, session: &mut LabSession, drag: &mut Option<Activ
             session.set_playhead(t);
         }
         ui.separator();
+        let auto_on = session.auto_key;
+        if ui
+            .selectable_label(auto_on, if auto_on { "Auto Key ON" } else { "Auto Key OFF" })
+            .on_hover_text(
+                "ON: transforms write keys at the playhead.\nOFF: preview pose until Set Key (Esc discards).",
+            )
+            .clicked()
+        {
+            session.auto_key = !session.auto_key;
+            if session.auto_key && session.has_pending_pose() {
+                // Turning Auto Key on does not silently commit — require Set Key.
+                session.status = "Auto Key ON — Set Key still needed for pending pose".to_string();
+            }
+        }
+        if ui
+            .button("Set Key")
+            .on_hover_text("Commit pending pose or add selected channel key (K)")
+            .clicked()
+            && let Err(e) = session.set_key_explicit()
+        {
+            session.set_error(e);
+        }
+        if ui
+            .button("Set Bone Keys")
+            .on_hover_text("Key all authorable channels on the selected bone at the playhead")
+            .clicked()
+            && let Err(e) = session.set_key_selected_bone()
+        {
+            session.set_error(e);
+        }
+        if session.has_pending_pose()
+            && ui
+                .button("Discard Pose")
+                .on_hover_text("Drop uncommitted Auto Key OFF overrides (Esc)")
+                .clicked()
+        {
+            session.discard_pending_pose();
+        }
         let can_add = session.selected_bone.is_some_and(|bone| {
             session
                 .document()
                 .can_add_key(bone, session.selected_channel)
         });
         ui.add_enabled_ui(can_add, |ui| {
-            if ui.button("Add key at playhead").clicked()
+            if ui
+                .button("Add Key")
+                .on_hover_text("Insert selected channel at playhead")
+                .clicked()
                 && let Err(e) = session.add_key_at_playhead()
             {
                 session.set_error(e);
@@ -735,13 +826,23 @@ fn timeline_panel(ui: &mut Ui, session: &mut LabSession, drag: &mut Option<Activ
         ui.add_enabled_ui(
             !session.selected_keys.is_empty() || session.selected_key.is_some(),
             |ui| {
-                if ui.button("Delete key").clicked()
+                if ui.button("Delete").clicked()
                     && let Err(e) = session.delete_selected_key()
+                {
+                    session.set_error(e);
+                }
+                if ui
+                    .button("Duplicate")
+                    .on_hover_text("Duplicate selection at playhead (Ctrl+D)")
+                    .clicked()
+                    && let Err(e) = session.duplicate_selection()
                 {
                     session.set_error(e);
                 }
             },
         );
+    });
+    ui.horizontal(|ui| {
         if ui
             .button("Copy Keys")
             .on_hover_text("Copy selected keyframes (Ctrl+C)")
@@ -760,15 +861,23 @@ fn timeline_panel(ui: &mut Ui, session: &mut LabSession, drag: &mut Option<Activ
         }
         if ui
             .button("Copy Pose")
-            .on_hover_text("Copy all authorable channels at playhead (Ctrl+Shift+C)")
+            .on_hover_text("Copy full authorable pose at playhead (Ctrl+Shift+C)")
             .clicked()
         {
             session.copy_current_pose();
         }
         if ui
+            .button("Copy Bone Pose")
+            .on_hover_text("Copy selected bone only (Ctrl+Shift+B)")
+            .clicked()
+            && let Err(e) = session.copy_selected_bone_pose()
+        {
+            session.set_error(e);
+        }
+        if ui
             .button("Paste Pose")
             .on_hover_text(
-                "Paste pose at playhead (Ctrl+Shift+V). Use to close a cycle: copy at t=0, scrub late, paste.",
+                "Paste pose clipboard at playhead (Ctrl+Shift+V). Copy at start, scrub later, paste to restore.",
             )
             .clicked()
             && let Err(e) = session.paste_pose()
@@ -778,38 +887,70 @@ fn timeline_panel(ui: &mut Ui, session: &mut LabSession, drag: &mut Option<Activ
         if ui
             .button("Paste Reversed")
             .on_hover_text(
-                "Paste clipboard with relative times flipped (D−t). Values unchanged — for return/breathing motion.",
+                "Paste clipboard with relative times flipped (D−t). Values unchanged — return/breathing motion.",
             )
             .clicked()
             && let Err(e) = session.paste_clipboard_reversed()
         {
             session.set_error(e);
         }
-        ui.weak("Ctrl+C/V keys · Ctrl+Shift+C/V pose · Paste Reversed = temporal flip");
         if ui
-            .button("Set Current Pose as Clip Start")
-            .on_hover_text("Capture the displayed pose into keys at t = 0.")
+            .button("Pose → Start")
+            .on_hover_text("Capture displayed pose into keys at t = 0")
             .clicked()
             && let Err(e) = session.set_current_pose_as_clip_start()
         {
             session.set_error(e);
         }
-        if ui.button("Select Keys at Playhead").clicked() {
+        if ui.button("Select @ Playhead").clicked() {
             session.select_keys_at_playhead();
         }
-        if ui.button("Delete Keys at Playhead").clicked()
+        if ui
+            .button("Select All")
+            .on_hover_text("Select all visible keys (Ctrl+A)")
+            .clicked()
+        {
+            session.select_all_visible_keys();
+        }
+        if ui.button("Delete @ Playhead").clicked()
             && let Err(e) = session.delete_keys_at_playhead()
         {
             session.set_error(e);
         }
     });
     ui.horizontal(|ui| {
-        ui.label("Select:")
-            .on_hover_text("Click a key. Ctrl+click toggles. Shift+click ranges from the anchor. Ctrl+drag boxes. Delete removes the selection.");
-        ui.weak("Ctrl+click add  ·  Shift range  ·  Ctrl+drag box");
-    });
-    ui.horizontal(|ui| {
-        ui.checkbox(&mut session.snap.enabled, "Timeline Snap");
+        ui.label("Tracks:");
+        for filter in [
+            TrackFilter::Animated,
+            TrackFilter::All,
+            TrackFilter::SelectedBone,
+        ] {
+            let selected = session.track_filter == filter;
+            if ui
+                .selectable_label(selected, filter.label())
+                .on_hover_text("Channel list filter")
+                .clicked()
+            {
+                session.track_filter = filter;
+            }
+        }
+        ui.separator();
+        if ui
+            .button("Frame All")
+            .on_hover_text("Fit timeline view to all keys (does not change duration)")
+            .clicked()
+        {
+            session.frame_all_keys();
+        }
+        if ui
+            .button("Frame Sel")
+            .on_hover_text("Fit timeline view to selected keys")
+            .clicked()
+        {
+            session.frame_selected_keys();
+        }
+        ui.separator();
+        ui.checkbox(&mut session.snap.enabled, "Snap");
         ui.checkbox(&mut session.snap.grid, "Grid");
         ui.checkbox(&mut session.snap.keys, "Keys");
         ui.checkbox(&mut session.snap.markers, "Markers");
@@ -822,16 +963,31 @@ fn timeline_panel(ui: &mut Ui, session: &mut LabSession, drag: &mut Option<Activ
                 session.snap.grid_step = step;
             }
         }
+        ui.weak("Ctrl+click · Shift range · Ctrl+drag box · wheel zoom · Alt-drag pan");
     });
 
+    session.sync_timeline_view_to_duration();
     let duration = session.document().duration.max(0.01);
+    let view = session.timeline_view.clamped(duration);
     let doc = session.document().clone();
-    let rows = channel_rows(&doc, session.selected_bone, session.selected_channel);
+    let rows = channel_rows(
+        &doc,
+        session.selected_bone,
+        session.selected_channel,
+        session.track_filter,
+        &session.collapsed_bones,
+    );
     let sheet_w = ui.available_width().max(8.0);
     let header_h = RULER_H + MARKER_ROW_H;
     let (header_rect, header_resp) =
         ui.allocate_exact_size(Vec2::new(sheet_w, header_h), Sense::click_and_drag());
-    let strip = TimelineStrip::from_sheet(header_rect.left(), header_rect.width(), duration);
+    let strip = TimelineStrip::from_sheet(
+        header_rect.left(),
+        header_rect.width(),
+        duration,
+        view.t0,
+        view.t1,
+    );
     paint_timeline_header(
         ui,
         header_rect,
@@ -861,12 +1017,42 @@ fn timeline_panel(ui: &mut Ui, session: &mut LabSession, drag: &mut Option<Activ
             ui.set_min_height(rows_h);
             let (body_rect, body_resp) =
                 ui.allocate_exact_size(Vec2::new(sheet_w, rows_h), Sense::click_and_drag());
-            let body_strip =
-                TimelineStrip::from_sheet(body_rect.left(), body_rect.width(), duration);
+            let body_strip = TimelineStrip::from_sheet(
+                body_rect.left(),
+                body_rect.width(),
+                duration,
+                view.t0,
+                view.t1,
+            );
             paint_timeline_rows(ui, body_rect, body_strip, session, &doc, &rows, box_now);
             body_resp
         })
         .inner;
+
+    // Timeline zoom / pan (editor view only — never mutates animation data).
+    let pointer = ui.ctx().pointer_latest_pos();
+    let over_timeline =
+        pointer.is_some_and(|p| header_rect.contains(p) || body_inner.rect.contains(p));
+    if over_timeline {
+        let scroll = ui.ctx().input(|i| i.smooth_scroll_delta.y);
+        if scroll.abs() > 0.1 {
+            let anchor = pointer
+                .filter(|p| strip.contains_x(p.x))
+                .map(|p| {
+                    TimelineStrip::from_sheet(
+                        header_rect.left(),
+                        header_rect.width(),
+                        duration,
+                        view.t0,
+                        view.t1,
+                    )
+                    .t_of(p.x)
+                })
+                .unwrap_or(session.playhead);
+            let factor = if scroll > 0.0 { 1.12 } else { 1.0 / 1.12 };
+            session.timeline_view.zoom_at(anchor, factor, duration);
+        }
+    }
 
     handle_timeline_input(
         session,
@@ -883,6 +1069,8 @@ fn timeline_panel(ui: &mut Ui, session: &mut LabSession, drag: &mut Option<Activ
                 body_inner.rect.left(),
                 body_inner.rect.width(),
                 duration,
+                view.t0,
+                view.t1,
             ),
             rect: body_inner.rect,
             resp: &body_inner,
@@ -905,6 +1093,11 @@ fn paint_timeline_header(
     let ruler_y = rect.top();
     let marker_top = ruler_y + RULER_H;
     let marker_mid = marker_top + MARKER_ROW_H * 0.5;
+    // Clip keys/ticks to the time strip so labels stay readable.
+    let clip = Rect::from_min_max(
+        Pos2::new(strip.x0, rect.top()),
+        Pos2::new(strip.x1, rect.bottom()),
+    );
     painter.rect_filled(
         Rect::from_min_max(
             Pos2::new(rect.left(), marker_top),
@@ -912,6 +1105,15 @@ fn paint_timeline_header(
         ),
         0.0,
         Color32::from_rgb(24, 20, 32),
+    );
+    // Sticky label column (does not scroll with time zoom/pan).
+    painter.rect_filled(
+        Rect::from_min_max(
+            Pos2::new(rect.left(), rect.top()),
+            Pos2::new(strip.x0, rect.bottom()),
+        ),
+        0.0,
+        Color32::from_rgb(22, 26, 32),
     );
     painter.text(
         Pos2::new(rect.left() + 6.0, marker_mid),
@@ -921,49 +1123,75 @@ fn paint_timeline_header(
         Color32::from_rgb(180, 140, 210),
     );
     painter.text(
-        Pos2::new(strip.x0, ruler_y + 2.0),
+        Pos2::new(rect.left() + 6.0, ruler_y + 2.0),
         egui::Align2::LEFT_TOP,
-        "0.00",
+        format!("{:.2}–{:.2}", strip.view_t0, strip.view_t1),
         egui::FontId::proportional(10.0),
         Color32::from_rgb(125, 133, 144),
     );
     painter.text(
-        Pos2::new(strip.x1, ruler_y + 2.0),
+        Pos2::new(strip.x1 - 4.0, ruler_y + 2.0),
         egui::Align2::RIGHT_TOP,
-        format!("{duration:.2}"),
+        format!("dur {duration:.2}"),
         egui::FontId::proportional(10.0),
-        Color32::from_rgb(125, 133, 144),
+        Color32::from_rgb(90, 98, 110),
     );
-    let tick_step = if duration <= 0.5 { 0.05 } else { 0.10 };
-    let mut tick = tick_step;
-    while tick < duration - 1e-4 {
-        let x = strip.x_of(tick);
-        painter.line_segment(
-            [
-                Pos2::new(x, ruler_y + 12.0),
-                Pos2::new(x, ruler_y + RULER_H),
-            ],
-            Stroke::new(1.0, Color32::from_rgb(50, 58, 68)),
-        );
+    let span = strip.view_span();
+    let tick_step = if span <= 0.25 {
+        0.05
+    } else if span <= 1.0 {
+        0.10
+    } else if span <= 4.0 {
+        0.25
+    } else {
+        0.50
+    };
+    let mut tick = (strip.view_t0 / tick_step).floor() * tick_step;
+    let time_painter = ui.painter().with_clip_rect(clip);
+    while tick <= strip.view_t1 + 1e-4 {
+        if tick >= -1e-4 {
+            let x = strip.x_of(tick);
+            time_painter.line_segment(
+                [
+                    Pos2::new(x, ruler_y + 12.0),
+                    Pos2::new(x, ruler_y + RULER_H),
+                ],
+                Stroke::new(1.0, Color32::from_rgb(50, 58, 68)),
+            );
+            if (tick / tick_step).round() as i32 % 2 == 0 {
+                time_painter.text(
+                    Pos2::new(x, ruler_y + 1.0),
+                    egui::Align2::CENTER_TOP,
+                    format!("{tick:.2}"),
+                    egui::FontId::proportional(9.0),
+                    Color32::from_rgb(110, 118, 128),
+                );
+            }
+        }
         tick += tick_step;
     }
     for (mi, marker) in doc.markers.iter().enumerate() {
+        if !strip.time_visible(marker.time) {
+            continue;
+        }
         let x = strip.x_of(marker.time);
         let color = if selected_marker == Some(mi) {
             Color32::from_rgb(230, 180, 255)
         } else {
             Color32::from_rgb(180, 90, 220)
         };
-        painter.circle_filled(Pos2::new(x, marker_mid), 5.0, color);
+        time_painter.circle_filled(Pos2::new(x, marker_mid), 5.0, color);
     }
-    let play_x = strip.x_of(playhead);
-    painter.line_segment(
-        [
-            Pos2::new(play_x, rect.top()),
-            Pos2::new(play_x, rect.bottom()),
-        ],
-        Stroke::new(1.5, Color32::from_rgb(47, 129, 247)),
-    );
+    if strip.time_visible(playhead) || (playhead >= strip.view_t0 && playhead <= strip.view_t1) {
+        let play_x = strip.x_of(playhead);
+        time_painter.line_segment(
+            [
+                Pos2::new(play_x, rect.top()),
+                Pos2::new(play_x, rect.bottom()),
+            ],
+            Stroke::new(1.5, Color32::from_rgb(47, 129, 247)),
+        );
+    }
 }
 
 fn paint_timeline_rows(
@@ -977,11 +1205,16 @@ fn paint_timeline_rows(
 ) {
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, Color32::from_rgb(17, 22, 28));
+    let clip = Rect::from_min_max(
+        Pos2::new(strip.x0, rect.top()),
+        Pos2::new(strip.x1, rect.bottom()),
+    );
+    let time_painter = ui.painter().with_clip_rect(clip);
     if rows.is_empty() {
         painter.text(
             Pos2::new(rect.center().x, rect.top() + 28.0),
             egui::Align2::CENTER_CENTER,
-            "No authored keys — Add key at playhead after selecting a bone",
+            "No visible tracks — select a bone or switch filter / expand collapsed bones",
             egui::FontId::proportional(13.0),
             Color32::from_rgb(125, 133, 144),
         );
@@ -1005,36 +1238,75 @@ fn paint_timeline_rows(
                 Color32::from_rgb(19, 24, 31),
             );
         }
+        // Sticky channel label column.
+        painter.rect_filled(
+            Rect::from_min_max(Pos2::new(rect.left(), y0), Pos2::new(strip.x0, y1)),
+            0.0,
+            if selected_row {
+                Color32::from_rgb(32, 40, 52)
+            } else {
+                Color32::from_rgb(22, 26, 32)
+            },
+        );
+        let collapsed = session.collapsed_bones.contains(&row.bone);
+        let twist = if collapsed { "▸" } else { "▾" };
+        // Draw collapse affordance only on the first channel of each bone group.
+        let show_twist = row_i == 0 || rows[row_i - 1].bone != row.bone;
+        let label = if show_twist {
+            format!("{twist} {}", channel_row_label(row))
+        } else {
+            format!("   {}", channel_row_label(row))
+        };
+        let label_color = if row.has_keys {
+            Color32::from_rgb(210, 216, 224)
+        } else {
+            Color32::from_rgb(120, 128, 138)
+        };
         painter.text(
-            Pos2::new(rect.left() + 6.0, mid),
+            Pos2::new(rect.left() + 4.0, mid),
             egui::Align2::LEFT_CENTER,
-            format!("{}.{}", bone_label(row.bone), row.kind.token()),
+            label,
             egui::FontId::proportional(11.0),
-            Color32::from_rgb(180, 186, 194),
+            label_color,
         );
         if let Some(track) = doc.track(row.bone) {
             for (ki, key) in track.channel(row.kind).iter().enumerate() {
+                if !strip.time_visible(key.time) {
+                    continue;
+                }
                 let x = strip.x_of(key.time);
                 let key_ref = KeyRef::from_key(row.bone, row.kind, key.time);
                 let selected = session.selected_keys.contains(&key_ref)
                     || (selected_row && session.selected_key == Some(ki));
                 let color = if selected {
                     Color32::from_rgb(255, 200, 80)
-                } else {
+                } else if row.has_keys {
                     Color32::from_rgb(90, 180, 220)
+                } else {
+                    Color32::from_rgb(70, 120, 150)
                 };
-                painter.circle_filled(Pos2::new(x, mid), 5.0, color);
+                let radius = if selected { 6.0 } else { 5.0 };
+                time_painter.circle_filled(Pos2::new(x, mid), radius, color);
+                if selected {
+                    time_painter.circle_stroke(
+                        Pos2::new(x, mid),
+                        radius + 1.0,
+                        Stroke::new(1.0, Color32::from_rgb(255, 240, 180)),
+                    );
+                }
             }
         }
     }
-    let play_x = strip.x_of(session.playhead);
-    painter.line_segment(
-        [
-            Pos2::new(play_x, rect.top()),
-            Pos2::new(play_x, rect.bottom()),
-        ],
-        Stroke::new(1.5, Color32::from_rgb(47, 129, 247)),
-    );
+    if strip.time_visible(session.playhead) {
+        let play_x = strip.x_of(session.playhead);
+        time_painter.line_segment(
+            [
+                Pos2::new(play_x, rect.top()),
+                Pos2::new(play_x, rect.bottom()),
+            ],
+            Stroke::new(1.5, Color32::from_rgb(47, 129, 247)),
+        );
+    }
     if let Some((a, b)) = box_select {
         let r = Rect::from_two_pos(Pos2::new(a[0], a[1]), Pos2::new(b[0], b[1]));
         painter.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(47, 129, 247, 40));
@@ -1067,6 +1339,7 @@ fn handle_timeline_input(
     let body_ptr = body_resp.interact_pointer_pos().map(|p| [p.x, p.y]);
     let hit_mark = header_ptr.and_then(|p| hit_marker(header_strip, marker_mid, p, doc));
     let hit_key = body_ptr.and_then(|p| hit_channel_key(body_strip, rows, body_rect.top(), p, doc));
+    let duration = doc.duration.max(0.01);
 
     if header_resp.clicked()
         && let Some(pos) = header_ptr
@@ -1081,7 +1354,24 @@ fn handle_timeline_input(
     if body_resp.clicked()
         && let Some(pos) = body_ptr
     {
-        if let Some((bone, kind, ki)) = hit_key {
+        // Label column: collapse bone or clear selection — never mutates keys.
+        if pos[0] < body_strip.x0 {
+            let row_i = ((pos[1] - body_rect.top()) / ROW_H).floor() as isize;
+            if row_i >= 0
+                && (row_i as usize) < rows.len()
+                && let Some(row) = rows.get(row_i as usize)
+            {
+                let show_twist = row_i == 0 || rows[row_i as usize - 1].bone != row.bone;
+                if show_twist && pos[0] < body_rect.left() + 18.0 {
+                    session.toggle_bone_collapsed(row.bone);
+                } else {
+                    session.select_bone(row.bone);
+                    session.selected_channel = row.kind;
+                }
+            } else if !modifiers.ctrl {
+                session.clear_key_selection();
+            }
+        } else if let Some((bone, kind, ki)) = hit_key {
             let time = doc
                 .track(bone)
                 .and_then(|tr| tr.channel(kind).get(ki))
@@ -1108,13 +1398,19 @@ fn handle_timeline_input(
             session.playing = false;
             session.set_playhead(body_strip.t_of(pos[0]));
             if !modifiers.ctrl {
-                session.selected_keys.clear();
+                session.clear_key_selection();
             }
+        } else if !modifiers.ctrl {
+            session.clear_key_selection();
         }
     }
 
     if drag.is_none() && body_resp.drag_started() {
-        if let Some((bone, kind, ki, old_time)) = hit_key.and_then(|(bone, kind, ki)| {
+        if modifiers.alt {
+            if let Some(pos) = body_ptr {
+                *drag = Some(ActiveDrag::PanTimeline { last_x: pos[0] });
+            }
+        } else if let Some((bone, kind, ki, old_time)) = hit_key.and_then(|(bone, kind, ki)| {
             doc.track(bone)
                 .and_then(|tr| tr.channel(kind).get(ki))
                 .map(|k| (bone, kind, ki, k.time))
@@ -1155,15 +1451,17 @@ fn handle_timeline_input(
             }
         }
     }
-    if drag.is_none()
-        && header_resp.drag_started()
-        && header_ptr.is_some_and(|p| header_strip.contains_x(p[0]))
-        && hit_mark.is_none()
-    {
-        session.playing = false;
-        *drag = Some(ActiveDrag::ScrubPlayhead);
-        if let Some(pos) = header_ptr {
-            session.set_playhead(header_strip.t_of(pos[0]));
+    if drag.is_none() && header_resp.drag_started() {
+        if modifiers.alt {
+            if let Some(pos) = header_ptr {
+                *drag = Some(ActiveDrag::PanTimeline { last_x: pos[0] });
+            }
+        } else if header_ptr.is_some_and(|p| header_strip.contains_x(p[0])) && hit_mark.is_none() {
+            session.playing = false;
+            *drag = Some(ActiveDrag::ScrubPlayhead);
+            if let Some(pos) = header_ptr {
+                session.set_playhead(header_strip.t_of(pos[0]));
+            }
         }
     }
 
@@ -1177,6 +1475,16 @@ fn handle_timeline_input(
     {
         let t = body_strip.t_of(pos.x);
         let _ = session.preview_batch_move(&state.origins, state.grab_time, t);
+    }
+    if let Some(ActiveDrag::PanTimeline { last_x }) = drag.as_mut()
+        && (body_resp.dragged() || header_resp.dragged())
+        && let Some(pos) = drag_pos
+    {
+        let dx = pos.x - *last_x;
+        *last_x = pos.x;
+        let w = (body_strip.x1 - body_strip.x0).max(1.0);
+        let dt = -dx / w * body_strip.view_span();
+        session.timeline_view.pan_by(dt, duration);
     }
     if let Some(ActiveDrag::ScrubPlayhead) = drag
         && (body_resp.dragged() || header_resp.dragged())
@@ -1194,7 +1502,8 @@ fn handle_timeline_input(
     if body_resp.drag_stopped() || header_resp.drag_stopped() {
         match drag {
             Some(ActiveDrag::MoveKeys(_)) => {
-                if let Err(e) = session.commit_transaction() {
+                // Key moves always write the document (independent of Auto Key).
+                if let Err(e) = session.commit_transaction_document() {
                     session.set_error(e);
                     session.cancel_transaction();
                 }
@@ -1217,7 +1526,7 @@ fn handle_timeline_input(
                 }
                 *drag = None;
             }
-            Some(ActiveDrag::ScrubPlayhead) => {
+            Some(ActiveDrag::ScrubPlayhead) | Some(ActiveDrag::PanTimeline { .. }) => {
                 *drag = None;
             }
             _ => {}

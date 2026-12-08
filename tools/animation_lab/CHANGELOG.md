@@ -4,9 +4,20 @@ Independent editor version for `purgatory-animation-lab`. See `docs/VERSIONING.m
 
 Product release roadmap (provisional targets): [`docs/CHARACTER_ANIMATION_ROADMAP.md`](../../docs/CHARACTER_ANIMATION_ROADMAP.md) — Animation Lab product releases.
 
+## 0.4.0
+
+Timeline Authoring milestone complete.
+
+- **Dope Sheet**: track filters (Animated / All / Selected), bone expand/collapse, authored-key channel markers, sticky channel labels during time zoom/pan
+- **Keyframe selection**: single / Ctrl-toggle / Shift-range / Ctrl-box, Select All visible (Ctrl+A), clear selection on empty click; selection never mutates the document
+- **Keyframe manipulation**: group drag with preserved relative timing, timeline snap, duplicate (Ctrl+D), copy/paste/delete, undo as one transaction; collisions refuse atomically
+- **Timeline navigation**: horizontal zoom (wheel about pointer/playhead), Alt-drag pan, Frame All / Frame Selected, prev/next key (`,` / `.`), independent of viewport zoom and clip duration
+- **Auto Key**: visible ON/OFF toggle; ON upserts on committed transforms; OFF previews via pending overrides until Set Key / Set Bone Keys; scrub/play/Esc discards pending; no parallel evaluator
+- **Pose ops**: Copy Keys / Paste Keys / Copy Pose / Copy Bone Pose / Paste Pose / Paste Reversed (preserved from 0.3.0)
+
 ## 0.3.0
 
-Early 0.3.0 timeline-authoring progress (milestone otherwise still open).
+Early timeline-authoring progress (milestone completed in 0.4.0).
 
 - **Paste Reversed**: paste clipboard with relative times flipped (`D − t`); values/channels/bones preserved; original clipboard unchanged; one undo entry; explicit errors on duration overflow / key collapse
 

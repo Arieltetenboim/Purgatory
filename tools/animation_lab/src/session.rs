@@ -1,17 +1,17 @@
 //! Lab session: committed document, edit transactions, playback, IO.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use purgatory_animation::{Interpolation, Keyframe, LoopPolicy};
 use purgatory_skeleton::{BoneIndex, humanoid_v0};
 
 use crate::clipboard::{
-    Clipboard, clipboard_with_reversed_timing, copy_keys, copy_pose, paste_keys,
+    Clipboard, clipboard_with_reversed_timing, copy_keys, copy_pose, copy_pose_bones, paste_keys,
 };
 use crate::document::{
-    AnimDocument, ChannelKind, KeyRef, bone_label, clamp_key_time, sampled_channel_value,
-    times_equal,
+    AnimDocument, ChannelKind, KeyRef, bone_label, channel_authorable, clamp_key_time,
+    sampled_channel_value, times_equal,
 };
 use crate::history::EditHistory;
 use crate::io::{
@@ -22,7 +22,18 @@ use crate::preview::{
     EvaluatedPreview, apply_direct_rotation, apply_direct_translation, evaluate_preview_at,
 };
 use crate::snap::{JointSnapSettings, SnapSettings, snap_time};
+use crate::timeline::{
+    TimelineView, TrackFilter, channel_rows, key_time_extent, next_key_time, prev_key_time,
+    visible_key_refs, visible_key_times,
+};
 use crate::viewport::{ROTATE_MOVE_EPS_RAD, TRANSLATE_MOVE_EPS};
+
+/// Uncommitted pose override while Auto Key is off (not part of the document).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PoseOverrideKey {
+    pub bone: BoneIndex,
+    pub kind: ChannelKind,
+}
 
 #[derive(Clone, Debug)]
 pub struct EditTransaction {
@@ -88,6 +99,14 @@ pub struct LabSession {
     pub transition_duration: f32,
     pub transition_alpha: f32,
     pub transition_playing: bool,
+    /// When true (default), committed transforms upsert keys at the playhead.
+    pub auto_key: bool,
+    /// Pending channel overrides while Auto Key is off. Never serialized.
+    pub pending_pose: HashMap<PoseOverrideKey, f32>,
+    /// Visible timeline window (independent of clip duration / viewport zoom).
+    pub timeline_view: TimelineView,
+    pub track_filter: TrackFilter,
+    pub collapsed_bones: HashSet<BoneIndex>,
 }
 
 impl LabSession {
@@ -114,6 +133,7 @@ impl LabSession {
         mark_saved: bool,
     ) -> Self {
         let duration_draft = format!("{:.2}", document.duration);
+        let view_t1 = document.duration.max(0.01);
         let save_as_name = path
             .as_ref()
             .and_then(|p| p.file_stem())
@@ -164,6 +184,14 @@ impl LabSession {
             transition_duration: 0.20,
             transition_alpha: 0.0,
             transition_playing: false,
+            auto_key: true,
+            pending_pose: HashMap::new(),
+            timeline_view: TimelineView {
+                t0: 0.0,
+                t1: view_t1,
+            },
+            track_filter: TrackFilter::Animated,
+            collapsed_bones: HashSet::new(),
         }
     }
 
@@ -182,7 +210,7 @@ impl LabSession {
 
     #[must_use]
     pub fn is_dirty(&self) -> bool {
-        if self.transaction.is_some() {
+        if self.transaction.is_some() || self.has_pending_pose() {
             return true;
         }
         match &self.saved_document {
@@ -330,6 +358,7 @@ impl LabSession {
             self.cancel_transaction();
             return;
         }
+        self.pending_pose.clear();
         if let Some(doc) = self.history.undo() {
             self.document = doc.clone();
             self.sync_drafts_from_document();
@@ -342,6 +371,7 @@ impl LabSession {
         if self.transaction.is_some() {
             return;
         }
+        self.pending_pose.clear();
         if let Some(doc) = self.history.redo() {
             self.document = doc.clone();
             self.sync_drafts_from_document();
@@ -377,7 +407,18 @@ impl LabSession {
         self.transaction.as_mut().map(|t| &mut t.working)
     }
 
+    /// Finish an open transaction. When `write_document` is false (Auto Key OFF
+    /// transform preview), changed playhead channels become pending overrides.
     pub fn commit_transaction(&mut self) -> Result<(), String> {
+        self.finish_transaction(self.auto_key)
+    }
+
+    /// Always write the working document (timeline key moves, etc.).
+    pub fn commit_transaction_document(&mut self) -> Result<(), String> {
+        self.finish_transaction(true)
+    }
+
+    fn finish_transaction(&mut self, write_document: bool) -> Result<(), String> {
         let Some(tx) = self.transaction.take() else {
             return Ok(());
         };
@@ -388,12 +429,195 @@ impl LabSession {
             self.transaction = Some(tx);
             return Err(e);
         }
-        self.commit(tx.label, tx.working)
+        if write_document {
+            return self.commit(tx.label, tx.working);
+        }
+        // Auto Key OFF: capture changed playhead channels as pending overrides.
+        // Do not write the working document into history.
+        let t = clamp_key_time(self.playhead, tx.before.duration);
+        let mut captured = 0usize;
+        for track in &tx.working.tracks {
+            for kind in ChannelKind::ALL {
+                let after = track
+                    .channel(kind)
+                    .iter()
+                    .find(|k| times_equal(k.time, t))
+                    .map(|k| k.value);
+                let before = tx
+                    .before
+                    .track(track.bone)
+                    .and_then(|tr| {
+                        tr.channel(kind)
+                            .iter()
+                            .find(|k| times_equal(k.time, t))
+                            .map(|k| k.value)
+                    })
+                    .or_else(|| sampled_channel_value(&tx.before, track.bone, kind, t));
+                let Some(value) = after else {
+                    continue;
+                };
+                if before.is_some_and(|b| (b - value).abs() < 1.0e-6) {
+                    continue;
+                }
+                if !channel_authorable(track.bone, kind) {
+                    continue;
+                }
+                self.pending_pose.insert(
+                    PoseOverrideKey {
+                        bone: track.bone,
+                        kind,
+                    },
+                    value,
+                );
+                captured += 1;
+            }
+        }
+        self.status = if captured > 0 {
+            format!("Uncommitted pose ({captured} channel(s)) — Set Key to save")
+        } else {
+            "No channel changes".to_string()
+        };
+        self.sync_transform_drafts();
+        Ok(())
     }
 
     pub fn cancel_transaction(&mut self) {
         self.transaction = None;
         self.status = "Drag cancelled".to_string();
+    }
+
+    #[must_use]
+    pub fn has_pending_pose(&self) -> bool {
+        !self.pending_pose.is_empty()
+    }
+
+    pub fn discard_pending_pose(&mut self) {
+        if self.pending_pose.is_empty() {
+            return;
+        }
+        self.pending_pose.clear();
+        self.status = "Discarded uncommitted pose".to_string();
+        self.sync_transform_drafts();
+    }
+
+    /// Build a temporary document with pending overrides upserted at the playhead.
+    /// Uses the same evaluator path — not a parallel animation system.
+    #[must_use]
+    pub fn document_with_pending(&self) -> AnimDocument {
+        let mut doc = self.document().clone();
+        if self.pending_pose.is_empty() {
+            return doc;
+        }
+        let t = clamp_key_time(self.playhead, doc.duration);
+        for (key, value) in &self.pending_pose {
+            let interp = doc
+                .track(key.bone)
+                .and_then(|tr| {
+                    tr.channel(key.kind)
+                        .iter()
+                        .find(|k| times_equal(k.time, t))
+                        .map(|k| k.interpolation)
+                })
+                .unwrap_or(Interpolation::Linear);
+            let _ = doc.upsert_key(
+                key.bone,
+                key.kind,
+                Keyframe {
+                    time: t,
+                    value: *value,
+                    interpolation: interp,
+                },
+            );
+        }
+        doc
+    }
+
+    /// Commit pending overrides (or current selected channel value) as keys.
+    pub fn set_key_explicit(&mut self) -> Result<(), String> {
+        if self.transaction.is_some() {
+            return Err("finish or cancel the current drag first".to_string());
+        }
+        if !self.pending_pose.is_empty() {
+            let t = clamp_key_time(self.playhead, self.document.duration);
+            let pending: Vec<_> = self.pending_pose.iter().map(|(k, v)| (*k, *v)).collect();
+            let n = pending.len();
+            self.mutate(format!("Set Key ({n} channel(s))"), |doc| {
+                for (key, value) in &pending {
+                    let interp = doc
+                        .track(key.bone)
+                        .and_then(|tr| {
+                            tr.channel(key.kind)
+                                .iter()
+                                .find(|k| times_equal(k.time, t))
+                                .map(|k| k.interpolation)
+                        })
+                        .unwrap_or(Interpolation::Linear);
+                    doc.upsert_key(
+                        key.bone,
+                        key.kind,
+                        Keyframe {
+                            time: t,
+                            value: *value,
+                            interpolation: interp,
+                        },
+                    )?;
+                }
+                Ok(())
+            })?;
+            self.pending_pose.clear();
+            self.status = format!("Set {n} key(s) at playhead");
+            return Ok(());
+        }
+        self.add_key_at_playhead()
+    }
+
+    /// Set keys for all authorable channels of the selected bone at the playhead.
+    pub fn set_key_selected_bone(&mut self) -> Result<(), String> {
+        let bone = self
+            .selected_bone
+            .ok_or_else(|| "select a bone first".to_string())?;
+        let t = self.snap_authoring_time(self.playhead, &[], None);
+        let preview_doc = self.document_with_pending();
+        let mut keys = Vec::new();
+        for kind in ChannelKind::ALL {
+            if !channel_authorable(bone, kind) {
+                continue;
+            }
+            let value = if let Some(v) = self.pending_pose.get(&PoseOverrideKey { bone, kind }) {
+                *v
+            } else {
+                sampled_channel_value(&preview_doc, bone, kind, t)
+                    .unwrap_or_else(|| self.default_key_value(bone, kind, t))
+            };
+            let interp = preview_doc
+                .track(bone)
+                .and_then(|tr| {
+                    tr.channel(kind)
+                        .iter()
+                        .find(|k| times_equal(k.time, t))
+                        .map(|k| k.interpolation)
+                })
+                .unwrap_or(Interpolation::Linear);
+            keys.push((
+                bone,
+                kind,
+                Keyframe {
+                    time: t,
+                    value,
+                    interpolation: interp,
+                },
+            ));
+        }
+        if keys.is_empty() {
+            return Err("no authorable channels on selected bone".to_string());
+        }
+        let n = keys.len();
+        self.mutate(format!("Set Key — {} ({n})", bone_label(bone)), |doc| {
+            doc.upsert_keys(&keys)
+        })?;
+        self.pending_pose
+            .retain(|k, _| k.bone != bone || !channel_authorable(k.bone, k.kind));
+        Ok(())
     }
 
     /// Write a live rotation into the open transaction.
@@ -464,17 +688,40 @@ impl LabSession {
         }
         let t = clamp_key_time(self.playhead, self.document.duration);
         let comparable = self
-            .document()
-            .track(bone)
-            .and_then(|tr| {
-                tr.channel(kind)
-                    .iter()
-                    .find(|k| times_equal(k.time, t))
-                    .map(|k| k.value)
+            .pending_pose
+            .get(&PoseOverrideKey { bone, kind })
+            .copied()
+            .or_else(|| {
+                self.document()
+                    .track(bone)
+                    .and_then(|tr| {
+                        tr.channel(kind)
+                            .iter()
+                            .find(|k| times_equal(k.time, t))
+                            .map(|k| k.value)
+                    })
+                    .or_else(|| sampled_channel_value(self.document(), bone, kind, t))
             })
-            .or_else(|| sampled_channel_value(self.document(), bone, kind, t))
             .unwrap_or_else(|| self.default_key_value(bone, kind, t));
         if (comparable - value).abs() < 1.0e-6 {
+            return Ok(());
+        }
+        if !self.auto_key {
+            if !channel_authorable(bone, kind) {
+                return Err(format!(
+                    "{}.{} is not authorable",
+                    bone_label(bone),
+                    kind.token()
+                ));
+            }
+            self.pending_pose
+                .insert(PoseOverrideKey { bone, kind }, value);
+            self.status = format!(
+                "Uncommitted {}.{} — Set Key to save",
+                bone_label(bone),
+                kind.token()
+            );
+            self.sync_transform_drafts();
             return Ok(());
         }
         let label = format!(
@@ -792,6 +1039,9 @@ impl LabSession {
         if !self.playing || !dt.is_finite() || dt <= 0.0 {
             return;
         }
+        if self.has_pending_pose() {
+            self.discard_pending_pose();
+        }
         let duration = self.document().duration.max(KEY_TIME_FALLBACK);
         self.playhead += dt;
         if self.loop_preview {
@@ -804,20 +1054,31 @@ impl LabSession {
 
     pub fn set_playhead(&mut self, t: f32) {
         let duration = self.document().duration.max(0.0);
-        self.playhead = t.clamp(0.0, duration);
+        let next = t.clamp(0.0, duration);
+        if self.has_pending_pose() && (next - self.playhead).abs() > 1e-4 {
+            self.discard_pending_pose();
+        }
+        self.playhead = next;
         self.sync_transform_drafts();
     }
 
     pub fn preview_pose(&self) -> Result<EvaluatedPreview, String> {
+        let doc;
+        let sample_doc = if self.pending_pose.is_empty() || self.transaction.is_some() {
+            self.document()
+        } else {
+            doc = self.document_with_pending();
+            &doc
+        };
         if !self.transition_enabled {
-            return evaluate_preview_at(self.document(), self.playhead, None, self.playhead, 0.0);
+            return evaluate_preview_at(sample_doc, self.playhead, None, self.playhead, 0.0);
         }
         let Some((_, other)) = &self.transition_b else {
             return Err("select a valid clip B for transition preview".to_string());
         };
         let t_b = (other.duration * self.transition_alpha).clamp(0.0, other.duration);
         evaluate_preview_at(
-            self.document(),
+            sample_doc,
             self.playhead,
             Some(other),
             t_b,
@@ -917,9 +1178,143 @@ impl LabSession {
     }
 
     pub fn copy_current_pose(&mut self) {
-        self.clipboard = copy_pose(self.document(), self.playhead);
-        self.status = format!("Copied pose ({} channels)", self.clipboard.keys.len());
+        let doc = self.document_with_pending();
+        self.clipboard = copy_pose(&doc, self.playhead);
+        self.status = format!("Copied full pose ({} channels)", self.clipboard.keys.len());
         self.last_error = None;
+    }
+
+    /// Copy authorable channels for the selected bone only (not the whole body).
+    pub fn copy_selected_bone_pose(&mut self) -> Result<(), String> {
+        let bone = self
+            .selected_bone
+            .ok_or_else(|| "select a bone first".to_string())?;
+        let doc = self.document_with_pending();
+        self.clipboard = copy_pose_bones(&doc, self.playhead, &[bone]);
+        if self.clipboard.is_empty() {
+            return Err(format!("no authorable channels on {}", bone_label(bone)));
+        }
+        self.status = format!(
+            "Copied {} pose ({} channel(s))",
+            bone_label(bone),
+            self.clipboard.keys.len()
+        );
+        self.last_error = None;
+        Ok(())
+    }
+
+    /// Duplicate selected keys: paste at playhead preserving relative timing.
+    pub fn duplicate_selection(&mut self) -> Result<(), String> {
+        let refs = self.selection_refs();
+        if refs.is_empty() {
+            return Err("select a key first".to_string());
+        }
+        let clip = copy_keys(self.document(), &refs);
+        if clip.is_empty() {
+            return Err("copied selection did not match any keys".to_string());
+        }
+        let keys = paste_keys(self.document(), &clip, self.playhead)?;
+        let n = keys.len();
+        self.mutate(format!("Duplicate {n} key(s)"), |doc| {
+            doc.upsert_keys(&keys)
+        })?;
+        let pasted_refs: Vec<KeyRef> = keys
+            .iter()
+            .map(|(bone, kind, key)| KeyRef::from_key(*bone, *kind, key.time))
+            .collect();
+        self.replace_selection(pasted_refs, None);
+        self.status = format!("Duplicated {n} key(s) at playhead");
+        Ok(())
+    }
+
+    pub fn select_all_visible_keys(&mut self) {
+        let doc = self.document().clone();
+        let rows = channel_rows(
+            &doc,
+            self.selected_bone,
+            self.selected_channel,
+            self.track_filter,
+            &self.collapsed_bones,
+        );
+        let refs = visible_key_refs(&rows, &doc);
+        if refs.is_empty() {
+            self.status = "No visible keys".to_string();
+            return;
+        }
+        let n = refs.len();
+        self.replace_selection(refs, None);
+        self.status = format!("Selected {n} visible key(s)");
+        self.last_error = None;
+    }
+
+    pub fn clear_key_selection(&mut self) {
+        self.selected_keys.clear();
+        self.selected_key = None;
+        self.selection_anchor = None;
+        self.sync_key_drafts();
+    }
+
+    pub fn toggle_bone_collapsed(&mut self, bone: BoneIndex) {
+        if !self.collapsed_bones.remove(&bone) {
+            self.collapsed_bones.insert(bone);
+        }
+    }
+
+    pub fn frame_all_keys(&mut self) {
+        let duration = self.document().duration.max(0.01);
+        match key_time_extent(self.document(), None) {
+            Some((a, b)) => self.timeline_view.frame_range(a, b, duration),
+            None => self.timeline_view.frame_all(duration),
+        }
+    }
+
+    pub fn frame_selected_keys(&mut self) {
+        let duration = self.document().duration.max(0.01);
+        let refs = self.selection_refs();
+        if refs.is_empty() {
+            self.frame_all_keys();
+            return;
+        }
+        if let Some((a, b)) = key_time_extent(self.document(), Some(&refs)) {
+            self.timeline_view.frame_range(a, b, duration);
+        }
+    }
+
+    pub fn goto_prev_key(&mut self) {
+        let doc = self.document().clone();
+        let rows = channel_rows(
+            &doc,
+            self.selected_bone,
+            self.selected_channel,
+            self.track_filter,
+            &self.collapsed_bones,
+        );
+        let times = visible_key_times(&rows, &doc);
+        if let Some(t) = prev_key_time(&times, self.playhead) {
+            self.playing = false;
+            self.set_playhead(t);
+        }
+    }
+
+    pub fn goto_next_key(&mut self) {
+        let doc = self.document().clone();
+        let rows = channel_rows(
+            &doc,
+            self.selected_bone,
+            self.selected_channel,
+            self.track_filter,
+            &self.collapsed_bones,
+        );
+        let times = visible_key_times(&rows, &doc);
+        if let Some(t) = next_key_time(&times, self.playhead) {
+            self.playing = false;
+            self.set_playhead(t);
+        }
+    }
+
+    pub fn sync_timeline_view_to_duration(&mut self) {
+        let duration = self.document().duration.max(0.01);
+        self.timeline_view = self.timeline_view.clamped(duration);
     }
 
     pub fn paste_clipboard(&mut self) -> Result<(), String> {
@@ -1075,6 +1470,7 @@ impl LabSession {
         if self.playhead > self.document.duration {
             self.playhead = self.document.duration;
         }
+        self.sync_timeline_view_to_duration();
     }
 
     pub fn sync_key_drafts(&mut self) {
@@ -1110,13 +1506,35 @@ impl LabSession {
             return;
         };
         let t = self.playhead;
-        let rot = sampled_channel_value(self.document(), bone, ChannelKind::Rotation, t)
+        let doc = self.document_with_pending();
+        let rot = self
+            .pending_pose
+            .get(&PoseOverrideKey {
+                bone,
+                kind: ChannelKind::Rotation,
+            })
+            .copied()
+            .or_else(|| sampled_channel_value(&doc, bone, ChannelKind::Rotation, t))
             .unwrap_or_else(|| self.default_key_value(bone, ChannelKind::Rotation, t));
         self.xf_rot_draft = format!("{:.2}", rot.to_degrees());
-        let tx = sampled_channel_value(self.document(), bone, ChannelKind::TranslationX, t)
+        let tx = self
+            .pending_pose
+            .get(&PoseOverrideKey {
+                bone,
+                kind: ChannelKind::TranslationX,
+            })
+            .copied()
+            .or_else(|| sampled_channel_value(&doc, bone, ChannelKind::TranslationX, t))
             .unwrap_or_else(|| self.default_key_value(bone, ChannelKind::TranslationX, t));
         self.xf_tx_draft = format!("{:.4}", tx);
-        let ty = sampled_channel_value(self.document(), bone, ChannelKind::TranslationY, t)
+        let ty = self
+            .pending_pose
+            .get(&PoseOverrideKey {
+                bone,
+                kind: ChannelKind::TranslationY,
+            })
+            .copied()
+            .or_else(|| sampled_channel_value(&doc, bone, ChannelKind::TranslationY, t))
             .unwrap_or_else(|| self.default_key_value(bone, ChannelKind::TranslationY, t));
         self.xf_ty_draft = format!("{:.4}", ty);
     }
