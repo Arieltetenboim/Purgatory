@@ -114,7 +114,8 @@ try { [PurgatoryHubSplashNative]::SetProcessDpiAwareness(2) | Out-Null } catch {
 $script:DevToolsDir = $PSScriptRoot
 $script:Root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $script:SplashAssetDir = Join-Path $script:DevToolsDir "splash\assets"
-$script:LogoPath = Join-Path $script:Root "Graphic\frontend\LOGO.png"
+$script:LogoPath = Join-Path $script:SplashAssetDir "purgatory_brand_logo.png"
+$script:LogoFallbackPath = Join-Path $script:Root "Graphic\frontend\LOGO.png"
 $script:LogDir = Join-Path $script:Root "logs\dev-tools"
 $script:HubLockPath = Join-Path $script:LogDir "hub.lock"
 $script:BootstrapLockPath = Join-Path $script:LogDir "hub-bootstrap.lock"
@@ -154,8 +155,8 @@ $script:Layout = @{
     W = 720
     H = 480
     Sign = [Drawing.Rectangle]::new(18, 4, 250, 188)
-    # Brand slot on hanging plank — placeholder LOGO until a dedicated splash logo is delivered.
-    Logo = [Drawing.Rectangle]::new(36, 74, 210, 52)
+    # Brand slot on hanging plank — tools/dev/splash/assets/purgatory_brand_logo.png
+    Logo = [Drawing.Rectangle]::new(22, 70, 240, 58)
     Plaque = [Drawing.Rectangle]::new(210, 148, 300, 64)
     Panel = [Drawing.Rectangle]::new(90, 228, 540, 168)
     Stage = [Drawing.RectangleF]::new(212, 248, 392, 30)
@@ -400,13 +401,24 @@ function Load-ImageSafe {
 }
 
 function Load-LogoKeyed {
-    # LOGO.png is gothic wordmark on pure black; key near-black to alpha.
-    if (-not (Test-Path -LiteralPath $script:LogoPath)) {
+    # Prefer splash brand logo (already cropped + keyed PNG). Fall back to frontend LOGO.
+    $path = $null
+    if (Test-Path -LiteralPath $script:LogoPath) {
+        $path = $script:LogoPath
+    } elseif (Test-Path -LiteralPath $script:LogoFallbackPath) {
+        $path = $script:LogoFallbackPath
+        Write-SplashLog "using fallback logo $path"
+    } else {
         Write-SplashLog "missing logo $($script:LogoPath)"
         return $null
     }
     try {
-        $src = [Drawing.Image]::FromFile($script:LogoPath)
+        $src = [Drawing.Image]::FromFile($path)
+        # GIF/multi-frame: lock first frame.
+        try {
+            $fd = [Drawing.Imaging.FrameDimension]::Time
+            if ($src.GetFrameCount($fd) -gt 0) { $src.SelectActiveFrame($fd, 0) | Out-Null }
+        } catch { }
         $bmp = New-Object Drawing.Bitmap $src.Width, $src.Height, ([Drawing.Imaging.PixelFormat]::Format32bppArgb)
         $g = [Drawing.Graphics]::FromImage($bmp)
         try {
@@ -416,16 +428,16 @@ function Load-LogoKeyed {
             $g.Dispose()
             $src.Dispose()
         }
+        # Key residual pure/near-black matte; keep gold/red letter pixels.
         for ($y = 0; $y -lt $bmp.Height; $y++) {
             for ($x = 0; $x -lt $bmp.Width; $x++) {
                 $c = $bmp.GetPixel($x, $y)
-                # Key only the pure black matte; keep bronze/orange letter pixels.
-                if ($c.R -le 4 -and $c.G -le 4 -and $c.B -le 4) {
+                if ($c.R -le 8 -and $c.G -le 8 -and $c.B -le 8) {
                     $bmp.SetPixel($x, $y, [Drawing.Color]::FromArgb(0, 0, 0, 0))
                 }
             }
         }
-        Write-SplashLog ("loaded logo " + $script:LogoPath)
+        Write-SplashLog ("loaded logo " + $path)
         return $bmp
     } catch {
         Write-SplashLog "logo load failed: $($_.Exception.Message)"
@@ -689,7 +701,6 @@ function Ensure-SplashBaseLayer {
         $logo = $script:Images["purgatory_logo"]
         if ($logo) {
             $dest = $script:Layout.Logo
-            # Placeholder fit — swap Graphic/frontend/LOGO.png (or splash brand path) when the designed logo arrives.
             $scale = [Math]::Min([double]$dest.Width / $logo.Width, [double]$dest.Height / $logo.Height)
             $dw = [int][Math]::Round($logo.Width * $scale)
             $dh = [int][Math]::Round($logo.Height * $scale)
