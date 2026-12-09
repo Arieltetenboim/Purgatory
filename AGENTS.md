@@ -37,8 +37,8 @@ Scoped workflows: [`.cursor/skills/`](.cursor/skills/) (`purgatory-implement`, `
 
 ## Branch policy
 
-- Work from current `DEV` unless a task explicitly requires a temporary branch.
-- `DEV` is the newest development line; feature/fix branches start from `DEV` and merge back into `DEV`.
+- Start independent tasks on dedicated branches from current remote `DEV`; never implement directly on `DEV` or `master`.
+- `DEV` is the newest verified integration line. Follow the mandatory [DEV integration gate](docs/VERSIONING.md#dev-integration-gate) and `.cursor/rules/60-versioning-and-branches.mdc`: synchronize, review, verify, document in a PR, obtain explicit owner merge authorization, and verify after merge.
 - `master` is PROD: stable cuts merged from `DEV` only. Until a distinct stable cut exists, `master` matches `DEV`.
 - Root `VERSION` is human-facing `MAJOR.MINOR.PATCH` (see `docs/VERSIONING.md`). Bump it for meaningful code capability or observable fixes, not for trivial one-line or docs-only edits.
 - Delete temporary feature/fix/salvage branches after their useful work is on `DEV` or intentionally rejected/superseded.
