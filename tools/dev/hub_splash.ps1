@@ -139,6 +139,32 @@ $script:Images = @{}
 $script:BaseLayer = $null
 $script:UiReady = $false
 $script:StatusGate = New-Object Object
+$script:ShowRetry = $false
+$script:ShowViewLog = $false
+$script:CancelLabel = "Cancel"
+$script:HoverButton = ""
+$script:AllowClose = $false
+$script:DragOffset = $null
+
+# Logical layout (720x480). Panel asset 1200x459; track ~y276 inset horizontally.
+$script:Layout = @{
+    W = 720
+    H = 480
+    Sign = [Drawing.Rectangle]::new(18, 4, 250, 188)
+    LogoText = [Drawing.RectangleF]::new(48, 52, 190, 48)
+    Plaque = [Drawing.Rectangle]::new(210, 148, 300, 64)
+    Panel = [Drawing.Rectangle]::new(90, 228, 540, 168)
+    Stage = [Drawing.RectangleF]::new(210, 250, 390, 28)
+    Status = [Drawing.RectangleF]::new(210, 282, 390, 36)
+    # Mapped from loading_panel trough (~x100..1100, y268..292)
+    # loading_panel trough ~y276/459 inside panel dest (90,228,540,168)
+    Track = [Drawing.Rectangle]::new(140, 329, 440, 12)
+    Footer = [Drawing.Rectangle]::new(0, 396, 720, 84)
+    Version = [Drawing.RectangleF]::new(28, 442, 380, 22)
+    Retry = [Drawing.Rectangle]::new(140, 414, 140, 52)
+    ViewLog = [Drawing.Rectangle]::new(300, 414, 160, 52)
+    Cancel = [Drawing.Rectangle]::new(520, 414, 160, 52)
+}
 
 New-Item -ItemType Directory -Force -Path $script:LogDir | Out-Null
 
@@ -296,11 +322,7 @@ function Set-Stage {
     $script:Stage = $Stage
     if ($Status) { $script:Status = $Status }
     if ($script:UiReady) {
-        try {
-            $script:StageLabel.Text = $Stage
-            $script:StatusLabel.Text = $script:Status
-            Update-SplashCanvas
-        } catch { }
+        try { Update-SplashCanvas } catch { }
     }
     [Windows.Forms.Application]::DoEvents()
 }
@@ -308,25 +330,18 @@ function Set-Stage {
 function Show-ErrorState {
     param([string]$Reason)
     $script:Failed = $true
+    $script:ShowRetry = $true
+    $script:ShowViewLog = $true
+    $script:CancelLabel = "Exit"
     Set-Stage -Stage "Startup failed" -Status $Reason
-    if ($script:UiReady) {
-        $script:BtnPrimary.Visible = $true
-        $script:BtnPrimary.Text = "Retry"
-        $script:BtnSecondary.Visible = $true
-        $script:BtnSecondary.Text = "View Build Log"
-        $script:BtnCancel.Visible = $true
-        $script:BtnCancel.Text = "Exit"
-        $script:BtnCancel.Enabled = $true
-    }
+    Update-SplashCanvas
 }
 
 function Hide-ActionButtons {
-    if (-not $script:UiReady) { return }
-    $script:BtnPrimary.Visible = $false
-    $script:BtnSecondary.Visible = $false
-    $script:BtnCancel.Text = "Cancel"
-    $script:BtnCancel.Visible = $true
-    $script:BtnCancel.Enabled = $true
+    $script:ShowRetry = $false
+    $script:ShowViewLog = $false
+    $script:CancelLabel = "Cancel"
+    if ($script:UiReady) { Update-SplashCanvas }
 }
 
 function Load-ImageSafe {
@@ -334,7 +349,6 @@ function Load-ImageSafe {
     $path = Join-Path $script:SplashAssetDir $Name
     if (-not (Test-Path -LiteralPath $path)) { return $null }
     try {
-        # Clone bitmap so the file handle is not held.
         $img = [Drawing.Image]::FromFile($path)
         $clone = New-Object Drawing.Bitmap $img
         $img.Dispose()
@@ -345,53 +359,122 @@ function Load-ImageSafe {
     }
 }
 
-function New-ImageButton {
-    param($Parent, [string]$NormalKey, [string]$HoverKey, [int]$X, [int]$Y, [int]$W, [int]$H, [string]$Text, [scriptblock]$OnClick)
-    $btn = New-Object Windows.Forms.Button
-    $btn.Location = New-Object Drawing.Point $X, $Y
-    $btn.Size = New-Object Drawing.Size $W, $H
-    $btn.FlatStyle = [Windows.Forms.FlatStyle]::Flat
-    $btn.FlatAppearance.BorderSize = 0
-    $btn.FlatAppearance.MouseDownBackColor = [Drawing.Color]::FromArgb(40, 34, 28)
-    $btn.FlatAppearance.MouseOverBackColor = [Drawing.Color]::FromArgb(50, 42, 34)
-    $btn.BackColor = [Drawing.Color]::FromArgb(36, 30, 24)
-    $btn.ForeColor = [Drawing.Color]::FromArgb(235, 228, 210)
-    $btn.Font = New-Object Drawing.Font "Segoe UI", 9.5, ([Drawing.FontStyle]::Bold)
-    $btn.Text = $Text
-    $btn.Cursor = [Windows.Forms.Cursors]::Hand
-    $btn.TabStop = $true
-    $normal = $script:Images[$NormalKey]
-    $hover = $script:Images[$HoverKey]
-    if ($normal) {
-        $btn.BackgroundImage = $normal
-        $btn.BackgroundImageLayout = [Windows.Forms.ImageLayout]::Stretch
-        $btn.TextAlign = [Drawing.ContentAlignment]::MiddleCenter
-    } else {
-        $btn.FlatAppearance.BorderSize = 1
-        $btn.FlatAppearance.BorderColor = [Drawing.Color]::FromArgb(120, 96, 60)
+function Get-EllipsisText {
+    param([Drawing.Graphics]$G, [string]$Text, [Drawing.Font]$Font, [single]$MaxWidth)
+    if ([string]::IsNullOrEmpty($Text)) { return "" }
+    if ($G.MeasureString($Text, $Font).Width -le $MaxWidth) { return $Text }
+    $ellipsis = "…"
+    $lo = 0
+    $hi = $Text.Length
+    while ($lo -lt $hi) {
+        $mid = [int](($lo + $hi + 1) / 2)
+        $candidate = $Text.Substring(0, $mid).TrimEnd() + $ellipsis
+        if ($G.MeasureString($candidate, $Font).Width -le $MaxWidth) { $lo = $mid } else { $hi = $mid - 1 }
     }
-    $btn.Add_MouseEnter({
-        if ($hover -and $this.Enabled) { $this.BackgroundImage = $hover }
-    }.GetNewClosure())
-    $btn.Add_MouseLeave({
-        if ($normal) { $this.BackgroundImage = $normal }
-    }.GetNewClosure())
-    $btn.Add_Click($OnClick)
-    $Parent.Controls.Add($btn)
-    $btn.BringToFront()
-    return $btn
+    if ($lo -le 0) { return $ellipsis }
+    return $Text.Substring(0, $lo).TrimEnd() + $ellipsis
+}
+
+function Draw-OutlinedString {
+    param(
+        [Drawing.Graphics]$G,
+        [string]$Text,
+        [Drawing.Font]$Font,
+        [Drawing.Brush]$Fill,
+        [Drawing.RectangleF]$Rect,
+        [Drawing.StringFormat]$Format,
+        [Drawing.Color]$OutlineColor
+    )
+    $path = New-Object Drawing.Drawing2D.GraphicsPath
+    $em = $G.DpiY * $Font.Size / 72.0
+    $style = [int]$Font.Style
+    $path.AddString($Text, $Font.FontFamily, $style, $em, $Rect, $Format)
+    $pen = New-Object Drawing.Pen $OutlineColor, 2.2
+    $pen.LineJoin = [Drawing.Drawing2D.LineJoin]::Round
+    $g.DrawPath($pen, $path)
+    $g.FillPath($Fill, $path)
+    $pen.Dispose()
+    $path.Dispose()
+}
+
+function Draw-ArtButton {
+    param(
+        [Drawing.Graphics]$G,
+        [Drawing.Rectangle]$Rect,
+        [string]$NormalKey,
+        [string]$HoverKey,
+        [string]$Id,
+        [string]$Label
+    )
+    $img = $script:Images[$NormalKey]
+    if ($script:HoverButton -eq $Id -and $script:Images[$HoverKey]) {
+        $img = $script:Images[$HoverKey]
+    }
+    if ($img) {
+        $g.DrawImage($img, $Rect)
+    } else {
+        $brush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(48, 42, 34))
+        $g.FillRectangle($brush, $Rect)
+        $brush.Dispose()
+        $pen = New-Object Drawing.Pen ([Drawing.Color]::FromArgb(120, 96, 60), 1)
+        $g.DrawRectangle($pen, $Rect)
+        $pen.Dispose()
+    }
+    $font = New-Object Drawing.Font "Segoe UI", 10, ([Drawing.FontStyle]::Bold)
+    $brush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(245, 236, 214))
+    $sf = New-Object Drawing.StringFormat
+    $sf.Alignment = [Drawing.StringAlignment]::Center
+    $sf.LineAlignment = [Drawing.StringAlignment]::Center
+    Draw-OutlinedString -G $g -Text $Label -Font $font -Fill $brush -Rect ([Drawing.RectangleF]$Rect) -Format $sf -OutlineColor ([Drawing.Color]::FromArgb(40, 20, 12))
+    $font.Dispose(); $brush.Dispose(); $sf.Dispose()
+}
+
+function Get-HitButton {
+    param([Drawing.Point]$Pt)
+    if ($script:ShowRetry -and $script:Layout.Retry.Contains($Pt)) { return "retry" }
+    if ($script:ShowViewLog -and $script:Layout.ViewLog.Contains($Pt)) { return "viewlog" }
+    if ($script:Layout.Cancel.Contains($Pt)) { return "cancel" }
+    return ""
+}
+
+function Invoke-SplashCancelOrExit {
+    if ($script:Failed) {
+        $script:AllowClose = $true
+        $script:Closing = $true
+        $script:Form.Close()
+        return
+    }
+    Write-SplashLog "cancel requested for attempt $($script:AttemptId)"
+    $script:Status = "Cancelling…"
+    Update-SplashCanvas
+    if ($null -ne $script:OwnedCargo -and -not $script:OwnedCargo.HasExited) {
+        Stop-OwnedTree -Process $script:OwnedCargo
+        $script:OwnedCargo = $null
+        Show-ErrorState "Build cancelled."
+        return
+    }
+    if ($null -ne $script:OwnedHub -and -not $script:OwnedHub.HasExited) {
+        Stop-OwnedTree -Process $script:OwnedHub
+        $script:OwnedHub = $null
+        Show-ErrorState "Launch cancelled."
+        return
+    }
+    $script:AllowClose = $true
+    $script:Closing = $true
+    $script:Form.Close()
 }
 
 function Ensure-SplashBaseLayer {
     if ($script:BaseLayer) { return }
-    $w = 720
-    $h = 480
+    $w = $script:Layout.W
+    $h = $script:Layout.H
     $bmp = New-Object Drawing.Bitmap $w, $h
     $g = [Drawing.Graphics]::FromImage($bmp)
     try {
         $g.Clear([Drawing.Color]::FromArgb(18, 16, 14))
         $g.SmoothingMode = [Drawing.Drawing2D.SmoothingMode]::HighQuality
         $g.InterpolationMode = [Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+        $g.PixelOffsetMode = [Drawing.Drawing2D.PixelOffsetMode]::HighQuality
         $rect = New-Object Drawing.Rectangle 0, 0, $w, $h
         $bg = $script:Images["dev_hub_splash_background.png"]
         if ($bg) {
@@ -406,38 +489,46 @@ function Ensure-SplashBaseLayer {
             $g.FillRectangle($brush, $rect)
             $brush.Dispose()
         }
-        $pen = New-Object Drawing.Pen ([Drawing.Color]::FromArgb(90, 70, 45), 2)
-        $g.DrawRectangle($pen, 1, 1, $w - 3, $h - 3)
-        $pen.Dispose()
+
         $sign = $script:Images["title_sign.png"]
-        if ($sign) { $g.DrawImage($sign, 18, 8, 250, 188) }
-        if ($script:LogoImage) {
-            $g.DrawImage($script:LogoImage, 70, 48, 140, 56)
-        } else {
-            $font = New-Object Drawing.Font "Segoe UI", 16, ([Drawing.FontStyle]::Bold)
-            $brush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(235, 220, 190))
-            $g.DrawString("PURGATORY", $font, $brush, 78, 58)
-            $font.Dispose(); $brush.Dispose()
-        }
+        if ($sign) { $g.DrawImage($sign, $script:Layout.Sign) }
+
+        # Dynamic brand text on the blank wooden sign (LOGO.png has an opaque black matte).
+        $brandFont = New-Object Drawing.Font "Segoe UI", 18, ([Drawing.FontStyle]::Bold)
+        $brandBrush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(236, 214, 170))
+        $sfBrand = New-Object Drawing.StringFormat
+        $sfBrand.Alignment = [Drawing.StringAlignment]::Center
+        $sfBrand.LineAlignment = [Drawing.StringAlignment]::Center
+        Draw-OutlinedString -G $g -Text "PURGATORY" -Font $brandFont -Fill $brandBrush -Rect $script:Layout.LogoText -Format $sfBrand -OutlineColor ([Drawing.Color]::FromArgb(35, 22, 12))
+        $brandFont.Dispose(); $brandBrush.Dispose(); $sfBrand.Dispose()
+
         $plaque = $script:Images["developer_hub_plaque.png"]
-        if ($plaque) { $g.DrawImage($plaque, 210, 150, 300, 64) }
-        $plaqueFont = New-Object Drawing.Font "Segoe UI", 14, ([Drawing.FontStyle]::Bold)
-        $plaqueBrush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(40, 28, 16))
+        if ($plaque) { $g.DrawImage($plaque, $script:Layout.Plaque) }
+        $plaqueFont = New-Object Drawing.Font "Segoe UI", 15, ([Drawing.FontStyle]::Bold)
+        $plaqueBrush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(245, 228, 186))
         $sf = New-Object Drawing.StringFormat
         $sf.Alignment = [Drawing.StringAlignment]::Center
         $sf.LineAlignment = [Drawing.StringAlignment]::Center
-        $g.DrawString("Developer Hub", $plaqueFont, $plaqueBrush, (New-Object Drawing.RectangleF 210, 150, 300, 64), $sf)
+        $plaqueTextRect = [Drawing.RectangleF]::new(
+            [single]($script:Layout.Plaque.X + 36),
+            [single]$script:Layout.Plaque.Y,
+            [single]($script:Layout.Plaque.Width - 48),
+            [single]$script:Layout.Plaque.Height
+        )
+        Draw-OutlinedString -G $g -Text "Developer Hub" -Font $plaqueFont -Fill $plaqueBrush -Rect $plaqueTextRect -Format $sf -OutlineColor ([Drawing.Color]::FromArgb(28, 16, 8))
         $plaqueFont.Dispose(); $plaqueBrush.Dispose(); $sf.Dispose()
+
         $panel = $script:Images["loading_panel.png"]
         if ($panel) {
-            $g.DrawImage($panel, 90, 230, 540, 160)
+            $g.DrawImage($panel, $script:Layout.Panel)
         } else {
             $pb = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(210, 190, 155))
-            $g.FillRectangle($pb, 90, 230, 540, 160)
+            $g.FillRectangle($pb, $script:Layout.Panel)
             $pb.Dispose()
         }
+
         $footer = $script:Images["footer_strip.png"]
-        if ($footer) { $g.DrawImage($footer, 0, 400, 720, 80) }
+        if ($footer) { $g.DrawImage($footer, $script:Layout.Footer) }
     } finally {
         $g.Dispose()
     }
@@ -448,38 +539,78 @@ function Update-SplashCanvas {
     if (-not $script:Canvas -or $script:Canvas.IsDisposed) { return }
     try {
         Ensure-SplashBaseLayer
-        $w = 720
-        $h = 480
+        $w = $script:Layout.W
+        $h = $script:Layout.H
         $bmp = New-Object Drawing.Bitmap $w, $h
         $g = [Drawing.Graphics]::FromImage($bmp)
         try {
+            $g.SmoothingMode = [Drawing.Drawing2D.SmoothingMode]::HighQuality
+            $g.InterpolationMode = [Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
             $g.DrawImage($script:BaseLayer, 0, 0, $w, $h)
-            $stageFont = New-Object Drawing.Font "Segoe UI", 12, ([Drawing.FontStyle]::Bold)
-            $statusFont = New-Object Drawing.Font "Segoe UI", 9
-            $dark = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(45, 32, 18))
-            $muted = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(90, 70, 45))
-            $g.DrawString([string]$script:Stage, $stageFont, $dark, 175, 268)
-            $g.DrawString([string]$script:Status, $statusFont, $muted, 175, 295)
-            $stageFont.Dispose(); $statusFont.Dispose(); $dark.Dispose(); $muted.Dispose()
 
-            $track = New-Object Drawing.Rectangle 140, 345, 430, 16
-            $trackBrush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(60, 40, 25))
-            $g.FillRectangle($trackBrush, $track)
-            $trackBrush.Dispose()
+            $stageFont = New-Object Drawing.Font "Segoe UI", 12.5, ([Drawing.FontStyle]::Bold)
+            $statusFont = New-Object Drawing.Font "Segoe UI", 9
+            $stageBrush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(48, 30, 14))
+            $statusBrush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(86, 58, 30))
+            $sfLeft = New-Object Drawing.StringFormat
+            $sfLeft.Alignment = [Drawing.StringAlignment]::Near
+            $sfLeft.LineAlignment = [Drawing.StringAlignment]::Near
+            $sfLeft.Trimming = [Drawing.StringTrimming]::EllipsisCharacter
+            $sfLeft.FormatFlags = [Drawing.StringFormatFlags]::NoWrap
+            $g.DrawString([string]$script:Stage, $stageFont, $stageBrush, $script:Layout.Stage, $sfLeft)
+            $statusText = Get-EllipsisText -G $g -Text ([string]$script:Status) -Font $statusFont -MaxWidth $script:Layout.Status.Width
+            $g.DrawString($statusText, $statusFont, $statusBrush, $script:Layout.Status, $sfLeft)
+            $stageFont.Dispose(); $statusFont.Dispose(); $stageBrush.Dispose(); $statusBrush.Dispose(); $sfLeft.Dispose()
+
+            # Fill only inside the panel's recessed trough — do not redraw an outer track.
+            $track = $script:Layout.Track
             if (-not $script:Failed) {
-                $pulse = [Math]::Abs([Math]::Sin($script:ProgressPhase))
-                $fillW = [int](90 + (140 * $pulse))
-                $x = $track.X + [int](($track.Width - $fillW) * (([Math]::Sin($script:ProgressPhase * 0.7) + 1) * 0.5))
-                $fill = New-Object Drawing.Rectangle $x, ($track.Y + 2), $fillW, ($track.Height - 4)
-                $fillBrush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(180, 130, 55))
-                $g.FillRectangle($fillBrush, $fill)
+                $pulse = ([Math]::Sin([double]$script:ProgressPhase) + 1.0) * 0.5
+                $fillW = [Math]::Max(48, [int]($track.Width * (0.28 + 0.22 * $pulse)))
+                $travel = [Math]::Max(0, ($track.Width - $fillW))
+                $x = $track.X + [int]($travel * ((([Math]::Sin([double]$script:ProgressPhase * 0.85) + 1.0) * 0.5)))
+                $fillH = [Math]::Max(4, ($track.Height - 4))
+                $fillY = $track.Y + 2
+                $fill = [Drawing.Rectangle]::new([int]$x, [int]$fillY, [int]$fillW, [int]$fillH)
+                $path = New-Object Drawing.Drawing2D.GraphicsPath
+                $radius = [Math]::Max(2, [int]($fill.Height / 2))
+                $d = $radius * 2
+                $arcRight = ($fill.X + $fill.Width) - $d
+                $path.AddArc($fill.X, $fill.Y, $d, $d, 90, 180)
+                $path.AddArc($arcRight, $fill.Y, $d, $d, 270, 180)
+                $path.CloseFigure()
+                $fillBrush = New-Object Drawing.Drawing2D.LinearGradientBrush(
+                    $fill,
+                    [Drawing.Color]::FromArgb(210, 160, 70),
+                    [Drawing.Color]::FromArgb(150, 95, 35),
+                    0.0
+                )
+                $g.FillPath($fillBrush, $path)
                 $fillBrush.Dispose()
+                $path.Dispose()
             }
 
             $footFont = New-Object Drawing.Font "Segoe UI", 8.5
-            $footBrush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(200, 190, 170))
-            $g.DrawString([string]$script:VersionText, $footFont, $footBrush, 24, 448)
+            $footBrush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(220, 208, 186))
+            # Keep version clear of footer action buttons (Retry/View Log on failure).
+            $verRight = if ($script:ShowRetry) { $script:Layout.Retry.X - 10 } else { $script:Layout.Cancel.X - 16 }
+            $verRect = [Drawing.RectangleF]::new(
+                [single]$script:Layout.Version.X,
+                [single]$script:Layout.Version.Y,
+                [single][Math]::Max(80.0, ($verRight - $script:Layout.Version.X)),
+                [single]$script:Layout.Version.Height
+            )
+            $verText = Get-EllipsisText -G $g -Text ([string]$script:VersionText) -Font $footFont -MaxWidth $verRect.Width
+            $g.DrawString($verText, $footFont, $footBrush, $verRect)
             $footFont.Dispose(); $footBrush.Dispose()
+
+            if ($script:ShowRetry) {
+                Draw-ArtButton -G $g -Rect $script:Layout.Retry -NormalKey "button_primary_normal.png" -HoverKey "button_primary_hover.png" -Id "retry" -Label "Retry"
+            }
+            if ($script:ShowViewLog) {
+                Draw-ArtButton -G $g -Rect $script:Layout.ViewLog -NormalKey "button_primary_normal.png" -HoverKey "button_primary_hover.png" -Id "viewlog" -Label "View Build Log"
+            }
+            Draw-ArtButton -G $g -Rect $script:Layout.Cancel -NormalKey "button_cancel_normal.png" -HoverKey "button_cancel_hover.png" -Id "cancel" -Label $script:CancelLabel
         } finally {
             $g.Dispose()
         }
@@ -488,19 +619,35 @@ function Update-SplashCanvas {
         if ($old) { $old.Dispose() }
     } catch {
         Write-SplashLog "canvas paint failed: $($_.Exception.Message)"
+        Write-SplashLog ("canvas paint at " + $_.InvocationInfo.PositionMessage)
+    }
+}
+
+function Export-SplashCanvasDump {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return }
+    if (-not $script:Canvas -or -not $script:Canvas.Image) { return }
+    try {
+        $dir = Split-Path -Parent $Path
+        if ($dir) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+        $script:Canvas.Image.Save($Path, [Drawing.Imaging.ImageFormat]::Png)
+        Write-SplashLog ("canvas dump written " + $Path)
+    } catch {
+        Write-SplashLog "canvas dump failed: $($_.Exception.Message)"
     }
 }
 
 # --- UI ---
 $script:Form = New-Object Windows.Forms.Form
 $script:Form.Text = "PURGATORY Developer Hub"
-$script:Form.FormBorderStyle = [Windows.Forms.FormBorderStyle]::FixedDialog
-$script:Form.MaximizeBox = $false
-$script:Form.MinimizeBox = $false
+$script:Form.FormBorderStyle = [Windows.Forms.FormBorderStyle]::None
+$script:Form.ControlBox = $false
+$script:Form.ShowInTaskbar = $true
 $script:Form.StartPosition = [Windows.Forms.FormStartPosition]::CenterScreen
-$script:Form.ClientSize = New-Object Drawing.Size 720, 480
+$script:Form.ClientSize = New-Object Drawing.Size $script:Layout.W, $script:Layout.H
 $script:Form.BackColor = [Drawing.Color]::FromArgb(18, 16, 14)
 $script:Form.KeyPreview = $true
+$script:Form.TopMost = $false
 
 foreach ($name in @(
     "dev_hub_splash_background.png",
@@ -520,24 +667,14 @@ foreach ($name in @(
         Write-SplashLog ("missing asset " + $name)
     }
 }
-$script:LogoImage = $null
-if (Test-Path -LiteralPath $script:LogoPath) {
-    try {
-        $img = [Drawing.Image]::FromFile($script:LogoPath)
-        $script:LogoImage = New-Object Drawing.Bitmap $img
-        $img.Dispose()
-        Write-SplashLog "loaded logo"
-    } catch {
-        Write-SplashLog "logo load failed: $($_.Exception.Message)"
-    }
-}
 
 $script:Canvas = New-Object Windows.Forms.PictureBox
 $script:Canvas.Dock = [Windows.Forms.DockStyle]::Fill
 $script:Canvas.SizeMode = [Windows.Forms.PictureBoxSizeMode]::Normal
+$script:Canvas.BackColor = [Drawing.Color]::FromArgb(18, 16, 14)
 $script:Form.Controls.Add($script:Canvas)
-$script:Canvas.SendToBack()
 
+# Hidden labels retained only so Set-Stage can assign without null checks.
 $script:StageLabel = New-Object Windows.Forms.Label
 $script:StageLabel.Visible = $false
 $script:StatusLabel = New-Object Windows.Forms.Label
@@ -545,44 +682,61 @@ $script:StatusLabel.Visible = $false
 $script:Form.Controls.Add($script:StageLabel)
 $script:Form.Controls.Add($script:StatusLabel)
 
-$script:BtnPrimary = New-ImageButton $script:Form "button_primary_normal.png" "button_primary_hover.png" 150 402 150 40 "Retry" {
-    if (-not $script:Failed) { return }
-    Start-BootstrapAttempt
-}
-$script:BtnSecondary = New-ImageButton $script:Form "button_primary_normal.png" "button_primary_hover.png" 310 402 170 40 "View Build Log" {
-    if (Test-Path -LiteralPath $script:BuildLogPath) {
-        Start-Process -FilePath "notepad.exe" -ArgumentList @($script:BuildLogPath) | Out-Null
-    } else {
-        [Windows.Forms.MessageBox]::Show("No build log yet.", "PURGATORY Developer Hub") | Out-Null
-    }
-}
-$script:BtnCancel = New-ImageButton $script:Form "button_cancel_normal.png" "button_cancel_hover.png" 490 402 140 40 "Cancel" {
-    if ($script:Failed) {
-        $script:Closing = $true
-        $script:Form.Close()
+$script:Canvas.Add_MouseMove({
+    param($sender, $e)
+    if ($null -ne $script:DragOffset) {
+        $screen = $script:Form.PointToScreen($e.Location)
+        $script:Form.Location = New-Object Drawing.Point ($screen.X - $script:DragOffset.X), ($screen.Y - $script:DragOffset.Y)
         return
     }
-    Write-SplashLog "cancel requested for attempt $($script:AttemptId)"
-    $script:Status = "Cancelling…"
-    Update-SplashCanvas
-    if ($null -ne $script:OwnedCargo -and -not $script:OwnedCargo.HasExited) {
-        Stop-OwnedTree -Process $script:OwnedCargo
-        $script:OwnedCargo = $null
-        Show-ErrorState "Build cancelled."
+    $hit = Get-HitButton -Pt $e.Location
+    if ($hit -ne $script:HoverButton) {
+        $script:HoverButton = $hit
+        if ($hit) { $script:Canvas.Cursor = [Windows.Forms.Cursors]::Hand } else { $script:Canvas.Cursor = [Windows.Forms.Cursors]::Default }
+        Update-SplashCanvas
+    }
+})
+$script:Canvas.Add_MouseDown({
+    param($sender, $e)
+    if ($e.Button -ne [Windows.Forms.MouseButtons]::Left) { return }
+    $hit = Get-HitButton -Pt $e.Location
+    if ($hit -eq "cancel") {
+        Invoke-SplashCancelOrExit
         return
     }
-    if ($null -ne $script:OwnedHub -and -not $script:OwnedHub.HasExited) {
-        # Cancel before readiness: terminate only this attempt's Hub process.
-        Stop-OwnedTree -Process $script:OwnedHub
-        $script:OwnedHub = $null
-        Show-ErrorState "Launch cancelled."
+    if ($hit -eq "retry") {
+        if ($script:Failed) { Start-BootstrapAttempt }
         return
     }
-    $script:Closing = $true
-    $script:Form.Close()
-}
-$script:BtnPrimary.Visible = $false
-$script:BtnSecondary.Visible = $false
+    if ($hit -eq "viewlog") {
+        if (Test-Path -LiteralPath $script:BuildLogPath) {
+            Start-Process -FilePath "notepad.exe" -ArgumentList @($script:BuildLogPath) | Out-Null
+        } else {
+            [Windows.Forms.MessageBox]::Show("No build log yet.", "PURGATORY Developer Hub") | Out-Null
+        }
+        return
+    }
+    $script:DragOffset = New-Object Drawing.Point $e.X, $e.Y
+})
+$script:Canvas.Add_MouseUp({
+    $script:DragOffset = $null
+})
+$script:Canvas.Add_MouseLeave({
+    $script:DragOffset = $null
+    if ($script:HoverButton) {
+        $script:HoverButton = ""
+        $script:Canvas.Cursor = [Windows.Forms.Cursors]::Default
+        Update-SplashCanvas
+    }
+})
+
+$script:Form.Add_KeyDown({
+    param($sender, $e)
+    if ($e.KeyCode -eq [Windows.Forms.Keys]::Escape) {
+        Invoke-SplashCancelOrExit
+        $e.Handled = $true
+    }
+})
 
 $script:Timer = New-Object Windows.Forms.Timer
 $script:Timer.Interval = 200
@@ -600,15 +754,19 @@ $script:Timer.Add_Tick({
 
 $script:Form.Add_FormClosing({
     param($sender, $e)
+    if (-not $script:AllowClose -and -not $script:Closing) {
+        # No Windows chrome close; route through Cancel/Exit semantics.
+        $e.Cancel = $true
+        Invoke-SplashCancelOrExit
+        return
+    }
     $script:Closing = $true
     try { $script:Timer.Stop() } catch { }
-    # Cancel in-flight owned cargo only. Never kill an already-ready Hub or servers.
     if ($null -ne $script:OwnedCargo -and -not $script:OwnedCargo.HasExited) {
         Stop-OwnedTree -Process $script:OwnedCargo
         $script:OwnedCargo = $null
     }
     if ($null -ne $script:OwnedHub -and -not $script:OwnedHub.HasExited -and -not (Read-TokenFile -Path $script:ReadyFile -ExpectedToken $script:Token)) {
-        # Hub launched but not yet ready — cancel ownership for this attempt only.
         Stop-OwnedTree -Process $script:OwnedHub
         $script:OwnedHub = $null
     }
@@ -621,6 +779,19 @@ $script:Form.Add_Shown({
     $script:VersionText = Get-WorkspaceIdentityText
     Update-SplashCanvas
     $script:Timer.Start()
+    $preview = $env:PURGATORY_SPLASH_PREVIEW
+    $dump = $env:PURGATORY_SPLASH_CANVAS_DUMP
+    if ($preview -eq "loading") {
+        Set-Stage -Stage "Building Developer Hub" -Status "cargo build -p purgatory-dev-hub"
+        Update-SplashCanvas
+        Export-SplashCanvasDump -Path $dump
+        return
+    }
+    if ($preview -eq "error") {
+        Show-ErrorState "Build failed (preview). Open the build log for details."
+        Export-SplashCanvasDump -Path $dump
+        return
+    }
     Start-BootstrapAttempt
 })
 
@@ -830,9 +1001,10 @@ function Start-BootstrapAttempt {
         $hubLock = Test-HubLockState
         if ($hubLock.Result -eq "Held") {
             Show-ErrorState "Developer Hub is already open for this workspace."
-            $script:BtnPrimary.Visible = $false
-            $script:BtnSecondary.Visible = $false
-            $script:BtnCancel.Text = "Exit"
+            $script:ShowRetry = $false
+            $script:ShowViewLog = $false
+            $script:CancelLabel = "Exit"
+            Update-SplashCanvas
             return
         }
         if ($hubLock.Result -eq "Error") {
@@ -884,6 +1056,7 @@ function Start-BootstrapAttempt {
             return
         }
 
+        $script:AllowClose = $true
         $script:Closing = $true
         $script:Form.Close()
     } catch {
