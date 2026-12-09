@@ -786,22 +786,19 @@ function Update-SplashCanvas {
 
             $footFont = New-Object Drawing.Font "Segoe UI", 10, ([Drawing.FontStyle]::Bold)
             $footBrush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(245, 236, 220))
-            # Same vertical band as Cancel/Retry; stop before the leftmost footer action.
+            # Same vertical center as Cancel/Retry labels; stop before leftmost footer action.
             $verRight = if ($script:ShowRetry) { $script:Layout.Retry.X - 12 } else { $script:Layout.Cancel.X - 16 }
             $verWidth = [Math]::Max(80.0, ($verRight - $script:Layout.Version.X))
-            $verRect = [Drawing.RectangleF]::new(
-                [single]$script:Layout.Version.X,
-                [single]$script:Layout.Version.Y,
-                [single]$verWidth,
-                [single]$script:Layout.Version.Height
-            )
-            $verText = Get-EllipsisText -G $g -Text ([string]$script:VersionText) -Font $footFont -MaxWidth $verRect.Width
-            $sfFoot = New-Object Drawing.StringFormat
-            $sfFoot.Alignment = [Drawing.StringAlignment]::Near
-            $sfFoot.LineAlignment = [Drawing.StringAlignment]::Center
-            Draw-OutlinedString -G $g -Text $verText -Font $footFont -Fill $footBrush -Rect $verRect -Format $sfFoot `
-                -OutlineColor ([Drawing.Color]::FromArgb(28, 18, 10)) -PenWidth 1.6
-            $footFont.Dispose(); $footBrush.Dispose(); $sfFoot.Dispose()
+            $verText = Get-EllipsisText -G $g -Text ([string]$script:VersionText) -Font $footFont -MaxWidth ([single]$verWidth)
+            $verSize = $g.MeasureString($verText, $footFont)
+            $actionBand = if ($script:ShowRetry) { $script:Layout.Retry } else { $script:Layout.Cancel }
+            $verX = [single]$script:Layout.Version.X
+            $verY = [single]($actionBand.Y + (($actionBand.Height - $verSize.Height) / 2.0))
+            $shadow = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(200, 20, 12, 8))
+            $g.DrawString($verText, $footFont, $shadow, ($verX + 1.0), ($verY + 1.0))
+            $g.DrawString($verText, $footFont, $footBrush, $verX, $verY)
+            $shadow.Dispose()
+            $footFont.Dispose(); $footBrush.Dispose()
 
             if ($script:ShowRetry) {
                 Draw-ArtButton -G $g -Rect $script:Layout.Retry -NormalKey "button_primary_normal.png" -HoverKey "button_primary_hover.png" -Id "retry" -Label "Retry"
