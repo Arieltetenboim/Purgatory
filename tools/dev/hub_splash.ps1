@@ -146,24 +146,28 @@ $script:HoverButton = ""
 $script:AllowClose = $false
 $script:DragOffset = $null
 
-# Logical layout (720x480). Panel asset 1200x459; track ~y276 inset horizontally.
+# Logical layout (720x480). Panel asset 1200x459 mapped into Panel dest.
+# Track measured from loading_panel trough (~x108..1091, y276..310).
 $script:Layout = @{
     W = 720
     H = 480
     Sign = [Drawing.Rectangle]::new(18, 4, 250, 188)
-    LogoText = [Drawing.RectangleF]::new(48, 52, 190, 48)
+    # Main hanging plank safe zone (inside title_sign.png board, not above it).
+    LogoText = [Drawing.RectangleF]::new(48, 88, 186, 44)
     Plaque = [Drawing.Rectangle]::new(210, 148, 300, 64)
     Panel = [Drawing.Rectangle]::new(90, 228, 540, 168)
-    Stage = [Drawing.RectangleF]::new(210, 250, 390, 28)
-    Status = [Drawing.RectangleF]::new(210, 282, 390, 36)
-    # Mapped from loading_panel trough (~x100..1100, y268..292)
-    # loading_panel trough ~y276/459 inside panel dest (90,228,540,168)
-    Track = [Drawing.Rectangle]::new(140, 329, 440, 12)
+    Stage = [Drawing.RectangleF]::new(212, 248, 392, 30)
+    Status = [Drawing.RectangleF]::new(212, 280, 392, 34)
+    Track = [Drawing.Rectangle]::new(141, 329, 438, 13)
+    # Circular well inside loading_panel (asset center ~162,164 → canvas).
+    MedallionCenter = [Drawing.Point]::new(163, 288)
+    MedallionRadius = 20
     Footer = [Drawing.Rectangle]::new(0, 396, 720, 84)
-    Version = [Drawing.RectangleF]::new(28, 442, 380, 22)
-    Retry = [Drawing.Rectangle]::new(140, 414, 140, 52)
-    ViewLog = [Drawing.Rectangle]::new(300, 414, 160, 52)
-    Cancel = [Drawing.Rectangle]::new(520, 414, 160, 52)
+    Version = [Drawing.RectangleF]::new(24, 434, 220, 26)
+    # Error actions sit further right so version+Phase stay fully readable.
+    Retry = [Drawing.Rectangle]::new(250, 414, 120, 52)
+    ViewLog = [Drawing.Rectangle]::new(378, 414, 150, 52)
+    Cancel = [Drawing.Rectangle]::new(538, 414, 150, 52)
 }
 
 New-Item -ItemType Directory -Force -Path $script:LogDir | Out-Null
@@ -177,6 +181,7 @@ function Write-SplashLog {
 }
 
 function Get-WorkspaceIdentityText {
+    param([switch]$Compact)
     $version = "?"
     $phase = "?"
     $branch = ""
@@ -197,6 +202,9 @@ function Get-WorkspaceIdentityText {
     try {
         $phase = (Get-Content -LiteralPath (Join-Path $script:Root "PHASE") -ErrorAction Stop | Select-Object -First 1).Trim()
     } catch { }
+    if ($Compact) {
+        return "v$version  ·  Phase $phase"
+    }
     try {
         $psi = New-Object System.Diagnostics.ProcessStartInfo
         $psi.FileName = "git"
@@ -210,6 +218,7 @@ function Get-WorkspaceIdentityText {
         $p.WaitForExit(3000) | Out-Null
     } catch { }
     if ([string]::IsNullOrWhiteSpace($branch)) { $branch = "detached" }
+    Write-SplashLog ("workspace identity v$version phase=$phase branch=$branch")
     return "v$version  ·  Phase $phase  ·  $branch"
 }
 
@@ -333,6 +342,7 @@ function Show-ErrorState {
     $script:ShowRetry = $true
     $script:ShowViewLog = $true
     $script:CancelLabel = "Exit"
+    $script:VersionText = Get-WorkspaceIdentityText -Compact
     Set-Stage -Stage "Startup failed" -Status $Reason
     Update-SplashCanvas
 }
@@ -341,7 +351,10 @@ function Hide-ActionButtons {
     $script:ShowRetry = $false
     $script:ShowViewLog = $false
     $script:CancelLabel = "Cancel"
-    if ($script:UiReady) { Update-SplashCanvas }
+    if ($script:UiReady) {
+        $script:VersionText = Get-WorkspaceIdentityText
+        Update-SplashCanvas
+    }
 }
 
 function Load-ImageSafe {
@@ -383,17 +396,112 @@ function Draw-OutlinedString {
         [Drawing.Brush]$Fill,
         [Drawing.RectangleF]$Rect,
         [Drawing.StringFormat]$Format,
-        [Drawing.Color]$OutlineColor
+        [Drawing.Color]$OutlineColor,
+        [single]$PenWidth = 2.2
     )
     $path = New-Object Drawing.Drawing2D.GraphicsPath
     $em = $G.DpiY * $Font.Size / 72.0
     $style = [int]$Font.Style
     $path.AddString($Text, $Font.FontFamily, $style, $em, $Rect, $Format)
-    $pen = New-Object Drawing.Pen $OutlineColor, 2.2
+    $pen = New-Object Drawing.Pen $OutlineColor, $PenWidth
     $pen.LineJoin = [Drawing.Drawing2D.LineJoin]::Round
-    $g.DrawPath($pen, $path)
-    $g.FillPath($Fill, $path)
+    $G.DrawPath($pen, $path)
+    $G.FillPath($Fill, $path)
     $pen.Dispose()
+    $path.Dispose()
+}
+
+function Draw-StateMedallion {
+    param([Drawing.Graphics]$G)
+    $c = $script:Layout.MedallionCenter
+    $r = [int]$script:Layout.MedallionRadius
+    if ($r -lt 8) { return }
+    $cx = [single]$c.X
+    $cy = [single]$c.Y
+    if ($script:Failed) {
+        $disc = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(168, 72, 58))
+        $G.FillEllipse($disc, $cx - $r, $cy - $r, $r * 2, $r * 2)
+        $disc.Dispose()
+        $ring = New-Object Drawing.Pen ([Drawing.Color]::FromArgb(72, 28, 18), 2.4)
+        $G.DrawEllipse($ring, $cx - $r, $cy - $r, $r * 2, $r * 2)
+        $ring.Dispose()
+        $bangFont = New-Object Drawing.Font "Segoe UI", 16, ([Drawing.FontStyle]::Bold)
+        $bangFill = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(250, 240, 220))
+        $sf = New-Object Drawing.StringFormat
+        $sf.Alignment = [Drawing.StringAlignment]::Center
+        $sf.LineAlignment = [Drawing.StringAlignment]::Center
+        $bangRect = [Drawing.RectangleF]::new($cx - $r, $cy - $r - 1, $r * 2, $r * 2)
+        Draw-OutlinedString -G $G -Text "!" -Font $bangFont -Fill $bangFill -Rect $bangRect -Format $sf `
+            -OutlineColor ([Drawing.Color]::FromArgb(40, 16, 10)) -PenWidth 2.0
+        $bangFont.Dispose(); $bangFill.Dispose(); $sf.Dispose()
+        return
+    }
+
+    # Procedural loading spinner — reuses ProgressPhase; no new assets.
+    # Solid disc first so the indicator reads at a glance inside the gold well.
+    $disc = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(72, 48, 24))
+    $G.FillEllipse($disc, $cx - $r, $cy - $r, $r * 2, $r * 2)
+    $disc.Dispose()
+    $spin = [double]$script:ProgressPhase * 55.0
+    $penTrack = New-Object Drawing.Pen ([Drawing.Color]::FromArgb(160, 110, 70, 40), 3.0)
+    $penTrack.StartCap = [Drawing.Drawing2D.LineCap]::Round
+    $penTrack.EndCap = [Drawing.Drawing2D.LineCap]::Round
+    $G.DrawArc($penTrack, $cx - $r + 4, $cy - $r + 4, ($r - 4) * 2, ($r - 4) * 2, 0, 360)
+    $penTrack.Dispose()
+    $penArc = New-Object Drawing.Pen ([Drawing.Color]::FromArgb(245, 200, 95), 3.6)
+    $penArc.StartCap = [Drawing.Drawing2D.LineCap]::Round
+    $penArc.EndCap = [Drawing.Drawing2D.LineCap]::Round
+    $G.DrawArc($penArc, $cx - $r + 4, $cy - $r + 4, ($r - 4) * 2, ($r - 4) * 2, [single]$spin, 120)
+    $penArc.Dispose()
+    $hub = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(230, 185, 90))
+    $G.FillEllipse($hub, $cx - 4, $cy - 4, 8, 8)
+    $hub.Dispose()
+}
+
+function Draw-ProgressFill {
+    param([Drawing.Graphics]$G)
+    if ($script:Failed) { return }
+    $track = $script:Layout.Track
+    $insetX = 2
+    $insetY = 1
+    $inner = [Drawing.Rectangle]::new(
+        $track.X + $insetX,
+        $track.Y + $insetY,
+        [Math]::Max(8, $track.Width - ($insetX * 2)),
+        [Math]::Max(5, $track.Height - ($insetY * 2))
+    )
+    $pulse = ([Math]::Sin([double]$script:ProgressPhase) + 1.0) * 0.5
+    $fillW = [Math]::Max(40, [int]($inner.Width * (0.26 + 0.20 * $pulse)))
+    $fillW = [Math]::Min($fillW, $inner.Width)
+    $travel = [Math]::Max(0, ($inner.Width - $fillW))
+    $t = (([Math]::Sin([double]$script:ProgressPhase * 0.85) + 1.0) * 0.5)
+    $x = $inner.X + [int]($travel * $t)
+    $fill = [Drawing.Rectangle]::new([int]$x, [int]$inner.Y, [int]$fillW, [int]$inner.Height)
+    $path = New-Object Drawing.Drawing2D.GraphicsPath
+    $radius = [Math]::Max(2, [int]($fill.Height / 2))
+    $d = $radius * 2
+    if ($fill.Width -lt $d) {
+        $tiny = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(230, 175, 70))
+        $G.FillEllipse($tiny, $fill.X, $fill.Y, $fill.Width, $fill.Height)
+        $tiny.Dispose()
+        $path.Dispose()
+        return
+    }
+    $arcRight = ($fill.X + $fill.Width) - $d
+    $path.AddArc($fill.X, $fill.Y, $d, $d, 90, 180)
+    $path.AddArc($arcRight, $fill.Y, $d, $d, 270, 180)
+    $path.CloseFigure()
+    $fillBrush = New-Object Drawing.Drawing2D.LinearGradientBrush(
+        $fill,
+        [Drawing.Color]::FromArgb(235, 185, 80),
+        [Drawing.Color]::FromArgb(165, 105, 35),
+        0.0
+    )
+    $G.FillPath($fillBrush, $path)
+    $fillBrush.Dispose()
+    $hi = New-Object Drawing.Pen ([Drawing.Color]::FromArgb(140, 255, 230, 170), 1.2)
+    $G.DrawLine($hi, $fill.X + $radius, $fill.Y + 1, ($fill.X + $fill.Width) - $radius, $fill.Y + 1)
+    $hi.Dispose()
     $path.Dispose()
 }
 
@@ -411,21 +519,32 @@ function Draw-ArtButton {
         $img = $script:Images[$HoverKey]
     }
     if ($img) {
-        $g.DrawImage($img, $Rect)
+        $G.DrawImage($img, $Rect)
     } else {
         $brush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(48, 42, 34))
-        $g.FillRectangle($brush, $Rect)
+        $G.FillRectangle($brush, $Rect)
         $brush.Dispose()
         $pen = New-Object Drawing.Pen ([Drawing.Color]::FromArgb(120, 96, 60), 1)
-        $g.DrawRectangle($pen, $Rect)
+        $G.DrawRectangle($pen, $Rect)
         $pen.Dispose()
     }
-    $font = New-Object Drawing.Font "Segoe UI", 10, ([Drawing.FontStyle]::Bold)
-    $brush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(245, 236, 214))
+    # Inset label into usable button face (clear of decorative metal rim).
+    $labelRect = [Drawing.RectangleF]::new(
+        [single]($Rect.X + 8),
+        [single]($Rect.Y + 6),
+        [single]($Rect.Width - 16),
+        [single]($Rect.Height - 12)
+    )
+    $fontSize = if ($Label.Length -gt 12) { 10.0 } else { 11.0 }
+    $font = New-Object Drawing.Font "Segoe UI", $fontSize, ([Drawing.FontStyle]::Bold)
+    $brush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(250, 240, 220))
     $sf = New-Object Drawing.StringFormat
     $sf.Alignment = [Drawing.StringAlignment]::Center
     $sf.LineAlignment = [Drawing.StringAlignment]::Center
-    Draw-OutlinedString -G $g -Text $Label -Font $font -Fill $brush -Rect ([Drawing.RectangleF]$Rect) -Format $sf -OutlineColor ([Drawing.Color]::FromArgb(40, 20, 12))
+    $sf.Trimming = [Drawing.StringTrimming]::EllipsisCharacter
+    $sf.FormatFlags = [Drawing.StringFormatFlags]::NoWrap
+    Draw-OutlinedString -G $G -Text $Label -Font $font -Fill $brush -Rect $labelRect -Format $sf `
+        -OutlineColor ([Drawing.Color]::FromArgb(40, 20, 12)) -PenWidth 2.0
     $font.Dispose(); $brush.Dispose(); $sf.Dispose()
 }
 
@@ -493,29 +612,32 @@ function Ensure-SplashBaseLayer {
         $sign = $script:Images["title_sign.png"]
         if ($sign) { $g.DrawImage($sign, $script:Layout.Sign) }
 
-        # Dynamic brand text on the blank wooden sign (LOGO.png has an opaque black matte).
-        $brandFont = New-Object Drawing.Font "Segoe UI", 18, ([Drawing.FontStyle]::Bold)
-        $brandBrush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(236, 214, 170))
+        # Dynamic brand text inside the main hanging plank (LOGO.png has an opaque black matte).
+        $brandFont = New-Object Drawing.Font "Segoe UI", 20.5, ([Drawing.FontStyle]::Bold)
+        $brandBrush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(249, 238, 216))
         $sfBrand = New-Object Drawing.StringFormat
         $sfBrand.Alignment = [Drawing.StringAlignment]::Center
         $sfBrand.LineAlignment = [Drawing.StringAlignment]::Center
-        Draw-OutlinedString -G $g -Text "PURGATORY" -Font $brandFont -Fill $brandBrush -Rect $script:Layout.LogoText -Format $sfBrand -OutlineColor ([Drawing.Color]::FromArgb(35, 22, 12))
+        Draw-OutlinedString -G $g -Text "PURGATORY" -Font $brandFont -Fill $brandBrush -Rect $script:Layout.LogoText -Format $sfBrand `
+            -OutlineColor ([Drawing.Color]::FromArgb(35, 22, 12)) -PenWidth 2.8
         $brandFont.Dispose(); $brandBrush.Dispose(); $sfBrand.Dispose()
 
         $plaque = $script:Images["developer_hub_plaque.png"]
         if ($plaque) { $g.DrawImage($plaque, $script:Layout.Plaque) }
-        $plaqueFont = New-Object Drawing.Font "Segoe UI", 15, ([Drawing.FontStyle]::Bold)
-        $plaqueBrush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(245, 228, 186))
+        $plaqueFont = New-Object Drawing.Font "Segoe UI", 17, ([Drawing.FontStyle]::Bold)
+        $plaqueBrush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(250, 240, 210))
         $sf = New-Object Drawing.StringFormat
         $sf.Alignment = [Drawing.StringAlignment]::Center
         $sf.LineAlignment = [Drawing.StringAlignment]::Center
+        # Optically center in wood span to the right of the gear medallion.
         $plaqueTextRect = [Drawing.RectangleF]::new(
-            [single]($script:Layout.Plaque.X + 36),
-            [single]$script:Layout.Plaque.Y,
-            [single]($script:Layout.Plaque.Width - 48),
-            [single]$script:Layout.Plaque.Height
+            [single]($script:Layout.Plaque.X + 56),
+            [single]($script:Layout.Plaque.Y + 2),
+            [single]($script:Layout.Plaque.Width - 72),
+            [single]($script:Layout.Plaque.Height - 4)
         )
-        Draw-OutlinedString -G $g -Text "Developer Hub" -Font $plaqueFont -Fill $plaqueBrush -Rect $plaqueTextRect -Format $sf -OutlineColor ([Drawing.Color]::FromArgb(28, 16, 8))
+        Draw-OutlinedString -G $g -Text "Developer Hub" -Font $plaqueFont -Fill $plaqueBrush -Rect $plaqueTextRect -Format $sf `
+            -OutlineColor ([Drawing.Color]::FromArgb(28, 16, 8)) -PenWidth 2.6
         $plaqueFont.Dispose(); $plaqueBrush.Dispose(); $sf.Dispose()
 
         $panel = $script:Images["loading_panel.png"]
@@ -546,12 +668,19 @@ function Update-SplashCanvas {
         try {
             $g.SmoothingMode = [Drawing.Drawing2D.SmoothingMode]::HighQuality
             $g.InterpolationMode = [Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+            $g.PixelOffsetMode = [Drawing.Drawing2D.PixelOffsetMode]::HighQuality
             $g.DrawImage($script:BaseLayer, 0, 0, $w, $h)
 
-            $stageFont = New-Object Drawing.Font "Segoe UI", 12.5, ([Drawing.FontStyle]::Bold)
-            $statusFont = New-Object Drawing.Font "Segoe UI", 9
-            $stageBrush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(48, 30, 14))
-            $statusBrush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(86, 58, 30))
+            Draw-StateMedallion -G $g
+
+            $stageFont = New-Object Drawing.Font "Segoe UI", 14, ([Drawing.FontStyle]::Bold)
+            $statusFont = New-Object Drawing.Font "Segoe UI", 11
+            if ($script:Failed) {
+                $stageBrush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(120, 42, 32))
+            } else {
+                $stageBrush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(32, 20, 10))
+            }
+            $statusBrush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(55, 35, 16))
             $sfLeft = New-Object Drawing.StringFormat
             $sfLeft.Alignment = [Drawing.StringAlignment]::Near
             $sfLeft.LineAlignment = [Drawing.StringAlignment]::Near
@@ -562,47 +691,25 @@ function Update-SplashCanvas {
             $g.DrawString($statusText, $statusFont, $statusBrush, $script:Layout.Status, $sfLeft)
             $stageFont.Dispose(); $statusFont.Dispose(); $stageBrush.Dispose(); $statusBrush.Dispose(); $sfLeft.Dispose()
 
-            # Fill only inside the panel's recessed trough — do not redraw an outer track.
-            $track = $script:Layout.Track
-            if (-not $script:Failed) {
-                $pulse = ([Math]::Sin([double]$script:ProgressPhase) + 1.0) * 0.5
-                $fillW = [Math]::Max(48, [int]($track.Width * (0.28 + 0.22 * $pulse)))
-                $travel = [Math]::Max(0, ($track.Width - $fillW))
-                $x = $track.X + [int]($travel * ((([Math]::Sin([double]$script:ProgressPhase * 0.85) + 1.0) * 0.5)))
-                $fillH = [Math]::Max(4, ($track.Height - 4))
-                $fillY = $track.Y + 2
-                $fill = [Drawing.Rectangle]::new([int]$x, [int]$fillY, [int]$fillW, [int]$fillH)
-                $path = New-Object Drawing.Drawing2D.GraphicsPath
-                $radius = [Math]::Max(2, [int]($fill.Height / 2))
-                $d = $radius * 2
-                $arcRight = ($fill.X + $fill.Width) - $d
-                $path.AddArc($fill.X, $fill.Y, $d, $d, 90, 180)
-                $path.AddArc($arcRight, $fill.Y, $d, $d, 270, 180)
-                $path.CloseFigure()
-                $fillBrush = New-Object Drawing.Drawing2D.LinearGradientBrush(
-                    $fill,
-                    [Drawing.Color]::FromArgb(210, 160, 70),
-                    [Drawing.Color]::FromArgb(150, 95, 35),
-                    0.0
-                )
-                $g.FillPath($fillBrush, $path)
-                $fillBrush.Dispose()
-                $path.Dispose()
-            }
+            Draw-ProgressFill -G $g
 
-            $footFont = New-Object Drawing.Font "Segoe UI", 8.5
-            $footBrush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(220, 208, 186))
+            $footFont = New-Object Drawing.Font "Segoe UI", 10, ([Drawing.FontStyle]::Bold)
+            $footBrush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(245, 236, 220))
             # Keep version clear of footer action buttons (Retry/View Log on failure).
-            $verRight = if ($script:ShowRetry) { $script:Layout.Retry.X - 10 } else { $script:Layout.Cancel.X - 16 }
+            $verRight = if ($script:ShowRetry) { $script:Layout.Retry.X - 10 } else { $script:Layout.Cancel.X - 14 }
             $verRect = [Drawing.RectangleF]::new(
                 [single]$script:Layout.Version.X,
                 [single]$script:Layout.Version.Y,
-                [single][Math]::Max(80.0, ($verRight - $script:Layout.Version.X)),
+                [single][Math]::Max(80.0, [Math]::Min([double]$script:Layout.Version.Width, ($verRight - $script:Layout.Version.X))),
                 [single]$script:Layout.Version.Height
             )
             $verText = Get-EllipsisText -G $g -Text ([string]$script:VersionText) -Font $footFont -MaxWidth $verRect.Width
-            $g.DrawString($verText, $footFont, $footBrush, $verRect)
-            $footFont.Dispose(); $footBrush.Dispose()
+            $sfFoot = New-Object Drawing.StringFormat
+            $sfFoot.Alignment = [Drawing.StringAlignment]::Near
+            $sfFoot.LineAlignment = [Drawing.StringAlignment]::Center
+            Draw-OutlinedString -G $g -Text $verText -Font $footFont -Fill $footBrush -Rect $verRect -Format $sfFoot `
+                -OutlineColor ([Drawing.Color]::FromArgb(28, 18, 10)) -PenWidth 1.6
+            $footFont.Dispose(); $footBrush.Dispose(); $sfFoot.Dispose()
 
             if ($script:ShowRetry) {
                 Draw-ArtButton -G $g -Rect $script:Layout.Retry -NormalKey "button_primary_normal.png" -HoverKey "button_primary_hover.png" -Id "retry" -Label "Retry"
