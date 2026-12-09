@@ -154,8 +154,8 @@ $script:Layout = @{
     W = 720
     H = 480
     Sign = [Drawing.Rectangle]::new(18, 4, 250, 188)
-    # Main hanging plank — Graphic/frontend/LOGO.png (black keyed).
-    Logo = [Drawing.Rectangle]::new(28, 68, 230, 64)
+    # Brand slot on hanging plank — placeholder LOGO until a dedicated splash logo is delivered.
+    Logo = [Drawing.Rectangle]::new(36, 74, 210, 52)
     Plaque = [Drawing.Rectangle]::new(210, 148, 300, 64)
     Panel = [Drawing.Rectangle]::new(90, 228, 540, 168)
     Stage = [Drawing.RectangleF]::new(212, 248, 392, 30)
@@ -165,7 +165,8 @@ $script:Layout = @{
     MedallionCenter = [Drawing.Point]::new(163, 288)
     MedallionRadius = 20
     Footer = [Drawing.Rectangle]::new(0, 396, 720, 84)
-    Version = [Drawing.RectangleF]::new(24, 434, 220, 26)
+    # Optically aligned with Cancel/Retry label band inside the dark footer.
+    Version = [Drawing.RectangleF]::new(44, 428, 460, 34)
     # Error actions sit further right so version+Phase stay fully readable.
     Retry = [Drawing.Rectangle]::new(250, 414, 120, 52)
     ViewLog = [Drawing.Rectangle]::new(378, 414, 150, 52)
@@ -688,34 +689,13 @@ function Ensure-SplashBaseLayer {
         $logo = $script:Images["purgatory_logo"]
         if ($logo) {
             $dest = $script:Layout.Logo
-            # Fit logo into plank while preserving aspect ratio.
+            # Placeholder fit — swap Graphic/frontend/LOGO.png (or splash brand path) when the designed logo arrives.
             $scale = [Math]::Min([double]$dest.Width / $logo.Width, [double]$dest.Height / $logo.Height)
             $dw = [int][Math]::Round($logo.Width * $scale)
             $dh = [int][Math]::Round($logo.Height * $scale)
             $dx = $dest.X + [int](($dest.Width - $dw) / 2)
             $dy = $dest.Y + [int](($dest.Height - $dh) / 2)
-            # Soft dark plate + brightened wordmark so bronze LOGO reads on wood grain.
-            $plate = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(170, 14, 10, 6))
-            $g.FillRectangle($plate, ($dx - 6), ($dy - 3), ($dw + 12), ($dh + 6))
-            $plate.Dispose()
-            $cmVals = New-Object "Single[][]" 5
-            $cmVals[0] = [single[]]@(1.55, 0, 0, 0, 0)
-            $cmVals[1] = [single[]]@(0, 1.40, 0, 0, 0)
-            $cmVals[2] = [single[]]@(0, 0, 1.20, 0, 0)
-            $cmVals[3] = [single[]]@(0, 0, 0, 1, 0)
-            $cmVals[4] = [single[]]@(0.12, 0.06, 0.02, 0, 1)
-            $cm = New-Object Drawing.Imaging.ColorMatrix (, $cmVals)
-            $ia = New-Object Drawing.Imaging.ImageAttributes
-            $ia.SetColorMatrix($cm)
-            $destRect = New-Object Drawing.Rectangle $dx, $dy, $dw, $dh
-            $g.DrawImage(
-                $logo,
-                $destRect,
-                0, 0, $logo.Width, $logo.Height,
-                [Drawing.GraphicsUnit]::Pixel,
-                $ia
-            )
-            $ia.Dispose()
+            $g.DrawImage($logo, $dx, $dy, $dw, $dh)
         } else {
             $brandFont = New-Object Drawing.Font "Segoe UI", 20.5, ([Drawing.FontStyle]::Bold)
             $brandBrush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(249, 238, 216))
@@ -806,12 +786,13 @@ function Update-SplashCanvas {
 
             $footFont = New-Object Drawing.Font "Segoe UI", 10, ([Drawing.FontStyle]::Bold)
             $footBrush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(245, 236, 220))
-            # Keep version clear of footer action buttons (Retry/View Log on failure).
-            $verRight = if ($script:ShowRetry) { $script:Layout.Retry.X - 10 } else { $script:Layout.Cancel.X - 14 }
+            # Same vertical band as Cancel/Retry; stop before the leftmost footer action.
+            $verRight = if ($script:ShowRetry) { $script:Layout.Retry.X - 12 } else { $script:Layout.Cancel.X - 16 }
+            $verWidth = [Math]::Max(80.0, ($verRight - $script:Layout.Version.X))
             $verRect = [Drawing.RectangleF]::new(
                 [single]$script:Layout.Version.X,
                 [single]$script:Layout.Version.Y,
-                [single][Math]::Max(80.0, [Math]::Min([double]$script:Layout.Version.Width, ($verRight - $script:Layout.Version.X))),
+                [single]$verWidth,
                 [single]$script:Layout.Version.Height
             )
             $verText = Get-EllipsisText -G $g -Text ([string]$script:VersionText) -Font $footFont -MaxWidth $verRect.Width
