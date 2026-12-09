@@ -897,13 +897,7 @@ function Update-SplashCanvas {
             $sfFoot.Alignment = [Drawing.StringAlignment]::Center
             $sfFoot.LineAlignment = [Drawing.StringAlignment]::Center
             $sfFoot.FormatFlags = [Drawing.StringFormatFlags]::NoWrap
-            # Soft dark plate behind glyphs so crest/trim cannot hide them.
-            $plateW = [Math]::Min($verRect.Width - 40, ($g.MeasureString($verText, $footFont).Width + 28))
-            $plateX = ($verRect.X + ($verRect.Width - $plateW) / 2.0)
-            $plate = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(160, 12, 10, 8))
-            $g.FillRectangle($plate, [single]$plateX, [single]($verRect.Y + 2), [single]$plateW, [single]($verRect.Height - 4))
-            $plate.Dispose()
-            $shadow = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(220, 10, 8, 6))
+            $shadow = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(230, 8, 6, 4))
             $g.DrawString($verText, $footFont, $shadow, [Drawing.RectangleF]::new(($verRect.X + 1), ($verRect.Y + 1), $verRect.Width, $verRect.Height), $sfFoot)
             $g.DrawString($verText, $footFont, $footBrush, $verRect, $sfFoot)
             $shadow.Dispose()
