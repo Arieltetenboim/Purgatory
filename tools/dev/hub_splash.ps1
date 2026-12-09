@@ -158,8 +158,9 @@ $script:Layout = @{
     W = 720
     H = 480
     Sign = [Drawing.Rectangle]::new(18, 4, 250, 188)
-    # Brand slot on hanging plank — animated GIF wordmark (wide banner).
-    Logo = [Drawing.Rectangle]::new(18, 58, 250, 78)
+    # Brand slot = center of the main hanging plank face (not above it).
+    # Plank wood band on canvas ≈ y 82..120 within Sign (18,4,250,188).
+    Logo = [Drawing.Rectangle]::new(46, 94, 172, 28)
     Plaque = [Drawing.Rectangle]::new(210, 148, 300, 64)
     Panel = [Drawing.Rectangle]::new(90, 228, 540, 168)
     Stage = [Drawing.RectangleF]::new(212, 248, 392, 30)
@@ -169,12 +170,12 @@ $script:Layout = @{
     MedallionCenter = [Drawing.Point]::new(163, 288)
     MedallionRadius = 20
     Footer = [Drawing.Rectangle]::new(0, 396, 720, 84)
-    # Optically aligned with Cancel/Retry label band inside the dark footer.
-    Version = [Drawing.RectangleF]::new(44, 428, 460, 34)
-    # Error actions sit further right so version+Phase stay fully readable.
-    Retry = [Drawing.Rectangle]::new(250, 414, 120, 52)
-    ViewLog = [Drawing.Rectangle]::new(378, 414, 150, 52)
-    Cancel = [Drawing.Rectangle]::new(538, 414, 150, 52)
+    # Exact center of the dark footer band (720x84 → vertical mid ≈ y438).
+    Version = [Drawing.RectangleF]::new(0, 422, 720, 28)
+    # Actions sit under the identity line, still inside the footer strip.
+    Retry = [Drawing.Rectangle]::new(300, 448, 110, 30)
+    ViewLog = [Drawing.Rectangle]::new(418, 448, 140, 30)
+    Cancel = [Drawing.Rectangle]::new(568, 448, 120, 30)
 }
 
 New-Item -ItemType Directory -Force -Path $script:LogDir | Out-Null
@@ -519,12 +520,14 @@ function Draw-BrandLogo {
     $logo = $script:LogoFrames[$idx]
     if (-not $logo) { return }
     $dest = $script:Layout.Logo
+    # Fit inside the plank face; never upscale past the board bounds.
     $scale = [Math]::Min([double]$dest.Width / $logo.Width, [double]$dest.Height / $logo.Height)
-    $dw = [int][Math]::Round($logo.Width * $scale)
-    $dh = [int][Math]::Round($logo.Height * $scale)
+    $dw = [Math]::Max(1, [int][Math]::Round($logo.Width * $scale))
+    $dh = [Math]::Max(1, [int][Math]::Round($logo.Height * $scale))
     $dx = $dest.X + [int](($dest.Width - $dw) / 2)
     $dy = $dest.Y + [int](($dest.Height - $dh) / 2)
     $G.InterpolationMode = [Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+    $G.PixelOffsetMode = [Drawing.Drawing2D.PixelOffsetMode]::HighQuality
     $G.DrawImage($logo, $dx, $dy, $dw, $dh)
 }
 
@@ -872,22 +875,6 @@ function Update-SplashCanvas {
 
             Draw-ProgressFill -G $g
 
-            $footFont = New-Object Drawing.Font "Segoe UI", 10, ([Drawing.FontStyle]::Bold)
-            $footBrush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(245, 236, 220))
-            # Same vertical center as Cancel/Retry labels; stop before leftmost footer action.
-            $verRight = if ($script:ShowRetry) { $script:Layout.Retry.X - 12 } else { $script:Layout.Cancel.X - 16 }
-            $verWidth = [Math]::Max(80.0, ($verRight - $script:Layout.Version.X))
-            $verText = Get-EllipsisText -G $g -Text ([string]$script:VersionText) -Font $footFont -MaxWidth ([single]$verWidth)
-            $verSize = $g.MeasureString($verText, $footFont)
-            $actionBand = if ($script:ShowRetry) { $script:Layout.Retry } else { $script:Layout.Cancel }
-            $verX = [single]$script:Layout.Version.X
-            $verY = [single]($actionBand.Y + (($actionBand.Height - $verSize.Height) / 2.0))
-            $shadow = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(200, 20, 12, 8))
-            $g.DrawString($verText, $footFont, $shadow, ($verX + 1.0), ($verY + 1.0))
-            $g.DrawString($verText, $footFont, $footBrush, $verX, $verY)
-            $shadow.Dispose()
-            $footFont.Dispose(); $footBrush.Dispose()
-
             if ($script:ShowRetry) {
                 Draw-ArtButton -G $g -Rect $script:Layout.Retry -NormalKey "button_primary_normal.png" -HoverKey "button_primary_hover.png" -Id "retry" -Label "Retry"
             }
@@ -895,6 +882,32 @@ function Update-SplashCanvas {
                 Draw-ArtButton -G $g -Rect $script:Layout.ViewLog -NormalKey "button_primary_normal.png" -HoverKey "button_primary_hover.png" -Id "viewlog" -Label "View Build Log"
             }
             Draw-ArtButton -G $g -Rect $script:Layout.Cancel -NormalKey "button_cancel_normal.png" -HoverKey "button_cancel_hover.png" -Id "cancel" -Label $script:CancelLabel
+
+            # Version/Phase dead-center in the black footer strip (drawn last so nothing covers it).
+            $footFont = New-Object Drawing.Font "Segoe UI", 11, ([Drawing.FontStyle]::Bold)
+            $footBrush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(255, 248, 232))
+            $verRect = $script:Layout.Version
+            $verSource = [string]$script:VersionText
+            $maxW = $verRect.Width - 80
+            if ($g.MeasureString($verSource, $footFont).Width -gt $maxW) {
+                $verSource = Get-WorkspaceIdentityText -Compact
+            }
+            $verText = Get-EllipsisText -G $g -Text $verSource -Font $footFont -MaxWidth ([single]$maxW)
+            $sfFoot = New-Object Drawing.StringFormat
+            $sfFoot.Alignment = [Drawing.StringAlignment]::Center
+            $sfFoot.LineAlignment = [Drawing.StringAlignment]::Center
+            $sfFoot.FormatFlags = [Drawing.StringFormatFlags]::NoWrap
+            # Soft dark plate behind glyphs so crest/trim cannot hide them.
+            $plateW = [Math]::Min($verRect.Width - 40, ($g.MeasureString($verText, $footFont).Width + 28))
+            $plateX = ($verRect.X + ($verRect.Width - $plateW) / 2.0)
+            $plate = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(160, 12, 10, 8))
+            $g.FillRectangle($plate, [single]$plateX, [single]($verRect.Y + 2), [single]$plateW, [single]($verRect.Height - 4))
+            $plate.Dispose()
+            $shadow = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(220, 10, 8, 6))
+            $g.DrawString($verText, $footFont, $shadow, [Drawing.RectangleF]::new(($verRect.X + 1), ($verRect.Y + 1), $verRect.Width, $verRect.Height), $sfFoot)
+            $g.DrawString($verText, $footFont, $footBrush, $verRect, $sfFoot)
+            $shadow.Dispose()
+            $footFont.Dispose(); $footBrush.Dispose(); $sfFoot.Dispose()
         } finally {
             $g.Dispose()
         }
