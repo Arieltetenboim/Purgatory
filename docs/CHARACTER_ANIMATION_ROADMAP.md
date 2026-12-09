@@ -80,7 +80,7 @@ Notify Runtime
 
 A7.0 recorded: `./scripts/check.ps1` GREEN 2026-09-03. A7.1 recorded: `./scripts/check.ps1` (see [`TEST_GATES.md`](TEST_GATES.md) Gate A7.1). Visual Jump/Fall / depth motion after Save + client rebuild still needs owner confirmation. Do not start A7.2.
 
-Animation Lab editor version is independent of the root game `VERSION`. Current declared label: **`0.4.0`** (`tools/animation_lab/VERSION`; policy in [`VERSIONING.md`](VERSIONING.md); changelog [`tools/animation_lab/CHANGELOG.md`](../tools/animation_lab/CHANGELOG.md)).
+Animation Lab editor version is independent of the root game `VERSION`. Current declared label: **`0.4.1`** (`tools/animation_lab/VERSION`; policy in [`VERSIONING.md`](VERSIONING.md); changelog [`tools/animation_lab/CHANGELOG.md`](../tools/animation_lab/CHANGELOG.md)).
 
 ## Animation Lab product releases
 
@@ -93,6 +93,7 @@ Provisional product release targets for the standalone Animation Lab editor. The
 | 0.2.1 | Interaction regression: press-origin gizmo capture, unambiguous gizmos, timeline layout between side panels, copy/paste discoverability | **Shipped** (owner pointer feel-check still recommended) |
 | 0.3.0 | Timeline Authoring (partial): Paste Reversed | **Shipped** (early progress; full milestone in 0.4.0) |
 | 0.4.0 | Timeline Authoring: Dope Sheet expansion, multi-keyframe editing polish, Auto Key, Copy/Paste Pose polish, Paste Reversed | **Shipped** |
+| 0.4.1 | Timeline layout polish: full-width timeline under side columns, wrapped ASCII-safe toolbar | **Shipped** |
 | 0.5.0 | Motion Refinement: Onion Skin, loop/seam tools, improved interpolation controls | Planned |
 | 0.6.0 | Advanced Authoring: Graph Editor, reusable pose library | Planned |
 | Future | Inverse Kinematics, Paper Doll integration, advanced constraints where justified | Planned |
@@ -131,6 +132,13 @@ Provisional product release targets for the standalone Animation Lab editor. The
 - **Delivered:** Dope Sheet track filters / collapse / sticky labels; multi-key selection and group timing; timeline zoom/pan/frame/prev-next; Auto Key ON/OFF with explicit Set Key; Copy Keys / Pose / Bone Pose / Paste / Paste Reversed; focused regression tests.
 - **Status:** Editor label `0.4.0`. Distinguishes delivered version from earlier `0.3.0` partial progress.
 - **Dependencies / limitations:** Builds on 0.2.1 tools; keep distinct from A7.2 Bezier curve editor unless explicitly merged by owner decision. Owner pointer feel-check of timeline zoom/pan and Auto Key OFF still recommended.
+
+### 0.4.1 — Timeline layout polish — **shipped**
+
+- **Objective:** Stop the right inspector from covering timeline controls; make dense toolbar text readable.
+- **Delivered:** Manual upper-band side columns + full-width timeline beneath; wrapped ASCII-safe action groups with tooltips; column/timeline resize handles.
+- **Status:** Editor label `0.4.1`.
+- **Dependencies / limitations:** Icon-only toolbar deferred (owner note).
 
 ### 0.5.0 — Motion Refinement — **planned**
 

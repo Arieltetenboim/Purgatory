@@ -1,5 +1,6 @@
 use eframe::egui::{
-    self, Color32, ColorImage, Pos2, Rect, Sense, Stroke, TextureHandle, TextureOptions, Ui, Vec2,
+    self, Color32, ColorImage, Pos2, Rect, Sense, Stroke, TextureHandle, TextureOptions, Ui,
+    UiBuilder, Vec2,
 };
 
 use purgatory_animation::{Interpolation, LoopPolicy};
@@ -57,6 +58,10 @@ pub struct AnimationLabApp {
     drag: Option<ActiveDrag>,
     overlays: PreviewOverlays,
     viewport: ViewportEditState,
+    /// Manual layout widths (egui side panels were painting over the timeline).
+    left_w: f32,
+    right_w: f32,
+    timeline_h: f32,
 }
 
 enum ActiveDrag {
@@ -126,6 +131,9 @@ impl AnimationLabApp {
                 transform_readout: None,
                 pending_gizmo: None,
             },
+            left_w: 240.0,
+            right_w: 280.0,
+            timeline_h: 280.0,
         }
     }
 }
@@ -160,6 +168,9 @@ impl eframe::App for AnimationLabApp {
                     &mut self.drag,
                     &mut self.overlays,
                     &mut self.viewport,
+                    &mut self.left_w,
+                    &mut self.right_w,
+                    &mut self.timeline_h,
                 );
             }
         }
@@ -297,6 +308,9 @@ fn paint(
     drag: &mut Option<ActiveDrag>,
     overlays: &mut PreviewOverlays,
     viewport: &mut ViewportEditState,
+    left_w: &mut f32,
+    right_w: &mut f32,
+    timeline_h: &mut f32,
 ) {
     egui::Panel::top("lab_top").show(ui, |ui| {
         ui.horizontal(|ui| {
@@ -351,47 +365,149 @@ fn paint(
         }
     });
 
-    // Side panels first so the central column (viewport + timeline) stays between them
-    // while either side is resized. Timeline must not sit under the inspector.
-    egui::Panel::left("lab_files")
-        .resizable(true)
-        .default_size(240.0)
-        .min_size(160.0)
-        .show(ui, |ui| {
-            files_panel(ui, session);
-        });
-
-    egui::Panel::right("lab_inspector")
-        .resizable(true)
-        .default_size(280.0)
-        .min_size(200.0)
-        .show(ui, |ui| {
-            egui::ScrollArea::vertical()
-                .id_salt("lab_inspector_scroll")
-                .show(ui, |ui| {
-                    inspector_panel(ui, session);
-                });
-        });
-
+    // Explicit rect layout: upper = files | preview | inspector; lower = full-width
+    // timeline. No egui side Panel widgets (they were painting over the timeline).
     egui::CentralPanel::default().show(ui, |ui| {
-        let total = ui.available_height();
-        let timeline_h = (total * 0.34).clamp(180.0, 320.0);
-        let preview_h = (total - timeline_h - 6.0).max(160.0);
-        ui.allocate_ui_with_layout(
-            Vec2::new(ui.available_width(), preview_h),
-            egui::Layout::top_down(egui::Align::Min),
+        let full = ui.available_rect_before_wrap();
+        *timeline_h = timeline_h.clamp(220.0, (full.height() * 0.55).max(220.0));
+        let split_y = (full.bottom() - *timeline_h).max(full.top() + 140.0);
+        let upper = Rect::from_min_max(full.left_top(), Pos2::new(full.right(), split_y));
+        let lower = Rect::from_min_max(Pos2::new(full.left(), split_y), full.right_bottom());
+
+        *left_w = left_w.clamp(160.0, 420.0);
+        *right_w = right_w.clamp(200.0, 480.0);
+        let gap = 5.0;
+        let left_x1 = upper.left() + *left_w;
+        let right_x0 = upper.right() - *right_w;
+        let center = Rect::from_min_max(
+            Pos2::new(left_x1 + gap, upper.top()),
+            Pos2::new((right_x0 - gap).max(left_x1 + gap + 200.0), upper.bottom()),
+        );
+        let left_rect = Rect::from_min_max(upper.left_top(), Pos2::new(left_x1, upper.bottom()));
+        let right_rect = Rect::from_min_max(Pos2::new(right_x0, upper.top()), upper.right_bottom());
+
+        // Files (left)
+        ui.scope_builder(
+            UiBuilder::new()
+                .id_salt("lab_files_rect")
+                .max_rect(left_rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
             |ui| {
+                ui.set_clip_rect(left_rect);
+                egui::ScrollArea::vertical()
+                    .id_salt("lab_files_manual")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        files_panel(ui, session);
+                    });
+            },
+        );
+
+        // Preview (center)
+        ui.scope_builder(
+            UiBuilder::new()
+                .id_salt("lab_preview_rect")
+                .max_rect(center)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+            |ui| {
+                ui.set_clip_rect(center);
                 preview_panel(ui, session, drag, overlays, viewport);
             },
         );
-        ui.add_space(4.0);
-        ui.separator();
-        egui::ScrollArea::vertical()
-            .id_salt("lab_timeline_scroll")
-            .max_height(timeline_h)
-            .show(ui, |ui| {
-                timeline_panel(ui, session, drag);
-            });
+
+        // Inspector (right, upper band only)
+        ui.scope_builder(
+            UiBuilder::new()
+                .id_salt("lab_inspector_rect")
+                .max_rect(right_rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+            |ui| {
+                ui.set_clip_rect(right_rect);
+                egui::ScrollArea::vertical()
+                    .id_salt("lab_inspector_manual")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        inspector_panel(ui, session);
+                    });
+            },
+        );
+
+        // Column resize grips
+        let left_grip = Rect::from_min_max(
+            Pos2::new(left_x1, upper.top()),
+            Pos2::new(left_x1 + gap, upper.bottom()),
+        );
+        let left_resp = ui.interact(left_grip, ui.id().with("lab_left_grip"), Sense::drag());
+        if left_resp.hovered() || left_resp.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
+        if left_resp.dragged() {
+            *left_w = (*left_w + left_resp.drag_delta().x).clamp(160.0, 420.0);
+        }
+        ui.painter().vline(
+            left_grip.center().x,
+            left_grip.y_range(),
+            Stroke::new(1.0, Color32::from_rgb(50, 58, 68)),
+        );
+
+        let right_grip = Rect::from_min_max(
+            Pos2::new(right_x0 - gap, upper.top()),
+            Pos2::new(right_x0, upper.bottom()),
+        );
+        let right_resp = ui.interact(right_grip, ui.id().with("lab_right_grip"), Sense::drag());
+        if right_resp.hovered() || right_resp.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
+        if right_resp.dragged() {
+            *right_w = (*right_w - right_resp.drag_delta().x).clamp(200.0, 480.0);
+        }
+        ui.painter().vline(
+            right_grip.center().x,
+            right_grip.y_range(),
+            Stroke::new(1.0, Color32::from_rgb(50, 58, 68)),
+        );
+
+        // Timeline height grip
+        let split_grip = Rect::from_min_max(
+            Pos2::new(full.left(), split_y - 3.0),
+            Pos2::new(full.right(), split_y + 3.0),
+        );
+        let split_resp = ui.interact(split_grip, ui.id().with("lab_split_grip"), Sense::drag());
+        if split_resp.hovered() || split_resp.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+        }
+        if split_resp.dragged() {
+            *timeline_h = (*timeline_h - split_resp.drag_delta().y)
+                .clamp(220.0, (full.height() * 0.6).max(220.0));
+        }
+        ui.painter().hline(
+            split_grip.x_range(),
+            split_grip.center().y,
+            Stroke::new(1.0, Color32::from_rgb(50, 58, 68)),
+        );
+
+        // Full-width timeline LAST so it paints above any side-column overflow.
+        ui.scope_builder(
+            UiBuilder::new()
+                .id_salt("lab_timeline_rect")
+                .max_rect(lower)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+            |ui| {
+                ui.set_clip_rect(lower);
+                // Opaque backdrop so nothing from the upper inspector bleeds through.
+                ui.painter()
+                    .rect_filled(lower, 0.0, ui.visuals().panel_fill);
+                egui::ScrollArea::vertical()
+                    .id_salt("lab_timeline_manual")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        timeline_panel(ui, session, drag);
+                    });
+            },
+        );
+
+        // Advance parent cursor so CentralPanel reports used space.
+        ui.advance_cursor_after_rect(full);
     });
 }
 
@@ -724,7 +840,7 @@ fn inspector_panel(ui: &mut Ui, session: &mut LabSession) {
         .id_salt("lab_inspector_history")
         .show(ui, |ui| {
             for (i, label) in labels.iter().enumerate() {
-                let mark = if i == cursor { "▶ " } else { "   " };
+                let mark = if i == cursor { "> " } else { "  " };
                 if ui
                     .selectable_label(i == cursor, format!("{mark}{label}"))
                     .clicked()
@@ -737,24 +853,27 @@ fn inspector_panel(ui: &mut Ui, session: &mut LabSession) {
 
 fn timeline_panel(ui: &mut Ui, session: &mut LabSession, drag: &mut Option<ActiveDrag>) {
     ui.heading("Timeline / Dope Sheet");
-    ui.horizontal(|ui| {
+
+    // Playback + time (ASCII labels only — egui default font lacks many symbols).
+    ui.horizontal_wrapped(|ui| {
         if ui
             .button(if session.playing { "Pause" } else { "Play" })
+            .on_hover_text("Toggle playback (Space)")
             .clicked()
         {
             session.playing = !session.playing;
         }
         ui.checkbox(&mut session.loop_preview, "Loop");
         if ui
-            .button("◀")
-            .on_hover_text("Previous key (,)")
+            .button("Prev Key")
+            .on_hover_text("Jump playhead to previous visible key (,)")
             .clicked()
         {
             session.goto_prev_key();
         }
         if ui
-            .button("▶")
-            .on_hover_text("Next key (.)")
+            .button("Next Key")
+            .on_hover_text("Jump playhead to next visible key (.)")
             .clicked()
         {
             session.goto_next_key();
@@ -763,30 +882,40 @@ fn timeline_panel(ui: &mut Ui, session: &mut LabSession, drag: &mut Option<Activ
         let duration = session.document().duration.max(0.01);
         let mut t = session.playhead;
         if ui
-            .add(egui::Slider::new(&mut t, 0.0..=duration).show_value(false))
+            .add_sized(
+                [140.0, ui.spacing().interact_size.y],
+                egui::Slider::new(&mut t, 0.0..=duration).show_value(false),
+            )
             .changed()
         {
             session.playing = false;
             session.set_playhead(t);
         }
-        ui.separator();
+    });
+
+    // Key authoring
+    ui.horizontal_wrapped(|ui| {
+        ui.weak("Keys:");
         let auto_on = session.auto_key;
         if ui
-            .selectable_label(auto_on, if auto_on { "Auto Key ON" } else { "Auto Key OFF" })
+            .selectable_label(
+                auto_on,
+                if auto_on { "Auto Key: On" } else { "Auto Key: Off" },
+            )
             .on_hover_text(
-                "ON: transforms write keys at the playhead.\nOFF: preview pose until Set Key (Esc discards).",
+                "On: transforms write keys at the playhead.\nOff: preview until Set Key (Esc discards).",
             )
             .clicked()
         {
             session.auto_key = !session.auto_key;
             if session.auto_key && session.has_pending_pose() {
-                // Turning Auto Key on does not silently commit — require Set Key.
-                session.status = "Auto Key ON — Set Key still needed for pending pose".to_string();
+                session.status =
+                    "Auto Key On — Set Key still needed for pending pose".to_string();
             }
         }
         if ui
             .button("Set Key")
-            .on_hover_text("Commit pending pose or add selected channel key (K)")
+            .on_hover_text("Commit pending pose, or add selected channel at playhead (K)")
             .clicked()
             && let Err(e) = session.set_key_explicit()
         {
@@ -794,7 +923,7 @@ fn timeline_panel(ui: &mut Ui, session: &mut LabSession, drag: &mut Option<Activ
         }
         if ui
             .button("Set Bone Keys")
-            .on_hover_text("Key all authorable channels on the selected bone at the playhead")
+            .on_hover_text("Key all authorable channels on the selected bone")
             .clicked()
             && let Err(e) = session.set_key_selected_bone()
         {
@@ -803,7 +932,7 @@ fn timeline_panel(ui: &mut Ui, session: &mut LabSession, drag: &mut Option<Activ
         if session.has_pending_pose()
             && ui
                 .button("Discard Pose")
-                .on_hover_text("Drop uncommitted Auto Key OFF overrides (Esc)")
+                .on_hover_text("Drop uncommitted Auto Key Off overrides (Esc)")
                 .clicked()
         {
             session.discard_pending_pose();
@@ -816,7 +945,7 @@ fn timeline_panel(ui: &mut Ui, session: &mut LabSession, drag: &mut Option<Activ
         ui.add_enabled_ui(can_add, |ui| {
             if ui
                 .button("Add Key")
-                .on_hover_text("Insert selected channel at playhead")
+                .on_hover_text("Insert selected channel key at playhead")
                 .clicked()
                 && let Err(e) = session.add_key_at_playhead()
             {
@@ -826,13 +955,16 @@ fn timeline_panel(ui: &mut Ui, session: &mut LabSession, drag: &mut Option<Activ
         ui.add_enabled_ui(
             !session.selected_keys.is_empty() || session.selected_key.is_some(),
             |ui| {
-                if ui.button("Delete").clicked()
+                if ui
+                    .button("Delete Keys")
+                    .on_hover_text("Delete selected keys (Delete)")
+                    .clicked()
                     && let Err(e) = session.delete_selected_key()
                 {
                     session.set_error(e);
                 }
                 if ui
-                    .button("Duplicate")
+                    .button("Duplicate Keys")
                     .on_hover_text("Duplicate selection at playhead (Ctrl+D)")
                     .clicked()
                     && let Err(e) = session.duplicate_selection()
@@ -842,7 +974,10 @@ fn timeline_panel(ui: &mut Ui, session: &mut LabSession, drag: &mut Option<Activ
             },
         );
     });
-    ui.horizontal(|ui| {
+
+    // Clipboard / pose (keys vs pose kept distinct in labels)
+    ui.horizontal_wrapped(|ui| {
+        ui.weak("Clipboard:");
         if ui
             .button("Copy Keys")
             .on_hover_text("Copy selected keyframes (Ctrl+C)")
@@ -868,7 +1003,7 @@ fn timeline_panel(ui: &mut Ui, session: &mut LabSession, drag: &mut Option<Activ
         }
         if ui
             .button("Copy Bone Pose")
-            .on_hover_text("Copy selected bone only (Ctrl+Shift+B)")
+            .on_hover_text("Copy selected bone pose only (Ctrl+Shift+B)")
             .clicked()
             && let Err(e) = session.copy_selected_bone_pose()
         {
@@ -876,9 +1011,7 @@ fn timeline_panel(ui: &mut Ui, session: &mut LabSession, drag: &mut Option<Activ
         }
         if ui
             .button("Paste Pose")
-            .on_hover_text(
-                "Paste pose clipboard at playhead (Ctrl+Shift+V). Copy at start, scrub later, paste to restore.",
-            )
+            .on_hover_text("Paste pose at playhead (Ctrl+Shift+V)")
             .clicked()
             && let Err(e) = session.paste_pose()
         {
@@ -887,7 +1020,7 @@ fn timeline_panel(ui: &mut Ui, session: &mut LabSession, drag: &mut Option<Activ
         if ui
             .button("Paste Reversed")
             .on_hover_text(
-                "Paste clipboard with relative times flipped (D−t). Values unchanged — return/breathing motion.",
+                "Paste with relative times flipped (D - t). Values unchanged — return / breathing motion.",
             )
             .clicked()
             && let Err(e) = session.paste_clipboard_reversed()
@@ -895,31 +1028,42 @@ fn timeline_panel(ui: &mut Ui, session: &mut LabSession, drag: &mut Option<Activ
             session.set_error(e);
         }
         if ui
-            .button("Pose → Start")
-            .on_hover_text("Capture displayed pose into keys at t = 0")
+            .button("Pose to Start")
+            .on_hover_text("Write the displayed pose into keys at t = 0")
             .clicked()
             && let Err(e) = session.set_current_pose_as_clip_start()
         {
             session.set_error(e);
         }
-        if ui.button("Select @ Playhead").clicked() {
+    });
+
+    // Selection + view + snap
+    ui.horizontal_wrapped(|ui| {
+        ui.weak("Select:");
+        if ui
+            .button("Select at Playhead")
+            .on_hover_text("Select all keys at the current playhead time")
+            .clicked()
+        {
             session.select_keys_at_playhead();
         }
         if ui
-            .button("Select All")
-            .on_hover_text("Select all visible keys (Ctrl+A)")
+            .button("Select All Visible")
+            .on_hover_text("Select all keys on visible tracks (Ctrl+A)")
             .clicked()
         {
             session.select_all_visible_keys();
         }
-        if ui.button("Delete @ Playhead").clicked()
+        if ui
+            .button("Delete at Playhead")
+            .on_hover_text("Delete all keys at the playhead")
+            .clicked()
             && let Err(e) = session.delete_keys_at_playhead()
         {
             session.set_error(e);
         }
-    });
-    ui.horizontal(|ui| {
-        ui.label("Tracks:");
+        ui.separator();
+        ui.weak("Tracks:");
         for filter in [
             TrackFilter::Animated,
             TrackFilter::All,
@@ -928,7 +1072,7 @@ fn timeline_panel(ui: &mut Ui, session: &mut LabSession, drag: &mut Option<Activ
             let selected = session.track_filter == filter;
             if ui
                 .selectable_label(selected, filter.label())
-                .on_hover_text("Channel list filter")
+                .on_hover_text("Which channel rows the dope sheet lists")
                 .clicked()
             {
                 session.track_filter = filter;
@@ -943,14 +1087,16 @@ fn timeline_panel(ui: &mut Ui, session: &mut LabSession, drag: &mut Option<Activ
             session.frame_all_keys();
         }
         if ui
-            .button("Frame Sel")
+            .button("Frame Selected")
             .on_hover_text("Fit timeline view to selected keys")
             .clicked()
         {
             session.frame_selected_keys();
         }
-        ui.separator();
-        ui.checkbox(&mut session.snap.enabled, "Snap");
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.weak("Snap:");
+        ui.checkbox(&mut session.snap.enabled, "Enabled");
         ui.checkbox(&mut session.snap.grid, "Grid");
         ui.checkbox(&mut session.snap.keys, "Keys");
         ui.checkbox(&mut session.snap.markers, "Markers");
@@ -963,7 +1109,7 @@ fn timeline_panel(ui: &mut Ui, session: &mut LabSession, drag: &mut Option<Activ
                 session.snap.grid_step = step;
             }
         }
-        ui.weak("Ctrl+click · Shift range · Ctrl+drag box · wheel zoom · Alt-drag pan");
+        ui.weak("Ctrl+click add | Shift range | Ctrl+drag box | wheel zoom | Alt-drag pan");
     });
 
     session.sync_timeline_view_to_duration();
@@ -1249,13 +1395,13 @@ fn paint_timeline_rows(
             },
         );
         let collapsed = session.collapsed_bones.contains(&row.bone);
-        let twist = if collapsed { "▸" } else { "▾" };
+        let twist = if collapsed { "+" } else { "-" };
         // Draw collapse affordance only on the first channel of each bone group.
         let show_twist = row_i == 0 || rows[row_i - 1].bone != row.bone;
         let label = if show_twist {
-            format!("{twist} {}", channel_row_label(row))
+            format!("[{twist}] {}", channel_row_label(row))
         } else {
-            format!("   {}", channel_row_label(row))
+            format!("    {}", channel_row_label(row))
         };
         let label_color = if row.has_keys {
             Color32::from_rgb(210, 216, 224)

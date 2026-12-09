@@ -600,9 +600,9 @@ pub fn hit_marker(
     None
 }
 
-/// Row label text: `bone.channel` with authored-key marker.
+/// Row label text: `bone.channel` with authored-key marker (ASCII-only glyphs).
 #[must_use]
 pub fn channel_row_label(row: ChannelRow) -> String {
-    let mark = if row.has_keys { "●" } else { "○" };
+    let mark = if row.has_keys { "*" } else { "-" };
     format!("{mark} {}.{}", bone_label(row.bone), row.kind.token())
 }

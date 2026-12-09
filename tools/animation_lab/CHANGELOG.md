@@ -4,6 +4,15 @@ Independent editor version for `purgatory-animation-lab`. See `docs/VERSIONING.m
 
 Product release roadmap (provisional targets): [`docs/CHARACTER_ANIMATION_ROADMAP.md`](../../docs/CHARACTER_ANIMATION_ROADMAP.md) — Animation Lab product releases.
 
+## 0.4.1
+
+Timeline layout and toolbar readability repair.
+
+- Manual window layout: files / preview / inspector only in the upper band; Timeline is a true full-width strip beneath (fixes inspector covering the dope sheet)
+- Reorganize timeline actions into wrapped groups (Playback, Keys, Clipboard, Select/Tracks, Snap) with clearer labels and tooltips
+- Replace symbol glyphs that rendered as empty boxes (`Prev/Next`, `*`-key marks, `[+/-]` collapse) with ASCII-safe labels
+- Drag handles to resize side columns and timeline height
+
 ## 0.4.0
 
 Timeline Authoring milestone complete.
