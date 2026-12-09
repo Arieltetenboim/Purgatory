@@ -883,7 +883,7 @@ function Update-SplashCanvas {
             }
             Draw-ArtButton -G $g -Rect $script:Layout.Cancel -NormalKey "button_cancel_normal.png" -HoverKey "button_cancel_hover.png" -Id "cancel" -Label $script:CancelLabel
 
-            # Version/Phase dead-center in the black footer strip (drawn last so nothing covers it).
+            # Version/Phase dead-center on the footer art — glyphs only, fully transparent background.
             $footFont = New-Object Drawing.Font "Segoe UI", 11, ([Drawing.FontStyle]::Bold)
             $footBrush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(255, 248, 232))
             $verRect = $script:Layout.Version
@@ -897,10 +897,11 @@ function Update-SplashCanvas {
             $sfFoot.Alignment = [Drawing.StringAlignment]::Center
             $sfFoot.LineAlignment = [Drawing.StringAlignment]::Center
             $sfFoot.FormatFlags = [Drawing.StringFormatFlags]::NoWrap
-            $shadow = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(230, 8, 6, 4))
-            $g.DrawString($verText, $footFont, $shadow, [Drawing.RectangleF]::new(($verRect.X + 1), ($verRect.Y + 1), $verRect.Width, $verRect.Height), $sfFoot)
-            $g.DrawString($verText, $footFont, $footBrush, $verRect, $sfFoot)
-            $shadow.Dispose()
+            $g.TextRenderingHint = [Drawing.Text.TextRenderingHint]::AntiAliasGridFit
+            $g.CompositingMode = [Drawing.Drawing2D.CompositingMode]::SourceOver
+            # Path outline only — never FillRectangle behind the identity line.
+            Draw-OutlinedString -G $g -Text $verText -Font $footFont -Fill $footBrush -Rect $verRect -Format $sfFoot `
+                -OutlineColor ([Drawing.Color]::FromArgb(40, 18, 10)) -PenWidth 1.5
             $footFont.Dispose(); $footBrush.Dispose(); $sfFoot.Dispose()
         } finally {
             $g.Dispose()
