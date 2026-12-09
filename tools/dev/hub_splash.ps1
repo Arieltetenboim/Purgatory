@@ -114,8 +114,11 @@ try { [PurgatoryHubSplashNative]::SetProcessDpiAwareness(2) | Out-Null } catch {
 $script:DevToolsDir = $PSScriptRoot
 $script:Root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $script:SplashAssetDir = Join-Path $script:DevToolsDir "splash\assets"
+$script:LogoGifPath = Join-Path $script:SplashAssetDir "purgatory_brand_logo.gif"
 $script:LogoPath = Join-Path $script:SplashAssetDir "purgatory_brand_logo.png"
 $script:LogoFallbackPath = Join-Path $script:Root "Graphic\frontend\LOGO.png"
+$script:LogoFrames = New-Object System.Collections.Generic.List[Drawing.Bitmap]
+$script:LogoFrameIndex = 0
 $script:LogDir = Join-Path $script:Root "logs\dev-tools"
 $script:HubLockPath = Join-Path $script:LogDir "hub.lock"
 $script:BootstrapLockPath = Join-Path $script:LogDir "hub-bootstrap.lock"
@@ -155,8 +158,8 @@ $script:Layout = @{
     W = 720
     H = 480
     Sign = [Drawing.Rectangle]::new(18, 4, 250, 188)
-    # Brand slot on hanging plank — tools/dev/splash/assets/purgatory_brand_logo.png
-    Logo = [Drawing.Rectangle]::new(22, 70, 240, 58)
+    # Brand slot on hanging plank — animated GIF wordmark (wide banner).
+    Logo = [Drawing.Rectangle]::new(18, 58, 250, 78)
     Plaque = [Drawing.Rectangle]::new(210, 148, 300, 64)
     Panel = [Drawing.Rectangle]::new(90, 228, 540, 168)
     Stage = [Drawing.RectangleF]::new(212, 248, 392, 30)
@@ -400,49 +403,129 @@ function Load-ImageSafe {
     }
 }
 
-function Load-LogoKeyed {
-    # Prefer splash brand logo (already cropped + keyed PNG). Fall back to frontend LOGO.
-    $path = $null
-    if (Test-Path -LiteralPath $script:LogoPath) {
-        $path = $script:LogoPath
-    } elseif (Test-Path -LiteralPath $script:LogoFallbackPath) {
-        $path = $script:LogoFallbackPath
-        Write-SplashLog "using fallback logo $path"
-    } else {
-        Write-SplashLog "missing logo $($script:LogoPath)"
-        return $null
-    }
+function Convert-LogoFrameKeyed {
+    param([Drawing.Image]$Src, [Drawing.Rectangle]$Crop)
+    $bmp = New-Object Drawing.Bitmap $Crop.Width, $Crop.Height, ([Drawing.Imaging.PixelFormat]::Format32bppArgb)
+    $g = [Drawing.Graphics]::FromImage($bmp)
     try {
-        $src = [Drawing.Image]::FromFile($path)
-        # GIF/multi-frame: lock first frame.
-        try {
-            $fd = [Drawing.Imaging.FrameDimension]::Time
-            if ($src.GetFrameCount($fd) -gt 0) { $src.SelectActiveFrame($fd, 0) | Out-Null }
-        } catch { }
-        $bmp = New-Object Drawing.Bitmap $src.Width, $src.Height, ([Drawing.Imaging.PixelFormat]::Format32bppArgb)
-        $g = [Drawing.Graphics]::FromImage($bmp)
-        try {
-            $g.Clear([Drawing.Color]::Transparent)
-            $g.DrawImage($src, 0, 0, $src.Width, $src.Height)
-        } finally {
-            $g.Dispose()
-            $src.Dispose()
-        }
-        # Key residual pure/near-black matte; keep gold/red letter pixels.
-        for ($y = 0; $y -lt $bmp.Height; $y++) {
-            for ($x = 0; $x -lt $bmp.Width; $x++) {
-                $c = $bmp.GetPixel($x, $y)
-                if ($c.R -le 8 -and $c.G -le 8 -and $c.B -le 8) {
-                    $bmp.SetPixel($x, $y, [Drawing.Color]::FromArgb(0, 0, 0, 0))
-                }
+        $g.Clear([Drawing.Color]::Transparent)
+        $g.DrawImage(
+            $Src,
+            (New-Object Drawing.Rectangle 0, 0, $Crop.Width, $Crop.Height),
+            $Crop.X, $Crop.Y, $Crop.Width, $Crop.Height,
+            [Drawing.GraphicsUnit]::Pixel
+        )
+    } finally {
+        $g.Dispose()
+    }
+    # Key pure black matte only (keep dark-red letter cores).
+    for ($y = 0; $y -lt $bmp.Height; $y++) {
+        for ($x = 0; $x -lt $bmp.Width; $x++) {
+            $c = $bmp.GetPixel($x, $y)
+            if ($c.R -le 8 -and $c.G -le 8 -and $c.B -le 8) {
+                $bmp.SetPixel($x, $y, [Drawing.Color]::FromArgb(0, 0, 0, 0))
             }
         }
-        Write-SplashLog ("loaded logo " + $path)
-        return $bmp
+    }
+    return $bmp
+}
+
+function Get-LogoContentCrop {
+    param([Drawing.Image]$Src, [Drawing.Imaging.FrameDimension]$FrameDim, [int]$FrameCount)
+    $minx = 99999; $miny = 99999; $maxx = -1; $maxy = -1
+    $limit = [Math]::Min($FrameCount, 9)
+    for ($i = 0; $i -lt $limit; $i++) {
+        $Src.SelectActiveFrame($FrameDim, $i) | Out-Null
+        $probe = New-Object Drawing.Bitmap $Src
+        try {
+            for ($y = 0; $y -lt $probe.Height; $y += 2) {
+                for ($x = 0; $x -lt $probe.Width; $x += 2) {
+                    $c = $probe.GetPixel($x, $y)
+                    if ($c.R -gt 18 -or $c.G -gt 18 -or $c.B -gt 18) {
+                        if ($x -lt $minx) { $minx = $x }
+                        if ($x -gt $maxx) { $maxx = $x }
+                        if ($y -lt $miny) { $miny = $y }
+                        if ($y -gt $maxy) { $maxy = $y }
+                    }
+                }
+            }
+        } finally {
+            $probe.Dispose()
+        }
+    }
+    if ($maxx -lt $minx) {
+        return [Drawing.Rectangle]::new(0, 0, $Src.Width, $Src.Height)
+    }
+    $pad = 6
+    $minx = [Math]::Max(0, $minx - $pad)
+    $miny = [Math]::Max(0, $miny - $pad)
+    $maxx = [Math]::Min($Src.Width - 1, $maxx + $pad)
+    $maxy = [Math]::Min($Src.Height - 1, $maxy + $pad)
+    return [Drawing.Rectangle]::new($minx, $miny, ($maxx - $minx + 1), ($maxy - $miny + 1))
+}
+
+function Load-LogoAnimation {
+    $script:LogoFrames.Clear()
+    $script:LogoFrameIndex = 0
+    try {
+        if (Test-Path -LiteralPath $script:LogoGifPath) {
+            $src = [Drawing.Image]::FromFile($script:LogoGifPath)
+            try {
+                $fd = [Drawing.Imaging.FrameDimension]::Time
+                $n = 1
+                try { $n = [Math]::Max(1, $src.GetFrameCount($fd)) } catch { $n = 1 }
+                $crop = Get-LogoContentCrop -Src $src -FrameDim $fd -FrameCount $n
+                for ($i = 0; $i -lt $n; $i++) {
+                    try { $src.SelectActiveFrame($fd, $i) | Out-Null } catch { }
+                    $frame = Convert-LogoFrameKeyed -Src $src -Crop $crop
+                    $script:LogoFrames.Add($frame)
+                }
+                Write-SplashLog ("loaded animated logo frames=$($script:LogoFrames.Count) crop=$($crop.Width)x$($crop.Height) from $($script:LogoGifPath)")
+                return
+            } finally {
+                $src.Dispose()
+            }
+        }
+
+        $path = $null
+        if (Test-Path -LiteralPath $script:LogoPath) {
+            $path = $script:LogoPath
+        } elseif (Test-Path -LiteralPath $script:LogoFallbackPath) {
+            $path = $script:LogoFallbackPath
+            Write-SplashLog "using fallback logo $path"
+        }
+        if (-not $path) {
+            Write-SplashLog "missing logo gif/png"
+            return
+        }
+        $src = [Drawing.Image]::FromFile($path)
+        try {
+            $crop = [Drawing.Rectangle]::new(0, 0, $src.Width, $src.Height)
+            $frame = Convert-LogoFrameKeyed -Src $src -Crop $crop
+            $script:LogoFrames.Add($frame)
+            Write-SplashLog ("loaded static logo " + $path)
+        } finally {
+            $src.Dispose()
+        }
     } catch {
         Write-SplashLog "logo load failed: $($_.Exception.Message)"
-        return $null
     }
+}
+
+function Draw-BrandLogo {
+    param([Drawing.Graphics]$G)
+    if ($script:LogoFrames.Count -le 0) { return }
+    $idx = [Math]::Abs([int]$script:LogoFrameIndex) % $script:LogoFrames.Count
+    $logo = $script:LogoFrames[$idx]
+    if (-not $logo) { return }
+    $dest = $script:Layout.Logo
+    $scale = [Math]::Min([double]$dest.Width / $logo.Width, [double]$dest.Height / $logo.Height)
+    $dw = [int][Math]::Round($logo.Width * $scale)
+    $dh = [int][Math]::Round($logo.Height * $scale)
+    $dx = $dest.X + [int](($dest.Width - $dw) / 2)
+    $dy = $dest.Y + [int](($dest.Height - $dh) / 2)
+    $G.InterpolationMode = [Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+    $G.DrawImage($logo, $dx, $dy, $dw, $dh)
 }
 
 function Get-EllipsisText {
@@ -697,32 +780,7 @@ function Ensure-SplashBaseLayer {
 
         $sign = $script:Images["title_sign.png"]
         if ($sign) { $g.DrawImage($sign, $script:Layout.Sign) }
-
-        $logo = $script:Images["purgatory_logo"]
-        if ($logo) {
-            $dest = $script:Layout.Logo
-            $scale = [Math]::Min([double]$dest.Width / $logo.Width, [double]$dest.Height / $logo.Height)
-            $dw = [int][Math]::Round($logo.Width * $scale)
-            $dh = [int][Math]::Round($logo.Height * $scale)
-            $dx = $dest.X + [int](($dest.Width - $dw) / 2)
-            $dy = $dest.Y + [int](($dest.Height - $dh) / 2)
-            $g.DrawImage($logo, $dx, $dy, $dw, $dh)
-        } else {
-            $brandFont = New-Object Drawing.Font "Segoe UI", 20.5, ([Drawing.FontStyle]::Bold)
-            $brandBrush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(249, 238, 216))
-            $sfBrand = New-Object Drawing.StringFormat
-            $sfBrand.Alignment = [Drawing.StringAlignment]::Center
-            $sfBrand.LineAlignment = [Drawing.StringAlignment]::Center
-            $fallback = [Drawing.RectangleF]::new(
-                [single]$script:Layout.Logo.X,
-                [single]$script:Layout.Logo.Y,
-                [single]$script:Layout.Logo.Width,
-                [single]$script:Layout.Logo.Height
-            )
-            Draw-OutlinedString -G $g -Text "PURGATORY" -Font $brandFont -Fill $brandBrush -Rect $fallback -Format $sfBrand `
-                -OutlineColor ([Drawing.Color]::FromArgb(35, 22, 12)) -PenWidth 2.8
-            $brandFont.Dispose(); $brandBrush.Dispose(); $sfBrand.Dispose()
-        }
+        # Brand logo is drawn each frame in Update-SplashCanvas (animated GIF).
 
         $plaque = $script:Images["developer_hub_plaque.png"]
         if ($plaque) { $g.DrawImage($plaque, $script:Layout.Plaque) }
@@ -772,6 +830,25 @@ function Update-SplashCanvas {
             $g.InterpolationMode = [Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
             $g.PixelOffsetMode = [Drawing.Drawing2D.PixelOffsetMode]::HighQuality
             $g.DrawImage($script:BaseLayer, 0, 0, $w, $h)
+
+            if ($script:LogoFrames.Count -gt 0) {
+                Draw-BrandLogo -G $g
+            } else {
+                $brandFont = New-Object Drawing.Font "Segoe UI", 20.5, ([Drawing.FontStyle]::Bold)
+                $brandBrush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(249, 238, 216))
+                $sfBrand = New-Object Drawing.StringFormat
+                $sfBrand.Alignment = [Drawing.StringAlignment]::Center
+                $sfBrand.LineAlignment = [Drawing.StringAlignment]::Center
+                $fallback = [Drawing.RectangleF]::new(
+                    [single]$script:Layout.Logo.X,
+                    [single]$script:Layout.Logo.Y,
+                    [single]$script:Layout.Logo.Width,
+                    [single]$script:Layout.Logo.Height
+                )
+                Draw-OutlinedString -G $g -Text "PURGATORY" -Font $brandFont -Fill $brandBrush -Rect $fallback -Format $sfBrand `
+                    -OutlineColor ([Drawing.Color]::FromArgb(35, 22, 12)) -PenWidth 2.8
+                $brandFont.Dispose(); $brandBrush.Dispose(); $sfBrand.Dispose()
+            }
 
             Draw-StateMedallion -G $g
 
@@ -874,7 +951,7 @@ foreach ($name in @(
         Write-SplashLog ("missing asset " + $name)
     }
 }
-$script:Images["purgatory_logo"] = Load-LogoKeyed
+Load-LogoAnimation
 
 $script:Canvas = New-Object Windows.Forms.PictureBox
 $script:Canvas.Dock = [Windows.Forms.DockStyle]::Fill
@@ -947,14 +1024,18 @@ $script:Form.Add_KeyDown({
 })
 
 $script:Timer = New-Object Windows.Forms.Timer
-$script:Timer.Interval = 200
+$script:Timer.Interval = 110
 $script:Timer.Add_Tick({
     if ($script:Closing) { return }
     try {
-        if (-not $script:Failed) {
-            $script:ProgressPhase += 0.25
-            Update-SplashCanvas
+        if ($script:LogoFrames.Count -gt 0) {
+            $script:LogoFrameIndex++
         }
+        if (-not $script:Failed) {
+            $script:ProgressPhase += 0.14
+        }
+        # Always repaint so the brand GIF keeps animating in loading and error states.
+        Update-SplashCanvas
     } catch {
         Write-SplashLog "timer tick failed: $($_.Exception.Message)"
     }
@@ -991,6 +1072,10 @@ $script:Form.Add_Shown({
     $dump = $env:PURGATORY_SPLASH_CANVAS_DUMP
     if ($preview -eq "loading") {
         Set-BootstrapProgress 0.47 -Force
+        if ($script:LogoFrames.Count -gt 0) {
+            # Prefer a bright mid-animation frame for verification dumps.
+            $script:LogoFrameIndex = [Math]::Min(3, ($script:LogoFrames.Count - 1))
+        }
         Set-Stage -Stage "Building Developer Hub" -Status "cargo build -p purgatory-dev-hub"
         Update-SplashCanvas
         Export-SplashCanvasDump -Path $dump
@@ -998,6 +1083,9 @@ $script:Form.Add_Shown({
     }
     if ($preview -eq "error") {
         Set-BootstrapProgress 0.0 -Force
+        if ($script:LogoFrames.Count -gt 0) {
+            $script:LogoFrameIndex = [Math]::Min(3, ($script:LogoFrames.Count - 1))
+        }
         Show-ErrorState "Build failed (preview). Open the build log for details."
         Export-SplashCanvasDump -Path $dump
         return
