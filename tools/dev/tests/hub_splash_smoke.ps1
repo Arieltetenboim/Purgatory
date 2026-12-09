@@ -128,6 +128,7 @@ Assert-True (Test-Path -LiteralPath (Join-Path $root "DEV_HUB_GUI.vbs")) "DEV_HU
 Assert-True (Test-Path -LiteralPath (Join-Path $root "tools\dev\hub_splash.ps1")) "hub_splash.ps1 exists"
 Assert-True (Test-Path -LiteralPath (Join-Path $root "DEV_HUB.BAT")) "DEV_HUB.BAT diagnostic fallback preserved"
 Assert-True (Test-Path -LiteralPath (Join-Path $root "tools\dev\splash\assets\dev_hub_splash_background.png")) "splash background asset present"
+Assert-True (Test-Path -LiteralPath (Join-Path $root "tools\dev\splash\assets\purgatory_brand_logo.png")) "splash brand logo asset present"
 
 Remove-Item -LiteralPath $logDir -Recurse -Force -ErrorAction SilentlyContinue
 
