@@ -9,7 +9,7 @@ The root [`PHASE`](../PHASE) file is the exact gameplay-phase marker. Parallel t
 - **ERA II — Combat & First Playable Loop**
 - **Phase 12 — Character Continuity: 12A–12C accepted; Phase 12 exit open**
 - **Root `PHASE`: `12.12C`**
-- **Version:** `12.0.0` (`DEV` development line; `master` PROD currently matches — see [`VERSIONING.md`](VERSIONING.md))
+- **Version:** `12.1.7` (`DEV` development line; `master` PROD currently matches — see [`VERSIONING.md`](VERSIONING.md))
 - **FORGE M:** M4 implementation merged; #75 remains open for manual two-Monster visual/runtime acceptance evidence before final M4/M5 closeout
 - **Character Lab:** current Hub-launched Template V1 / visual-pack authoring path is integrated
 - **Character presentation:** smooth arm + full-body V1 owner-art path on `DEV`
@@ -249,6 +249,8 @@ Canonical detail: [`CHARACTER_ANIMATION_ROADMAP.md`](CHARACTER_ANIMATION_ROADMAP
 A7.0 established the standalone authoring loop: New/Open/Save/Save As, timeline/dope sheet, direct pose editing, key editing, Undo/Redo and authored `.anim` files using the same parser/runtime path as the client.
 
 A7.1 added copy/paste, pose copy/paste, multi-select, batch key operations, snapping, facing preview, A→B transition preview and authored `depth_angle` foreshortening.
+
+Editor version (independent of root game `VERSION`): **`0.4.2`** — see `tools/animation_lab/VERSION`, [`CHARACTER_ANIMATION_ROADMAP.md`](CHARACTER_ANIMATION_ROADMAP.md) (product releases), and [`VERSIONING.md`](VERSIONING.md).
 
 **Current stop:** do not start A7.2 automatically. Global A7 is not complete.
 

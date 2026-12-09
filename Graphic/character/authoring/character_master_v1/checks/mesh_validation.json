@@ -1,0 +1,817 @@
+{
+  "scope": "offline only, triangles culled only when padded source bounding box has no nonzero alpha; active is all retained triangles; no collision or z-order changes; no game animations",
+  "vertices": 1596,
+  "triangles": 1848,
+  "neutral_render_difference": {
+    "max_alpha_abs": 0,
+    "mean_alpha_abs": 0.0,
+    "visible_mean_abs_rgba": 1.4713527617291338e-05
+  },
+  "poses": {
+    "neutral": {
+      "joint_overlap_opaque_px_within_30px": {
+        "base_head:base_torso": 931,
+        "base_torso:base_pelvis": 2145,
+        "base_torso:arm_near": 1645,
+        "base_torso:arm_far": 1210,
+        "arm_near:hand_near": 357,
+        "arm_far:hand_far": 291,
+        "base_pelvis:leg_near": 1377,
+        "base_pelvis:leg_far": 1249,
+        "leg_near:foot_near": 754,
+        "leg_far:foot_far": 867
+      },
+      "angles_screen_deg_local_delta": {},
+      "active_inverted": 0,
+      "all_inverted": 0,
+      "parts": {
+        "hand_far": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 1.0
+        },
+        "arm_far": {
+          "triangles": 342,
+          "active_triangles": 342,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 0.9999999999999875
+        },
+        "foot_far": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 1.0
+        },
+        "leg_far": {
+          "triangles": 524,
+          "active_triangles": 524,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 0.9999999999999793
+        },
+        "foot_near": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 1.0
+        },
+        "leg_near": {
+          "triangles": 572,
+          "active_triangles": 572,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 0.9999999999999836
+        },
+        "base_pelvis": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 1.0
+        },
+        "base_torso": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 1.0
+        },
+        "base_head": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 1.0
+        },
+        "hand_near": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 1.0
+        },
+        "arm_near": {
+          "triangles": 396,
+          "active_triangles": 396,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 0.9999999999999817
+        }
+      }
+    },
+    "elbow_60": {
+      "joint_overlap_opaque_px_within_30px": {
+        "base_head:base_torso": 931,
+        "base_torso:base_pelvis": 2145,
+        "base_torso:arm_near": 1645,
+        "base_torso:arm_far": 1210,
+        "arm_near:hand_near": 358,
+        "arm_far:hand_far": 290,
+        "base_pelvis:leg_near": 1377,
+        "base_pelvis:leg_far": 1249,
+        "leg_near:foot_near": 754,
+        "leg_far:foot_far": 867
+      },
+      "angles_screen_deg_local_delta": {
+        "5": -60,
+        "8": 45
+      },
+      "active_inverted": 0,
+      "all_inverted": 0,
+      "parts": {
+        "hand_far": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 1.0
+        },
+        "arm_far": {
+          "triangles": 342,
+          "active_triangles": 342,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 0.6030194475318794
+        },
+        "foot_far": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 1.0
+        },
+        "leg_far": {
+          "triangles": 524,
+          "active_triangles": 524,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 0.9999999999999793
+        },
+        "foot_near": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 1.0
+        },
+        "leg_near": {
+          "triangles": 572,
+          "active_triangles": 572,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 0.9999999999999836
+        },
+        "base_pelvis": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 1.0
+        },
+        "base_torso": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 1.0
+        },
+        "base_head": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 1.0
+        },
+        "hand_near": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 0.9999999999999994
+        },
+        "arm_near": {
+          "triangles": 396,
+          "active_triangles": 396,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 0.41079516495316637
+        }
+      }
+    },
+    "knee_55": {
+      "joint_overlap_opaque_px_within_30px": {
+        "base_head:base_torso": 931,
+        "base_torso:base_pelvis": 2145,
+        "base_torso:arm_near": 1645,
+        "base_torso:arm_far": 1210,
+        "arm_near:hand_near": 357,
+        "arm_far:hand_far": 291,
+        "base_pelvis:leg_near": 1375,
+        "base_pelvis:leg_far": 1240,
+        "leg_near:foot_near": 752,
+        "leg_far:foot_far": 866
+      },
+      "angles_screen_deg_local_delta": {
+        "10": 8,
+        "11": 55,
+        "13": -8,
+        "14": 45
+      },
+      "active_inverted": 0,
+      "all_inverted": 0,
+      "parts": {
+        "hand_far": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 1.0
+        },
+        "arm_far": {
+          "triangles": 342,
+          "active_triangles": 342,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 0.9999999999999875
+        },
+        "foot_far": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 1.0000000000000009
+        },
+        "leg_far": {
+          "triangles": 524,
+          "active_triangles": 524,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 0.5279826846031546
+        },
+        "foot_near": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 0.9999999999999989
+        },
+        "leg_near": {
+          "triangles": 572,
+          "active_triangles": 572,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 0.47164786874081455
+        },
+        "base_pelvis": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 1.0
+        },
+        "base_torso": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 1.0
+        },
+        "base_head": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 1.0
+        },
+        "hand_near": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 1.0
+        },
+        "arm_near": {
+          "triangles": 396,
+          "active_triangles": 396,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 0.9999999999999817
+        }
+      }
+    },
+    "arm_elevation": {
+      "joint_overlap_opaque_px_within_30px": {
+        "base_head:base_torso": 931,
+        "base_torso:base_pelvis": 2145,
+        "base_torso:arm_near": 1572,
+        "base_torso:arm_far": 1034,
+        "arm_near:hand_near": 359,
+        "arm_far:hand_far": 293,
+        "base_pelvis:leg_near": 1377,
+        "base_pelvis:leg_far": 1249,
+        "leg_near:foot_near": 754,
+        "leg_far:foot_far": 867
+      },
+      "angles_screen_deg_local_delta": {
+        "4": 45,
+        "7": -45,
+        "5": -25,
+        "8": 20
+      },
+      "active_inverted": 0,
+      "all_inverted": 0,
+      "parts": {
+        "hand_far": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 0.9999999999999994
+        },
+        "arm_far": {
+          "triangles": 342,
+          "active_triangles": 342,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 0.8498291456151952
+        },
+        "foot_far": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 1.0
+        },
+        "leg_far": {
+          "triangles": 524,
+          "active_triangles": 524,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 0.9999999999999793
+        },
+        "foot_near": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 1.0
+        },
+        "leg_near": {
+          "triangles": 572,
+          "active_triangles": 572,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 0.9999999999999836
+        },
+        "base_pelvis": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 1.0
+        },
+        "base_torso": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 1.0
+        },
+        "base_head": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 1.0
+        },
+        "hand_near": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 0.9999999999999993
+        },
+        "arm_near": {
+          "triangles": 396,
+          "active_triangles": 396,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 0.7821283722653055
+        }
+      }
+    },
+    "walk_like": {
+      "joint_overlap_opaque_px_within_30px": {
+        "base_head:base_torso": 931,
+        "base_torso:base_pelvis": 2145,
+        "base_torso:arm_near": 1700,
+        "base_torso:arm_far": 1273,
+        "arm_near:hand_near": 355,
+        "arm_far:hand_far": 290,
+        "base_pelvis:leg_near": 1370,
+        "base_pelvis:leg_far": 1245,
+        "leg_near:foot_near": 756,
+        "leg_far:foot_far": 864
+      },
+      "angles_screen_deg_local_delta": {
+        "4": -24,
+        "5": -25,
+        "7": 24,
+        "8": 15,
+        "10": 22,
+        "11": -20,
+        "13": -22,
+        "14": 32
+      },
+      "active_inverted": 0,
+      "all_inverted": 0,
+      "parts": {
+        "hand_far": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 0.9999999999999991
+        },
+        "arm_far": {
+          "triangles": 342,
+          "active_triangles": 342,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 0.8923069180313398
+        },
+        "foot_far": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 0.999999999999999
+        },
+        "leg_far": {
+          "triangles": 524,
+          "active_triangles": 524,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 0.6776140078246892
+        },
+        "foot_near": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 0.9999999999999998
+        },
+        "leg_near": {
+          "triangles": 572,
+          "active_triangles": 572,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 0.8295572146362882
+        },
+        "base_pelvis": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 1.0
+        },
+        "base_torso": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 1.0
+        },
+        "base_head": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 1.0
+        },
+        "hand_near": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 1.0000000000000007
+        },
+        "arm_near": {
+          "triangles": 396,
+          "active_triangles": 396,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 0.7821283722652919
+        }
+      }
+    },
+    "jump_like": {
+      "joint_overlap_opaque_px_within_30px": {
+        "base_head:base_torso": 931,
+        "base_torso:base_pelvis": 2145,
+        "base_torso:arm_near": 1579,
+        "base_torso:arm_far": 1081,
+        "arm_near:hand_near": 358,
+        "arm_far:hand_far": 291,
+        "base_pelvis:leg_near": 1373,
+        "base_pelvis:leg_far": 1243,
+        "leg_near:foot_near": 751,
+        "leg_far:foot_far": 868
+      },
+      "angles_screen_deg_local_delta": {
+        "4": 35,
+        "5": -45,
+        "7": -35,
+        "8": 45,
+        "10": 18,
+        "11": 55,
+        "13": -25,
+        "14": 58
+      },
+      "active_inverted": 0,
+      "all_inverted": 0,
+      "parts": {
+        "hand_far": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 0.9999999999999998
+        },
+        "arm_far": {
+          "triangles": 342,
+          "active_triangles": 342,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 0.6030194475318817
+        },
+        "foot_far": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 0.9999999999999986
+        },
+        "leg_far": {
+          "triangles": 524,
+          "active_triangles": 524,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 0.3787543155147733
+        },
+        "foot_near": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 1.0000000000000002
+        },
+        "leg_near": {
+          "triangles": 572,
+          "active_triangles": 572,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 0.47164786874080905
+        },
+        "base_pelvis": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 1.0
+        },
+        "base_torso": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 1.0
+        },
+        "base_head": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 1.0
+        },
+        "hand_near": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 1.0000000000000002
+        },
+        "arm_near": {
+          "triangles": 396,
+          "active_triangles": 396,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 0.5723770423987736
+        }
+      }
+    },
+    "elbow_90_stress": {
+      "joint_overlap_opaque_px_within_30px": {
+        "base_head:base_torso": 931,
+        "base_torso:base_pelvis": 2145,
+        "base_torso:arm_near": 1645,
+        "base_torso:arm_far": 1210,
+        "arm_near:hand_near": 357,
+        "arm_far:hand_far": 291,
+        "base_pelvis:leg_near": 1377,
+        "base_pelvis:leg_far": 1249,
+        "leg_near:foot_near": 754,
+        "leg_far:foot_far": 867
+      },
+      "angles_screen_deg_local_delta": {
+        "5": -90,
+        "8": 90
+      },
+      "active_inverted": 0,
+      "all_inverted": 0,
+      "parts": {
+        "hand_far": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 1.0
+        },
+        "arm_far": {
+          "triangles": 342,
+          "active_triangles": 342,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 0.13731473530684513
+        },
+        "foot_far": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 1.0
+        },
+        "leg_far": {
+          "triangles": 524,
+          "active_triangles": 524,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 0.9999999999999793
+        },
+        "foot_near": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 1.0
+        },
+        "leg_near": {
+          "triangles": 572,
+          "active_triangles": 572,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 0.9999999999999836
+        },
+        "base_pelvis": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 1.0
+        },
+        "base_torso": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 1.0
+        },
+        "base_head": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 1.0
+        },
+        "hand_near": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 1.0
+        },
+        "arm_near": {
+          "triangles": 396,
+          "active_triangles": 396,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 0.12376979221823137
+        }
+      }
+    },
+    "knee_90_stress": {
+      "joint_overlap_opaque_px_within_30px": {
+        "base_head:base_torso": 931,
+        "base_torso:base_pelvis": 2145,
+        "base_torso:arm_near": 1645,
+        "base_torso:arm_far": 1210,
+        "arm_near:hand_near": 357,
+        "arm_far:hand_far": 291,
+        "base_pelvis:leg_near": 1377,
+        "base_pelvis:leg_far": 1249,
+        "leg_near:foot_near": 754,
+        "leg_far:foot_far": 867
+      },
+      "angles_screen_deg_local_delta": {
+        "11": 90,
+        "14": 90
+      },
+      "active_inverted": 0,
+      "all_inverted": 0,
+      "parts": {
+        "hand_far": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 1.0
+        },
+        "arm_far": {
+          "triangles": 342,
+          "active_triangles": 342,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 0.9999999999999875
+        },
+        "foot_far": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 1.0
+        },
+        "leg_far": {
+          "triangles": 524,
+          "active_triangles": 524,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 0.06057023972591387
+        },
+        "foot_near": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 1.0
+        },
+        "leg_near": {
+          "triangles": 572,
+          "active_triangles": 572,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 0.13602584286244662
+        },
+        "base_pelvis": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 1.0
+        },
+        "base_torso": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 1.0
+        },
+        "base_head": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 1.0
+        },
+        "hand_near": {
+          "triangles": 2,
+          "active_triangles": 2,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 1.0
+        },
+        "arm_near": {
+          "triangles": 396,
+          "active_triangles": 396,
+          "inverted_or_degenerate": 0,
+          "active_inverted_or_degenerate": 0,
+          "min_signed_area_ratio_active": 0.9999999999999817
+        }
+      }
+    }
+  }
+}

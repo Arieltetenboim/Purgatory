@@ -34,14 +34,15 @@ common → dev_runtime → dev_hub
 dev_hub → skeleton  (Humanoid v0 authoring-template export only; not a runtime path)
 skeleton  (presentation math; client debug draw in S2; must not enter simulation/server/protocol)
 animation → skeleton  (clip sampling only; client and animation_lab may depend; must not enter simulation/server/protocol)
-animation_lab → animation + skeleton  (eframe authoring; Hub-launched; must not enter simulation/server/protocol/client)
+animation_lab → animation + skeleton + character_presentation  (eframe authoring; Hub-launched; must not enter simulation/server/protocol/client)
 ```
 
 The client also depends on `purgatory-simulation` for local simulation/presentation where currently required by the repository. That dependency does not make the client authoritative and does not by itself require client prediction. S2: `client → skeleton` for debug presentation only. A1: `client → animation` for clip sampling only.
 
 - `purgatory-skeleton` must not depend on `winit`, `wgpu`, `egui`, Quinn, Tokio, `purgatory-simulation`, `purgatory-server`, `purgatory-protocol`, or `purgatory-client`. Simulation, server, protocol, common, and `purgatory-dev-runtime` must not depend on `purgatory-skeleton`. `purgatory-dev-hub` may depend on it for the Humanoid v0 authoring-template exporter only.
 - `purgatory-animation` may depend only on `purgatory-skeleton`. It must not depend on `winit`, `wgpu`, `egui`, Quinn, Tokio, simulation, server, protocol, content, common, or client. Simulation, server, protocol, and common must not depend on `purgatory-animation`.
-- `purgatory-animation-lab` may depend on `purgatory-animation`, `purgatory-skeleton`, eframe, and egui. It must not depend on client, server, simulation, protocol, content, common, Quinn, Tokio, or wgpu. Hub/dev_runtime spawn the lab exe; they must not depend on `purgatory-animation`.
+- `purgatory-animation-lab` may depend on `purgatory-animation`, `purgatory-skeleton`, `purgatory-character-presentation`, eframe, and egui. It must not depend on client, server, simulation, protocol, content, common, Quinn, Tokio, or wgpu. Hub/dev_runtime spawn the lab exe; they must not depend on `purgatory-animation`.
+- `purgatory-character-presentation` may depend on `purgatory-skeleton` (and JSON parsing for Master V1 mesh). It must not depend on client, server, simulation, protocol, Quinn, Tokio, wgpu, egui, or eframe. Client and Animation Lab may depend on it for shared Master V1 retarget + CPU LBS.
 - `purgatory-simulation` must not depend on `winit`, `wgpu`, renderer code, UI, OS window APIs, Quinn, or Tokio.
 - `purgatory-dev-runtime` must not depend on `purgatory-client`, `purgatory-simulation`, Quinn, egui, winit, or wgpu. Ready is spawned `purgatory-load --probe`, not a second protocol stack.
 - `purgatory-server` must not depend on `winit`, `wgpu`, `egui`, or `purgatory-client`.

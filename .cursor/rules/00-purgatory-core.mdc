@@ -28,6 +28,7 @@ PURGATORY is a custom-built native 2D side-scrolling MMORPG. This repository is 
 | `crates/persistence` | `purgatory-persistence` | File-backed character identity and persistent character state |
 | `crates/skeleton` | `purgatory-skeleton` | Presentation skeleton math (Definition + local Pose → world Pose). No GPU, simulation, or network. |
 | `crates/animation` | `purgatory-animation` | Presentation clip sampling (AnimationClip + sample → LocalPose). Depends only on `purgatory-skeleton`. |
+| `crates/character_presentation` | `purgatory-character-presentation` | Shared Master V1 retarget + CPU LBS (no GPU). Client + Animation Lab. |
 | `crates/dev_runtime` | `purgatory-dev-runtime` | Headless Developer Hub orchestration (no GUI) |
 | `tools/content_validator` | `purgatory-content-validator` | Content validation tool |
 | `tools/animation_lab` | `purgatory-animation-lab` | Standalone A7.0 Animation Lab (eframe; Hub-launched; ADR-0058) |

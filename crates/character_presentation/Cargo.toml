@@ -1,0 +1,15 @@
+[package]
+name = "purgatory-character-presentation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Shared Development Master V1 character presentation math (retarget + LBS). No GPU, networking, or authoring UI."
+
+[dependencies]
+purgatory-skeleton = { path = "../skeleton" }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

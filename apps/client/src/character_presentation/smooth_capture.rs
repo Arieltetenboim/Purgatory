@@ -53,6 +53,14 @@ struct FullBodyShot {
     grounded: bool,
     attack: bool,
     sample_t: f32,
+    /// When true, append Humanoid v0 skeleton overlay quads on top of the body.
+    skeleton_overlay: bool,
+    /// Controlled near-elbow flexion (radians). `None` leaves the sampled clip.
+    elbow_radians: Option<f32>,
+    /// Controlled near-knee flexion (radians). `None` leaves the sampled clip.
+    knee_radians: Option<f32>,
+    /// Controlled torso twist (radians). `None` leaves the sampled clip.
+    torso_radians: Option<f32>,
 }
 
 struct CaptureApp {
@@ -238,116 +246,119 @@ impl CaptureApp {
                 attack: true,
             },
         ];
-        let directory = std::path::Path::new("/opt/cursor/artifacts");
-        std::fs::create_dir_all(directory).map_err(|err| err.to_string())?;
+        let directory = std::env::var_os("PURGATORY_CAPTURE_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../target/anatomy_captures")
+            });
+        std::fs::create_dir_all(&directory).map_err(|err| err.to_string())?;
+        let directory = directory.as_path();
         for shot in shots {
             self.save_shot(renderer, directory, &shot)?;
         }
-        let full_body_directory = directory.join("full-body-v1");
-        std::fs::create_dir_all(&full_body_directory).map_err(|err| err.to_string())?;
-        let full_body_shots = [
+        // Retired Full-Body V1 appearance captures are no longer maintained.
+        let ref_shot = |name, appearance| FullBodyShot {
+            name,
+            appearance,
+            facing: Facing::Right,
+            velocity: [0.0, 0.0],
+            grounded: true,
+            attack: false,
+            sample_t: 0.0,
+            skeleton_overlay: false,
+            elbow_radians: None,
+            knee_radians: None,
+            torso_radians: None,
+        };
+        let master_directory = directory.join("master-v1");
+        std::fs::create_dir_all(&master_directory).map_err(|err| err.to_string())?;
+        let master_shots = [
+            ref_shot("master_neutral_right", FullBodyAppearance::MasterV1),
             FullBodyShot {
-                name: "base_reference_right",
-                appearance: FullBodyAppearance::Base,
-                facing: Facing::Right,
-                velocity: [0.0, 0.0],
-                grounded: true,
-                attack: false,
-                sample_t: 0.0,
+                name: "master_neutral_left",
+                facing: Facing::Left,
+                ..ref_shot("master_neutral_left", FullBodyAppearance::MasterV1)
             },
             FullBodyShot {
-                name: "cloth_reference_right",
-                appearance: FullBodyAppearance::Cloth,
-                facing: Facing::Right,
-                velocity: [0.0, 0.0],
-                grounded: true,
-                attack: false,
-                sample_t: 0.0,
+                name: "master_elbow_60",
+                elbow_radians: Some(60.0_f32.to_radians()),
+                ..ref_shot("master_elbow_60", FullBodyAppearance::MasterV1)
             },
             FullBodyShot {
-                name: "armored_reference_right",
-                appearance: FullBodyAppearance::Armored,
-                facing: Facing::Right,
-                velocity: [0.0, 0.0],
-                grounded: true,
-                attack: false,
-                sample_t: 0.0,
+                name: "master_elbow_90",
+                elbow_radians: Some(90.0_f32.to_radians()),
+                ..ref_shot("master_elbow_90", FullBodyAppearance::MasterV1)
             },
             FullBodyShot {
-                name: "armored_walk_right",
-                appearance: FullBodyAppearance::Armored,
+                name: "master_knee_90",
+                knee_radians: Some(90.0_f32.to_radians()),
+                ..ref_shot("master_knee_90", FullBodyAppearance::MasterV1)
+            },
+            FullBodyShot {
+                name: "master_walk_right",
+                appearance: FullBodyAppearance::MasterV1,
                 facing: Facing::Right,
                 velocity: [1.0, 0.0],
                 grounded: true,
                 attack: false,
                 sample_t: 0.18,
+                skeleton_overlay: false,
+                elbow_radians: None,
+                knee_radians: None,
+                torso_radians: None,
             },
             FullBodyShot {
-                name: "armored_jump_right",
-                appearance: FullBodyAppearance::Armored,
+                name: "master_jump",
+                appearance: FullBodyAppearance::MasterV1,
                 facing: Facing::Right,
                 velocity: [0.0, 2.0],
                 grounded: false,
                 attack: false,
                 sample_t: 0.12,
+                skeleton_overlay: false,
+                elbow_radians: None,
+                knee_radians: None,
+                torso_radians: None,
             },
             FullBodyShot {
-                name: "armored_attack_right",
-                appearance: FullBodyAppearance::Armored,
+                name: "master_attack",
+                appearance: FullBodyAppearance::MasterV1,
                 facing: Facing::Right,
                 velocity: [0.0, 0.0],
                 grounded: true,
                 attack: true,
-                sample_t: 0.18,
+                sample_t: 0.20,
+                skeleton_overlay: false,
+                elbow_radians: None,
+                knee_radians: None,
+                torso_radians: None,
             },
             FullBodyShot {
-                name: "armored_walk_left",
-                appearance: FullBodyAppearance::Armored,
+                name: "master_torso_35",
+                torso_radians: Some(35.0_f32.to_radians()),
+                ..ref_shot("master_torso_35", FullBodyAppearance::MasterV1)
+            },
+            FullBodyShot {
+                name: "master_torso_35_left",
                 facing: Facing::Left,
-                velocity: [-1.0, 0.0],
-                grounded: true,
-                attack: false,
-                sample_t: 0.18,
+                torso_radians: Some(35.0_f32.to_radians()),
+                ..ref_shot("master_torso_35_left", FullBodyAppearance::MasterV1)
             },
             FullBodyShot {
-                name: "armored_walk_transition_a",
-                appearance: FullBodyAppearance::Armored,
-                facing: Facing::Right,
-                velocity: [1.0, 0.0],
-                grounded: true,
-                attack: false,
-                sample_t: 0.05,
+                name: "master_ground_align_right",
+                skeleton_overlay: true,
+                ..ref_shot("master_ground_align_right", FullBodyAppearance::MasterV1)
             },
             FullBodyShot {
-                name: "armored_walk_transition_b",
-                appearance: FullBodyAppearance::Armored,
-                facing: Facing::Right,
-                velocity: [1.0, 0.0],
-                grounded: true,
-                attack: false,
-                sample_t: 0.35,
-            },
-            FullBodyShot {
-                name: "base_jump_bare_feet",
-                appearance: FullBodyAppearance::Base,
-                facing: Facing::Right,
-                velocity: [0.0, 2.0],
-                grounded: false,
-                attack: false,
-                sample_t: 0.12,
-            },
-            FullBodyShot {
-                name: "base_depth_right",
-                appearance: FullBodyAppearance::Base,
-                facing: Facing::Right,
-                velocity: [0.0, 0.0],
-                grounded: true,
-                attack: false,
-                sample_t: 0.0,
+                name: "master_ground_align_left",
+                facing: Facing::Left,
+                skeleton_overlay: true,
+                ..ref_shot("master_ground_align_left", FullBodyAppearance::MasterV1)
             },
         ];
-        for shot in full_body_shots {
-            self.save_full_body_shot(renderer, &full_body_directory, &shot)?;
+        for shot in master_shots {
+            self.save_full_body_shot(renderer, &master_directory, &shot)?;
         }
         Ok(())
     }
@@ -377,17 +388,19 @@ impl CaptureApp {
         }
         set.sync([(key, state)], &self.registry, shot.sample_t);
         let entry = set.get(key).ok_or("presentation entry missing")?;
+        let scale = crate::skeleton_debug::CHARACTER_VISUAL_SCALE_115;
         let draw = presentation_draw_with_assets(
             set.bone_map(),
             entry,
             &self.assets,
             &self.pack,
-            crate::skeleton_debug::CHARACTER_VISUAL_SCALE_115,
+            scale,
             true,
             PresentationView::Side,
             0,
             ArmPrototypeParams {
                 full_body: shot.appearance,
+                forearm_radians: shot.elbow_radians,
                 ..ArmPrototypeParams::default()
             },
         );
@@ -397,15 +410,71 @@ impl CaptureApp {
                 shot.name, draw.regions_built, draw.regions_requested
             ));
         }
+        let mut quads = draw.quads;
         let mut meshes = Vec::new();
         if let Some(mesh) = draw.mesh {
             meshes.push(mesh);
         }
         meshes.extend(draw.extra_meshes);
+
+        // Joint inspect: rebuild from a controlled local pose when requested.
+        let mut overlay_world = None;
+        let needs_pose_override =
+            shot.knee_radians.is_some() || shot.torso_radians.is_some() || shot.skeleton_overlay;
+        if needs_pose_override {
+            let def = purgatory_skeleton::humanoid_v0();
+            let mut local = entry.prepared().local.clone();
+            if let Some(knee) = shot.knee_radians {
+                local
+                    .get_mut(purgatory_skeleton::LOWER_LEG_FRONT)
+                    .ok_or("lower_leg_front")?
+                    .rotation = knee;
+            }
+            if let Some(elbow) = shot.elbow_radians {
+                local
+                    .get_mut(purgatory_skeleton::LOWER_ARM_FRONT)
+                    .ok_or("lower_arm_front")?
+                    .rotation = elbow;
+            }
+            if let Some(torso) = shot.torso_radians {
+                local
+                    .get_mut(purgatory_skeleton::TORSO)
+                    .ok_or("torso")?
+                    .rotation = torso;
+            }
+            let mut world = purgatory_skeleton::WorldPose::new(def);
+            purgatory_skeleton::evaluate(def, &local, &mut world)
+                .map_err(|err| format!("{} evaluate: {err:?}", shot.name))?;
+            if shot.knee_radians.is_some() || shot.torso_radians.is_some() {
+                let flexed = super::full_body::draw(
+                    &self.assets,
+                    &world,
+                    scale,
+                    shot.facing,
+                    shot.appearance,
+                )
+                .ok_or_else(|| format!("{} flexed full-body draw failed", shot.name))?;
+                quads = flexed.quads;
+                meshes = flexed.meshes;
+            }
+            overlay_world = Some(world);
+        }
+
+        if shot.skeleton_overlay {
+            let world = overlay_world.as_ref().unwrap_or(entry.prepared().world);
+            quads.extend(crate::skeleton_debug::skeleton_overlay_quads(
+                purgatory_skeleton::humanoid_v0(),
+                world,
+                scale,
+                true,
+                false,
+            ));
+        }
+
         let camera = Camera::from_physical_pixels_with_height(WIDTH, HEIGHT, 2.0, [0.0, 1.22])
             .ok_or("camera")?;
         renderer.set_camera(camera);
-        let status = renderer.render(draw.quads.as_slice(), &meshes, &[], 1.0, |_| Vec::new());
+        let status = renderer.render(quads.as_slice(), &meshes, &[], 1.0, |_| Vec::new());
         if !matches!(status, FrameStatus::Drawn | FrameStatus::NeedsReconfigure) {
             return Err(format!("{} render status {status:?}", shot.name));
         }
@@ -418,7 +487,7 @@ impl CaptureApp {
             .save(directory.join(format!("{}.png", shot.name)))
             .map_err(|err| format!("{} save: {err}", shot.name))?;
         eprintln!(
-            "FULL_BODY shot={} appearance={:?} facing={:?} activity={:?} rigid={} smooth={} weighted={} verts={} indices={} runs_upper={} deform_us={} prepare_us={} submit_us={} renderer=software_vm_not_native_gpu",
+            "FULL_BODY shot={} appearance={:?} facing={:?} activity={:?} rigid={} smooth={} weighted={} verts={} indices={} runs_upper={} deform_us={} prepare_us={} submit_us={} overlay={} renderer=software_vm_not_native_gpu",
             shot.name,
             shot.appearance,
             shot.facing,
@@ -432,6 +501,7 @@ impl CaptureApp {
             draw.skin_us,
             draw.prepare_us,
             renderer.last_submit_us(),
+            shot.skeleton_overlay,
         );
         Ok(())
     }

@@ -22,8 +22,8 @@ use super::state::Facing;
 use super::state::PresentationView;
 use super::weighted_mesh::{
     ArmEquipment, ArmMeshKind, ArmPrototypeMode, ArmPrototypeParams, ArmSkinMetrics, BRACER_LOCAL,
-    FrontArmDraw, PAULDRON_LOCAL, SkinOptions, SkinnedArm, SkinnedSample, apply_arm_diagnostic,
-    front_arm_draw_kind, near_arm_mesh, near_arm_segments, skin_reused,
+    FrontArmDraw, PAULDRON_LOCAL, SkinOptions, SkinnedArm, SkinnedSample, front_arm_draw_kind,
+    near_arm_mesh, near_arm_segments, skin_reused,
 };
 use crate::asset_runtime::{AssetRuntime, ResolvedVisual};
 use crate::character_assets::CharacterVisualPack;
@@ -193,7 +193,11 @@ pub fn presentation_debug_quads_with_assets(
         draw_body,
         view,
         headwear_cell,
-        ArmPrototypeParams::default(),
+        // Base-pack / equipment debug quads — not Master V1 (requires its own assets).
+        ArmPrototypeParams {
+            full_body: super::full_body::FullBodyAppearance::Legacy,
+            ..ArmPrototypeParams::default()
+        },
     )
     .quads
 }
@@ -210,6 +214,33 @@ pub(crate) fn presentation_draw_with_assets(
     headwear_cell: u8,
     params: ArmPrototypeParams,
 ) -> CharacterDraw {
+    presentation_draw_with_assets_calib(
+        bone_map,
+        entry,
+        assets,
+        visual_pack,
+        preview_scale,
+        draw_body,
+        view,
+        headwear_cell,
+        params,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn presentation_draw_with_assets_calib(
+    bone_map: BoneTargetMap,
+    entry: &CharacterPresentationEntry,
+    assets: &AssetRuntime,
+    visual_pack: &CharacterVisualPack,
+    preview_scale: f32,
+    draw_body: bool,
+    view: PresentationView,
+    headwear_cell: u8,
+    params: ArmPrototypeParams,
+    calib: Option<&super::attachment_calib::AttachmentCalibSnapshot>,
+) -> CharacterDraw {
     let started = Instant::now();
     if !draw_body {
         return empty_draw(started, 0);
@@ -218,15 +249,37 @@ pub(crate) fn presentation_draw_with_assets(
     let owned = overridden_world(entry, params);
     let world = owned.as_ref().unwrap_or(prepared.world);
     if params.full_body != super::full_body::FullBodyAppearance::Legacy {
-        let Some(mut full) = super::full_body::draw(
+        let Some(mut full) = super::full_body::draw_with_calib(
             assets,
             world,
             preview_scale,
             entry.state().facing,
             params.full_body,
+            calib,
         ) else {
             return empty_draw(started, 0);
         };
+        if params.isolate_limb {
+            isolate_full_body_limb(&mut full, assets, params.full_body, params.limb_target);
+        }
+        if params.landmarks || params.connection_boundaries {
+            full.quads.extend(full_body_connection_markers(
+                world,
+                preview_scale,
+                entry.state().facing,
+                params.limb_target,
+                params.landmarks,
+                params.connection_boundaries,
+            ));
+        }
+        if let Some(calib) = calib.filter(|c| c.enabled) {
+            full.quads.extend(super::attachment_calib::calib_markers(
+                world,
+                preview_scale,
+                entry.state().facing,
+                calib.resolve(calib.selected),
+            ));
+        }
         let mut wireframe_skipped = false;
         let mut wireframe_sampled = false;
         let mut wireframe_shown = 0u32;
@@ -687,17 +740,217 @@ fn mirrored_quad(
     }
 }
 
+fn isolate_full_body_limb(
+    full: &mut super::full_body::FullBodyDraw,
+    assets: &AssetRuntime,
+    appearance: super::full_body::FullBodyAppearance,
+    limb: super::weighted_mesh::LimbTarget,
+) {
+    let texture = if appearance == super::full_body::FullBodyAppearance::MasterV1 {
+        super::master_v1::texture(assets, super::master_v1::limb_asset_id(limb))
+    } else {
+        let layer = super::full_body::FullBodyLayer::for_limb(limb);
+        super::full_body::texture(assets, layer.asset_id(appearance))
+    };
+    full.meshes.retain(|mesh| Some(mesh.texture) == texture);
+    if let Some(mesh) = full.meshes.first_mut() {
+        // The isolated mesh is now drawn without any of the original rigid quads.
+        mesh.before_quad = 0;
+        full.vertices = mesh.vertices.len() as u32;
+        full.indices = mesh.indices.len() as u32;
+    }
+    full.smooth_regions = full.meshes.len() as u32;
+    full.quads.clear();
+    full.rigid_regions = 0;
+    full.draw_runs_upper_bound = full.meshes.len() as u32;
+}
+
+fn full_body_connection_markers(
+    world: &purgatory_skeleton::WorldPose,
+    preview_scale: f32,
+    facing: Facing,
+    limb: super::weighted_mesh::LimbTarget,
+    landmarks: bool,
+    boundaries: bool,
+) -> Vec<DrawQuad> {
+    use super::full_body::connect;
+    use purgatory_skeleton::{
+        FOOT_BACK, FOOT_FRONT, HAND_BACK, HAND_FRONT, LOWER_ARM_BACK, LOWER_ARM_FRONT,
+        LOWER_LEG_BACK, LOWER_LEG_FRONT, ROOT, UPPER_ARM_BACK, UPPER_ARM_FRONT, UPPER_LEG_BACK,
+        UPPER_LEG_FRONT,
+    };
+    let scale = crate::skeleton_debug::sanitize_preview_scale(preview_scale);
+    let root = world.get(ROOT).map(|t| t.translation).unwrap_or([0.0, 0.0]);
+    let ppu = 600.0_f32;
+    // Tip pivot + painted cuff lip (art px) + measured opaque width at the lip.
+    // Hands also carry a local bind rotation so the wrist axis follows the forearm.
+    let (bones, tip_pivot, cuff_lip, tip_width_px, local_rot) = match limb {
+        super::weighted_mesh::LimbTarget::NearArm => (
+            [UPPER_ARM_FRONT, LOWER_ARM_FRONT, HAND_FRONT],
+            connect::HAND_NEAR,
+            // Left wrist stump lip (outside the inset pivot) for displacement viz.
+            [8.0_f32, 43.0],
+            connect::HAND_NEAR_WIDTH_PX,
+            connect::HAND_NEAR_LOCAL_ROT,
+        ),
+        super::weighted_mesh::LimbTarget::FarArm => (
+            [UPPER_ARM_BACK, LOWER_ARM_BACK, HAND_BACK],
+            connect::HAND_FAR,
+            [8.0, 45.0],
+            connect::HAND_FAR_WIDTH_PX,
+            connect::HAND_FAR_LOCAL_ROT,
+        ),
+        super::weighted_mesh::LimbTarget::NearLeg => (
+            [UPPER_LEG_FRONT, LOWER_LEG_FRONT, FOOT_FRONT],
+            connect::FOOT_NEAR,
+            [40.0, 6.0],
+            connect::FOOT_NEAR_WIDTH_PX,
+            0.0,
+        ),
+        super::weighted_mesh::LimbTarget::FarLeg => (
+            [UPPER_LEG_BACK, LOWER_LEG_BACK, FOOT_BACK],
+            connect::FOOT_FAR,
+            [39.0, 6.0],
+            connect::FOOT_FAR_WIDTH_PX,
+            0.0,
+        ),
+    };
+    let joint_color = [0.2, 0.85, 1.0, 0.95];
+    let authored_color = [1.0, 0.85, 0.2, 0.95];
+    let boundary_color = [1.0, 0.35, 0.75, 0.70];
+    let overlap_color = [0.35, 1.0, 0.45, 0.75];
+    let mut quads = Vec::new();
+
+    let mirror = |p: [f32; 2]| -> [f32; 2] {
+        if facing == Facing::Left {
+            [root[0] * 2.0 - p[0], p[1]]
+        } else {
+            p
+        }
+    };
+
+    // Rigid-art pixel → world, matching `full_body::push_rigid` local axes:
+    // +X right in texture, +Y toward texture top (pivot_y - py), plus local bind rot.
+    let art_to_world =
+        |xf: &purgatory_skeleton::BoneTransform, pivot: [f32; 2], px: [f32; 2], extra_rot: f32| {
+            let local = [
+                (px[0] - pivot[0]) / ppu * scale,
+                (pivot[1] - px[1]) / ppu * scale,
+            ];
+            let rot = xf.rotation + extra_rot;
+            let (s, c) = rot.sin_cos();
+            let rotated = [local[0] * c - local[1] * s, local[0] * s + local[1] * c];
+            let bone = scale_about_root(xf.translation, root, scale);
+            mirror([bone[0] + rotated[0], bone[1] + rotated[1]])
+        };
+
+    // 1) Skeletal joint positions + local orientation (renderer bones).
+    for bone in bones {
+        let Some(xf) = world.get(bone) else {
+            continue;
+        };
+        let center = mirror(scale_about_root(xf.translation, root, scale));
+        if landmarks {
+            quads.push(DrawQuad::rect(
+                center,
+                [0.022 * scale, 0.022 * scale],
+                joint_color,
+            ));
+        }
+        if boundaries {
+            let angle = if facing == Facing::Left {
+                std::f32::consts::PI - xf.rotation
+            } else {
+                xf.rotation
+            };
+            quads.push(DrawQuad::oriented(
+                center,
+                [0.045 * scale, 0.006 * scale],
+                [0.0, 0.0],
+                angle,
+                [joint_color[0], joint_color[1], joint_color[2], 0.85],
+            ));
+        }
+    }
+
+    let tip_bone = bones[2];
+    let Some(xf) = world.get(tip_bone) else {
+        return quads;
+    };
+    let joint = mirror(scale_about_root(xf.translation, root, scale));
+    // 2) Transformed authored cuff landmark (lip pixel through the same rigid xform).
+    let lip_world = art_to_world(&xf, tip_pivot, cuff_lip, local_rot);
+    if landmarks {
+        quads.push(DrawQuad::rect(
+            lip_world,
+            [0.016 * scale, 0.016 * scale],
+            authored_color,
+        ));
+    }
+
+    let angle = if facing == Facing::Left {
+        std::f32::consts::PI - (xf.rotation + local_rot)
+    } else {
+        xf.rotation + local_rot
+    };
+    if boundaries {
+        // 3) Measured opaque connection width at the cuff lip, bone-oriented.
+        let width_wu = (tip_width_px / ppu) * scale;
+        quads.push(DrawQuad::oriented(
+            lip_world,
+            [width_wu, 0.010 * scale],
+            [0.0, 0.0],
+            angle + std::f32::consts::FRAC_PI_2,
+            boundary_color,
+        ));
+        // 4) Intended overlap along the tip tangent (chain covers this span).
+        let overlap = connect::TIP_OVERLAP_WU * scale;
+        quads.push(DrawQuad::oriented(
+            joint,
+            [overlap, 0.008 * scale],
+            [0.0, 0.0],
+            angle,
+            overlap_color,
+        ));
+    }
+
+    // 5) Measured displacement: skeletal tip joint → transformed cuff landmark.
+    if landmarks {
+        let dx = lip_world[0] - joint[0];
+        let dy = lip_world[1] - joint[1];
+        let dist = dx.hypot(dy);
+        if dist > 1.0e-5 {
+            quads.push(DrawQuad::oriented(
+                [
+                    (joint[0] + lip_world[0]) * 0.5,
+                    (joint[1] + lip_world[1]) * 0.5,
+                ],
+                [dist, 0.005 * scale],
+                [0.0, 0.0],
+                dy.atan2(dx),
+                [1.0, 0.55, 0.15, 0.9],
+            ));
+        }
+    }
+    quads
+}
+
 fn overridden_world(
     entry: &CharacterPresentationEntry,
     params: ArmPrototypeParams,
 ) -> Option<purgatory_skeleton::WorldPose> {
-    let forearm = params.forearm_radians.or_else(|| params.elbow.radians());
-    if forearm.is_none() && params.hand_wander.is_none() && !params.depth_sample {
+    let joint = params.forearm_radians.or_else(|| params.elbow.radians());
+    if joint.is_none() && params.hand_wander.is_none() && !params.depth_sample {
         return None;
     }
     let def = purgatory_skeleton::humanoid_v0();
     let mut local = entry.prepared().local.clone();
-    apply_arm_diagnostic(&mut local, forearm, params.hand_wander);
+    super::weighted_mesh::apply_limb_diagnostic(
+        &mut local,
+        params.limb_target,
+        joint,
+        params.hand_wander,
+    );
     if params.depth_sample {
         let mut depth = purgatory_animation::DepthPose::zeros(def.bone_count());
         depth.set(purgatory_skeleton::UPPER_ARM_FRONT, 60.0_f32.to_radians());
@@ -1290,6 +1543,13 @@ mod tests {
         }
     }
 
+    fn legacy_arm_params() -> super::super::weighted_mesh::ArmPrototypeParams {
+        super::super::weighted_mesh::ArmPrototypeParams {
+            full_body: super::super::full_body::FullBodyAppearance::Legacy,
+            ..super::super::weighted_mesh::ArmPrototypeParams::default()
+        }
+    }
+
     #[test]
     fn baseline_bind_character_bounds_and_prototype_toggle() {
         use purgatory_content::{LoadMode, default_content_root, load_registry};
@@ -1419,7 +1679,7 @@ mod tests {
                 mode: ArmPrototypeMode::Weighted,
                 mesh: crate::character_presentation::ArmMeshKind::Diagnostic,
                 diagnostic: Some(texture),
-                ..ArmPrototypeParams::default()
+                ..legacy_arm_params()
             },
         );
         let rigid = presentation_draw_with_assets(
@@ -1434,7 +1694,7 @@ mod tests {
             ArmPrototypeParams {
                 mode: ArmPrototypeMode::DiagnosticRigid,
                 diagnostic: Some(texture),
-                ..ArmPrototypeParams::default()
+                ..legacy_arm_params()
             },
         );
         let original = presentation_draw_with_assets(
@@ -1446,7 +1706,7 @@ mod tests {
             true,
             PresentationView::Side,
             0,
-            ArmPrototypeParams::default(),
+            legacy_arm_params(),
         );
         assert!(weighted.mesh.is_some());
         assert!(rigid.mesh.is_none());
@@ -1464,7 +1724,7 @@ mod tests {
             true,
             PresentationView::Side,
             0,
-            ArmPrototypeParams::default(),
+            legacy_arm_params(),
         );
         assert!(again.mesh.is_none());
         assert_eq!(again.quads.len(), original.quads.len());
@@ -1482,7 +1742,7 @@ mod tests {
                 mesh: crate::character_presentation::ArmMeshKind::Diagnostic,
                 diagnostic: Some(texture),
                 equipment: ArmEquipment::Full,
-                ..ArmPrototypeParams::default()
+                ..legacy_arm_params()
             },
         );
         assert!(equipped.mesh.is_some());
@@ -1499,7 +1759,7 @@ mod tests {
             0,
             ArmPrototypeParams {
                 equipment: ArmEquipment::Full,
-                ..ArmPrototypeParams::default()
+                ..legacy_arm_params()
             },
         );
         assert!(rigid_equipped.mesh.is_none());
@@ -1516,7 +1776,7 @@ mod tests {
             ArmPrototypeParams {
                 mode: ArmPrototypeMode::Weighted,
                 diagnostic: Some(texture),
-                ..ArmPrototypeParams::default()
+                ..legacy_arm_params()
             },
         );
         assert!(smooth.mesh.is_some());
@@ -1547,7 +1807,7 @@ mod tests {
                 mode: ArmPrototypeMode::Weighted,
                 diagnostic: Some(texture),
                 equipment: ArmEquipment::Full,
-                ..ArmPrototypeParams::default()
+                ..legacy_arm_params()
             },
         );
         assert_eq!(smooth_equipped.mesh_vertices, smooth.mesh_vertices);
@@ -1615,7 +1875,7 @@ mod tests {
         let scale = CHARACTER_VISUAL_SCALE_115;
         let elbow = crate::character_presentation::ElbowInspect::Deg90;
 
-        let rigid = ArmPrototypeParams::default();
+        let rigid = legacy_arm_params();
         let diagnostic = ArmPrototypeParams {
             mode: ArmPrototypeMode::Weighted,
             mesh: ArmMeshKind::Diagnostic,
@@ -1624,7 +1884,7 @@ mod tests {
             validate_geometry: true,
             diagnostic: Some(texture),
             quad_budget: MAX_QUADS,
-            ..ArmPrototypeParams::default()
+            ..legacy_arm_params()
         };
         let smooth = ArmPrototypeParams {
             mode: ArmPrototypeMode::Weighted,
@@ -1634,7 +1894,7 @@ mod tests {
             validate_geometry: true,
             diagnostic: Some(texture),
             quad_budget: MAX_QUADS,
-            ..ArmPrototypeParams::default()
+            ..legacy_arm_params()
         };
         let smooth_wire = ArmPrototypeParams {
             wireframe: true,

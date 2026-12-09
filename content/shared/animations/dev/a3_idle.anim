@@ -3,8 +3,8 @@ duration 12.00
 loop Loop
 
 track pelvis
-ty 0.00 0.400 Linear
-ty 12.00 0.400 Linear
+ty 0.00 0.370 Linear
+ty 12.00 0.370 Linear
 rot 0.00 0.000 Linear
 rot 12.00 0.000 Linear
 endtrack

@@ -158,7 +158,7 @@ S3+ adapter tests (client): bind to a presented root without ticking `World` bon
 
 ## Relationship to current presentation
 
-S2 evaluates **one** Humanoid v0 on the **local presented pose** (same `frame_local.presented` used by the player AABB). The adapter maps AABB center → skeleton root near the body feet (`center.y - PLAYER_HALF_EXTENTS[1] + CHARACTER_COLLISION_FOOT_OVERLAP`). The positive overlap (currently `0.1762` world units) is presentation-only and is calibrated so the current base character sole aligns with the player AABB bottom at the normal 1.15 presentation scale; skeleton rest proportions stay independent of collision.
+S2 evaluates **one** Humanoid v0 on the **local presented pose** (same `frame_local.presented` used by the player AABB). The adapter maps AABB center → skeleton root near the body feet (`center.y - PLAYER_HALF_EXTENTS[1] + CHARACTER_COLLISION_FOOT_OVERLAP`). The positive overlap (currently `0.008` world units) is presentation-only and is calibrated so the **Development Master V1** opaque sole aligns with the player AABB bottom at the normal 1.15 presentation scale (tolerance `SOLE_GROUND_ALIGN_TOLERANCE` = `0.02` wu). Skeleton rest proportions and gameplay `PLAYER_HALF_EXTENTS` stay independent of collision. The prior Full-Body V1 value (`0.141`) was retired with that presentation.
 
 Evaluate runs whenever that presented pose exists. Debug-draw is a separate client flag (`show_skeleton`); it is not an animation eligibility contract. Overlay `~` is not required to evaluate.
 
@@ -190,9 +190,36 @@ Durable read of that reference:
 - Shading stays restrained and mostly matte. Volume comes from the form, a local authored color, and a subtle pose-dependent shade. Those three stay distinct.
 - Clothing follows the anatomy. Cloth, leather, and rigid armor stay visually distinct. Rigid armor does not deform like skin.
 
-This note does not move mesh deformation into `purgatory-skeleton`. Character presentation stays in the client. One path keeps three deformation strategies: rigid pieces, a smooth two-bone chain, and weighted linear blend skinning for the 7×3 diagnostic mesh. The optimized arm proof remains the accepted 5×33 baseline. Full-Body Art-First V1 adds a calibrated 5×33 SmoothChain for each independently illustrated arm and leg. Calibration removes the source illustration's reference bend before applying the evaluated rig pose, so it does not apply the bend twice. The torso, pelvis, head, hair, hands, bare feet, boots, and rigid equipment use authored pivots. The torso and pelvis remain rigid with controlled overlap; V1 does not force limb deformation onto the core.
+This note does not move mesh deformation into `purgatory-skeleton`. Character presentation stays in the client. One path keeps three deformation strategies: rigid pieces, a shared SmoothChain kernel, and weighted linear blend skinning for the 7×3 diagnostic mesh. The optimized arm proof remains the accepted 5×33 baseline. Full-Body Art-First V1 uses that same calibrated 5×33 SmoothChain for each independently illustrated arm and leg (`smooth_chain.rs`). Calibration removes the source illustration's reference bend, then a smoothstep mid-joint heading applies the live pose once. The torso, pelvis, head, hair layers, hands, bare feet, boots, and rigid equipment use authored pivots at **600 px/wu**. Full-Body Art-First V1 still keeps the torso and pelvis as rigid overlapping cutouts; that is an appearance-path choice, not a license to let anatomical seams separate under pose.
+
+### Anatomical continuity contract
+
+Character presentation must behave as **one connected anatomical structure**, not as independently rotating sprites. Every body-region interface must keep its attachment coherent through translation, rotation, and deformation. Evaluate motion through the skeletal hierarchy, pivots, bind / inverse-bind transforms, and mesh weights. Do **not** hide incorrect joint behavior with per-frame translation offsets, fade, blur, or pose-specific patches.
+
+| Interface | Expected owner |
+|---|---|
+| Head–Neck / Neck–Torso | Head (and painted neck) follow the cervical join on `head` under `torso`. Humanoid v0 has no neck bone. |
+| Torso–Pelvis | Lower torso follows `pelvis`; upper torso follows `torso`; intermediate vertices blend. Waist stays connected while the chest rotates. |
+| Near/Far shoulder | Arm deformation preserves shoulder attachment volume on the upper-arm bone chain. |
+| Elbow / Knee | Adjacent-bone weighted blend or SmoothChain keeps continuous limb volume. |
+| Wrist / Ankle | Hands and feet remain attached about the anatomical tip joints. |
+| Near/Far hip | Legs remain connected to the pelvis through hierarchy + authored overlap / weights. |
+
+Deformation method is chosen per interface: rigid attachment, weighted linear blend, or SmoothChain are all valid when they satisfy the contract. Future clothing and Paper Doll equipment meshes must follow the same region deformation as the underlying body (shirt with torso–pelvis, sleeves with arms, trousers with hips/knees) without a separate offset system. Do not redesign the frozen Humanoid v0 topology to compensate for incorrect artwork, and do not rewrite artwork to conceal an incorrect transform.
+
+**Master V1 candidate:** `base_torso` is densified at load and weighted across `PELVIS`↔`TORSO` so the demonstrated waist separation under torso twist is owned by skinning, not by a runtime offset. Other Master V1 layers keep their package method (limb LBS, rigid tips) when that method already meets the contract.
+
+**Visual rig vs gameplay rig:** `BIND_*` rest translations are the canonical visual anatomy. They are presentation units, not collision extents. Foot grounding uses presentation-only `CHARACTER_COLLISION_FOOT_OVERLAP` for Master V1. Standing locomotion clips that key absolute `pelvis.ty` track the plant height. Weapon grip stays `ANCHOR_GRIP` / `SLOT_REST_WEAPON` on the hand. Equipment fits the corrected body; it does not define proportions. Do not resize gameplay collision to hide sole misalignment.
+
+**Active presentation:** Development Master V1 is the default selectable character presentation. Retired Full-Body V1 appearances (Base / Cloth / Armored) and the Legacy arm-prototype selector entry remain in code for shared SmoothChain / harness tests but are not offered in the developer appearance combo.
+
+**Hair layering:** use existing `SLOT_HAIR_BACK` then head then `SLOT_HAIR_FRONT`. Runtime draws `hair_back` behind `base_head` and `hair_front` fringe after it. Do not invent a parallel hair system.
+
+**Future artwork:** match the approved chibi proportions and landmark table in `Graphic/character/authoring/full_body_v1/ANATOMY_MEASUREMENT_V1.md` and this bind table. Pre-bent limb art must include shoulder/hip, elbow/knee, and wrist/ankle landmarks. Do not bake a second bend that the SmoothChain would apply again.
 
 The immutable owner sheets, extracted PNGs, crop rectangles, landmarks, coverage notes, and DEV appearance sets live under `Graphic/character/authoring/full_body_v1`. `owner_modular_source.png` remains the identity/clothing reference. `full_body_connections_v1.png` supplies the connected anatomical body and bare feet. Base, Cloth, and Armored are DEV selections; Legacy remains the default. The illustrated far bare arm has the intended inner-elbow view. The far cloth sleeve is provisional because the supplied depth, shading, and elbow wrinkles remain ambiguous and resemble the near sleeve. Mirroring, cuff closure, and painter-order changes are not claimed to fix that artwork limitation.
+
+**Known limitations:** far cloth sleeve depth read remains provisional; SmoothChain is two-bone only (no finger bones); depth projection is verified separately from bind retune; owner visual acceptance is required before merging anatomy changes.
 
 Deformable slices share one frame budget (`MAX_MESH_VERTICES` 2048, `MAX_MESH_INDICES` 12288, `u16` indices). A character is submitted as a group and is fully rendered only when every slice in that group fits. Groups that do not fit are skipped whole and counted. The budget is not raised to make a benchmark succeed. A wireframe that exceeds the remaining quad budget is a labeled sample, not a silent skip. GPU timestamps are not enabled. CPU packing time is not GPU time, and a software-rendered VM frame is not a native GPU measurement.
 

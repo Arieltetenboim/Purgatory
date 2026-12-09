@@ -12,6 +12,7 @@ members = [
     "crates/persistence",
     "crates/skeleton",
     "crates/animation",
+    "crates/character_presentation",
     "tools/content_validator",
     "tools/bot_client",
     "tools/animation_lab",

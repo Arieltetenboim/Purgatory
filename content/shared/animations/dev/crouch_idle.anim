@@ -6,8 +6,8 @@ track pelvis
 rot 0.00 -0.04 Linear
 rot 2.00 -0.04 Linear
 tx 2.00 0.0 Linear
-ty 0.00 0.3 Linear
-ty 2.00 0.3 Linear
+ty 0.00 0.320 Linear
+ty 2.00 0.320 Linear
 endtrack
 
 track torso

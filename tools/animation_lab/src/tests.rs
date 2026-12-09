@@ -13,7 +13,10 @@ use purgatory_skeleton::{
     torso_local_corners,
 };
 
-use crate::clipboard::{Clipboard, ClipboardKey, copy_keys, copy_pose, paste_keys};
+use crate::clipboard::{
+    Clipboard, ClipboardKey, clipboard_with_reversed_timing, copy_keys, copy_pose, copy_pose_bones,
+    paste_keys,
+};
 use crate::debug_vis::{
     HAND_PLACEHOLDER_COLOR, HEAD_PLACEHOLDER_COLOR, TORSO_PLACEHOLDER_COLOR,
     UPPER_ARM_BACK_PLACEHOLDER_COLOR, UPPER_ARM_PLACEHOLDER_COLOR, body_panels, is_back_bone,
@@ -22,10 +25,17 @@ use crate::document::{AnimDocument, ChannelKind, EditableTrack, KeyRef};
 use crate::headwear_proof;
 use crate::history::EditHistory;
 use crate::io::{load_anim_file, save_anim_file, write_validated};
-use crate::preview::{apply_direct_rotation, evaluate_preview, fit_preview_camera, mirror_x};
+use crate::master_v1_preview::{art_rig_joints, deform_for_preview};
+use crate::preview::{
+    apply_direct_rotation, apply_direct_translation, evaluate_preview, fit_preview_camera,
+    mirror_x, pick_bone, pick_bone_at_joints,
+};
 use crate::session::LabSession;
 use crate::snap::{JointSnapSettings, SnapSettings, snap_joint_rotation, snap_time};
-use crate::timeline::{ROW_H, TimelineStrip, channel_rows, hit_channel_key, hit_marker};
+use crate::timeline::{
+    ROW_H, TimelineStrip, TimelineView, TrackFilter, channel_rows, hit_channel_key, hit_marker,
+    key_time_extent, next_key_time, prev_key_time, visible_key_refs, visible_key_times,
+};
 
 fn head_key(time: f32, value: f32) -> Keyframe {
     Keyframe {
@@ -33,6 +43,15 @@ fn head_key(time: f32, value: f32) -> Keyframe {
         value,
         interpolation: Interpolation::Linear,
     }
+}
+
+#[test]
+fn editor_version_is_declared_0_4_2() {
+    let v = crate::editor_version();
+    assert_eq!(v, "0.4.2");
+    let parts: Vec<_> = v.split('.').collect();
+    assert_eq!(parts.len(), 3);
+    assert!(parts.iter().all(|p| p.chars().all(|c| c.is_ascii_digit())));
 }
 
 #[test]
@@ -465,7 +484,7 @@ fn a5_attack_path() -> PathBuf {
 
 #[test]
 fn timeline_strip_maps_zero_to_duration() {
-    let strip = TimelineStrip::from_sheet(0.0, 400.0, 0.40);
+    let strip = TimelineStrip::from_sheet(0.0, 400.0, 0.40, 0.0, 0.40);
     assert!((strip.t_of(strip.x0) - 0.0).abs() < 1e-5);
     assert!((strip.t_of(strip.x1) - 0.40).abs() < 1e-5);
     let mid = strip.x_of(0.18);
@@ -477,7 +496,14 @@ fn timeline_strip_maps_zero_to_duration() {
 #[test]
 fn a5_attack_authored_keys_are_timeline_rows() {
     let doc = load_anim_file(&a5_attack_path()).expect("a5_attack.anim");
-    let rows = channel_rows(&doc, None, ChannelKind::Rotation);
+    let empty = std::collections::HashSet::new();
+    let rows = channel_rows(
+        &doc,
+        None,
+        ChannelKind::Rotation,
+        TrackFilter::Animated,
+        &empty,
+    );
     assert_eq!(rows.len(), 5);
     assert!(
         rows.iter()
@@ -499,7 +525,13 @@ fn a5_attack_authored_keys_are_timeline_rows() {
         rows.iter()
             .any(|r| r.bone == LOWER_ARM_BACK && r.kind == ChannelKind::Rotation)
     );
-    let selected = channel_rows(&doc, Some(HEAD), ChannelKind::Rotation);
+    let selected = channel_rows(
+        &doc,
+        Some(HEAD),
+        ChannelKind::Rotation,
+        TrackFilter::Animated,
+        &empty,
+    );
     assert_eq!(
         selected.len(),
         5,
@@ -510,8 +542,15 @@ fn a5_attack_authored_keys_are_timeline_rows() {
 #[test]
 fn timeline_hit_selects_authored_key_at_time() {
     let doc = load_anim_file(&a5_attack_path()).expect("a5_attack.anim");
-    let rows = channel_rows(&doc, None, ChannelKind::Rotation);
-    let strip = TimelineStrip::from_sheet(0.0, 500.0, doc.duration);
+    let empty = std::collections::HashSet::new();
+    let rows = channel_rows(
+        &doc,
+        None,
+        ChannelKind::Rotation,
+        TrackFilter::Animated,
+        &empty,
+    );
+    let strip = TimelineStrip::from_sheet(0.0, 500.0, doc.duration, 0.0, doc.duration);
     let front_row = rows
         .iter()
         .position(|r| r.bone == UPPER_ARM_FRONT && r.kind == ChannelKind::Rotation)
@@ -533,7 +572,7 @@ fn reserved_marker_row_hits_existing_marker() {
         marker_type: "notify".into(),
         payload: None,
     });
-    let strip = TimelineStrip::from_sheet(0.0, 400.0, 1.0);
+    let strip = TimelineStrip::from_sheet(0.0, 400.0, 1.0, 0.0, 1.0);
     let y = 10.0 + 11.0;
     let hit = hit_marker(strip, y, [strip.x_of(0.25), y], &doc);
     assert_eq!(hit, Some(0));
@@ -1114,4 +1153,608 @@ fn delete_keys_at_playhead_is_one_history_entry() {
     session.undo();
     assert_eq!(session.document().track(HEAD).unwrap().rotation.len(), 2);
     assert_eq!(session.document().track(TORSO).unwrap().rotation.len(), 1);
+}
+
+#[test]
+fn pick_bone_at_joints_selects_nearest_listed_joint() {
+    let joints = [[0.0, 0.0], [0.20, 0.0], [0.40, 0.0]];
+    let hit = pick_bone_at_joints(&joints, [0.21, 0.01], 0.05).unwrap();
+    assert_eq!(hit.as_u8(), 1);
+    assert!(pick_bone_at_joints(&joints, [1.0, 1.0], 0.05).is_none());
+}
+
+#[test]
+fn art_rig_pick_targets_differ_from_raw_engine_joints() {
+    let def = humanoid_v0();
+    let local = LocalPose::from_bind(def);
+    let mut world = WorldPose::new(def);
+    evaluate(def, &local, &mut world).unwrap();
+    let art = art_rig_joints(&local, false).unwrap();
+    let hand_art = art[HAND_FRONT.as_u8() as usize];
+    // Clicking the displayed Art Rig hand must not resolve to a different bone via engine pose.
+    let art_hit = pick_bone_at_joints(&art, hand_art, 0.05).unwrap();
+    assert_eq!(art_hit, HAND_FRONT);
+    let engine_at_art = pick_bone(&world, hand_art, 0.05);
+    assert!(
+        engine_at_art.is_none() || engine_at_art != Some(HAND_FRONT),
+        "art hand presentation should not coincide with engine hand pick target"
+    );
+}
+
+#[test]
+fn write_art_rig_alignment_verification_png() {
+    use image::{Rgba, RgbaImage};
+    use purgatory_character_presentation::Facing;
+    use purgatory_character_presentation::master_v1::present_point;
+    use purgatory_character_presentation::scale::CHARACTER_VISUAL_SCALE_115;
+
+    let def = humanoid_v0();
+    let local = LocalPose::from_bind(def);
+    let mut world = WorldPose::new(def);
+    evaluate(def, &local, &mut world).unwrap();
+    let drawn = deform_for_preview(&world, false).expect("deform");
+    let art = art_rig_joints(&local, false).expect("art joints");
+    let engine_root = world.get(ROOT).unwrap().translation;
+
+    let width = 512u32;
+    let height = 640u32;
+    let cam = fit_preview_camera(0.0, 0.0, width as f32, height as f32);
+    let put = |img: &mut RgbaImage, xy: [f32; 2], rgba: [u8; 4], r: i32| {
+        let c = cam.to_canvas(xy);
+        let cx = c[0].round() as i32;
+        let cy = c[1].round() as i32;
+        for dy in -r..=r {
+            for dx in -r..=r {
+                if dx * dx + dy * dy > r * r {
+                    continue;
+                }
+                let x = cx + dx;
+                let y = cy + dy;
+                if x >= 0 && y >= 0 && (x as u32) < width && (y as u32) < height {
+                    img.put_pixel(x as u32, y as u32, Rgba(rgba));
+                }
+            }
+        }
+    };
+    let paint_mesh = |img: &mut RgbaImage| {
+        for layer in &drawn.layers {
+            for v in &layer.vertices {
+                put(img, v.position, [180, 180, 190, 255], 1);
+            }
+        }
+    };
+
+    // A: Art Rig only — anatomical alignment with Character mesh.
+    let mut art_only = RgbaImage::from_pixel(width, height, Rgba([18, 22, 28, 255]));
+    paint_mesh(&mut art_only);
+    for (i, joint) in art.iter().enumerate() {
+        let back = (7..=9).contains(&i) || i >= 13;
+        let color = if back {
+            [60, 120, 100, 255]
+        } else {
+            [80, 230, 200, 255]
+        };
+        put(&mut art_only, *joint, color, 4);
+    }
+
+    // B: contrast — scaled engine joints (yellow) vs art joints (cyan) on same mesh.
+    let mut contrast = RgbaImage::from_pixel(width, height, Rgba([18, 22, 28, 255]));
+    paint_mesh(&mut contrast);
+    for i in 0..def.bone_count() {
+        let bone = purgatory_skeleton::BoneIndex::from_u8(i as u8);
+        if let Some(xf) = world.get(bone) {
+            let scaled = present_point(
+                xf.translation,
+                engine_root,
+                CHARACTER_VISUAL_SCALE_115,
+                Facing::Right,
+            );
+            put(&mut contrast, scaled, [230, 200, 70, 255], 3);
+        }
+    }
+    for joint in &art {
+        put(&mut contrast, *joint, [80, 230, 200, 255], 4);
+    }
+
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target");
+    let _ = fs::create_dir_all(&dir);
+    let art_path = dir.join("art_rig_alignment_verification.png");
+    let contrast_path = dir.join("art_vs_engine_rig_contrast.png");
+    art_only.save(&art_path).expect("write art alignment png");
+    contrast.save(&contrast_path).expect("write contrast png");
+    assert!(art_path.is_file());
+    assert!(contrast_path.is_file());
+}
+
+#[test]
+fn subthreshold_rotation_working_leaves_no_key_or_history() {
+    let mut session = LabSession::open_workspace().expect("workspace root");
+    session.begin_transaction("Rotate bone — head");
+    let start = 0.0;
+    session
+        .apply_direct_rotation_working(HEAD, start + 1.0e-5, start)
+        .unwrap();
+    session.commit_transaction().unwrap();
+    assert!(session.committed_document().track(HEAD).is_none());
+    assert_eq!(session.history.entries().len(), 1);
+}
+
+#[test]
+fn return_to_start_rotation_during_drag_leaves_no_key() {
+    let mut session = LabSession::open_workspace().expect("workspace root");
+    session.begin_transaction("Rotate bone — head");
+    session
+        .apply_direct_rotation_working(HEAD, 0.40, 0.0)
+        .unwrap();
+    assert!(session.document().track(HEAD).is_some());
+    session
+        .apply_direct_rotation_working(HEAD, 0.0, 0.0)
+        .unwrap();
+    session.commit_transaction().unwrap();
+    assert!(session.committed_document().track(HEAD).is_none());
+    assert_eq!(session.history.entries().len(), 1);
+}
+
+#[test]
+fn unchanged_numeric_set_does_not_add_history() {
+    let mut session = LabSession::open_workspace().expect("workspace root");
+    session.select_bone(HEAD);
+    let before_len = session.history.entries().len();
+    session
+        .set_channel_value_at_playhead(HEAD, ChannelKind::Rotation, 0.0)
+        .unwrap();
+    assert_eq!(session.history.entries().len(), before_len);
+    assert_eq!(session.committed_document(), session.document());
+}
+
+#[test]
+fn apply_direct_translation_respects_authoring_policy() {
+    let mut doc = AnimDocument::empty(1.0, LoopPolicy::Loop).unwrap();
+    apply_direct_translation(&mut doc, PELVIS, 0.0, [0.01, 0.02], true, true).unwrap();
+    assert!(doc.track(PELVIS).is_some());
+    let err = apply_direct_translation(&mut doc, UPPER_LEG_FRONT, 0.0, [0.01, 0.0], true, false);
+    assert!(err.is_err());
+}
+
+#[test]
+fn translation_working_transaction_is_single_undo_entry() {
+    let mut session = LabSession::open_workspace().expect("workspace root");
+    session.begin_transaction("Translate bone — pelvis");
+    session
+        .apply_direct_translation_working(PELVIS, [0.05, 0.37], [0.0, 0.37], true, false)
+        .unwrap();
+    session
+        .apply_direct_translation_working(PELVIS, [0.08, 0.37], [0.0, 0.37], true, false)
+        .unwrap();
+    session.commit_transaction().unwrap();
+    assert_eq!(session.history.entries().len(), 2);
+    session.undo();
+    assert!(session.committed_document().track(PELVIS).is_none());
+}
+
+#[test]
+fn clipboard_reversed_timing_matches_breathing_example() {
+    let clip = Clipboard {
+        keys: vec![
+            ClipboardKey {
+                bone: HEAD,
+                kind: ChannelKind::Rotation,
+                rel_time: 0.0,
+                value: 0.0,
+                interpolation: Interpolation::Linear,
+            },
+            ClipboardKey {
+                bone: HEAD,
+                kind: ChannelKind::Rotation,
+                rel_time: 0.3,
+                value: 0.1,
+                interpolation: Interpolation::Linear,
+            },
+            ClipboardKey {
+                bone: HEAD,
+                kind: ChannelKind::Rotation,
+                rel_time: 1.0,
+                value: 0.4,
+                interpolation: Interpolation::Step,
+            },
+        ],
+    };
+    let original_len = clip.keys.len();
+    let rev = clipboard_with_reversed_timing(&clip);
+    assert_eq!(
+        clip.keys.len(),
+        original_len,
+        "original clipboard preserved"
+    );
+    assert!((rev.keys[0].rel_time - 0.0).abs() < 1e-5);
+    assert!((rev.keys[0].value - 0.4).abs() < 1e-5);
+    assert_eq!(rev.keys[0].interpolation, Interpolation::Step);
+    assert!((rev.keys[1].rel_time - 0.7).abs() < 1e-5);
+    assert!((rev.keys[1].value - 0.1).abs() < 1e-5);
+    assert!((rev.keys[2].rel_time - 1.0).abs() < 1e-5);
+    assert!((rev.keys[2].value - 0.0).abs() < 1e-5);
+}
+
+#[test]
+fn paste_reversed_is_one_undo_and_preserves_clipboard() {
+    let mut session = LabSession::open_workspace().expect("workspace root");
+    session.mutate("dur", |doc| doc.set_duration(2.0)).unwrap();
+    session
+        .mutate("seed", |doc| {
+            doc.upsert_key(HEAD, ChannelKind::Rotation, head_key(0.0, 0.0))?;
+            doc.upsert_key(HEAD, ChannelKind::Rotation, head_key(0.3, 0.1))?;
+            doc.upsert_key(HEAD, ChannelKind::Rotation, head_key(1.0, 0.4))?;
+            Ok(())
+        })
+        .unwrap();
+    session.select_bone(HEAD);
+    session.set_selected_channel(ChannelKind::Rotation);
+    let refs = session.document().keys_at_time(0.0);
+    let all: Vec<_> = session
+        .document()
+        .track(HEAD)
+        .unwrap()
+        .rotation
+        .iter()
+        .map(|k| KeyRef::from_key(HEAD, ChannelKind::Rotation, k.time))
+        .collect();
+    let _ = refs;
+    session.replace_selection(all, None);
+    session.copy_selection().unwrap();
+    let clip_before = session.clipboard.keys.clone();
+    session.set_playhead(1.0);
+    let hist = session.history.entries().len();
+    session.paste_clipboard_reversed().unwrap();
+    assert_eq!(session.history.entries().len(), hist + 1);
+    assert_eq!(session.clipboard.keys.len(), clip_before.len());
+    for (a, b) in session.clipboard.keys.iter().zip(clip_before.iter()) {
+        assert!((a.rel_time - b.rel_time).abs() < 1e-5);
+        assert!((a.value - b.value).abs() < 1e-5);
+    }
+    let track = session.document().track(HEAD).unwrap();
+    let at_1 = track
+        .rotation
+        .iter()
+        .find(|k| (k.time - 1.0).abs() < 1e-3)
+        .unwrap();
+    let at_17 = track
+        .rotation
+        .iter()
+        .find(|k| (k.time - 1.7).abs() < 1e-3)
+        .unwrap();
+    let at_2 = track
+        .rotation
+        .iter()
+        .find(|k| (k.time - 2.0).abs() < 1e-3)
+        .unwrap();
+    assert!((at_1.value - 0.4).abs() < 1e-5);
+    assert!((at_17.value - 0.1).abs() < 1e-5);
+    assert!((at_2.value - 0.0).abs() < 1e-5);
+    session.undo();
+    assert!(
+        session
+            .document()
+            .track(HEAD)
+            .unwrap()
+            .rotation
+            .iter()
+            .all(|k| k.time <= 1.0 + 1e-3)
+    );
+}
+
+#[test]
+fn paste_reversed_errors_on_duration_overflow() {
+    let mut session = LabSession::open_workspace().expect("workspace root");
+    session
+        .mutate("seed", |doc| {
+            doc.upsert_key(HEAD, ChannelKind::Rotation, head_key(0.0, 0.0))?;
+            doc.upsert_key(HEAD, ChannelKind::Rotation, head_key(1.0, 0.4))?;
+            Ok(())
+        })
+        .unwrap();
+    let refs: Vec<_> = session
+        .document()
+        .track(HEAD)
+        .unwrap()
+        .rotation
+        .iter()
+        .map(|k| KeyRef::from_key(HEAD, ChannelKind::Rotation, k.time))
+        .collect();
+    session.replace_selection(refs, None);
+    session.copy_selection().unwrap();
+    session.set_playhead(0.5); // 0.5 + 1.0 > duration 1.0
+    let err = session.paste_clipboard_reversed().unwrap_err();
+    assert!(err.contains("duration"), "{err}");
+}
+
+#[test]
+fn timeline_view_zoom_pan_does_not_change_duration() {
+    let mut view = TimelineView { t0: 0.0, t1: 2.0 };
+    let duration = 2.0;
+    view.zoom_at(1.0, 2.0, duration);
+    assert!((view.t1 - view.t0) < 1.1);
+    assert!(view.t0 >= 0.0 && view.t1 <= duration + 1e-5);
+    let before_span = view.t1 - view.t0;
+    view.pan_by(0.25, duration);
+    assert!(((view.t1 - view.t0) - before_span).abs() < 1e-4);
+    assert!(view.t0 >= 0.0 && view.t1 <= duration + 1e-5);
+}
+
+#[test]
+fn select_all_visible_and_clear_selection_are_non_mutating() {
+    let mut session = test_session(AnimDocument::empty(1.0, LoopPolicy::Loop).unwrap());
+    session
+        .mutate("seed", |doc| {
+            doc.upsert_key(HEAD, ChannelKind::Rotation, head_key(0.10, 0.1))?;
+            doc.upsert_key(HEAD, ChannelKind::Rotation, head_key(0.40, 0.2))?;
+            doc.upsert_key(TORSO, ChannelKind::Rotation, head_key(0.20, 0.05))?;
+            Ok(())
+        })
+        .unwrap();
+    let before = session.document().clone();
+    session.select_all_visible_keys();
+    assert_eq!(session.selected_keys.len(), 3);
+    assert_eq!(session.document(), &before);
+    session.clear_key_selection();
+    assert!(session.selected_keys.is_empty());
+    assert_eq!(session.document(), &before);
+}
+
+#[test]
+fn batch_move_preserves_relative_timing() {
+    let mut session = test_session(AnimDocument::empty(2.0, LoopPolicy::Loop).unwrap());
+    session
+        .mutate("seed", |doc| {
+            doc.upsert_key(HEAD, ChannelKind::Rotation, head_key(0.20, 0.1))?;
+            doc.upsert_key(HEAD, ChannelKind::Rotation, head_key(0.50, 0.2))?;
+            doc.upsert_key(TORSO, ChannelKind::Rotation, head_key(0.30, 0.05))?;
+            Ok(())
+        })
+        .unwrap();
+    let refs = vec![
+        KeyRef::from_key(HEAD, ChannelKind::Rotation, 0.20),
+        KeyRef::from_key(HEAD, ChannelKind::Rotation, 0.50),
+        KeyRef::from_key(TORSO, ChannelKind::Rotation, 0.30),
+    ];
+    session.replace_selection(refs.clone(), None);
+    let origins: Vec<(KeyRef, f32)> = refs.iter().map(|r| (*r, r.time())).collect();
+    session.begin_transaction("Move 3 key(s)");
+    session.preview_batch_move(&origins, 0.20, 0.40).unwrap();
+    session.commit_transaction_document().unwrap();
+    let head = session.document().track(HEAD).unwrap();
+    let times: Vec<f32> = head.rotation.iter().map(|k| k.time).collect();
+    assert!(times.iter().any(|t| (*t - 0.40).abs() < 1e-3));
+    assert!(times.iter().any(|t| (*t - 0.70).abs() < 1e-3));
+    let torso_t = session
+        .document()
+        .track(TORSO)
+        .unwrap()
+        .rotation
+        .iter()
+        .map(|k| k.time)
+        .find(|t| (*t - 0.50).abs() < 1e-3);
+    assert!(torso_t.is_some(), "relative +0.20 preserved on torso");
+}
+
+#[test]
+fn batch_move_collision_is_atomic() {
+    let mut session = test_session(AnimDocument::empty(1.0, LoopPolicy::Loop).unwrap());
+    session
+        .mutate("seed", |doc| {
+            doc.upsert_key(HEAD, ChannelKind::Rotation, head_key(0.10, 0.1))?;
+            doc.upsert_key(HEAD, ChannelKind::Rotation, head_key(0.30, 0.2))?;
+            doc.upsert_key(HEAD, ChannelKind::Rotation, head_key(0.50, 0.3))?;
+            Ok(())
+        })
+        .unwrap();
+    let before = session.document().clone();
+    let origins = vec![
+        (KeyRef::from_key(HEAD, ChannelKind::Rotation, 0.10), 0.10),
+        (KeyRef::from_key(HEAD, ChannelKind::Rotation, 0.30), 0.30),
+    ];
+    session.begin_transaction("Move colliding");
+    let err = session
+        .preview_batch_move(&origins, 0.10, 0.30)
+        .expect_err("would collide with 0.50 or self");
+    // Moving 0.10→0.30 and 0.30→0.50: 0.30 destination collides with existing 0.50?
+    // Actually 0.30→0.50 collides with key at 0.50. Expect error; cancel leaves committed doc.
+    let _ = err;
+    session.cancel_transaction();
+    assert_eq!(session.document(), &before);
+}
+
+#[test]
+fn auto_key_off_keeps_overrides_out_of_document_until_set_key() {
+    let mut session = test_session(AnimDocument::empty(1.0, LoopPolicy::Loop).unwrap());
+    session.auto_key = false;
+    session.select_bone(HEAD);
+    session.set_playhead(0.25);
+    session
+        .set_channel_value_at_playhead(HEAD, ChannelKind::Rotation, 0.55)
+        .unwrap();
+    assert!(session.has_pending_pose());
+    assert!(
+        session
+            .document()
+            .track(HEAD)
+            .map(|tr| tr.rotation.is_empty())
+            .unwrap_or(true),
+        "Auto Key OFF must not write the document"
+    );
+    session.set_key_explicit().unwrap();
+    assert!(!session.has_pending_pose());
+    let key = session
+        .document()
+        .track(HEAD)
+        .unwrap()
+        .rotation
+        .iter()
+        .find(|k| (k.time - 0.25).abs() < 1e-3)
+        .expect("key after Set Key");
+    assert!((key.value - 0.55).abs() < 1e-5);
+}
+
+#[test]
+fn auto_key_off_scrub_discards_pending() {
+    let mut session = test_session(AnimDocument::empty(1.0, LoopPolicy::Loop).unwrap());
+    session.auto_key = false;
+    session
+        .set_channel_value_at_playhead(HEAD, ChannelKind::Rotation, 0.4)
+        .unwrap();
+    assert!(session.has_pending_pose());
+    session.set_playhead(0.50);
+    assert!(!session.has_pending_pose());
+}
+
+#[test]
+fn auto_key_on_transform_transaction_writes_document() {
+    let mut session = test_session(AnimDocument::empty(1.0, LoopPolicy::Loop).unwrap());
+    session.auto_key = true;
+    session.set_playhead(0.20);
+    session.begin_transaction("Rotate bone — head");
+    session
+        .apply_direct_rotation_working(HEAD, 0.35, 0.0)
+        .unwrap();
+    session.commit_transaction().unwrap();
+    let key = session
+        .document()
+        .track(HEAD)
+        .unwrap()
+        .rotation
+        .iter()
+        .find(|k| (k.time - 0.20).abs() < 1e-3)
+        .expect("auto key wrote");
+    assert!((key.value - 0.35).abs() < 1e-5);
+}
+
+#[test]
+fn auto_key_off_transform_transaction_becomes_pending() {
+    let mut session = test_session(AnimDocument::empty(1.0, LoopPolicy::Loop).unwrap());
+    session.auto_key = false;
+    session.set_playhead(0.20);
+    session.begin_transaction("Rotate bone — head");
+    session
+        .apply_direct_rotation_working(HEAD, 0.35, 0.0)
+        .unwrap();
+    session.commit_transaction().unwrap();
+    assert!(session.has_pending_pose());
+    assert!(
+        session
+            .document()
+            .track(HEAD)
+            .map(|tr| tr.rotation.is_empty())
+            .unwrap_or(true)
+    );
+    let pose = session.preview_pose().unwrap();
+    assert!((pose.local.get(HEAD).unwrap().rotation - 0.35).abs() < 1e-4);
+}
+
+#[test]
+fn copy_bone_pose_does_not_include_other_bones() {
+    let mut doc = AnimDocument::empty(1.0, LoopPolicy::Loop).unwrap();
+    doc.upsert_key(HEAD, ChannelKind::Rotation, head_key(0.0, 0.2))
+        .unwrap();
+    doc.upsert_key(TORSO, ChannelKind::Rotation, head_key(0.0, 0.1))
+        .unwrap();
+    let clip = copy_pose_bones(&doc, 0.0, &[HEAD]);
+    assert!(!clip.keys.is_empty());
+    assert!(clip.keys.iter().all(|k| k.bone == HEAD));
+    let full = copy_pose(&doc, 0.0);
+    assert!(full.keys.len() > clip.keys.len());
+}
+
+#[test]
+fn duplicate_selection_is_one_history_entry() {
+    let mut session = test_session(AnimDocument::empty(2.0, LoopPolicy::Loop).unwrap());
+    session
+        .mutate("seed", |doc| {
+            doc.upsert_key(HEAD, ChannelKind::Rotation, head_key(0.10, 0.1))?;
+            doc.upsert_key(HEAD, ChannelKind::Rotation, head_key(0.30, 0.2))?;
+            Ok(())
+        })
+        .unwrap();
+    let refs = vec![
+        KeyRef::from_key(HEAD, ChannelKind::Rotation, 0.10),
+        KeyRef::from_key(HEAD, ChannelKind::Rotation, 0.30),
+    ];
+    session.replace_selection(refs, None);
+    session.set_playhead(1.00);
+    let before_len = session.history.entries().len();
+    session.duplicate_selection().unwrap();
+    assert_eq!(session.history.entries().len(), before_len + 1);
+    let times: Vec<f32> = session
+        .document()
+        .track(HEAD)
+        .unwrap()
+        .rotation
+        .iter()
+        .map(|k| k.time)
+        .collect();
+    assert!(times.iter().any(|t| (*t - 1.00).abs() < 1e-3));
+    assert!(times.iter().any(|t| (*t - 1.20).abs() < 1e-3));
+}
+
+#[test]
+fn prev_next_key_navigation_and_frame_extent() {
+    let mut session = test_session(AnimDocument::empty(2.0, LoopPolicy::Loop).unwrap());
+    session
+        .mutate("seed", |doc| {
+            doc.upsert_key(HEAD, ChannelKind::Rotation, head_key(0.10, 0.1))?;
+            doc.upsert_key(HEAD, ChannelKind::Rotation, head_key(0.40, 0.2))?;
+            doc.upsert_key(HEAD, ChannelKind::Rotation, head_key(0.80, 0.3))?;
+            Ok(())
+        })
+        .unwrap();
+    session.set_playhead(0.40);
+    session.goto_next_key();
+    assert!((session.playhead - 0.80).abs() < 1e-3);
+    session.goto_prev_key();
+    assert!((session.playhead - 0.40).abs() < 1e-3);
+    let extent = key_time_extent(session.document(), None).unwrap();
+    assert!((extent.0 - 0.10).abs() < 1e-3);
+    assert!((extent.1 - 0.80).abs() < 1e-3);
+    session.frame_all_keys();
+    assert!(session.timeline_view.t0 <= 0.10 + 1e-2);
+    assert!(session.timeline_view.t1 >= 0.80 - 1e-2);
+}
+
+#[test]
+fn track_filter_selected_and_collapse_hide_rows() {
+    let mut doc = AnimDocument::empty(1.0, LoopPolicy::Loop).unwrap();
+    doc.upsert_key(HEAD, ChannelKind::Rotation, head_key(0.0, 0.1))
+        .unwrap();
+    doc.upsert_key(TORSO, ChannelKind::Rotation, head_key(0.0, 0.1))
+        .unwrap();
+    let empty = std::collections::HashSet::new();
+    let animated = channel_rows(
+        &doc,
+        Some(HEAD),
+        ChannelKind::Rotation,
+        TrackFilter::Animated,
+        &empty,
+    );
+    assert_eq!(animated.len(), 2);
+    let selected = channel_rows(
+        &doc,
+        Some(HEAD),
+        ChannelKind::Rotation,
+        TrackFilter::SelectedBone,
+        &empty,
+    );
+    assert!(selected.iter().all(|r| r.bone == HEAD));
+    let mut collapsed = std::collections::HashSet::new();
+    collapsed.insert(TORSO);
+    let filtered = channel_rows(
+        &doc,
+        Some(HEAD),
+        ChannelKind::Rotation,
+        TrackFilter::Animated,
+        &collapsed,
+    );
+    assert!(filtered.iter().all(|r| r.bone != TORSO));
+    let times = visible_key_times(&animated, &doc);
+    assert_eq!(next_key_time(&times, -0.01), Some(0.0));
+    assert_eq!(prev_key_time(&times, 0.5), Some(0.0));
+    let refs = visible_key_refs(&animated, &doc);
+    assert_eq!(refs.len(), 2);
 }

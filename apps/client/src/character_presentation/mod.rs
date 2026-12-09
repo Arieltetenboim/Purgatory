@@ -16,12 +16,14 @@
 mod adapters;
 mod anchors;
 mod arm_authoring;
+mod attachment_calib;
 mod bone_map;
 mod collection;
 mod compose;
 mod debug_visual;
 mod draw_order;
 mod full_body;
+mod master_v1;
 mod oneshot_table;
 mod preview;
 mod resolve;
@@ -29,6 +31,7 @@ mod skeleton_input;
 mod smooth_arm;
 #[cfg(test)]
 mod smooth_capture;
+mod smooth_chain;
 mod state;
 mod weighted_mesh;
 
@@ -37,24 +40,26 @@ pub(crate) use adapters::{
     apply_local_dialogue_facing, equipment_view_from_replica, from_local_with_presentation,
     from_remote_with_presentation, from_social_npc,
 };
+pub(crate) use attachment_calib::{AttachmentCalibSession, RigidAttachId};
 pub(crate) use collection::{
     CharacterPresentationSet, DialogueAnimationRequest, PresentationEntityKey,
 };
 pub(crate) use debug_visual::{
-    presentation_debug_quads_with_assets, presentation_draw_with_assets,
+    presentation_debug_quads_with_assets, presentation_draw_with_assets_calib,
 };
 pub(crate) use full_body::{FullBodyAppearance, register_assets as register_full_body_assets};
 pub(crate) use oneshot_table::PresentationOneShotTable;
-#[cfg(test)]
-pub(crate) use skeleton_input::CHARACTER_COLLISION_FOOT_OVERLAP;
 pub(crate) use skeleton_input::skeleton_root;
+#[cfg(test)]
+pub(crate) use skeleton_input::{CHARACTER_COLLISION_FOOT_OVERLAP, SOLE_GROUND_ALIGN_TOLERANCE};
 pub(crate) use smooth_arm::{register_smooth_skin_texture, register_smooth_sleeve_texture};
 pub(crate) use state::{Facing, PresentationActivity, PresentationView, immunity_flash_visible};
 pub(crate) use weighted_mesh::{
     ArmEquipment, ArmMeshKind, ArmPrototypeMode, ArmPrototypeParams, ArmSurface, ElbowCorrection,
-    ElbowInspect, advance_arm_diagnostic, diagnostic_depth_enabled, forearm_proof_radians,
-    hand_wander, register_anatomical_arm_texture, register_diagnostic_arm_texture,
-    register_equipment_textures, register_neutral_arm_texture, register_sleeve_arm_texture,
+    ElbowInspect, LimbTarget, advance_arm_diagnostic, diagnostic_depth_enabled,
+    forearm_proof_radians, hand_wander, register_anatomical_arm_texture,
+    register_diagnostic_arm_texture, register_equipment_textures, register_neutral_arm_texture,
+    register_sleeve_arm_texture,
 };
 
 #[cfg(test)]

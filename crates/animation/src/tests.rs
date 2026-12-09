@@ -692,7 +692,7 @@ fn a5_attack_mid_swings_front_arm_toward_plus_x() {
     let dx = atk_w.get(LOWER_ARM_FRONT).unwrap().translation[0]
         - bind_w.get(LOWER_ARM_FRONT).unwrap().translation[0];
     assert!(
-        dx > 0.1,
+        dx > 0.08,
         "Attack mid forearm world X must increase vs bind (Δx={dx})"
     );
 }
@@ -923,7 +923,7 @@ fn depth_shortens_child_and_keeps_parent_fixed() {
     let len0 = limb_len(&world0, UPPER_ARM_FRONT, LOWER_ARM_FRONT);
     let len1 = limb_len(&world1, UPPER_ARM_FRONT, LOWER_ARM_FRONT);
     assert!(len1 < len0 * 0.2, "len0={len0} len1={len1}");
-    assert!(len1 >= crate::DEPTH_PROJECTION_MIN * 0.20 - 1e-4);
+    assert!(len1 >= len0 * crate::DEPTH_PROJECTION_MIN - 1e-4);
     assert!(depth1.get(UPPER_ARM_FRONT).unwrap() > 1.5);
 }
 

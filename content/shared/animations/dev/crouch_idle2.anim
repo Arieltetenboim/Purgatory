@@ -8,9 +8,9 @@ rot 0.50 -1.214363 Linear
 rot 0.97 -1.214363 Linear
 tx 0.50 0.0 Linear
 tx 0.97 0.0 Linear
-ty 0.00 0.15 Linear
-ty 0.50 0.14 Linear
-ty 0.97 0.15 Linear
+ty 0.00 0.170 Linear
+ty 0.50 0.160 Linear
+ty 0.97 0.170 Linear
 endtrack
 
 track lower_leg_back

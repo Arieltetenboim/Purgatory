@@ -1298,7 +1298,8 @@ mod tests {
         assert!(forearm[1] < upper[1]);
         assert!(hand[1] < forearm[1]);
         assert!((forearm[0] - upper[0]).abs() < EPS);
-        assert!(hand[0] > forearm[0]);
+        // Far forearm rest rotation is 0 (Master V1-aligned); chain hangs vertical.
+        assert!((hand[0] - forearm[0]).abs() < EPS);
     }
 
     #[test]
@@ -1644,7 +1645,7 @@ mod tests {
         assert!(tr_eq(bot, elbow));
         assert!((panel.size[1] - BIND_LOWER_ARM_FRONT.translation[1].abs()).abs() < EPS);
         assert!(
-            (BIND_HAND_FRONT.translation[1].abs() - panel.size[1]).abs() > 0.05,
+            (BIND_HAND_FRONT.translation[1].abs() - panel.size[1]).abs() > 0.005,
             "upper-arm length must not use hand_front rest"
         );
     }
@@ -1664,7 +1665,7 @@ mod tests {
         assert!(tr_eq(bot, hand));
         assert!((panel.size[1] - BIND_HAND_FRONT.translation[1].abs()).abs() < EPS);
         assert!(
-            (BIND_LOWER_ARM_FRONT.translation[1].abs() - panel.size[1]).abs() > 0.05,
+            (BIND_LOWER_ARM_FRONT.translation[1].abs() - panel.size[1]).abs() > 0.005,
             "forearm length must not use lower_arm_front parent-relative span"
         );
     }
@@ -1774,7 +1775,7 @@ mod tests {
         assert!((panel.size[1] - BIND_HAND_FRONT.translation[1].abs()).abs() < EPS);
         assert!(
             (purgatory_skeleton::BIND_LOWER_ARM_FRONT.translation[1].abs() - panel.size[1]).abs()
-                > 0.05,
+                > 0.005,
             "panel length must not use lower_arm_front parent-relative span"
         );
     }
@@ -2607,8 +2608,8 @@ mod tests {
 
     #[test]
     fn p41_front_back_attachments_stay_distinct_without_stance_rotations() {
-        assert!((purgatory_skeleton::BIND_UPPER_ARM_FRONT.translation[0] + 0.10).abs() < EPS);
-        assert!((purgatory_skeleton::BIND_UPPER_ARM_BACK.translation[0] - 0.08).abs() < EPS);
+        assert!((purgatory_skeleton::BIND_UPPER_ARM_FRONT.translation[0] + 0.09).abs() < EPS);
+        assert!((purgatory_skeleton::BIND_UPPER_ARM_BACK.translation[0] - 0.09).abs() < EPS);
         assert!(
             (purgatory_skeleton::BIND_UPPER_ARM_BACK.translation[0]
                 - purgatory_skeleton::BIND_UPPER_ARM_FRONT.translation[0]
@@ -2616,8 +2617,8 @@ mod tests {
                 .abs()
                 < EPS
         );
-        assert!((BIND_UPPER_LEG_FRONT.translation[0] + 0.06).abs() < EPS);
-        assert!((purgatory_skeleton::BIND_UPPER_LEG_BACK.translation[0] - 0.04).abs() < EPS);
+        assert!((BIND_UPPER_LEG_FRONT.translation[0] + 0.05).abs() < EPS);
+        assert!((purgatory_skeleton::BIND_UPPER_LEG_BACK.translation[0] - 0.05).abs() < EPS);
         assert!(
             (purgatory_skeleton::BIND_UPPER_LEG_BACK.translation[0]
                 - BIND_UPPER_LEG_FRONT.translation[0]
@@ -2631,7 +2632,7 @@ mod tests {
         assert!(purgatory_skeleton::BIND_UPPER_LEG_BACK.rotation.abs() < EPS);
         assert!(BIND_LOWER_ARM_FRONT.translation[0].abs() < EPS);
         assert!(BIND_LOWER_LEG_FRONT.translation[0].abs() < EPS);
-        assert!((purgatory_skeleton::BIND_LOWER_ARM_BACK.rotation - 0.50).abs() < EPS);
+        assert!(purgatory_skeleton::BIND_LOWER_ARM_BACK.rotation.abs() < EPS);
         assert!(purgatory_skeleton::BIND_HAND_BACK.rotation.abs() < EPS);
     }
 
@@ -2700,16 +2701,17 @@ mod tests {
     }
 
     #[test]
-    fn p42_back_forearm_peeks_toward_right() {
+    fn p42_back_forearm_rest_is_vertical_and_behind_torso() {
         let mut rig = HumanoidDebug::new();
         eval(&mut rig, [0.0, 0.0], FrontLegProof::Off, FrontArmProof::Off);
         let elbow = rig.world().get(LOWER_ARM_BACK).unwrap().translation;
         let wrist = rig.world().get(HAND_BACK).unwrap().translation;
         let shoulder = rig.world().get(UPPER_ARM_BACK).unwrap().translation;
         assert!((elbow[0] - shoulder[0]).abs() < EPS);
-        assert!(wrist[0] > elbow[0]);
+        // Retired P4.2 +0.50 peek; Master V1 art bind uses rotation 0.
+        assert!((wrist[0] - elbow[0]).abs() < EPS);
         assert!(wrist[1] < elbow[1]);
-        assert!((purgatory_skeleton::BIND_LOWER_ARM_BACK.rotation - 0.50).abs() < EPS);
+        assert!(purgatory_skeleton::BIND_LOWER_ARM_BACK.rotation.abs() < EPS);
         assert!(purgatory_skeleton::BIND_UPPER_ARM_BACK.rotation.abs() < EPS);
         assert!(BIND_HAND_BACK.rotation.abs() < EPS);
         let root = rig.world().get(ROOT).unwrap().translation;

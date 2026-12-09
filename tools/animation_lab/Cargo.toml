@@ -20,7 +20,10 @@ eframe = { version = "0.36.1", default-features = false, features = ["glow", "de
 egui = "0.36.1"
 purgatory-animation = { path = "../../crates/animation" }
 purgatory-skeleton = { path = "../../crates/skeleton" }
+purgatory-character-presentation = { path = "../../crates/character_presentation" }
 image = { version = "0.25", default-features = false, features = ["png"] }
+# Path-only SVG toolbar icons (no font/text features needed).
+resvg = { version = "0.51", default-features = false }
 
 [lints]
 workspace = true

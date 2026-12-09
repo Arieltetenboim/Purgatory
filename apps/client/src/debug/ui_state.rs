@@ -182,6 +182,12 @@ pub struct DebugUiState {
     pub arm_equipment: crate::character_presentation::ArmEquipment,
     pub arm_mesh: crate::character_presentation::ArmMeshKind,
     pub arm_landmarks: bool,
+    /// Full-body: which limb joint diagnostics act on.
+    pub full_body_limb: crate::character_presentation::LimbTarget,
+    pub full_body_connection_boundaries: bool,
+    pub full_body_isolate_limb: bool,
+    /// Temporary DEV rigid attachment calibration (does not write authored assets).
+    pub attachment_calib: crate::character_presentation::AttachmentCalibSession,
     /// Expensive triangle validation. Off unless requested.
     pub arm_validate_geometry: bool,
     pub prototype_correct_us: u32,
@@ -296,7 +302,7 @@ impl Default for DebugUiState {
             debug_tuning_send_speed_next: true,
             headwear_side_cell: 0,
             arm_prototype_mode: crate::character_presentation::ArmPrototypeMode::Original,
-            full_body_appearance: crate::character_presentation::FullBodyAppearance::Legacy,
+            full_body_appearance: crate::character_presentation::FullBodyAppearance::MasterV1,
             arm_prototype_wireframe: false,
             arm_elbow_inspect: crate::character_presentation::ElbowInspect::Off,
             arm_depth_sample: false,
@@ -310,6 +316,10 @@ impl Default for DebugUiState {
             arm_equipment: crate::character_presentation::ArmEquipment::Base,
             arm_mesh: crate::character_presentation::ArmMeshKind::Smooth,
             arm_landmarks: false,
+            full_body_limb: crate::character_presentation::LimbTarget::NearArm,
+            full_body_connection_boundaries: false,
+            full_body_isolate_limb: false,
+            attachment_calib: crate::character_presentation::AttachmentCalibSession::default(),
             arm_validate_geometry: false,
             prototype_correct_us: 0,
             prototype_shade_us: 0,

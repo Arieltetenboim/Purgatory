@@ -56,3 +56,19 @@ The Connection Frontend login screen shows both:
 - **Server** — this build’s `VERSION` before a live Welcome; after Welcome, the server label carries the running server’s version string
 
 Same-tree Hub launches therefore show matching client and server labels until a mismatched server binary is connected.
+
+## Authoring editor versions
+
+Standalone authoring tools (starting with Animation Lab) carry an **independent** human-facing editor version. That label is not the root game `VERSION` and must not be treated as a historical game release.
+
+| Editor | Source of truth |
+|---|---|
+| Animation Lab | `tools/animation_lab/VERSION` (`MAJOR.MINOR.PATCH`), shown in the lab window title/chrome; notes in `tools/animation_lab/CHANGELOG.md` |
+
+**First declared Animation Lab version is `0.1.0`.** Current Lab label is tracked in `tools/animation_lab/VERSION` (see product releases in [`CHARACTER_ANIMATION_ROADMAP.md`](CHARACTER_ANIMATION_ROADMAP.md)). Do not invent earlier Lab versions. Reserve **`1.0.0`** for a future explicitly defined maturity milestone.
+
+**Bump the editor version** when landing delivered changes that affect that editor's functionality, UI, behavior, compatibility, or generated output — including relevant shared-dependency changes consumed by the editor.
+
+**Do not bump** for documentation-only corrections (or comments/formatting/tests-only) that do not change editor behavior or output.
+
+Cargo package SemVer for `purgatory-animation-lab` remains independent technical package metadata.
