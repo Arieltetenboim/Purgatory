@@ -1,6 +1,8 @@
 # Animation Lab — Timeline icon review
 
-Original vector artwork prepared for this project; no external icon set or assets used. All SVGs have a transparent background, explicit white strokes/fills, and a 24×24 viewBox. State colors are to be supplied by the UI. Loop is optional; track filters are excluded. Asset path: `tools/animation_lab/assets/icons/`. Assets only; toolbar integration and in-egui verification remain separate work.
+Original vector artwork prepared for this project; no external icon set or assets used. All SVGs have a transparent background, explicit white strokes/fills, and a 24×24 viewBox. State colors are supplied by the UI (egui tint / selected frame). Loop is included; track filters stay text. Asset path: `tools/animation_lab/assets/icons/`.
+
+**Status (editor `0.4.2`):** Assets and toolbar integration landed. SVGs load through `tools/animation_lab/src/icons.rs` (`resvg` → egui textures). Optional live Lab visual smoke after merge to `DEV`.
 
 | Filename | Tooltip | Notes |
 |---|---|---|

@@ -4,6 +4,15 @@ Independent editor version for `purgatory-animation-lab`. See `docs/VERSIONING.m
 
 Product release roadmap (provisional targets): [`docs/CHARACTER_ANIMATION_ROADMAP.md`](../../docs/CHARACTER_ANIMATION_ROADMAP.md) — Animation Lab product releases.
 
+## 0.4.2
+
+Timeline toolbar icons from the owner-approved SVG pack.
+
+- Load `tools/animation_lab/assets/icons/*.svg` via `resvg` into egui textures
+- Replace dense ASCII timeline action buttons with icon buttons; tooltips keep labels and shortcuts
+- Track filters remain text labels (excluded from the icon pack)
+- Docs: `docs/verification/animation_lab_icons/ICON_BRIEF.md` updated for integration status
+
 ## 0.4.1
 
 Timeline layout and toolbar readability repair.

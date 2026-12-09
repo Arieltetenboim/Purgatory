@@ -1,5 +1,6 @@
 //! Animation Lab window.
 
+mod icons;
 mod ui;
 
 use eframe::egui;
@@ -18,6 +19,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "PURGATORY Animation Lab",
         options,
-        Box::new(|_cc| Ok(Box::new(ui::AnimationLabApp::new()))),
+        Box::new(|cc| Ok(Box::new(ui::AnimationLabApp::new(&cc.egui_ctx)))),
     )
 }

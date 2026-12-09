@@ -3,6 +3,7 @@ use eframe::egui::{
     UiBuilder, Vec2,
 };
 
+use crate::icons::{self, TimelineIcons};
 use purgatory_animation::{Interpolation, LoopPolicy};
 use purgatory_animation_lab::debug_vis::{body_panels, root_translation};
 use purgatory_animation_lab::document::{
@@ -53,15 +54,20 @@ struct ViewportEditState {
     pending_gizmo: Option<GizmoHandle>,
 }
 
+struct ManualLayout {
+    /// Manual column widths (egui side panels were painting over the timeline).
+    left_w: f32,
+    right_w: f32,
+    timeline_h: f32,
+}
+
 pub struct AnimationLabApp {
     session: Result<LabSession, String>,
     drag: Option<ActiveDrag>,
     overlays: PreviewOverlays,
     viewport: ViewportEditState,
-    /// Manual layout widths (egui side panels were painting over the timeline).
-    left_w: f32,
-    right_w: f32,
-    timeline_h: f32,
+    icons: TimelineIcons,
+    layout: ManualLayout,
 }
 
 enum ActiveDrag {
@@ -111,7 +117,7 @@ struct TimelineHitTarget<'a> {
 }
 
 impl AnimationLabApp {
-    pub fn new() -> Self {
+    pub fn new(ctx: &egui::Context) -> Self {
         Self {
             session: LabSession::open_workspace(),
             drag: None,
@@ -131,9 +137,12 @@ impl AnimationLabApp {
                 transform_readout: None,
                 pending_gizmo: None,
             },
-            left_w: 240.0,
-            right_w: 280.0,
-            timeline_h: 280.0,
+            icons: TimelineIcons::load(ctx),
+            layout: ManualLayout {
+                left_w: 240.0,
+                right_w: 280.0,
+                timeline_h: 280.0,
+            },
         }
     }
 }
@@ -168,9 +177,8 @@ impl eframe::App for AnimationLabApp {
                     &mut self.drag,
                     &mut self.overlays,
                     &mut self.viewport,
-                    &mut self.left_w,
-                    &mut self.right_w,
-                    &mut self.timeline_h,
+                    &self.icons,
+                    &mut self.layout,
                 );
             }
         }
@@ -308,9 +316,8 @@ fn paint(
     drag: &mut Option<ActiveDrag>,
     overlays: &mut PreviewOverlays,
     viewport: &mut ViewportEditState,
-    left_w: &mut f32,
-    right_w: &mut f32,
-    timeline_h: &mut f32,
+    icons: &TimelineIcons,
+    layout: &mut ManualLayout,
 ) {
     egui::Panel::top("lab_top").show(ui, |ui| {
         ui.horizontal(|ui| {
@@ -369,16 +376,18 @@ fn paint(
     // timeline. No egui side Panel widgets (they were painting over the timeline).
     egui::CentralPanel::default().show(ui, |ui| {
         let full = ui.available_rect_before_wrap();
-        *timeline_h = timeline_h.clamp(220.0, (full.height() * 0.55).max(220.0));
-        let split_y = (full.bottom() - *timeline_h).max(full.top() + 140.0);
+        layout.timeline_h = layout
+            .timeline_h
+            .clamp(220.0, (full.height() * 0.55).max(220.0));
+        let split_y = (full.bottom() - layout.timeline_h).max(full.top() + 140.0);
         let upper = Rect::from_min_max(full.left_top(), Pos2::new(full.right(), split_y));
         let lower = Rect::from_min_max(Pos2::new(full.left(), split_y), full.right_bottom());
 
-        *left_w = left_w.clamp(160.0, 420.0);
-        *right_w = right_w.clamp(200.0, 480.0);
+        layout.left_w = layout.left_w.clamp(160.0, 420.0);
+        layout.right_w = layout.right_w.clamp(200.0, 480.0);
         let gap = 5.0;
-        let left_x1 = upper.left() + *left_w;
-        let right_x0 = upper.right() - *right_w;
+        let left_x1 = upper.left() + layout.left_w;
+        let right_x0 = upper.right() - layout.right_w;
         let center = Rect::from_min_max(
             Pos2::new(left_x1 + gap, upper.top()),
             Pos2::new((right_x0 - gap).max(left_x1 + gap + 200.0), upper.bottom()),
@@ -442,7 +451,7 @@ fn paint(
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
         }
         if left_resp.dragged() {
-            *left_w = (*left_w + left_resp.drag_delta().x).clamp(160.0, 420.0);
+            layout.left_w = (layout.left_w + left_resp.drag_delta().x).clamp(160.0, 420.0);
         }
         ui.painter().vline(
             left_grip.center().x,
@@ -459,7 +468,7 @@ fn paint(
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
         }
         if right_resp.dragged() {
-            *right_w = (*right_w - right_resp.drag_delta().x).clamp(200.0, 480.0);
+            layout.right_w = (layout.right_w - right_resp.drag_delta().x).clamp(200.0, 480.0);
         }
         ui.painter().vline(
             right_grip.center().x,
@@ -477,7 +486,7 @@ fn paint(
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
         }
         if split_resp.dragged() {
-            *timeline_h = (*timeline_h - split_resp.drag_delta().y)
+            layout.timeline_h = (layout.timeline_h - split_resp.drag_delta().y)
                 .clamp(220.0, (full.height() * 0.6).max(220.0));
         }
         ui.painter().hline(
@@ -501,7 +510,7 @@ fn paint(
                     .id_salt("lab_timeline_manual")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        timeline_panel(ui, session, drag);
+                        timeline_panel(ui, session, drag, icons);
                     });
             },
         );
@@ -851,31 +860,38 @@ fn inspector_panel(ui: &mut Ui, session: &mut LabSession) {
         });
 }
 
-fn timeline_panel(ui: &mut Ui, session: &mut LabSession, drag: &mut Option<ActiveDrag>) {
+fn timeline_panel(
+    ui: &mut Ui,
+    session: &mut LabSession,
+    drag: &mut Option<ActiveDrag>,
+    icons: &TimelineIcons,
+) {
     ui.heading("Timeline / Dope Sheet");
 
-    // Playback + time (ASCII labels only — egui default font lacks many symbols).
+    // Playback + time — icon pack; tooltips carry labels.
     ui.horizontal_wrapped(|ui| {
-        if ui
-            .button(if session.playing { "Pause" } else { "Play" })
-            .on_hover_text("Toggle playback (Space)")
-            .clicked()
-        {
+        let play_tex = if session.playing {
+            &icons.pause
+        } else {
+            &icons.play
+        };
+        if icons::icon_button(ui, play_tex, "Toggle playback (Space)").clicked() {
             session.playing = !session.playing;
         }
-        ui.checkbox(&mut session.loop_preview, "Loop");
-        if ui
-            .button("Prev Key")
-            .on_hover_text("Jump playhead to previous visible key (,)")
-            .clicked()
+        if icons::icon_toggle(
+            ui,
+            &icons.loop_toggle,
+            session.loop_preview,
+            "Loop preview playback",
+        )
+        .clicked()
         {
+            session.loop_preview = !session.loop_preview;
+        }
+        if icons::icon_button(ui, &icons.prev_key, "Jump to previous visible key (,)").clicked() {
             session.goto_prev_key();
         }
-        if ui
-            .button("Next Key")
-            .on_hover_text("Jump playhead to next visible key (.)")
-            .clicked()
-        {
+        if icons::icon_button(ui, &icons.next_key, "Jump to next visible key (.)").clicked() {
             session.goto_next_key();
         }
         ui.label(format!("t = {:.2}", session.playhead));
@@ -897,15 +913,18 @@ fn timeline_panel(ui: &mut Ui, session: &mut LabSession, drag: &mut Option<Activ
     ui.horizontal_wrapped(|ui| {
         ui.weak("Keys:");
         let auto_on = session.auto_key;
-        if ui
-            .selectable_label(
-                auto_on,
-                if auto_on { "Auto Key: On" } else { "Auto Key: Off" },
-            )
-            .on_hover_text(
-                "On: transforms write keys at the playhead.\nOff: preview until Set Key (Esc discards).",
-            )
-            .clicked()
+        let auto_tex = if auto_on {
+            &icons.auto_key_on
+        } else {
+            &icons.auto_key_off
+        };
+        if icons::icon_toggle(
+            ui,
+            auto_tex,
+            auto_on,
+            "Auto Key On/Off — On writes keys at playhead; Off previews until Set Key (Esc discards).",
+        )
+        .clicked()
         {
             session.auto_key = !session.auto_key;
             if session.auto_key && session.has_pending_pose() {
@@ -913,27 +932,33 @@ fn timeline_panel(ui: &mut Ui, session: &mut LabSession, drag: &mut Option<Activ
                     "Auto Key On — Set Key still needed for pending pose".to_string();
             }
         }
-        if ui
-            .button("Set Key")
-            .on_hover_text("Commit pending pose, or add selected channel at playhead (K)")
-            .clicked()
+        if icons::icon_button(
+            ui,
+            &icons.set_key,
+            "Commit pending / add selected channel (K)",
+        )
+        .clicked()
             && let Err(e) = session.set_key_explicit()
         {
             session.set_error(e);
         }
-        if ui
-            .button("Set Bone Keys")
-            .on_hover_text("Key all authorable channels on the selected bone")
-            .clicked()
+        if icons::icon_button(
+            ui,
+            &icons.set_bone_keys,
+            "Key all authorable channels on selected bone",
+        )
+        .clicked()
             && let Err(e) = session.set_key_selected_bone()
         {
             session.set_error(e);
         }
         if session.has_pending_pose()
-            && ui
-                .button("Discard Pose")
-                .on_hover_text("Drop uncommitted Auto Key Off overrides (Esc)")
-                .clicked()
+            && icons::icon_button(
+                ui,
+                &icons.discard_pose,
+                "Drop uncommitted pose (Esc)",
+            )
+            .clicked()
         {
             session.discard_pending_pose();
         }
@@ -943,10 +968,12 @@ fn timeline_panel(ui: &mut Ui, session: &mut LabSession, drag: &mut Option<Activ
                 .can_add_key(bone, session.selected_channel)
         });
         ui.add_enabled_ui(can_add, |ui| {
-            if ui
-                .button("Add Key")
-                .on_hover_text("Insert selected channel key at playhead")
-                .clicked()
+            if icons::icon_button(
+                ui,
+                &icons.add_key,
+                "Insert selected channel at playhead",
+            )
+            .clicked()
                 && let Err(e) = session.add_key_at_playhead()
             {
                 session.set_error(e);
@@ -955,18 +982,18 @@ fn timeline_panel(ui: &mut Ui, session: &mut LabSession, drag: &mut Option<Activ
         ui.add_enabled_ui(
             !session.selected_keys.is_empty() || session.selected_key.is_some(),
             |ui| {
-                if ui
-                    .button("Delete Keys")
-                    .on_hover_text("Delete selected keys (Delete)")
+                if icons::icon_button(ui, &icons.delete_keys, "Delete selected keys (Delete)")
                     .clicked()
                     && let Err(e) = session.delete_selected_key()
                 {
                     session.set_error(e);
                 }
-                if ui
-                    .button("Duplicate Keys")
-                    .on_hover_text("Duplicate selection at playhead (Ctrl+D)")
-                    .clicked()
+                if icons::icon_button(
+                    ui,
+                    &icons.duplicate_keys,
+                    "Duplicate at playhead (Ctrl+D)",
+                )
+                .clicked()
                     && let Err(e) = session.duplicate_selection()
                 {
                     session.set_error(e);
@@ -975,88 +1002,68 @@ fn timeline_panel(ui: &mut Ui, session: &mut LabSession, drag: &mut Option<Activ
         );
     });
 
-    // Clipboard / pose (keys vs pose kept distinct in labels)
+    // Clipboard / pose (keys vs pose kept distinct in tooltips)
     ui.horizontal_wrapped(|ui| {
         ui.weak("Clipboard:");
-        if ui
-            .button("Copy Keys")
-            .on_hover_text("Copy selected keyframes (Ctrl+C)")
-            .clicked()
+        if icons::icon_button(ui, &icons.copy_keys, "Copy selected keyframes (Ctrl+C)").clicked()
             && let Err(e) = session.copy_selection()
         {
             session.set_error(e);
         }
-        if ui
-            .button("Paste Keys")
-            .on_hover_text("Paste keys at playhead (Ctrl+V)")
-            .clicked()
+        if icons::icon_button(ui, &icons.paste_keys, "Paste keys (Ctrl+V)").clicked()
             && let Err(e) = session.paste_clipboard()
         {
             session.set_error(e);
         }
-        if ui
-            .button("Copy Pose")
-            .on_hover_text("Copy full authorable pose at playhead (Ctrl+Shift+C)")
-            .clicked()
-        {
+        if icons::icon_button(ui, &icons.copy_pose, "Copy full pose (Ctrl+Shift+C)").clicked() {
             session.copy_current_pose();
         }
-        if ui
-            .button("Copy Bone Pose")
-            .on_hover_text("Copy selected bone pose only (Ctrl+Shift+B)")
-            .clicked()
+        if icons::icon_button(
+            ui,
+            &icons.copy_bone_pose,
+            "Copy selected bone pose (Ctrl+Shift+B)",
+        )
+        .clicked()
             && let Err(e) = session.copy_selected_bone_pose()
         {
             session.set_error(e);
         }
-        if ui
-            .button("Paste Pose")
-            .on_hover_text("Paste pose at playhead (Ctrl+Shift+V)")
-            .clicked()
+        if icons::icon_button(ui, &icons.paste_pose, "Paste pose (Ctrl+Shift+V)").clicked()
             && let Err(e) = session.paste_pose()
         {
             session.set_error(e);
         }
-        if ui
-            .button("Paste Reversed")
-            .on_hover_text(
-                "Paste with relative times flipped (D - t). Values unchanged — return / breathing motion.",
-            )
-            .clicked()
+        if icons::icon_button(
+            ui,
+            &icons.paste_reversed,
+            "Paste reversed (D − t). Values unchanged — return / breathing motion.",
+        )
+        .clicked()
             && let Err(e) = session.paste_clipboard_reversed()
         {
             session.set_error(e);
         }
-        if ui
-            .button("Pose to Start")
-            .on_hover_text("Write the displayed pose into keys at t = 0")
-            .clicked()
+        if icons::icon_button(ui, &icons.pose_to_start, "Write pose into keys at t=0").clicked()
             && let Err(e) = session.set_current_pose_as_clip_start()
         {
             session.set_error(e);
         }
     });
 
-    // Selection + view + snap
+    // Selection + view + snap (track filters stay text — excluded from icon pack)
     ui.horizontal_wrapped(|ui| {
         ui.weak("Select:");
-        if ui
-            .button("Select at Playhead")
-            .on_hover_text("Select all keys at the current playhead time")
+        if icons::icon_button(ui, &icons.select_at_playhead, "Select all keys at playhead")
             .clicked()
         {
             session.select_keys_at_playhead();
         }
-        if ui
-            .button("Select All Visible")
-            .on_hover_text("Select all keys on visible tracks (Ctrl+A)")
+        if icons::icon_button(ui, &icons.select_all_visible, "Select all visible (Ctrl+A)")
             .clicked()
         {
             session.select_all_visible_keys();
         }
-        if ui
-            .button("Delete at Playhead")
-            .on_hover_text("Delete all keys at the playhead")
+        if icons::icon_button(ui, &icons.delete_at_playhead, "Delete all keys at playhead")
             .clicked()
             && let Err(e) = session.delete_keys_at_playhead()
         {
@@ -1079,18 +1086,10 @@ fn timeline_panel(ui: &mut Ui, session: &mut LabSession, drag: &mut Option<Activ
             }
         }
         ui.separator();
-        if ui
-            .button("Frame All")
-            .on_hover_text("Fit timeline view to all keys (does not change duration)")
-            .clicked()
-        {
+        if icons::icon_button(ui, &icons.frame_all, "Fit view to all keys").clicked() {
             session.frame_all_keys();
         }
-        if ui
-            .button("Frame Selected")
-            .on_hover_text("Fit timeline view to selected keys")
-            .clicked()
-        {
+        if icons::icon_button(ui, &icons.frame_selected, "Fit view to selected keys").clicked() {
             session.frame_selected_keys();
         }
     });
