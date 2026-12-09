@@ -131,6 +131,25 @@ Assert-True (Test-Path -LiteralPath (Join-Path $root "tools\dev\splash\assets\de
 Assert-True (Test-Path -LiteralPath (Join-Path $root "tools\dev\splash\assets\purgatory_brand_logo.gif")) "splash brand logo gif present"
 Assert-True (Test-Path -LiteralPath (Join-Path $root "tools\dev\splash\assets\purgatory_brand_logo.png")) "splash brand logo png fallback present"
 
+# Canonical Activity Sigil static base: square ARGB with transparent corners.
+$sigilPath = Join-Path $root "tools\dev\splash\assets\activity_sigil_base.png"
+Assert-True (Test-Path -LiteralPath $sigilPath) "activity_sigil_base.png present"
+Add-Type -AssemblyName System.Drawing
+$sigil = $null
+try {
+    $sigil = [Drawing.Bitmap]::FromFile($sigilPath)
+    Assert-True ($sigil.Width -eq $sigil.Height) "activity_sigil_base.png is square"
+    Assert-True ($sigil.PixelFormat.ToString() -match "Argb") "activity_sigil_base.png is ARGB"
+    $corner = $sigil.GetPixel(0, 0)
+    Assert-True ($corner.A -eq 0) "activity_sigil_base.png corner alpha is transparent"
+    $hubSplash = Get-Content -LiteralPath (Join-Path $root "tools\dev\hub_splash.ps1") -Raw
+    Assert-True ($hubSplash -match "Draw-ActivitySigil") "hub_splash draws Activity Sigil"
+    Assert-True ($hubSplash -match "RevolutionSeconds\s*=\s*1\.8") "indeterminate revolution is elapsed-time 1.8s"
+    Assert-True ($hubSplash -notmatch "Draw-StateMedallion") "legacy procedural medallion removed"
+} finally {
+    if ($sigil) { $sigil.Dispose() }
+}
+
 Remove-Item -LiteralPath $logDir -Recurse -Force -ErrorAction SilentlyContinue
 
 if ($failed -gt 0) {

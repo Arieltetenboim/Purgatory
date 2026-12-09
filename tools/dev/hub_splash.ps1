@@ -151,6 +151,9 @@ $script:CancelLabel = "Cancel"
 $script:HoverButton = ""
 $script:AllowClose = $false
 $script:DragOffset = $null
+# Activity Sigil animation clock (elapsed-time; not frame-count).
+$script:SigilClock = [Diagnostics.Stopwatch]::StartNew()
+$script:SigilAngleOverride = $null
 
 # Logical layout (720x480). Panel asset 1200x459 mapped into Panel dest.
 # Track measured from loading_panel trough (~x108..1091, y276..310).
@@ -166,9 +169,10 @@ $script:Layout = @{
     Stage = [Drawing.RectangleF]::new(212, 248, 392, 30)
     Status = [Drawing.RectangleF]::new(212, 280, 392, 34)
     Track = [Drawing.Rectangle]::new(141, 329, 438, 13)
-    # Circular well inside loading_panel (asset center ~162,164 → canvas).
-    MedallionCenter = [Drawing.Point]::new(163, 288)
-    MedallionRadius = 20
+    # Activity Sigil: cover the loading_panel circular well (asset center ~162,164 → canvas).
+    # Diameter sized to hide the baked gold ring without clipping diamond points into stage text.
+    SigilCenter = [Drawing.Point]::new(163, 288)
+    SigilDiameter = 74
     Footer = [Drawing.Rectangle]::new(0, 396, 720, 84)
     # Exact center of the dark footer band (720x84 → vertical mid ≈ y438).
     Version = [Drawing.RectangleF]::new(0, 422, 720, 28)
@@ -176,6 +180,17 @@ $script:Layout = @{
     Retry = [Drawing.Rectangle]::new(300, 448, 110, 30)
     ViewLog = [Drawing.Rectangle]::new(418, 448, 140, 30)
     Cancel = [Drawing.Rectangle]::new(568, 448, 120, 30)
+}
+
+# Presentation-only Activity Sigil arc parameters (normalized to rendered half-diameter).
+# Derived from activity_sigil_base.png annular channel (~0.42–0.60 of half-size).
+$script:ActivitySigil = @{
+    ArcRadiusNorm = 0.51
+    ArcStrokeNorm = 0.085
+    IndeterminateSpanDeg = 78.0
+    RevolutionSeconds = 1.8
+    ArcColor = [Drawing.Color]::FromArgb(245, 220, 110)
+    ArcGlowColor = [Drawing.Color]::FromArgb(90, 255, 200, 90)
 }
 
 New-Item -ItemType Directory -Force -Path $script:LogDir | Out-Null
@@ -348,6 +363,10 @@ function Reset-BootstrapProgress {
     $script:Progress01 = 0.0
     $script:CargoArtifacts = 0
     $script:ProgressPhase = 0.0
+    if ($null -ne $script:SigilClock) {
+        $script:SigilClock.Restart()
+    }
+    $script:SigilAngleOverride = $null
 }
 
 function Set-BootstrapProgress {
@@ -570,51 +589,81 @@ function Draw-OutlinedString {
     $path.Dispose()
 }
 
-function Draw-StateMedallion {
+function Get-ActivitySigilAngleDeg {
+    if ($null -ne $script:SigilAngleOverride) {
+        return [double]$script:SigilAngleOverride
+    }
+    $rev = [double]$script:ActivitySigil.RevolutionSeconds
+    if ($rev -le 0.05) { $rev = 1.8 }
+    $seconds = [double]$script:SigilClock.Elapsed.TotalSeconds
+    return (($seconds / $rev) * 360.0) % 360.0
+}
+
+function Draw-ActivitySigil {
     param([Drawing.Graphics]$G)
-    $c = $script:Layout.MedallionCenter
-    $r = [int]$script:Layout.MedallionRadius
-    if ($r -lt 8) { return }
+    $c = $script:Layout.SigilCenter
+    $d = [int]$script:Layout.SigilDiameter
+    if ($d -lt 16) { return }
     $cx = [single]$c.X
     $cy = [single]$c.Y
-    if ($script:Failed) {
-        $disc = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(168, 72, 58))
-        $G.FillEllipse($disc, $cx - $r, $cy - $r, $r * 2, $r * 2)
+    $half = [single]($d / 2.0)
+    $dest = [Drawing.Rectangle]::new(
+        [int][Math]::Round($cx - $half),
+        [int][Math]::Round($cy - $half),
+        $d,
+        $d
+    )
+
+    # Layer 1 — static canonical artwork (pixel-stable; never rotated/scaled dynamically).
+    $base = $script:Images["activity_sigil_base.png"]
+    if ($base) {
+        $G.DrawImage($base, $dest)
+    } else {
+        # Fallback disc if the asset is missing — still keeps layout readable.
+        $disc = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(72, 48, 24))
+        $G.FillEllipse($disc, $dest)
         $disc.Dispose()
-        $ring = New-Object Drawing.Pen ([Drawing.Color]::FromArgb(72, 28, 18), 2.4)
-        $G.DrawEllipse($ring, $cx - $r, $cy - $r, $r * 2, $r * 2)
+        $ring = New-Object Drawing.Pen ([Drawing.Color]::FromArgb(200, 160, 80), 2.0)
+        $G.DrawEllipse($ring, $dest)
         $ring.Dispose()
-        $bangFont = New-Object Drawing.Font "Segoe UI", 16, ([Drawing.FontStyle]::Bold)
+    }
+
+    $arcR = $half * [single]$script:ActivitySigil.ArcRadiusNorm
+    $stroke = [Math]::Max(2.0, [double]($half * [single]$script:ActivitySigil.ArcStrokeNorm))
+    $arcBox = [Drawing.RectangleF]::new($cx - $arcR, $cy - $arcR, $arcR * 2.0, $arcR * 2.0)
+
+    if ($script:Failed) {
+        # Error: stop activity arc; mark with shape+glyph (not color alone).
+        $warn = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(200, 168, 72, 58))
+        $warnR = $half * 0.34
+        $G.FillEllipse($warn, $cx - $warnR, $cy - $warnR, $warnR * 2.0, $warnR * 2.0)
+        $warn.Dispose()
+        $bangFont = New-Object Drawing.Font "Segoe UI", ([Math]::Max(10.0, $half * 0.42)), ([Drawing.FontStyle]::Bold)
         $bangFill = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(250, 240, 220))
         $sf = New-Object Drawing.StringFormat
         $sf.Alignment = [Drawing.StringAlignment]::Center
         $sf.LineAlignment = [Drawing.StringAlignment]::Center
-        $bangRect = [Drawing.RectangleF]::new($cx - $r, $cy - $r - 1, $r * 2, $r * 2)
+        $bangRect = [Drawing.RectangleF]::new($cx - $half, $cy - $half - 1.0, $half * 2.0, $half * 2.0)
         Draw-OutlinedString -G $G -Text "!" -Font $bangFont -Fill $bangFill -Rect $bangRect -Format $sf `
             -OutlineColor ([Drawing.Color]::FromArgb(40, 16, 10)) -PenWidth 2.0
         $bangFont.Dispose(); $bangFill.Dispose(); $sf.Dispose()
         return
     }
 
-    # Procedural loading spinner — reuses ProgressPhase; no new assets.
-    # Solid disc first so the indicator reads at a glance inside the gold well.
-    $disc = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(72, 48, 24))
-    $G.FillEllipse($disc, $cx - $r, $cy - $r, $r * 2, $r * 2)
-    $disc.Dispose()
-    $spin = [double]$script:ProgressPhase * 55.0
-    $penTrack = New-Object Drawing.Pen ([Drawing.Color]::FromArgb(160, 110, 70, 40), 3.0)
-    $penTrack.StartCap = [Drawing.Drawing2D.LineCap]::Round
-    $penTrack.EndCap = [Drawing.Drawing2D.LineCap]::Round
-    $G.DrawArc($penTrack, $cx - $r + 4, $cy - $r + 4, ($r - 4) * 2, ($r - 4) * 2, 0, 360)
-    $penTrack.Dispose()
-    $penArc = New-Object Drawing.Pen ([Drawing.Color]::FromArgb(245, 200, 95), 3.6)
+    # Layer 2 — procedural activity overlay (launcher uses Indeterminate).
+    # GDI+ DrawArc: 0° = 3 o'clock, clockwise positive. Offset so motion reads from top.
+    $spin = [single]((Get-ActivitySigilAngleDeg) - 90.0)
+    $span = [single]$script:ActivitySigil.IndeterminateSpanDeg
+    $glow = New-Object Drawing.Pen $script:ActivitySigil.ArcGlowColor, ([single]($stroke + 2.4))
+    $glow.StartCap = [Drawing.Drawing2D.LineCap]::Round
+    $glow.EndCap = [Drawing.Drawing2D.LineCap]::Round
+    $G.DrawArc($glow, $arcBox, $spin, $span)
+    $glow.Dispose()
+    $penArc = New-Object Drawing.Pen $script:ActivitySigil.ArcColor, ([single]$stroke)
     $penArc.StartCap = [Drawing.Drawing2D.LineCap]::Round
     $penArc.EndCap = [Drawing.Drawing2D.LineCap]::Round
-    $G.DrawArc($penArc, $cx - $r + 4, $cy - $r + 4, ($r - 4) * 2, ($r - 4) * 2, [single]$spin, 120)
+    $G.DrawArc($penArc, $arcBox, $spin, $span)
     $penArc.Dispose()
-    $hub = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(230, 185, 90))
-    $G.FillEllipse($hub, $cx - 4, $cy - 4, 8, 8)
-    $hub.Dispose()
 }
 
 function Draw-ProgressFill {
@@ -853,7 +902,7 @@ function Update-SplashCanvas {
                 $brandFont.Dispose(); $brandBrush.Dispose(); $sfBrand.Dispose()
             }
 
-            Draw-StateMedallion -G $g
+            Draw-ActivitySigil -G $g
 
             $stageFont = New-Object Drawing.Font "Segoe UI", 14, ([Drawing.FontStyle]::Bold)
             $statusFont = New-Object Drawing.Font "Segoe UI", 11
@@ -946,6 +995,7 @@ foreach ($name in @(
     "title_sign.png",
     "developer_hub_plaque.png",
     "loading_panel.png",
+    "activity_sigil_base.png",
     "footer_strip.png",
     "button_primary_normal.png",
     "button_primary_hover.png",
@@ -1039,10 +1089,7 @@ $script:Timer.Add_Tick({
         if ($script:LogoFrames.Count -gt 0) {
             $script:LogoFrameIndex++
         }
-        if (-not $script:Failed) {
-            $script:ProgressPhase += 0.14
-        }
-        # Always repaint so the brand GIF keeps animating in loading and error states.
+        # Always repaint: brand GIF + Activity Sigil elapsed-time arc (arc freezes when Failed).
         Update-SplashCanvas
     } catch {
         Write-SplashLog "timer tick failed: $($_.Exception.Message)"
@@ -1085,8 +1132,24 @@ $script:Form.Add_Shown({
             $script:LogoFrameIndex = [Math]::Min(3, ($script:LogoFrames.Count - 1))
         }
         Set-Stage -Stage "Building Developer Hub" -Status "cargo build -p purgatory-dev-hub"
-        Update-SplashCanvas
-        Export-SplashCanvasDump -Path $dump
+        if ($dump) {
+            $dumpDir = Split-Path -Parent $dump
+            $dumpBase = [IO.Path]::GetFileNameWithoutExtension($dump)
+            $dumpExt = [IO.Path]::GetExtension($dump)
+            if (-not $dumpExt) { $dumpExt = ".png" }
+            foreach ($ang in @(0, 120, 240)) {
+                $script:SigilAngleOverride = [double]$ang
+                Update-SplashCanvas
+                $anglePath = Join-Path $dumpDir ($dumpBase + "_sigil_" + $ang + $dumpExt)
+                Export-SplashCanvasDump -Path $anglePath
+            }
+            $script:SigilAngleOverride = 40.0
+            Update-SplashCanvas
+            Export-SplashCanvasDump -Path $dump
+            $script:SigilAngleOverride = $null
+        } else {
+            Update-SplashCanvas
+        }
         return
     }
     if ($preview -eq "error") {
