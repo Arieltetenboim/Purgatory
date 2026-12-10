@@ -256,6 +256,31 @@ Editor version (independent of root game `VERSION`): **`0.4.2`** — see `tools/
 
 ---
 
+## ES — Equipment Socket Foundation (parallel presentation track)
+
+Status: **ES1–ES4 authorized for one bounded front-hand slice; implementation and acceptance pending.** ES5+ are planned only. This track does not reopen Phase 8/11 or change root `PHASE`.
+
+Goal: equipment follows the actual rendered character through animation, using the existing rig, attachment, visual-pack and item contracts. Current validation asset: the existing Practice Sword and authored sword attack clip(s). No new weapon artwork is required.
+
+| Slice | Scope | Acceptance / dependency |
+|---|---|---|
+| ES1 | Diagnose engine vs Master V1 art-presentation transforms | Compare hand, grip and item pivot/axes in both spaces; establish position and rotation evidence before changing calibration |
+| ES2 | Shared presentation attachment evaluation | Lab and client resolve the same evaluated hand frame, socket-local transform and item grip/pivot; preserve engine-space contracts; verify Master V1 equipment draw submission |
+| ES3 | Front-hand calibration | Reuse existing authoring tools/data for socket-local X/Y/rotation and separate item grip/pivot calibration; save/reload and verify actual runtime consumption |
+| ES4 | Front-hand end-to-end proof | Existing sword in idle, movement, attack and transitions; both facings, scale, depth/draw ordering; compare Lab and normal client, including equipment on/off; synthetic invariant tests and owner visual evidence |
+| ES5 | Rear-hand grip and off-hand equipment | After ES4 acceptance and suitable authored assets: front/back identity, mirror, occlusion and ordering |
+| ES6 | Additional body sockets and stowed equipment | Add only when a real consumer requires them; back, hip/sheath, head or other anchors; explicit attachment and layer ownership |
+| ES7 | Advanced grips | Two-handed constraints, optional IK, and presentation variants only when required by actual assets/animations |
+
+Execution boundaries:
+
+- ES1 is a diagnostic gate: prove the failing transform/draw path, then repair the current owner. Do not compensate for mixed spaces with per-item, per-clip or per-facing offsets.
+- Preserve gameplay equipment slots, simulation/replication and existing engine rig contracts. A visual socket is a bone-local frame; item grip/pivot is separate authored data. Use the final displayed bone/hand transform, including applicable retargeting, scale, orientation and mirroring, exactly once. Explicitly preserve the intended depth/layer policy.
+- Reuse the existing Character Lab / item authoring / Animation Lab workflow. No new lab, manager or parallel attachment renderer. Clothing and multipart paper-doll layers are not all rigid sockets.
+- ES1–ES4 may be implemented in one scoped task with checkpoints. Do not start ES5+ or change existing authored attack clips merely to conceal attachment defects. Preserve unrelated authored work. Automated tests protect transform and draw invariants, not exact art calibration. Record unrun manual checks as pending; do not claim acceptance without evidence.
+
+---
+
 ## D — Diagnostics
 
 Canonical detail: [`DIAGNOSTICS_ROADMAP.md`](DIAGNOSTICS_ROADMAP.md).
