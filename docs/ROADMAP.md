@@ -9,7 +9,7 @@ The root [`PHASE`](../PHASE) file is the exact gameplay-phase marker. Parallel t
 - **ERA II — Combat & First Playable Loop**
 - **Phase 12 — Character Continuity: 12A–12C accepted; Phase 12 exit open**
 - **Root `PHASE`: `12.12C`**
-- **Version:** `12.1.17` on `DEV` (root [`VERSION`](../VERSION)); `master` is the separate PROD checkpoint — see [`VERSIONING.md`](VERSIONING.md).
+- **Version:** `12.1.18` on `DEV` (root [`VERSION`](../VERSION)); `master` is the separate PROD checkpoint — see [`VERSIONING.md`](VERSIONING.md).
 - **FORGE M:** M4 implementation merged; #75 remains open for manual two-Monster visual/runtime acceptance evidence before final M4/M5 closeout
 - **Character Lab:** current Hub-launched Template V1 / visual-pack authoring path is integrated
 - **Character presentation:** smooth arm + full-body V1 owner-art path on `DEV`
@@ -117,6 +117,8 @@ baseline/resync and failure visibility, two-character isolation, database
 recovery/backup rehearsal, measured load, and a long-cooldown policy. Live
 Quests, progression, currency, Trade and production authentication remain
 separately scoped. Do not call Phase 12 GREEN yet.
+C2 follow-up recorded for C3: an ability-grant baseline dropped on a full
+interact channel is not retried.
 
 ---
 

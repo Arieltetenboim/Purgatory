@@ -229,6 +229,8 @@ pub struct NetworkView {
     pub last_item_result: Option<purgatory_protocol::ServerItem>,
     /// Latest owner-visible equipment outcome for this session.
     pub last_equipment_result: Option<purgatory_protocol::ServerEquipment>,
+    /// Player-visible inventory failure text for the latest rejected outcome.
+    pub inventory_failure_label: Option<String>,
     /// Owner-private authoritative ability grants. Empty until the baseline arrives.
     pub ability_grants: Vec<purgatory_common::ContentId>,
     next_attempt: u64,
@@ -257,6 +259,7 @@ impl NetworkView {
             inventory_generation: 0,
             last_item_result: None,
             last_equipment_result: None,
+            inventory_failure_label: None,
             ability_grants: Vec::new(),
             next_attempt: 0,
         }
@@ -359,6 +362,7 @@ impl NetworkView {
         self.inventory_generation = 0;
         self.last_item_result = None;
         self.last_equipment_result = None;
+        self.inventory_failure_label = None;
         self.ability_grants.clear();
     }
 
@@ -458,12 +462,55 @@ impl NetworkView {
             NetworkEvent::Equipment { event, .. } => {
                 if self.state == ConnectionState::Connected {
                     self.last_equipment_result = Some(event);
+                    match event {
+                        purgatory_protocol::ServerEquipment::Rejected { reason, .. } => {
+                            self.inventory_failure_label =
+                                Some(format!("Equipment rejected: {reason}"));
+                        }
+                        purgatory_protocol::ServerEquipment::Accepted { .. } => {
+                            if self
+                                .inventory_failure_label
+                                .as_deref()
+                                .is_some_and(|label| label.starts_with("Equipment rejected:"))
+                            {
+                                self.inventory_failure_label = None;
+                            }
+                        }
+                    }
                     self.messages_rx = self.messages_rx.saturating_add(1);
                 }
             }
             NetworkEvent::Item { event, .. } => {
                 if self.state == ConnectionState::Connected {
                     self.last_item_result = Some(event);
+                    match event {
+                        purgatory_protocol::ServerItem::PickupRejected { reason, .. } => {
+                            self.inventory_failure_label =
+                                Some(format!("Pickup rejected: {reason:?}"));
+                        }
+                        purgatory_protocol::ServerItem::DropRejected { reason, .. } => {
+                            self.inventory_failure_label =
+                                Some(format!("Drop rejected: {reason:?}"));
+                        }
+                        purgatory_protocol::ServerItem::PickupAccepted { .. } => {
+                            if self
+                                .inventory_failure_label
+                                .as_deref()
+                                .is_some_and(|label| label.starts_with("Pickup rejected:"))
+                            {
+                                self.inventory_failure_label = None;
+                            }
+                        }
+                        purgatory_protocol::ServerItem::DropAccepted { .. } => {
+                            if self
+                                .inventory_failure_label
+                                .as_deref()
+                                .is_some_and(|label| label.starts_with("Drop rejected:"))
+                            {
+                                self.inventory_failure_label = None;
+                            }
+                        }
+                    }
                     self.messages_rx = self.messages_rx.saturating_add(1);
                 }
             }

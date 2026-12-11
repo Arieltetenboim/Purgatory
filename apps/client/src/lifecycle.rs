@@ -1159,9 +1159,40 @@ mod tests {
                 reason: purgatory_protocol::DropRejectReason::StateBlocked,
             })
         );
+        assert_eq!(
+            life.view().inventory_failure_label.as_deref(),
+            Some("Drop rejected: StateBlocked")
+        );
+        assert!(life.apply(NetworkEvent::Item {
+            attempt_id: first,
+            event: purgatory_protocol::ServerItem::PickupAccepted {
+                seq: 2,
+                item_instance_id: purgatory_common::ItemInstanceId::from_raw(9),
+                slot: 0,
+            },
+        }));
+        assert_eq!(
+            life.view().inventory_failure_label.as_deref(),
+            Some("Drop rejected: StateBlocked"),
+            "an unrelated later success must not hide the delivered drop failure"
+        );
+        assert!(life.apply(NetworkEvent::Item {
+            attempt_id: first,
+            event: purgatory_protocol::ServerItem::DropAccepted { seq: 3 },
+        }));
+        assert!(life.view().inventory_failure_label.is_none());
+        assert!(life.apply(NetworkEvent::Item {
+            attempt_id: first,
+            event: purgatory_protocol::ServerItem::DropRejected {
+                seq: 4,
+                reason: purgatory_protocol::DropRejectReason::StateBlocked,
+            },
+        }));
+        assert_eq!(life.view().inventory, vec![newer.clone()]);
         life.apply(disconnected(first.get(), NetworkFailureKind::TransportLost));
         assert!(life.view().inventory.is_empty());
         assert!(life.view().last_item_result.is_none());
+        assert!(life.view().inventory_failure_label.is_none());
         let second = start_handshaking(&mut life);
         life.apply(welcome(second.get(), 4));
         assert!(life.view().inventory.is_empty());
