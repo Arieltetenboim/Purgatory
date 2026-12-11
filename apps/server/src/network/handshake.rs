@@ -911,11 +911,10 @@ async fn serve_connection(live: LiveSession) {
     // mailbox. Input and HeldCancel are handed over without waiting; when
     // the mailbox is full the update waits in `input_stash` and the control
     // reader pauses, while datagrams and replication writes keep flowing.
+    // If the owner is already gone, keep the shared senders: the loop then
+    // sees the closed queue and leaves through the normal teardown below.
     let gameplay = match gameplay {
-        Some(shared) => match shared.with_connection_mailbox(id).await {
-            Some(own) => Some(own),
-            None => return,
-        },
+        Some(shared) => Some(shared.with_connection_mailbox(id).await.unwrap_or(shared)),
         None => None,
     };
     let mut input_stash: Option<InputUpdate> = None;

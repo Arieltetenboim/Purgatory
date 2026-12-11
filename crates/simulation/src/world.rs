@@ -538,7 +538,7 @@ impl World {
         }
         if let Some((old_addr, _)) = old
             && old_addr != address
-            && self.kind(id) == Some(EntityKind::Platform)
+            && self.has_platform(id)
         {
             self.platform_index_remove(old_addr, id);
             self.platform_index_insert(address, id);
@@ -2252,7 +2252,7 @@ impl World {
         self.cleanup_owned_runtime(id);
         self.spatial.remove(id);
         if let Some((addr, _)) = interest
-            && self.kind(id) == Some(EntityKind::Platform)
+            && self.has_platform(id)
         {
             self.platform_index_remove(addr, id);
         }
@@ -2470,6 +2470,12 @@ impl World {
     pub(crate) fn return_platform_scratch(&mut self, mut views: Vec<PlatformView>) {
         views.clear();
         self.platform_scratch = views;
+    }
+
+    /// Same test the platform index uses on insert (a `Platform` component),
+    /// so an entity is removed from the index exactly when it was added.
+    fn has_platform(&self, id: EntityId) -> bool {
+        self.slot_live(id).is_some_and(|d| d.platform.is_some())
     }
 
     fn platform_index_insert(&mut self, address: WorldAddress, id: EntityId) {
