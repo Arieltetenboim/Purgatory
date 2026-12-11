@@ -2463,8 +2463,8 @@ mod tests {
         Delayed,
         TwoFrames,
         CloseConnection,
-        /// Phase 0 (B1): drip two replication frames and one control frame
-        /// one byte at a time, with a server datagram after every byte.
+        /// Phase 0 (B1): drip two replication frames and one control frame in
+        /// small pieces, with a server datagram after every piece.
         Drip,
     }
 
@@ -2736,44 +2736,63 @@ mod tests {
         drop(send);
     }
 
-    /// Writes every replication and control byte separately and sends an
-    /// unsolicited Pong datagram after each one. The client's datagram branch
-    /// is ahead of both stream branches in its biased `select!`, so before the
-    /// reader tasks it cancelled the in-flight `read_exact` and lost bytes.
+    /// Splits one encoded frame into writes: each of the first `DRIP_BYTES`
+    /// bytes alone (the length prefix and the start of the payload, where a
+    /// cancelled `read_exact` used to lose data), then the rest in two halves
+    /// so a boundary inside the payload is covered too.
+    fn drip_chunks(frame: &[u8]) -> Vec<Vec<u8>> {
+        const DRIP_BYTES: usize = 8;
+        let head = frame.len().min(DRIP_BYTES);
+        let mut chunks: Vec<Vec<u8>> = frame[..head].iter().map(|byte| vec![*byte]).collect();
+        let (first, second) = frame[head..].split_at((frame.len() - head) / 2);
+        for half in [first, second] {
+            if !half.is_empty() {
+                chunks.push(half.to_vec());
+            }
+        }
+        chunks
+    }
+
+    /// Writes the replication and control frames in small pieces and sends an
+    /// unsolicited Pong datagram after each piece. The client's datagram
+    /// branch is ahead of both stream branches in its biased `select!`, so
+    /// before the reader tasks it cancelled the in-flight `read_exact` and
+    /// lost bytes. One sleep per step keeps the run short even where timers
+    /// are coarse (Windows rounds a 2 ms sleep up to about 15 ms).
     async fn drip_frames_between_datagrams(connection: &Connection, send: &mut SendStream) {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let Ok(mut uni) = connection.open_uni().await else {
             return;
         };
-        let mut snapshot_bytes = Vec::new();
+        let mut snapshot_chunks = Vec::new();
         for frame in [sample_replication_frame(), sample_followup_update()] {
             let payload = encode_replication_frame(&frame).unwrap();
-            snapshot_bytes.extend(encode_gameplay_frame(&payload).unwrap());
+            snapshot_chunks.extend(drip_chunks(&encode_gameplay_frame(&payload).unwrap()));
         }
         let created = ServerControl::CreateCharacterResult(
             purgatory_protocol::CreateCharacterResult::Rejected(
                 purgatory_protocol::CharacterCreateRejection::StorageFailure,
             ),
         );
-        let control_bytes = encode_frame(&encode_server_control(&created).unwrap()).unwrap();
-        let steps = snapshot_bytes.len().max(control_bytes.len());
+        let control_chunks =
+            drip_chunks(&encode_frame(&encode_server_control(&created).unwrap()).unwrap());
+        let steps = snapshot_chunks.len().max(control_chunks.len());
         for (nonce, step) in (1_000u64..).zip(0..steps) {
-            if let Some(byte) = snapshot_bytes.get(step)
-                && uni.write_all(&[*byte]).await.is_err()
+            if let Some(chunk) = snapshot_chunks.get(step)
+                && uni.write_all(chunk).await.is_err()
             {
                 return;
             }
-            if let Some(byte) = control_bytes.get(step)
-                && send.write_all(&[*byte]).await.is_err()
+            if let Some(chunk) = control_chunks.get(step)
+                && send.write_all(chunk).await.is_err()
             {
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(2)).await;
             let pong = purgatory_protocol::encode_server_datagram(ServerDatagram::Pong { nonce });
             if let Ok(pong) = pong {
                 let _ = connection.send_datagram(pong.into());
             }
-            tokio::time::sleep(Duration::from_millis(2)).await;
+            tokio::time::sleep(Duration::from_millis(3)).await;
         }
         let _ = connection.closed().await;
         drop(uni);
@@ -2896,7 +2915,7 @@ mod tests {
     }
 
     #[test]
-    fn dripped_frames_survive_datagrams_between_every_byte() {
+    fn dripped_frames_survive_datagrams_between_pieces() {
         let (mut server, mut handle) = connect_scripted(UniAfterWelcome::Drip);
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut connected = false;

@@ -21,13 +21,14 @@ struct GateStep {
 }
 
 /// Same ids and order as `scripts/check.ps1`; an id missing here never shows.
-const STEPS: [(&str, &str); 13] = [
+const STEPS: [(&str, &str); 14] = [
     ("fmt", "Format"),
     ("check", "Cargo Check"),
     ("clippy", "Clippy"),
     ("tests", "Workspace Tests"),
     ("client-shipping", "Shipping Client"),
     ("server-shipping", "Shipping Server"),
+    ("server-shipping-tests", "Shipping Server Tests"),
     ("mob-lab", "Mob Lab Tests"),
     ("item-lab", "Item Lab Tests"),
     ("npc-lab", "NPC Lab Tests"),

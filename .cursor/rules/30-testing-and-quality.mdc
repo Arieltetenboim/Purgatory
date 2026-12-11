@@ -16,10 +16,15 @@ Those scripts run, in order, failing on the first error:
 
 ```text
 cargo fmt --all -- --check
-cargo check --workspace
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo test --workspace
+cargo check --locked --workspace
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+cargo test --locked --workspace
+cargo build --locked -p purgatory-client --no-default-features
+cargo clippy --locked -p purgatory-server --no-default-features --all-targets -- -D warnings
+cargo test --locked -p purgatory-server --no-default-features
 ```
+
+After those, the scripts run the Python and Node tool tests and the content validator; `scripts/check.sh` is the full list.
 
 Clippy warnings are denied. Never claim a task is complete merely because the code compiles.
 

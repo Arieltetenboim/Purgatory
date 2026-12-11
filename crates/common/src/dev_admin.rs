@@ -17,28 +17,28 @@ pub const DEV_ADMIN_TOKEN_ENV: &str = "PURGATORY_DEV_ADMIN_TOKEN";
 /// Shortest token the server accepts in [`DEV_ADMIN_TOKEN_ENV`].
 pub const DEV_ADMIN_MIN_TOKEN_BYTES: usize = 32;
 
-/// DEV_ADMIN shared secret. `Debug` never prints the value.
-#[derive(Clone, Eq, PartialEq)]
+/// DEV_ADMIN shared secret. `Debug` never prints the value. It has no
+/// `PartialEq`: compare with [`DevAdminToken::matches`], which does not stop at
+/// the first differing byte.
+#[derive(Clone)]
 pub struct DevAdminToken(String);
 
 impl DevAdminToken {
-    /// A fresh 256-bit hex token. Each lane is std's SipHash keyed from OS
-    /// randomness (`RandomState`), so other processes cannot predict it. This
-    /// is a loopback development secret, not a production credential.
+    /// A fresh 256-bit hex token from the operating system's CSPRNG. This is a
+    /// loopback development secret, not a production credential.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the OS random source is unavailable. A launcher must not
+    /// start a server with a guessable token, so there is no fallback.
     #[must_use]
     pub fn generate() -> Self {
         use std::fmt::Write as _;
-        use std::hash::{BuildHasher, Hasher};
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
+        let mut bytes = [0u8; 32];
+        getrandom::fill(&mut bytes).expect("OS random source for the DEV_ADMIN token");
         let mut token = String::with_capacity(64);
-        for lane in 0u64..4 {
-            let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
-            hasher.write_u64(lane);
-            hasher.write_u128(nanos);
-            hasher.write_u32(std::process::id());
-            let _ = write!(token, "{:016x}", hasher.finish());
+        for byte in bytes {
+            let _ = write!(token, "{byte:02x}");
         }
         Self(token)
     }
@@ -226,7 +226,8 @@ mod tests {
         let b = DevAdminToken::generate();
         assert_eq!(a.as_str().len(), 64);
         assert!(a.as_str().len() >= DEV_ADMIN_MIN_TOKEN_BYTES);
-        assert_ne!(a, b);
+        assert!(!a.matches(b.as_str()));
+        assert!(a.as_str().bytes().all(|byte| byte.is_ascii_hexdigit()));
         assert!(!format!("{a:?}").contains(a.as_str()));
         let auth = DevAdminAuth {
             token: a.as_str().to_owned(),
@@ -242,10 +243,9 @@ mod tests {
         assert!(!token.matches(&format!("{}0", token.as_str())));
         assert!(!token.matches(""));
         assert!(DevAdminToken::from_configured("short").is_none());
-        assert_eq!(
-            DevAdminToken::from_configured(token.as_str()),
-            Some(token.clone())
-        );
+        let configured = DevAdminToken::from_configured(token.as_str()).expect("long enough");
+        assert!(configured.matches(token.as_str()));
+        assert!(token.matches(configured.as_str()));
     }
 
     #[test]

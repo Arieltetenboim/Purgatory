@@ -753,7 +753,7 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
                 }
                 self.release_adopted_server_for_phase78_gate();
             }
-            self.tracked = None;
+            self.clear_tracked_server();
             self.set_state(ServerState::Stopped, None);
             self.reset_health();
             self.clear_job();
@@ -775,7 +775,7 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             self.backend.kill_tree(d.pid);
         }
         if killed == 0 && !was_building {
-            self.tracked = None;
+            self.clear_tracked_server();
             self.set_state(ServerState::Stopped, None);
             self.reset_health();
             self.clear_job();
@@ -1743,8 +1743,15 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
         }
     }
 
+    /// Forgets the tracked server and the DEV_ADMIN token that belonged to it.
+    fn clear_tracked_server(&mut self) {
+        self.tracked = None;
+        self.dev_admin_token = None;
+    }
+
     fn release_adopted_server_for_phase78_gate(&mut self) {
         self.stop_probe();
+        self.dev_admin_token = None;
         if let Some(t) = self.tracked.take() {
             self.backend.detach(t.pid);
             self.log_hub(&format!(
@@ -1837,6 +1844,7 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
         for d in servers {
             self.backend.kill_tree(d.pid);
         }
+        self.dev_admin_token = None;
         if let Some(t) = self.tracked.take() {
             self.backend.kill_tree(t.pid);
         }
@@ -2605,6 +2613,7 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
                 self.log_hub(&format!("Starting server (debug) EXE={}", exe.display()));
             }
             Err(e) => {
+                self.dev_admin_token = None;
                 self.set_state(
                     ServerState::Failed,
                     Some(&format!("server executable failed to start: {e}")),
@@ -2802,7 +2811,7 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
 
         if self.state == ServerState::Stopping {
             if !alive {
-                self.tracked = None;
+                self.clear_tracked_server();
                 self.seen_alive = false;
                 self.set_state(ServerState::Stopped, None);
                 self.reset_health();
@@ -2843,7 +2852,7 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
                 self.set_state(ServerState::Stopped, None);
                 self.reset_health();
             }
-            self.tracked = None;
+            self.clear_tracked_server();
             self.seen_alive = false;
             if self.validation_is_active() {
                 self.finish_validation(
@@ -3066,6 +3075,8 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
     }
 
     fn adopt_server(&mut self, found: crate::process::DiscoveredProcess, _now: Instant) {
+        // An adopted server was not started by this Hub, so no token is known.
+        self.dev_admin_token = None;
         self.tracked = Some(TrackedProcess {
             pid: found.pid,
             origin: ProcessOrigin::Adopted,
@@ -3748,6 +3759,68 @@ PURGATORY_DATABASE_ADMIN_USER=postgres
                 .as_deref()
                 .is_some_and(|s| s.contains("exited unexpectedly"))
         );
+    }
+
+    #[test]
+    fn dev_admin_token_reaches_the_server_env_and_is_forgotten_on_exit() {
+        let mut backend = FakeProcessBackend::new();
+        backend.probe_exit = Some(0);
+        let (mut session, now) = harness("dev-admin-token", backend, FakeHealthSource::none());
+        drive_to_ready(&mut session, now);
+        let server = captured(&session, "purgatory-server", false);
+        let in_env: Vec<String> = server
+            .1
+            .iter()
+            .filter(|(key, _)| key == purgatory_common::DEV_ADMIN_TOKEN_ENV)
+            .map(|(_, value)| value.clone())
+            .collect();
+        assert_eq!(in_env.len(), 1, "exactly one token variable");
+        let passed = in_env[0].as_str();
+        assert!(passed.len() >= purgatory_common::DEV_ADMIN_MIN_TOKEN_BYTES);
+        let held = session.snapshot(now).dev_admin_token.expect("token held");
+        assert_eq!(held.as_str(), passed, "Hub holds the token it passed");
+        assert!(
+            !session.activity.view_lines().join("\n").contains(passed),
+            "token must not reach the Hub log"
+        );
+
+        let pid = session.tracked.as_ref().unwrap().pid;
+        session.backend.alive.remove(&pid);
+        session.run_lifecycle(now + LIFECYCLE_IDLE);
+        assert_eq!(session.state, ServerState::Failed);
+        assert!(
+            session.snapshot(now).dev_admin_token.is_none(),
+            "an exited server's token must be forgotten"
+        );
+    }
+
+    #[test]
+    fn dev_admin_token_is_replaced_on_restart() {
+        let mut backend = FakeProcessBackend::new();
+        backend.probe_exit = Some(0);
+        let (mut session, now) = harness("dev-admin-restart", backend, FakeHealthSource::none());
+        let now = drive_to_ready(&mut session, now);
+        let first = session
+            .snapshot(now)
+            .dev_admin_token
+            .expect("first token")
+            .as_str()
+            .to_owned();
+        session.command(HubCommand::Stop, now);
+        let pid = session.tracked.as_ref().map(|t| t.pid);
+        if let Some(pid) = pid {
+            session.backend.alive.remove(&pid);
+        }
+        session.run_lifecycle(now + LIFECYCLE_IDLE);
+        assert!(session.snapshot(now).dev_admin_token.is_none());
+        let now = drive_to_ready(&mut session, now + LIFECYCLE_IDLE);
+        let second = session
+            .snapshot(now)
+            .dev_admin_token
+            .expect("second token")
+            .as_str()
+            .to_owned();
+        assert_ne!(first, second);
     }
 
     #[test]

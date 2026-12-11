@@ -32,7 +32,7 @@ Version `12.1.16` (PATCH). Protocol stays **v35**; Phase 0 has no wire change.
 
 - Server: `control_frame_dripped_between_datagrams_stays_framed` (failed before the fix), `dev_commands_are_refused_when_not_allowed`, `dev_command_gate_follows_the_cargo_feature`, five `dev_admin::tests` (no token, wrong token, valid token, oversized line, bounded reader).
 - Common: `generated_tokens_are_long_distinct_and_redacted`, `token_match_rejects_prefixes_and_short_configuration`.
-- Client: `dripped_frames_survive_datagrams_between_every_byte` (failed before the fix).
+- Client: `dripped_frames_survive_datagrams_between_pieces` (failed before the fix).
 - Durable: `logout_with_pending_durable_hands_back_the_snapshot_after_settle` (F4), `reconnect_freeze_keeps_the_character_until_the_save_settles` and `logout_during_a_failed_reconnect_save_still_detaches` (F5), `one_reserved_deferred_item_does_not_starve_other_ground_expiry` (F3, failed before the fix), `a_failed_loot_drop_returns_its_id_and_does_not_block_the_queue` (F6, failed before the fix), `postgres_12c_logout_after_a_pending_drop_releases_the_lease` (F4 against PostgreSQL, `--ignored`).
 - DEV caps: `dev_spawn_cap_is_per_connection_and_prunes_departed_entities`.
 - Replication: `a_frame_never_carries_more_records_than_the_codec_accepts` (failed without the cap); protocol `arithmetic_record_len_matches_the_encoder`.
@@ -61,7 +61,7 @@ The exact outcomes are recorded in the "Final gate" section at the end of this f
 - The GitHub Actions workflow has not run. Linux, macOS and Windows CI jobs, and `scripts/check.ps1` (no PowerShell on this machine), are unverified.
 - The bot client framing change has no dedicated test; it is covered only by compiling and by existing bot tests.
 - F5 is tested at the owner level; the full reconnect path through `activate_owned_character` against PostgreSQL is not.
-- The F4 wait loop (`finish_logout_within`) is not tested directly; its owner contract and the PostgreSQL sequence are.
+- The F4 wait loop (`finish_logout_within`) is tested on paused time (see Phase 0 review fixes), and its owner contract and the PostgreSQL sequence are tested too.
 - The Hub-launched server with the per-launch token has not been smoke-tested by hand (start server from the Hub, use Server Commands).
 - The replication change is not measured for performance; the 300-bot gate belongs to a later phase.
 - The ignored macOS smooth-capture test compiles but was not run (it needs a display and `--test-threads=1`).
@@ -95,3 +95,19 @@ Run on the tree of commit `06f0adf` (the progress doc itself was edited during t
 - Earlier runs on this branch: `cargo test -p purgatory-server --no-default-features` 388 passed, 29 ignored (before the F3-F6 commit); `cargo clippy -p purgatory-server --no-default-features --all-targets -- -D warnings` clean.
 
 Before the lock-test fix, one `check.sh` run failed only on `dev_runtime` `second_lock_on_same_workspace_fails`; the same test failed 1 of 8 runs on unmodified `DEV` `9d97763`. After the fix it passed 12 of 12 library runs and the full gate. A second run then failed only on the Mob Lab macOS temp-path test, which is also fixed. With the fixes in place, the run above was the only full run, so it is one clean run, not a flake rate.
+
+### Phase 0 review fixes
+
+Review of commits `9d97763..06f0adf` found nine items; all are fixed in the commit after `06f0adf`.
+
+- ADR-0075 no longer says the DEV_ADMIN module is compiled only with `dev-admin`. It is always compiled and gated at runtime by `cfg!`; the Rejected list now names that cost. Read-ahead is stated as at most two control frames and nine replication frames (channel capacity plus the frame the reader holds in `send`); the comment on `CONTROL_READ_AHEAD` says the same.
+- `check.sh` and `check.ps1` gain `cargo test --locked -p purgatory-server --no-default-features` (Hub step `server-shipping-tests`, "Shipping Server Tests"), so the shipping configuration is tested and not only linted.
+- Stale docs corrected: `docs/README.md` points to `VERSION` and `PROTOCOL.md` instead of repeating a version and a protocol number; `docs/VERSIONING.md` says `master` trails `DEV`; `docs/MONSTER_AUTHORING_RUNTIME.md` says to continue from `DEV`; `.cursor/rules/30-testing-and-quality.mdc` lists the real gate commands.
+- `DevAdminToken::generate` reads 32 bytes from the OS CSPRNG through `getrandom` 0.3 (already in `Cargo.lock`; the lock only gains the edge from `purgatory-common`). `DevAdminToken` no longer derives `PartialEq`/`Eq`; the only comparison is the constant-time `matches`.
+- Hub: a test shows the token reaches the server `SpawnSpec` env and is not logged. The Hub forgets the token when the tracked server exits, is stopped, is killed, fails to spawn, or is replaced by an adopted server; a restart makes a new token.
+- DEV_ADMIN closes a connection that sends no first line within 5 seconds (`AUTH_TIMEOUT`).
+- `complete_reconnect_stop`: if the old connection's event queue is full, the owner returns that sender and the new connection's task delivers `AlreadyConnected` with an awaited send in a spawned task (5 s limit, logged on timeout). Before, the `try_send` result was dropped.
+- `finish_logout_within` has paused-time tests: it settles after the pending command finishes, and it falls back to a deferred detach when the command never settles.
+- The client drip test writes the first 8 bytes of each frame singly and the rest in two halves, with one sleep per step, so it no longer needs about 1500 sleeps (a Windows timer rounds 2 ms up to about 15 ms).
+
+Still open: the Hub-launched token smoke test by hand, the Windows and CI runs, and the full F5 reconnect path against PostgreSQL.

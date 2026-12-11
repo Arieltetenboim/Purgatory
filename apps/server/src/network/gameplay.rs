@@ -754,6 +754,19 @@ fn load_placement_from_env() -> LoadPlacement {
     }
 }
 
+/// The old connection's event sender, returned by a reconnect when its queue
+/// was full and the supersede message could not be queued. The caller delivers
+/// [`superseded_disconnect`] through it with an awaited send.
+pub type UndeliveredSupersede = Option<tokio::sync::mpsc::Sender<ServerControl>>;
+
+/// What the old connection of a same-process reconnect is told before it closes.
+pub fn superseded_disconnect() -> ServerControl {
+    ServerControl::Disconnect(purgatory_protocol::DisconnectReason::new(
+        purgatory_protocol::DisconnectReasonCode::AlreadyConnected,
+        "superseded",
+    ))
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EnterError {
     Occupied,
@@ -802,7 +815,7 @@ pub enum LifecycleCmd {
     CompleteReconnectStop {
         connection_id: ConnectionId,
         saved: bool,
-        reply: tokio::sync::oneshot::Sender<Result<(), EnterError>>,
+        reply: tokio::sync::oneshot::Sender<Result<UndeliveredSupersede, EnterError>>,
     },
     PrepareLogout {
         connection_id: ConnectionId,
@@ -1128,7 +1141,7 @@ impl GameplayTx {
         &self,
         connection_id: ConnectionId,
         saved: bool,
-    ) -> Result<Result<(), EnterError>, ()> {
+    ) -> Result<Result<UndeliveredSupersede, EnterError>, ()> {
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.lifecycle
             .send(LifecycleCmd::CompleteReconnectStop {
@@ -2272,11 +2285,17 @@ impl GameplayOwner {
     /// Second half of a same-process reconnect. After a committed handoff save
     /// the old session is told it was superseded and leaves `World` without a
     /// second save. After a failed save the old session thaws instead.
+    ///
+    /// The owner cannot await, so it queues the supersede message with
+    /// `try_send`. If the old connection's event queue is full, the sender is
+    /// returned and the caller must deliver [`superseded_disconnect`] with an
+    /// awaited send; dropping the message would leave the old connection open
+    /// on a character it no longer owns.
     pub fn complete_reconnect_stop(
         &mut self,
         connection_id: ConnectionId,
         saved: bool,
-    ) -> Result<(), EnterError> {
+    ) -> Result<UndeliveredSupersede, EnterError> {
         let Some(binding) = self.bindings.get_mut(&connection_id) else {
             return Err(EnterError::Occupied);
         };
@@ -2290,17 +2309,20 @@ impl GameplayOwner {
                 // save as a plain detach would; the lease then expires.
                 self.unlink(connection_id, true);
             }
-            return Ok(());
+            return Ok(None);
         }
         let character_id = binding.character_id;
+        let mut undelivered = None;
         if let Some(tx) = &binding.interact {
             // The old connection task closes itself on this message.
-            let _ = tx.try_send(ServerControl::Disconnect(
-                purgatory_protocol::DisconnectReason::new(
-                    purgatory_protocol::DisconnectReasonCode::AlreadyConnected,
-                    "superseded",
-                ),
-            ));
+            match tx.try_send(superseded_disconnect()) {
+                Ok(()) => {}
+                // The task is already gone; there is nothing left to close.
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                    undelivered = Some(tx.clone());
+                }
+            }
         }
         // A frozen binding cannot start a durable command, so this unlink is
         // not deferred.
@@ -2308,7 +2330,7 @@ impl GameplayOwner {
         if character_id.is_some_and(|id| self.occupancy.contains_key(&id)) {
             return Err(EnterError::Occupied);
         }
-        Ok(())
+        Ok(undelivered)
     }
 
     /// Remove a leased character from `World` without a save. Test helper for
@@ -6565,6 +6587,47 @@ mod tests {
             superseded |= matches!(message, ServerControl::Disconnect(_));
         }
         assert!(superseded, "the old connection is told to close");
+    }
+
+    #[test]
+    fn reconnect_hands_back_the_sender_when_the_old_queue_is_full() {
+        let mut owner = GameplayOwner::new();
+        let character = PersistentCharacter::new_default(CharacterId::from_raw(7));
+        let connection = ConnectionId::from_raw(1);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        owner
+            .enter(connection, character.clone(), None, Some(tx.clone()))
+            .unwrap();
+        owner.set_authority(connection, test_lease(character.character_id, 3));
+        // Fill the old connection's queue so `try_send` cannot queue.
+        while tx.try_send(superseded_disconnect()).is_ok() {}
+        owner.freeze_for_reconnect(character.character_id).unwrap();
+        let undelivered = owner
+            .complete_reconnect_stop(connection, true)
+            .unwrap()
+            .expect("a full queue returns the sender to the caller");
+        assert!(!owner.occupancy.contains_key(&character.character_id));
+        drop(tx);
+        // The caller's awaited send completes once the old loop drains a slot.
+        let last = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let send =
+                    tokio::spawn(async move { undelivered.send(superseded_disconnect()).await });
+                let mut last = rx.recv().await;
+                send.await
+                    .unwrap()
+                    .expect("the awaited send reaches the old loop");
+                while let Some(message) = rx.recv().await {
+                    last = Some(message);
+                }
+                last
+            });
+        assert!(
+            matches!(last, Some(ServerControl::Disconnect(_))),
+            "the supersede close is the last message the old loop sees"
+        );
     }
 
     #[test]

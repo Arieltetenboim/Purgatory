@@ -79,7 +79,7 @@ M3 edits schema v4 directly rather than creating a second Monster model. It also
 
 ## Branch history
 
-The original `forge/mob-lab`, recovered `forge/mob-lab-v01`, M3, and M4 working branches are historical evidence only. M4 was integrated with the latest Character Lab/art work and merged into `master`. Continue new Monster work from current `master`; do not revive an old FORGE branch as an execution baseline.
+The original `forge/mob-lab`, recovered `forge/mob-lab-v01`, M3, and M4 working branches are historical evidence only. M4 was integrated with the latest Character Lab/art work and merged into `master`. Continue new Monster work from current `DEV`; do not revive an old FORGE branch as an execution baseline.
 
 
 ### Collision bounds and presentation origin

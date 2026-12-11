@@ -39,10 +39,10 @@ enum ControlReadError {
 /// One decoded control frame, or the read error that ended or skipped it.
 type ControlFrame = Result<ClientControl, ControlReadError>;
 
-/// Decoded control frames the reader task may hold ahead of the connection
-/// loop. One keeps the old one-message-at-a-time backpressure: the reader
-/// blocks on `send` until the loop has taken the previous frame, so QUIC flow
-/// control still throttles a fast client.
+/// Capacity of the control-frame channel between the reader task and the
+/// connection loop. Read-ahead is this plus the one frame the reader holds
+/// while it waits in `send`: at most two control frames. Past that the reader
+/// stops reading, so QUIC flow control still throttles a fast client.
 const CONTROL_READ_AHEAD: usize = 1;
 
 /// Cancel-safe framing for the control stream (Phase 0, B1; ADR-0075).
@@ -538,6 +538,34 @@ async fn handshake_streams(
     Ok((send, recv, hello))
 }
 
+/// How long a supersede message may wait for room in the old connection's
+/// event queue before it is given up on and logged.
+const SUPERSEDE_DELIVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The old session's event queue was full, so the owner could not queue its
+/// `AlreadyConnected` close. Deliver it with an awaited send off the admission
+/// path, so a slow old connection cannot delay the new one entering.
+fn deliver_supersede(
+    old_events: tokio::sync::mpsc::Sender<ServerControl>,
+    old_connection: purgatory_protocol::ConnectionId,
+) {
+    tokio::spawn(async move {
+        let sent = tokio::time::timeout(
+            SUPERSEDE_DELIVERY_TIMEOUT,
+            old_events.send(super::gameplay::superseded_disconnect()),
+        )
+        .await;
+        match sent {
+            // Delivered, or the old connection task already ended (closed).
+            Ok(_) => {}
+            Err(_) => eprintln!(
+                "PURGATORY reconnect: connection {old_connection} did not accept its supersede close within {}s",
+                SUPERSEDE_DELIVERY_TIMEOUT.as_secs()
+            ),
+        }
+    });
+}
+
 async fn activate_owned_character(
     worker: &super::persist::PersistenceHandle,
     tx: &GameplayTx,
@@ -587,6 +615,9 @@ async fn activate_owned_character(
                 .complete_reconnect_stop(old_connection, saved.is_ok())
                 .await
                 .map_err(|_| R::GameplayEnterFailure)?;
+            if let Ok(Some(old_events)) = &stopped {
+                deliver_supersede(old_events.clone(), old_connection);
+            }
             if let Err(err) = saved {
                 eprintln!(
                     "PURGATORY persist reconnect save failed; the old session kept the character: {err}"
@@ -2383,5 +2414,145 @@ mod admission_race {
         assert_eq!(worker.release_calls_for_test(), 0);
         worker.shutdown(Duration::from_secs(2), None).await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Phase 0, F4: the logout wait runs on paused Tokio time, so it is checked
+/// without sleeping for real. The owner is driven by hand between polls.
+#[cfg(test)]
+mod logout_wait {
+    use std::future::Future;
+    use std::time::Duration;
+
+    use purgatory_common::CharacterId;
+    use purgatory_persistence::PersistentCharacter;
+    use purgatory_protocol::ConnectionId;
+
+    use crate::network::gameplay::{
+        GameplayOwner, GameplayTx, InputUpdate, LifecycleCmd, gameplay_channels,
+    };
+    use crate::network::persist::PersistenceHandle;
+
+    use super::{LOGOUT_PENDING_POLL, finish_logout_within};
+
+    struct Harness {
+        owner: GameplayOwner,
+        tx: GameplayTx,
+        life_rx: tokio::sync::mpsc::Receiver<LifecycleCmd>,
+        input_rx: tokio::sync::mpsc::Receiver<InputUpdate>,
+        connection: ConnectionId,
+    }
+
+    /// A file-mode session (no lease) with one durable command in flight.
+    fn pending_session() -> Harness {
+        let (tx, life_rx, input_rx) = gameplay_channels(8, 8);
+        let mut owner = GameplayOwner::new();
+        let connection = ConnectionId::from_raw(1);
+        owner
+            .enter(
+                connection,
+                PersistentCharacter::new_default(CharacterId::from_raw(7)),
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(owner.begin_durable(connection));
+        Harness {
+            owner,
+            tx,
+            life_rx,
+            input_rx,
+            connection,
+        }
+    }
+
+    /// Polls `fut`, answering the owner's lifecycle queue between polls and
+    /// advancing paused time by one logout poll per step. `on_step` runs
+    /// before each step. Returns the output and the number of steps taken.
+    async fn drive<F: Future>(
+        harness: &mut Harness,
+        fut: F,
+        mut on_step: impl FnMut(&mut GameplayOwner, usize, ConnectionId),
+    ) -> (F::Output, usize) {
+        let mut fut = std::pin::pin!(fut);
+        for step in 0..10_000 {
+            on_step(&mut harness.owner, step, harness.connection);
+            harness
+                .owner
+                .drain(&mut harness.life_rx, &mut harness.input_rx);
+            let polled =
+                std::future::poll_fn(|cx| std::task::Poll::Ready(fut.as_mut().poll(cx))).await;
+            if let std::task::Poll::Ready(value) = polled {
+                return (value, step);
+            }
+            harness
+                .owner
+                .drain(&mut harness.life_rx, &mut harness.input_rx);
+            tokio::task::yield_now().await;
+            tokio::time::advance(LOGOUT_PENDING_POLL).await;
+        }
+        panic!("logout did not finish");
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn logout_settles_after_the_pending_command_finishes() {
+        let worker = PersistenceHandle::spawn_fixture().unwrap();
+        let mut harness = pending_session();
+        let started = tokio::time::Instant::now();
+        let tx = harness.tx.clone();
+        let connection = harness.connection;
+        let (logged_out, steps) = drive(
+            &mut harness,
+            finish_logout_within(&worker, &tx, connection, Duration::from_secs(20)),
+            |owner, step, connection| {
+                if step == 4 {
+                    owner.finish_durable(connection, 1);
+                }
+            },
+        )
+        .await;
+        assert!(logged_out);
+        assert!(steps >= 4, "it waited for the command: {steps} steps");
+        let waited = started.elapsed();
+        assert!(
+            waited < Duration::from_secs(1),
+            "it stopped waiting once settled, not at the limit: {waited:?}"
+        );
+        assert!(
+            harness.owner.entity_of(connection).is_none(),
+            "the logout itself removed the session"
+        );
+        worker.shutdown(Duration::from_secs(2), None).await;
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn logout_falls_back_to_a_deferred_detach_when_it_never_settles() {
+        let worker = PersistenceHandle::spawn_fixture().unwrap();
+        let mut harness = pending_session();
+        let started = tokio::time::Instant::now();
+        let limit = Duration::from_millis(200);
+        let tx = harness.tx.clone();
+        let connection = harness.connection;
+        let (logged_out, _) = drive(
+            &mut harness,
+            finish_logout_within(&worker, &tx, connection, limit),
+            |_, _, _| {},
+        )
+        .await;
+        assert!(logged_out, "the fallback detach was queued");
+        assert!(started.elapsed() >= limit, "it waited the whole limit");
+        harness
+            .owner
+            .drain(&mut harness.life_rx, &mut harness.input_rx);
+        assert!(
+            harness.owner.entity_of(connection).is_some(),
+            "the pending command keeps the session until it settles"
+        );
+        harness.owner.finish_durable(connection, 1);
+        assert!(
+            harness.owner.entity_of(connection).is_none(),
+            "the deferred detach applies once the command settles"
+        );
+        worker.shutdown(Duration::from_secs(2), None).await;
     }
 }

@@ -15,6 +15,7 @@ cargo test --locked --workspace
 # and one failing test (docs/MMO_OVERHAUL_PROGRESS.md, Phase 0 follow-ups).
 cargo build --locked -p purgatory-client --no-default-features
 cargo clippy --locked -p purgatory-server --no-default-features --all-targets -- -D warnings
+cargo test --locked -p purgatory-server --no-default-features
 python3 -m unittest discover -s ./tools/mob_lab -p "test_*.py"
 python3 -m unittest discover -s ./tools/item_lab -p "test_*.py"
 python3 -m unittest discover -s ./tools/npc_lab -p "test_*.py"

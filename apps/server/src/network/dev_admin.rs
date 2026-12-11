@@ -166,7 +166,8 @@ pub(crate) fn spawn(
             let token = token.clone();
             tokio::spawn(async move {
                 if let Err(err) =
-                    handle_connection(stream, &token, gameplay, sessions, catalog).await
+                    handle_connection(stream, &token, AUTH_TIMEOUT, gameplay, sessions, catalog)
+                        .await
                 {
                     eprintln!("DEV_ADMIN connection error={err}");
                 }
@@ -222,9 +223,14 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(
     }
 }
 
+/// How long a new connection may stay silent before its first line. An idle
+/// unauthenticated peer would otherwise hold a task and a socket forever.
+const AUTH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 async fn handle_connection(
     stream: TcpStream,
     token: &DevAdminToken,
+    auth_timeout: std::time::Duration,
     gameplay: GameplayTx,
     sessions: Arc<Mutex<SessionTable>>,
     catalog: AdminCatalog,
@@ -235,10 +241,16 @@ async fn handle_connection(
 
     // The first line authenticates the whole connection. Anything else, such
     // as a browser's HTTP request line, gets one refusal and a close.
-    let authorized = match read_bounded_line(&mut reader, DEV_ADMIN_MAX_LINE_BYTES)
-        .await
-        .map_err(read)?
-    {
+    let first = tokio::time::timeout(
+        auth_timeout,
+        read_bounded_line(&mut reader, DEV_ADMIN_MAX_LINE_BYTES),
+    )
+    .await;
+    let Ok(first) = first else {
+        eprintln!("DEV_ADMIN closed a connection that sent no first line in time");
+        return Ok(());
+    };
+    let authorized = match first.map_err(read)? {
         AdminLine::Line(line) => {
             serde_json::from_str::<DevAdminAuth>(&line).is_ok_and(|auth| token.matches(&auth.token))
         }
@@ -640,7 +652,15 @@ mod tests {
         let sessions = Arc::new(Mutex::new(SessionTable::new()));
         tokio::spawn(async move {
             let (stream, _) = listener.accept().await.expect("accept");
-            let _ = handle_connection(stream, &token, gameplay, sessions, empty_catalog()).await;
+            let _ = handle_connection(
+                stream,
+                &token,
+                AUTH_TIMEOUT,
+                gameplay,
+                sessions,
+                empty_catalog(),
+            )
+            .await;
         });
         TcpStream::connect(addr).await.expect("connect")
     }
@@ -713,6 +733,35 @@ mod tests {
             responses.as_slice(),
             [DevAdminResponse::Snapshot { .. }]
         ));
+    }
+
+    #[tokio::test]
+    async fn silent_connection_is_closed_after_the_auth_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (gameplay, _life, _input) = super::super::gameplay::gameplay_channels(4, 4);
+        let sessions = Arc::new(Mutex::new(SessionTable::new()));
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            handle_connection(
+                stream,
+                &DevAdminToken::generate(),
+                std::time::Duration::from_millis(100),
+                gameplay,
+                sessions,
+                empty_catalog(),
+            )
+            .await
+        });
+        // Connect and say nothing: no newline, no bytes.
+        let stream = TcpStream::connect(addr).await.expect("connect");
+        let finished = tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await
+            .expect("handler must give up on a silent peer")
+            .expect("join");
+        assert_eq!(finished, Ok(()));
+        // The server side closed: the peer reads EOF without sending anything.
+        assert!(read_all_responses(stream).await.is_empty());
     }
 
     #[tokio::test]
