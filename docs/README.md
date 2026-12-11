@@ -8,8 +8,8 @@ Do not treat every old Phase report as a statement about current `master`.
 ## Current snapshot
 
 - Root phase marker: `12.12C`.
-- Human-facing version: `0.12.A`.
-- Network protocol: **v34**.
+- Human-facing version: `12.1.15` (root [`VERSION`](../VERSION); see [`VERSIONING.md`](VERSIONING.md)).
+- Network protocol: **v35** (authoritative: [`PROTOCOL.md`](PROTOCOL.md#version)).
 - Phase 12A, 12B, and 12C are accepted.
 - The separate **Phase 12 exit remains open**.
 - PostgreSQL is the only game database.

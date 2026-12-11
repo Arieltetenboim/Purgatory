@@ -700,7 +700,7 @@ fn v3_golden_vectors_remain_frozen() {
 }
 
 #[test]
-fn current_protocol_version_is_34() {
+fn current_protocol_version_is_35() {
     assert_eq!(PROTOCOL_VERSION, 35);
 }
 
