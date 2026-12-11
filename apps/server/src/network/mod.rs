@@ -183,7 +183,9 @@ async fn run(config: ServerEndpointConfig) -> Result<(), String> {
 
     let (gameplay_tx, mut life_rx, mut input_rx) =
         gameplay::gameplay_channels(config.lifecycle_cap, config.input_cap);
-    if let Err(err) = dev_admin::spawn(gameplay_tx.clone(), bound.sessions.clone()) {
+    if !config::DEV_COMMANDS_ENABLED {
+        println!("DEV_ADMIN disabled: server built without the dev-commands feature");
+    } else if let Err(err) = dev_admin::spawn(gameplay_tx.clone(), bound.sessions.clone()) {
         eprintln!("DEV_ADMIN unavailable: {err}");
     }
     let channel_live = Arc::new(AtomicBool::new(true));

@@ -12,6 +12,7 @@ use purgatory_protocol::{
     encode_frame, encode_gameplay_frame, encode_server_control, encode_server_datagram,
     peek_frame_len, validate_hello,
 };
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::time::timeout;
 
 use super::abuse::{
@@ -721,7 +722,7 @@ async fn serve_connection(live: LiveSession) {
     let LiveSession {
         connection,
         mut send,
-        mut recv,
+        recv,
         session,
         lease,
         abuse_cfg,
@@ -738,6 +739,9 @@ async fn serve_connection(live: LiveSession) {
         channel_live,
     } = live;
     let mut active = occupancy.is_some();
+    let mut control = ControlReader::spawn(recv, stats.clone());
+    let pre_game_idle = tokio::time::sleep(abuse_cfg.pre_game_idle_timeout);
+    tokio::pin!(pre_game_idle);
     let id = session.connection_id;
     let mut lease_renewal: Option<tokio::sync::watch::Sender<bool>> = None;
     let remote = session.remote;
@@ -809,20 +813,39 @@ async fn serve_connection(live: LiveSession) {
                 snap_send = s.ok();
                 uni_opened = true;
             }
-            control = read_client_control(&mut recv, &stats) => {
-                match control {
+            () = &mut pre_game_idle, if !active => {
+                println!(
+                    "pre-game idle disconnect connection_id={id} idle_ms={}",
+                    abuse_cfg.pre_game_idle_timeout.as_millis()
+                );
+                let reason = DisconnectReason::new(
+                    DisconnectReasonCode::HandshakeTimeout,
+                    "pre-game idle",
+                );
+                let _ = write_server_control(&mut send, &ServerControl::Disconnect(reason.clone()))
+                    .await;
+                connection.close(reason.code.as_u8().into(), reason.code.as_str().as_bytes());
+                break;
+            }
+            read = control.recv() => {
+                if !active {
+                    pre_game_idle
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + abuse_cfg.pre_game_idle_timeout);
+                }
+                match read {
                     Ok(ClientControl::EnterCharacter { character_id }) => {
                         use purgatory_protocol::CharacterEnterRejection as R;
+                        if !matches!(rate.note(Instant::now(), abuse_cfg), RateDecision::Allow) {
+                            connection.close(DisconnectReasonCode::Malformed.as_u8().into(), b"rate");
+                            break;
+                        }
                         if readiness_probe {
                             let response = ServerControl::EnterCharacterRejected(R::NotOwned);
                             if write_server_control(&mut send, &response).await.is_err() {
                                 break;
                             }
                             continue;
-                        }
-                        if !matches!(rate.note(Instant::now(), abuse_cfg), RateDecision::Allow) {
-                            connection.close(DisconnectReasonCode::Malformed.as_u8().into(), b"rate");
-                            break;
                         }
                         // Control processing is serialized: a second request cannot race entry.
                         let result = if active { Err(R::InvalidSelection) } else {
@@ -877,6 +900,10 @@ async fn serve_connection(live: LiveSession) {
                         if write_server_control(&mut send, &response).await.is_err() { break; }
                     }
                     Ok(ClientControl::CreateCharacter { name }) => {
+                        if !matches!(rate.note(Instant::now(), abuse_cfg), RateDecision::Allow) {
+                            connection.close(DisconnectReasonCode::Malformed.as_u8().into(), b"rate");
+                            break;
+                        }
                         if readiness_probe {
                             let result = purgatory_protocol::CreateCharacterResult::Rejected(
                                 purgatory_protocol::CharacterCreateRejection::Unregistered,
@@ -892,15 +919,28 @@ async fn serve_connection(live: LiveSession) {
                             }
                             continue;
                         }
-                        if !matches!(rate.note(Instant::now(), abuse_cfg), RateDecision::Allow) {
-                            connection.close(DisconnectReasonCode::Malformed.as_u8().into(), b"rate");
-                            break;
-                        }
                         let result = match &persist {
                             Some(worker) => worker.create_character(login.clone(), name).await,
                             None => purgatory_protocol::CreateCharacterResult::Rejected(purgatory_protocol::CharacterCreateRejection::StorageFailure),
                         };
                         if write_server_control(&mut send, &ServerControl::CreateCharacterResult(result)).await.is_err() { break; }
+                    }
+                    // Development commands exist only in `dev-commands` builds.
+                    Ok(msg) if !dev_command_allowed(&msg, super::config::DEV_COMMANDS_ENABLED) => {
+                        stats
+                            .unexpected
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let reason = DisconnectReason::new(
+                            DisconnectReasonCode::UnexpectedMessage,
+                            "dev-commands",
+                        );
+                        let _ = write_server_control(
+                            &mut send,
+                            &ServerControl::Disconnect(reason.clone()),
+                        )
+                        .await;
+                        connection.close(reason.code.as_u8().into(), reason.code.as_str().as_bytes());
+                        break;
                     }
                     // No gameplay authority exists in a pre-game session.
                     Ok(_) if !active => {
@@ -1666,10 +1706,77 @@ async fn serve_connection(live: LiveSession) {
     pressure.remove_client(id.get());
 }
 
-async fn read_client_control(
-    recv: &mut RecvStream,
+/// One decoded control frame, or the framing error that ended (or, for
+/// [`ControlReadError::Decode`], did not end) the stream.
+type ControlRead = Result<ClientControl, ControlReadError>;
+
+/// Owns a connection's control `RecvStream` in its own task so framing is
+/// never cancelled mid-frame.
+///
+/// `read_exact` is not cancel-safe: awaited as one `select!` arm, a datagram
+/// or timer arm winning after part of a frame arrived would drop those bytes
+/// and desynchronize the stream. The task reads whole frames and forwards
+/// them over a bounded channel; the session loop awaits [`Self::recv`], which
+/// is cancel-safe. The channel bound plus QUIC flow control keep a slow
+/// session from growing memory.
+struct ControlReader {
+    rx: tokio::sync::mpsc::Receiver<ControlRead>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl ControlReader {
+    fn spawn<R>(recv: R, stats: Arc<ServerNetStats>) -> Self
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+    {
+        let (tx, rx) = tokio::sync::mpsc::channel(super::config::CONTROL_READER_CAP);
+        let task = tokio::spawn(run_control_reader(recv, stats, tx));
+        Self { rx, task }
+    }
+
+    /// Cancel-safe. A finished reader reads as [`ControlReadError::Closed`].
+    async fn recv(&mut self) -> ControlRead {
+        self.rx
+            .recv()
+            .await
+            .unwrap_or(Err(ControlReadError::Closed))
+    }
+}
+
+impl Drop for ControlReader {
+    fn drop(&mut self) {
+        // The task owns the RecvStream, which keeps the QUIC connection
+        // alive. End it with the session.
+        self.task.abort();
+    }
+}
+
+async fn run_control_reader<R>(
+    mut recv: R,
+    stats: Arc<ServerNetStats>,
+    tx: tokio::sync::mpsc::Sender<ControlRead>,
+) where
+    R: AsyncRead + Unpin,
+{
+    loop {
+        let read = read_client_control(&mut recv, &stats).await;
+        // A payload that fails to decode still left the stream on a frame
+        // boundary; the session's malformed budget decides what happens.
+        // Every other error leaves no trustworthy boundary.
+        let terminal = !matches!(read, Ok(_) | Err(ControlReadError::Decode));
+        if tx.send(read).await.is_err() || terminal {
+            return;
+        }
+    }
+}
+
+async fn read_client_control<R>(
+    recv: &mut R,
     stats: &ServerNetStats,
-) -> Result<ClientControl, ControlReadError> {
+) -> Result<ClientControl, ControlReadError>
+where
+    R: AsyncRead + Unpin,
+{
     let mut prefix = [0u8; 4];
     recv.read_exact(&mut prefix)
         .await
@@ -1693,6 +1800,42 @@ async fn read_client_control(
         std::sync::atomic::Ordering::Relaxed,
     );
     decode_client_control(&payload).map_err(|_| ControlReadError::Decode)
+}
+
+/// Classifies development-only control messages. Exhaustive on purpose: a new
+/// `ClientControl` variant must be placed on one side or the other.
+fn is_dev_command(msg: &ClientControl) -> bool {
+    match msg {
+        ClientControl::DevSetChannel(_)
+        | ClientControl::DevSetSpeed(_)
+        | ClientControl::DevSetJump(_)
+        | ClientControl::DevSpawnNpc(_)
+        | ClientControl::DevSpawnMonster(_)
+        | ClientControl::DevPresentationOneShot(_)
+        | ClientControl::DevResetPlayer => true,
+        ClientControl::EnterCharacter { .. }
+        | ClientControl::CreateCharacter { .. }
+        | ClientControl::Hello(_)
+        | ClientControl::Input(_)
+        | ClientControl::HeldCancel
+        | ClientControl::InteractOpen(_)
+        | ClientControl::InteractClose(_)
+        | ClientControl::DialogueAdvance(_)
+        | ClientControl::DialogueChoose(_)
+        | ClientControl::PortalActivate(_)
+        | ClientControl::Equip(_)
+        | ClientControl::Unequip(_)
+        | ClientControl::AbilityActivate(_)
+        | ClientControl::Pickup(_)
+        | ClientControl::Drop(_)
+        | ClientControl::Respawn => false,
+    }
+}
+
+/// `enabled` is [`super::config::DEV_COMMANDS_ENABLED`] in the session loop;
+/// a parameter so both build flavours are testable from one build.
+fn dev_command_allowed(msg: &ClientControl, enabled: bool) -> bool {
+    enabled || !is_dev_command(msg)
 }
 
 async fn write_server_control(
@@ -1752,6 +1895,197 @@ async fn send_disconnect_best_effort(connection: &Connection, reason: &Disconnec
             .is_ok()
     {
         let _ = send.finish();
+    }
+}
+
+#[cfg(test)]
+mod control_reader {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use purgatory_common::ContentId;
+    use purgatory_protocol::{
+        ClientControl, DevPresentationOneShot, DevSetChannel, DevSetJump, DevSetSpeed,
+        DevSpawnMonster, DevSpawnNpc, MAX_CONTROL_MESSAGE_BYTES, encode_client_control,
+        encode_frame,
+    };
+    use tokio::io::AsyncWriteExt;
+    use tokio::time::timeout;
+
+    use super::{
+        ControlRead, ControlReadError, ControlReader, dev_command_allowed, is_dev_command,
+    };
+    use crate::network::config::{CONTROL_READER_CAP, DEV_COMMANDS_ENABLED};
+    use crate::network::stats::ServerNetStats;
+
+    fn frame(msg: &ClientControl) -> Vec<u8> {
+        encode_frame(&encode_client_control(msg).expect("encode")).expect("frame")
+    }
+
+    fn enter(raw: u64) -> ClientControl {
+        ClientControl::EnterCharacter {
+            character_id: purgatory_common::CharacterId::from_raw(raw),
+        }
+    }
+
+    /// The `select!` shape of the session loop: a busy timer arm keeps
+    /// winning while every frame arrives one byte at a time.
+    #[tokio::test]
+    async fn frames_dribbled_byte_by_byte_decode_while_other_arms_fire() {
+        let (mut peer, ours) = tokio::io::duplex(1024);
+        let stats = Arc::new(ServerNetStats::default());
+        let mut reader = ControlReader::spawn(ours, stats.clone());
+        let sent = vec![
+            enter(7),
+            ClientControl::CreateCharacter {
+                name: "Dribble".into(),
+            },
+            ClientControl::HeldCancel,
+        ];
+        let bytes: Vec<u8> = sent.iter().flat_map(frame).collect();
+        let total = bytes.len() as u64;
+        let writer = tokio::spawn(async move {
+            for byte in bytes {
+                peer.write_all(&[byte]).await.expect("write byte");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            peer
+        });
+        let mut ticks = tokio::time::interval(Duration::from_micros(200));
+        let mut tick_wins = 0u32;
+        let mut got = Vec::new();
+        while got.len() < sent.len() {
+            tokio::select! {
+                biased;
+                _ = ticks.tick() => tick_wins += 1,
+                read = reader.recv() => match read {
+                    Ok(msg) => got.push(msg),
+                    Err(_) => panic!("framing error after {} messages", got.len()),
+                },
+            }
+        }
+        assert_eq!(got, sent);
+        assert!(tick_wins > 0, "the competing arm never fired");
+        assert_eq!(stats.bytes_in.load(Ordering::Relaxed), total);
+        let _peer = writer.await.expect("writer");
+    }
+
+    async fn two_reads(bytes: &[u8]) -> (ControlRead, ControlRead) {
+        let (mut peer, ours) = tokio::io::duplex(8192);
+        let mut reader = ControlReader::spawn(ours, Arc::new(ServerNetStats::default()));
+        peer.write_all(bytes).await.expect("write");
+        let first = reader.recv().await;
+        let second = timeout(Duration::from_secs(2), reader.recv())
+            .await
+            .expect("reader must not hang");
+        drop(peer);
+        (first, second)
+    }
+
+    #[tokio::test]
+    async fn oversized_and_zero_length_prefixes_end_the_stream() {
+        let mut oversized = (MAX_CONTROL_MESSAGE_BYTES + 1).to_le_bytes().to_vec();
+        oversized.extend(frame(&ClientControl::HeldCancel));
+        let (first, second) = two_reads(&oversized).await;
+        assert!(matches!(first, Err(ControlReadError::Oversized)));
+        assert!(matches!(second, Err(ControlReadError::Closed)));
+
+        let mut zero = 0u32.to_le_bytes().to_vec();
+        zero.extend(frame(&ClientControl::HeldCancel));
+        let (first, second) = two_reads(&zero).await;
+        assert!(matches!(first, Err(ControlReadError::InvalidLength)));
+        assert!(matches!(second, Err(ControlReadError::Closed)));
+    }
+
+    #[tokio::test]
+    async fn undecodable_payload_keeps_the_frame_boundary() {
+        let mut bytes = encode_frame(&[99, 1, 2, 3]).expect("frame");
+        bytes.extend(frame(&ClientControl::HeldCancel));
+        let (first, second) = two_reads(&bytes).await;
+        assert!(matches!(first, Err(ControlReadError::Decode)));
+        assert!(matches!(second, Ok(ClientControl::HeldCancel)));
+    }
+
+    #[tokio::test]
+    async fn finished_stream_reads_as_closed() {
+        let (peer, ours) = tokio::io::duplex(64);
+        let mut reader = ControlReader::spawn(ours, Arc::new(ServerNetStats::default()));
+        drop(peer);
+        assert!(matches!(reader.recv().await, Err(ControlReadError::Closed)));
+    }
+
+    #[tokio::test]
+    async fn slow_consumer_pushes_back_instead_of_buffering() {
+        let (mut peer, ours) = tokio::io::duplex(64);
+        let mut reader = ControlReader::spawn(ours, Arc::new(ServerNetStats::default()));
+        let one = frame(&ClientControl::HeldCancel);
+        let count = CONTROL_READER_CAP * 20;
+        let writer = tokio::spawn(async move {
+            for _ in 0..count {
+                peer.write_all(&one).await.expect("write");
+            }
+            peer
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !writer.is_finished(),
+            "the reader must stop pulling bytes once its channel is full"
+        );
+        for _ in 0..count {
+            assert!(matches!(reader.recv().await, Ok(ClientControl::HeldCancel)));
+        }
+        let _peer = timeout(Duration::from_secs(2), writer)
+            .await
+            .expect("writer drains")
+            .expect("join");
+    }
+
+    #[tokio::test]
+    async fn dropping_the_reader_releases_the_stream() {
+        let (mut peer, ours) = tokio::io::duplex(64);
+        let reader = ControlReader::spawn(ours, Arc::new(ServerNetStats::default()));
+        drop(reader);
+        let closed = timeout(Duration::from_secs(2), async {
+            while peer.write_all(&[0]).await.is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(closed.is_ok(), "the aborted task must drop its stream");
+    }
+
+    #[test]
+    fn dev_gate_rejects_only_dev_commands_when_disabled() {
+        let dev = [
+            ClientControl::DevSetChannel(DevSetChannel { channel: 1 }),
+            ClientControl::DevSetSpeed(DevSetSpeed { speed: Some(200) }),
+            ClientControl::DevSetJump(DevSetJump { jump: None }),
+            ClientControl::DevSpawnNpc(DevSpawnNpc {
+                npc_content_id: ContentId::from_token(1),
+            }),
+            ClientControl::DevSpawnMonster(DevSpawnMonster {
+                monster_content_id: ContentId::from_token(1),
+            }),
+            ClientControl::DevPresentationOneShot(DevPresentationOneShot { kind: 1 }),
+            ClientControl::DevResetPlayer,
+        ];
+        for msg in &dev {
+            assert!(is_dev_command(msg), "{msg:?}");
+            assert!(dev_command_allowed(msg, true), "{msg:?}");
+            assert!(!dev_command_allowed(msg, false), "{msg:?}");
+        }
+        let ordinary = [
+            enter(1),
+            ClientControl::CreateCharacter { name: "A".into() },
+            ClientControl::HeldCancel,
+            ClientControl::Respawn,
+        ];
+        for msg in &ordinary {
+            assert!(!is_dev_command(msg), "{msg:?}");
+            assert!(dev_command_allowed(msg, false), "{msg:?}");
+        }
+        assert_eq!(DEV_COMMANDS_ENABLED, cfg!(feature = "dev-commands"));
     }
 }
 

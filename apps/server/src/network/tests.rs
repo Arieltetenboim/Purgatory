@@ -4515,3 +4515,200 @@ async fn frontend_enter_exact_owned_character_same_connection_replication_and_de
     other.conn.close(0u32.into(), b"done");
     server.shutdown();
 }
+
+// ---------------------------------------------------------------------------
+// Control-stream cancel safety, readiness-probe rate limit, pre-game idle
+// deadline, and the `dev-commands` gate.
+// ---------------------------------------------------------------------------
+
+/// Writes `frame` in two parts with a pause between them while datagram pings
+/// keep the session loop's datagram arm winning its `select!`.
+async fn write_split_under_datagrams(
+    conn: &Connection,
+    send: &mut SendStream,
+    frame: &[u8],
+    split: usize,
+) {
+    send.write_all(&frame[..split]).await.expect("first part");
+    for nonce in 0..15u64 {
+        conn.send_datagram(encode_client_datagram(0x5000 + nonce).expect("ping").into())
+            .expect("ping");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    send.write_all(&frame[split..]).await.expect("second part");
+}
+
+/// Regression: `read_exact` raced against the datagram arm lost the bytes of
+/// a partially received frame and desynchronized the control stream.
+#[tokio::test]
+async fn control_frame_split_across_writes_survives_datagram_traffic() {
+    let server = TestServer::spawn(Duration::from_secs(3)).await;
+    let (client, mut send, mut recv, id) = handshake_ok(&server).await;
+    wait_session_count(&server, 1).await;
+    let payload = encode_client_control(&ClientControl::EnterCharacter {
+        character_id: purgatory_common::CharacterId::from_raw(9),
+    })
+    .expect("encode enter");
+    let frame = encode_frame(&payload).expect("frame");
+    // Split inside the length prefix, then inside the payload.
+    for split in [2, 4 + payload.len() / 2] {
+        write_split_under_datagrams(&client.conn, &mut send, &frame, split).await;
+        match timeout(Duration::from_secs(3), read_server_control(&mut recv)).await {
+            Ok(Ok(ServerControl::EnterCharacterRejected(_))) => {}
+            other => panic!("split at {split}: expected an Enter reply, got {other:?}"),
+        }
+        assert!(
+            server.contains(id),
+            "split at {split} | {}",
+            server.report()
+        );
+    }
+    assert_eq!(server.stat(|s| &s.malformed), 0, "{}", server.report());
+    assert_eq!(server.stat(|s| &s.rejected_oversized), 0);
+    drop((client, send, recv));
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn readiness_probe_control_is_rate_limited() {
+    let mut abuse = NetworkAbuseConfig::DEV;
+    abuse.control_messages_per_window = 2;
+    let server = TestServer::spawn_abuse(
+        Duration::from_secs(3),
+        purgatory_protocol::IDLE_TIMEOUT,
+        abuse,
+    )
+    .await;
+    let client = connect(server.addr).await;
+    let (mut send, mut recv) = client.conn.open_bi().await.expect("bi");
+    write_plain_hello(&mut send, "purgatory-probe-test", "dev.probe").await;
+    match timeout(Duration::from_secs(5), read_server_control(&mut recv)).await {
+        Ok(Ok(ServerControl::FrontendSessionReady(_))) => {}
+        other => panic!("expected a probe session, got {other:?}"),
+    }
+    let enter = ClientControl::EnterCharacter {
+        character_id: purgatory_common::CharacterId::from_raw(1),
+    };
+    write_control(&mut send, enter.clone()).await;
+    assert!(matches!(
+        timeout(Duration::from_secs(3), read_server_control(&mut recv)).await,
+        Ok(Ok(ServerControl::EnterCharacterRejected(
+            purgatory_protocol::CharacterEnterRejection::NotOwned
+        )))
+    ));
+    write_control(
+        &mut send,
+        ClientControl::CreateCharacter {
+            name: "Probe".into(),
+        },
+    )
+    .await;
+    assert!(matches!(
+        timeout(Duration::from_secs(3), read_server_control(&mut recv)).await,
+        Ok(Ok(ServerControl::CreateCharacterResult(_)))
+    ));
+    // Third control message inside one window: probes are not exempt.
+    write_control(&mut send, enter).await;
+    match timeout(Duration::from_secs(3), read_server_control(&mut recv)).await {
+        Ok(Err(err)) => assert_app_close(&err, DisconnectReasonCode::Malformed),
+        other => panic!("expected a rate-limit close, got {other:?}"),
+    }
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn pre_game_session_closes_after_control_silence() {
+    let mut abuse = NetworkAbuseConfig::DEV;
+    abuse.pre_game_idle_timeout = Duration::from_millis(400);
+    let server = TestServer::spawn_abuse(
+        Duration::from_secs(3),
+        purgatory_protocol::IDLE_TIMEOUT,
+        abuse,
+    )
+    .await;
+    let (client, mut send, mut recv, id) = handshake_ok(&server).await;
+    wait_session_count(&server, 1).await;
+    // Control traffic restarts the deadline: 4 x 200 ms outlives 400 ms.
+    for _ in 0..4 {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        write_control(
+            &mut send,
+            ClientControl::EnterCharacter {
+                character_id: purgatory_common::CharacterId::from_raw(1),
+            },
+        )
+        .await;
+        assert!(matches!(
+            timeout(Duration::from_secs(3), read_server_control(&mut recv)).await,
+            Ok(Ok(ServerControl::EnterCharacterRejected(_)))
+        ));
+    }
+    assert!(server.contains(id));
+    // Datagram pings alone do not.
+    for nonce in 0..3u64 {
+        client
+            .conn
+            .send_datagram(encode_client_datagram(nonce).expect("ping").into())
+            .expect("ping");
+    }
+    expect_disconnect(&mut recv, DisconnectReasonCode::HandshakeTimeout).await;
+    assert!(wait_until(|| !server.contains(id), Duration::from_secs(2)).await);
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn entered_session_has_no_pre_game_deadline() {
+    let mut abuse = NetworkAbuseConfig::DEV;
+    abuse.pre_game_idle_timeout = Duration::from_millis(200);
+    let (server, sim) = spawn_gameplay_abuse(
+        Duration::from_secs(2),
+        purgatory_protocol::IDLE_TIMEOUT,
+        abuse,
+    )
+    .await;
+    let (_client, _send, _recv, id) = handshake_ok(&server).await;
+    assert!(wait_attached(&sim, id).await);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(server.contains(id), "{}", server.report());
+    server.shutdown();
+}
+
+/// Default builds serve Dev* control; `--no-default-features` builds close the
+/// session as UnexpectedMessage. Runs under both feature sets.
+#[tokio::test]
+async fn dev_commands_follow_the_build_feature() {
+    let (server, sim) = spawn_gameplay().await;
+    let (_client, mut send, mut recv, id) = handshake_ok(&server).await;
+    assert!(wait_attached(&sim, id).await);
+    write_control(
+        &mut send,
+        ClientControl::DevSetSpeed(purgatory_protocol::DevSetSpeed { speed: Some(200) }),
+    )
+    .await;
+    if super::config::DEV_COMMANDS_ENABLED {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(server.contains(id), "{}", server.report());
+        assert_eq!(server.stat(|s| &s.unexpected), 0);
+    } else {
+        // An entered session also receives gameplay pushes (inventory, ...);
+        // skip them until the disconnect.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            match tokio::time::timeout_at(deadline, read_server_control(&mut recv)).await {
+                Ok(Ok(ServerControl::Disconnect(reason))) => {
+                    assert_eq!(reason.code, DisconnectReasonCode::UnexpectedMessage);
+                    break;
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => {
+                    assert_app_close(&err, DisconnectReasonCode::UnexpectedMessage);
+                    break;
+                }
+                Err(_) => panic!("no UnexpectedMessage disconnect | {}", server.report()),
+            }
+        }
+        assert!(wait_until(|| !server.contains(id), Duration::from_secs(2)).await);
+        assert_eq!(server.stat(|s| &s.unexpected), 1);
+    }
+    server.shutdown();
+}

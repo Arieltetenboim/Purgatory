@@ -30,6 +30,8 @@ pub struct NetworkAbuseConfig {
     pub input_messages_per_window: u32,
     pub input_rate_window: Duration,
     pub input_drops_before_disconnect: u32,
+    /// Control-message silence allowed before a session enters a character.
+    pub pre_game_idle_timeout: Duration,
 }
 
 impl NetworkAbuseConfig {
@@ -53,6 +55,7 @@ impl NetworkAbuseConfig {
         input_messages_per_window: 128,
         input_rate_window: Duration::from_secs(1),
         input_drops_before_disconnect: 256,
+        pre_game_idle_timeout: super::config::PRE_GAME_IDLE_TIMEOUT,
     };
 }
 

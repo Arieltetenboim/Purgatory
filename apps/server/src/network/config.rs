@@ -16,6 +16,22 @@ pub const LOAD_MODE_ADMISSION_DEFAULT: usize = 256;
 /// invariant that shutdown always equals this duration.
 pub const DEFAULT_PERSISTENCE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// A session that has not entered a character is disconnected after this long
+/// without a control message. Datagram pings do not count: they keep QUIC's
+/// own idle timeout alive, which would otherwise let a forgotten pre-game
+/// session hold an admission slot forever. Long enough for a person sitting on
+/// character select; not an anti-flood measure (the control rate limit is).
+pub const PRE_GAME_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Decoded control messages a connection's reader task may hold before the
+/// session loop consumes them. The reader awaits when full, so a slow session
+/// pushes back through QUIC flow control instead of growing memory.
+pub const CONTROL_READER_CAP: usize = 8;
+
+/// Whether this build serves development-only commands (Dev* control messages
+/// and the DEV_ADMIN listener). Controlled by the `dev-commands` feature.
+pub const DEV_COMMANDS_ENABLED: bool = cfg!(feature = "dev-commands");
+
 /// Bind address, idle timeout, abuse policy, and load-channel sizing.
 #[derive(Clone, Copy, Debug)]
 pub struct ServerEndpointConfig {
