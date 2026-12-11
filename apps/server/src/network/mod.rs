@@ -200,7 +200,11 @@ fn spawn_durable_commits(
 async fn run(config: ServerEndpointConfig) -> Result<(), String> {
     let auth_keys = auth::keys_from_env()?;
     match &auth_keys {
-        Some(keys) => println!("PURGATORY auth session tokens accepted keys={}", keys.len()),
+        Some(keys) => println!(
+            "PURGATORY auth session tokens accepted keys={} audience={}",
+            keys.len(),
+            keys.audience()
+        ),
         None => {
             println!("PURGATORY auth PURGATORY_AUTH_PUBLIC_KEYS unset; session tokens are refused")
         }

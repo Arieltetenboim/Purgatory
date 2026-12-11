@@ -17,10 +17,6 @@ use purgatory_common::DevLogin;
 use crate::error::PersistError;
 use crate::postgres::{PostgresSettings, map_sql_pub as map_sql};
 
-/// Consecutive failed logins that lock an account.
-pub const MAX_FAILED_LOGINS: u32 = 5;
-/// How long a lock lasts.
-pub const LOCKOUT_SECS: u64 = 15 * 60;
 /// A refresh token is valid this long, and never past its session.
 pub const REFRESH_TOKEN_TTL_SECS: u64 = 14 * 24 * 60 * 60;
 /// A session (one login) ends this long after it started, however often it
@@ -40,9 +36,32 @@ pub type RefreshHash = [u8; 32];
 pub struct AccountCredentials {
     pub account_id: u64,
     pub password_hash: String,
-    /// Locked while `now < locked_until`.
-    pub locked_until: u64,
     pub disabled: bool,
+}
+
+/// How many failed attempts lock an account, and for how long. The auth
+/// service owns this policy; the store applies it atomically.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LoginLockPolicy {
+    pub max_failures: u32,
+    pub lock_secs: u64,
+}
+
+/// The result of [`AccountStore::begin_login`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LoginAttempt {
+    /// No account has this login. Nothing was written.
+    NoAccount,
+    /// The account is locked until then. Nothing was counted.
+    Locked { until: u64 },
+    /// The attempt is counted as a failure before its password is checked;
+    /// [`AccountStore::open_session`] clears the count when it was right.
+    Reserved {
+        credentials: AccountCredentials,
+        /// `Some(until)` when this attempt used the account's last allowed
+        /// failure and locked it. A wrong password then answers "locked".
+        locks_until: Option<u64>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -52,14 +71,6 @@ pub enum RegisterOutcome {
     },
     /// The login name already belongs to an account or a development login.
     LoginTaken,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum FailedLogin {
-    /// Counted; this many consecutive failures so far.
-    Counted { failures: u32 },
-    /// This failure reached the limit; locked until this time.
-    Locked { until: u64 },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -123,20 +134,26 @@ pub trait AccountStore: Send {
         now: u64,
     ) -> Result<RegisterOutcome, PersistError>;
 
-    fn credentials(&mut self, login: &DevLogin)
-    -> Result<Option<AccountCredentials>, PersistError>;
-
-    /// Count one failed password check. Reaching [`MAX_FAILED_LOGINS`] locks
-    /// the account for [`LOCKOUT_SECS`] and starts the count again.
-    fn record_failed_login(
+    /// Start a password login for `login`, in one atomic step: unless the
+    /// account is locked, count this attempt as a failure *before* the
+    /// password is checked, and when that count reaches
+    /// `policy.max_failures` lock the account for `policy.lock_secs` (the
+    /// count starts again). Concurrent attempts therefore cannot check more
+    /// passwords than the policy allows, in this process or any other.
+    fn begin_login(
         &mut self,
-        account_id: u64,
+        login: &DevLogin,
+        policy: LoginLockPolicy,
         now: u64,
-    ) -> Result<FailedLogin, PersistError>;
+    ) -> Result<LoginAttempt, PersistError>;
 
-    /// A successful login: clear the failure count, revoke the account's
-    /// other live sessions (`superseded`), and store the new session with its
-    /// first refresh token.
+    /// Operator unlock: clear the failure count and any lock of `login`.
+    /// False when there is no such account.
+    fn unlock_login(&mut self, login: &DevLogin) -> Result<bool, PersistError>;
+
+    /// A successful login: clear the failure count and any lock, revoke the
+    /// account's other live sessions (`superseded`), and store the new
+    /// session with its first refresh token.
     fn open_session(
         &mut self,
         account_id: u64,
@@ -236,19 +253,17 @@ impl AccountStore for PostgresAccounts {
         self.live()?.register(login, password_hash, now)
     }
 
-    fn credentials(
+    fn begin_login(
         &mut self,
         login: &DevLogin,
-    ) -> Result<Option<AccountCredentials>, PersistError> {
-        self.live()?.credentials(login)
+        policy: LoginLockPolicy,
+        now: u64,
+    ) -> Result<LoginAttempt, PersistError> {
+        self.live()?.begin_login(login, policy, now)
     }
 
-    fn record_failed_login(
-        &mut self,
-        account_id: u64,
-        now: u64,
-    ) -> Result<FailedLogin, PersistError> {
-        self.live()?.record_failed_login(account_id, now)
+    fn unlock_login(&mut self, login: &DevLogin) -> Result<bool, PersistError> {
+        self.live()?.unlock_login(login)
     }
 
     fn open_session(
@@ -331,61 +346,72 @@ impl AccountStore for PostgresAccountsRef<'_> {
         }
     }
 
-    fn credentials(
+    fn begin_login(
         &mut self,
         login: &DevLogin,
-    ) -> Result<Option<AccountCredentials>, PersistError> {
-        let row = self
+        policy: LoginLockPolicy,
+        now: u64,
+    ) -> Result<LoginAttempt, PersistError> {
+        let now_i = secs_i64(now)?;
+        let max = i32::try_from(policy.max_failures.max(1)).unwrap_or(i32::MAX);
+        let lock = secs_i64(policy.lock_secs)?;
+        // One statement: the row lock makes concurrent attempts (from any
+        // connection) wait, and READ COMMITTED re-checks `locked_until`
+        // against the row they then see.
+        for _ in 0..2 {
+            let reserved = self
+                .client
+                .query_opt(
+                    "UPDATE accounts SET
+                        failed_logins = CASE WHEN failed_logins + 1 >= $2::integer THEN 0
+                                             ELSE failed_logins + 1 END,
+                        locked_until = CASE WHEN failed_logins + 1 >= $2::integer
+                                            THEN $3::bigint + $4::bigint
+                                            ELSE locked_until END
+                     WHERE login = $1 AND locked_until <= $3::bigint
+                     RETURNING account_id, password_hash, disabled, failed_logins, locked_until",
+                    &[&login.as_str(), &max, &now_i, &lock],
+                )
+                .map_err(map_sql)?;
+            if let Some(row) = reserved {
+                let failures: i32 = row.get(3);
+                let locked_until = secs_u64(row.get(4));
+                return Ok(LoginAttempt::Reserved {
+                    credentials: AccountCredentials {
+                        account_id: secs_u64(row.get(0)),
+                        password_hash: row.get(1),
+                        disabled: row.get(2),
+                    },
+                    locks_until: (failures == 0 && locked_until > now).then_some(locked_until),
+                });
+            }
+            let locked = self
+                .client
+                .query_opt(
+                    "SELECT locked_until FROM accounts WHERE login = $1",
+                    &[&login.as_str()],
+                )
+                .map_err(map_sql)?;
+            match locked.map(|row| secs_u64(row.get(0))) {
+                None => return Ok(LoginAttempt::NoAccount),
+                Some(until) if until > now => return Ok(LoginAttempt::Locked { until }),
+                // The lock was cleared between the two statements (an
+                // operator unlock or a successful login): try again.
+                Some(_) => {}
+            }
+        }
+        Err(PersistError::storage("login attempt could not be reserved"))
+    }
+
+    fn unlock_login(&mut self, login: &DevLogin) -> Result<bool, PersistError> {
+        let updated = self
             .client
-            .query_opt(
-                "SELECT account_id, password_hash, locked_until, disabled
-                 FROM accounts WHERE login = $1",
+            .execute(
+                "UPDATE accounts SET failed_logins = 0, locked_until = 0 WHERE login = $1",
                 &[&login.as_str()],
             )
             .map_err(map_sql)?;
-        Ok(row.map(|row| AccountCredentials {
-            account_id: secs_u64(row.get(0)),
-            password_hash: row.get(1),
-            locked_until: secs_u64(row.get(2)),
-            disabled: row.get(3),
-        }))
-    }
-
-    fn record_failed_login(
-        &mut self,
-        account_id: u64,
-        now: u64,
-    ) -> Result<FailedLogin, PersistError> {
-        let id = secs_i64(account_id)?;
-        let now = secs_i64(now)?;
-        let max = i32::try_from(MAX_FAILED_LOGINS).unwrap_or(i32::MAX);
-        let lock = secs_i64(LOCKOUT_SECS)?;
-        let row = self
-            .client
-            .query_opt(
-                "UPDATE accounts SET
-                    failed_logins = CASE WHEN failed_logins + 1 >= $2::integer THEN 0
-                                         ELSE failed_logins + 1 END,
-                    locked_until = CASE WHEN failed_logins + 1 >= $2::integer
-                                        THEN $3::bigint + $4::bigint
-                                        ELSE locked_until END
-                 WHERE account_id = $1
-                 RETURNING failed_logins, locked_until",
-                &[&id, &max, &now, &lock],
-            )
-            .map_err(map_sql)?
-            .ok_or_else(|| PersistError::storage("account not found"))?;
-        let failures: i32 = row.get(0);
-        let locked_until = secs_u64(row.get(1));
-        if failures == 0 && locked_until > secs_u64(now) {
-            Ok(FailedLogin::Locked {
-                until: locked_until,
-            })
-        } else {
-            Ok(FailedLogin::Counted {
-                failures: u32::try_from(failures).unwrap_or(0),
-            })
-        }
+        Ok(updated == 1)
     }
 
     fn open_session(
@@ -403,7 +429,8 @@ impl AccountStore for PostgresAccountsRef<'_> {
         in_transaction(self.client, |tx| {
             let updated = tx
                 .execute(
-                    "UPDATE accounts SET failed_logins = 0 WHERE account_id = $1",
+                    "UPDATE accounts SET failed_logins = 0, locked_until = 0
+                     WHERE account_id = $1",
                     &[&id],
                 )
                 .map_err(map_sql)?;
@@ -720,40 +747,53 @@ impl AccountStore for MemoryAccounts {
         Ok(RegisterOutcome::Created { account_id })
     }
 
-    fn credentials(
+    fn begin_login(
         &mut self,
         login: &DevLogin,
-    ) -> Result<Option<AccountCredentials>, PersistError> {
-        Ok(self.by_login.get(login.as_str()).and_then(|id| {
-            self.accounts.get(id).map(|account| AccountCredentials {
-                account_id: *id,
-                password_hash: account.password_hash.clone(),
-                locked_until: account.locked_until,
-                disabled: account.disabled,
-            })
-        }))
-    }
-
-    fn record_failed_login(
-        &mut self,
-        account_id: u64,
+        policy: LoginLockPolicy,
         now: u64,
-    ) -> Result<FailedLogin, PersistError> {
+    ) -> Result<LoginAttempt, PersistError> {
+        let Some(account_id) = self.by_login.get(login.as_str()).copied() else {
+            return Ok(LoginAttempt::NoAccount);
+        };
         let account = self
             .accounts
             .get_mut(&account_id)
             .ok_or_else(|| PersistError::storage("account not found"))?;
-        account.failed_logins += 1;
-        if account.failed_logins >= MAX_FAILED_LOGINS {
-            account.failed_logins = 0;
-            account.locked_until = now.saturating_add(LOCKOUT_SECS);
-            return Ok(FailedLogin::Locked {
+        if account.locked_until > now {
+            return Ok(LoginAttempt::Locked {
                 until: account.locked_until,
             });
         }
-        Ok(FailedLogin::Counted {
-            failures: account.failed_logins,
+        account.failed_logins += 1;
+        let locks_until = if account.failed_logins >= policy.max_failures.max(1) {
+            account.failed_logins = 0;
+            account.locked_until = now.saturating_add(policy.lock_secs);
+            Some(account.locked_until)
+        } else {
+            None
+        };
+        Ok(LoginAttempt::Reserved {
+            credentials: AccountCredentials {
+                account_id,
+                password_hash: account.password_hash.clone(),
+                disabled: account.disabled,
+            },
+            locks_until,
         })
+    }
+
+    fn unlock_login(&mut self, login: &DevLogin) -> Result<bool, PersistError> {
+        let Some(account) = self
+            .by_login
+            .get(login.as_str())
+            .and_then(|id| self.accounts.get_mut(id))
+        else {
+            return Ok(false);
+        };
+        account.failed_logins = 0;
+        account.locked_until = 0;
+        Ok(true)
     }
 
     fn open_session(
@@ -768,6 +808,7 @@ impl AccountStore for MemoryAccounts {
             .get_mut(&account_id)
             .ok_or_else(|| PersistError::storage("account not found"))?;
         account.failed_logins = 0;
+        account.locked_until = 0;
         for session in self.sessions.values_mut() {
             if session.account_id == account_id {
                 session.revoked = true;
@@ -893,6 +934,10 @@ pub(crate) mod contract {
     use super::*;
 
     pub(crate) const NOW: u64 = 1_800_000_000;
+    pub(crate) const POLICY: LoginLockPolicy = LoginLockPolicy {
+        max_failures: 3,
+        lock_secs: 900,
+    };
     pub(crate) const HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHQ$aGFzaGhhc2g";
 
     pub(crate) fn login(name: &str) -> DevLogin {
@@ -930,43 +975,65 @@ pub(crate) mod contract {
             store.register(&login("dev.probe"), HASH, NOW).unwrap(),
             RegisterOutcome::LoginTaken
         );
-        let creds = store.credentials(&ann).unwrap().unwrap();
-        assert_eq!(creds.account_id, account_id);
-        assert_eq!(creds.password_hash, HASH);
-        assert_eq!(creds.locked_until, 0);
-        assert!(!creds.disabled);
-        assert!(store.credentials(&login("nobody")).unwrap().is_none());
+        let reserved = |store: &mut dyn AccountStore, at: u64| match store
+            .begin_login(&login("ann"), POLICY, at)
+            .unwrap()
+        {
+            LoginAttempt::Reserved {
+                credentials,
+                locks_until,
+            } => {
+                assert_eq!(credentials.account_id, account_id);
+                assert_eq!(credentials.password_hash, HASH);
+                assert!(!credentials.disabled);
+                locks_until
+            }
+            other => panic!("ann was not reserved: {other:?}"),
+        };
+        assert_eq!(
+            store.begin_login(&login("nobody"), POLICY, NOW).unwrap(),
+            LoginAttempt::NoAccount
+        );
 
-        for expected in 1..MAX_FAILED_LOGINS {
+        // Attempts are counted before the password check; the last allowed
+        // one locks, and a locked account counts nothing.
+        for _ in 1..POLICY.max_failures {
+            assert_eq!(reserved(store, NOW), None);
+        }
+        assert_eq!(reserved(store, NOW), Some(NOW + POLICY.lock_secs));
+        for at in [NOW, NOW + POLICY.lock_secs - 1] {
             assert_eq!(
-                store.record_failed_login(account_id, NOW).unwrap(),
-                FailedLogin::Counted { failures: expected }
+                store.begin_login(&ann, POLICY, at).unwrap(),
+                LoginAttempt::Locked {
+                    until: NOW + POLICY.lock_secs
+                }
             );
         }
-        assert_eq!(
-            store.record_failed_login(account_id, NOW).unwrap(),
-            FailedLogin::Locked {
-                until: NOW + LOCKOUT_SECS
-            }
-        );
-        assert_eq!(
-            store.credentials(&ann).unwrap().unwrap().locked_until,
-            NOW + LOCKOUT_SECS
-        );
-        // The count starts again after a lock, and a login clears it.
-        assert_eq!(
-            store.record_failed_login(account_id, NOW).unwrap(),
-            FailedLogin::Counted { failures: 1 }
-        );
+        // The count starts again once the lock ends.
+        let later = NOW + POLICY.lock_secs;
+        for _ in 1..POLICY.max_failures {
+            assert_eq!(reserved(store, later), None);
+        }
+        assert_eq!(reserved(store, later), Some(later + POLICY.lock_secs));
+        // An operator unlock clears the lock and the count.
+        assert!(store.unlock_login(&ann).unwrap());
+        assert!(!store.unlock_login(&login("nobody")).unwrap());
+        assert_eq!(reserved(store, later), None);
 
+        // A successful login (open_session) clears the count and any lock.
+        for _ in 2..POLICY.max_failures {
+            assert_eq!(reserved(store, NOW), None);
+        }
+        assert!(reserved(store, NOW).is_some(), "locked again");
         let first: SessionId = [1; 16];
         store
             .open_session(account_id, first, [11; 32], NOW)
             .unwrap();
-        assert_eq!(
-            store.record_failed_login(account_id, NOW).unwrap(),
-            FailedLogin::Counted { failures: 1 }
-        );
+        for _ in 1..POLICY.max_failures {
+            assert_eq!(reserved(store, NOW), None, "the login cleared the count");
+        }
+        assert!(reserved(store, NOW).is_some());
+        assert!(store.unlock_login(&ann).unwrap());
         assert_eq!(
             store
                 .admit_session_token(&admission(account_id, "ann", first, 1), NOW)

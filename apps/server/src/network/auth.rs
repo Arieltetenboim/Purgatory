@@ -22,11 +22,23 @@ pub(crate) const READINESS_PROBE_LOGIN: &str = "dev.probe";
 pub(crate) const READINESS_PROBE_BUILD_PREFIX: &str = "purgatory-probe";
 
 /// Public keys from `PURGATORY_AUTH_PUBLIC_KEYS`, or `None` when unset.
+/// Tokens are accepted only for this world: their `aud` must be the
+/// deployment id of the database this server opens (`PURGATORY_DEPLOYMENT_ID`,
+/// or the local configuration file), which token admission needs anyway.
 pub(crate) fn keys_from_env() -> Result<Option<Arc<VerifyingKeys>>, String> {
     match std::env::var("PURGATORY_AUTH_PUBLIC_KEYS") {
-        Ok(list) if !list.trim().is_empty() => VerifyingKeys::parse_list(&list)
-            .map(|keys| Some(Arc::new(keys)))
-            .map_err(|err| format!("PURGATORY_AUTH_PUBLIC_KEYS: {err}")),
+        Ok(list) if !list.trim().is_empty() => {
+            let audience = purgatory_persistence::PostgresSettings::from_env()
+                .map_err(|err| format!("PURGATORY_AUTH_PUBLIC_KEYS: {err}"))?
+                .ok_or(
+                    "PURGATORY_AUTH_PUBLIC_KEYS needs a PostgreSQL deployment: tokens are admitted \
+                     through the account store and must name PURGATORY_DEPLOYMENT_ID",
+                )?
+                .deployment_id;
+            VerifyingKeys::parse_list(&list, &audience)
+                .map(|keys| Some(Arc::new(keys)))
+                .map_err(|err| format!("PURGATORY_AUTH_PUBLIC_KEYS: {err}"))
+        }
         _ => Ok(None),
     }
 }

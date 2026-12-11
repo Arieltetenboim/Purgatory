@@ -4659,6 +4659,9 @@ async fn frontend_enter_exact_owned_character_same_connection_replication_and_de
 // Retry, the pre-game deadline and the readiness probe rate limit, through
 // real QUIC connections.
 
+/// The deployment the token tests' channel server belongs to (`aud`).
+const TOKEN_AUDIENCE: &str = "p2-token-tests";
+
 struct TokenFixture {
     signer: purgatory_auth_token::SigningKey,
     keys: Arc<purgatory_auth_token::VerifyingKeys>,
@@ -4669,7 +4672,8 @@ impl TokenFixture {
         let pem = purgatory_auth_token::SigningKey::generate_pkcs8_pem().unwrap();
         let signer = purgatory_auth_token::SigningKey::from_pkcs8_pem("test", &pem).unwrap();
         let keys = Arc::new(
-            purgatory_auth_token::VerifyingKeys::parse_list(&signer.public_entry()).unwrap(),
+            purgatory_auth_token::VerifyingKeys::parse_list(&signer.public_entry(), TOKEN_AUDIENCE)
+                .unwrap(),
         );
         Self { signer, keys }
     }
@@ -4720,9 +4724,22 @@ impl TokenFixture {
     }
 
     fn token(&self, account_id: u64, login: &str, session: &str, issued_at: u64) -> Vec<u8> {
-        let claims =
-            purgatory_auth_token::SessionClaims::new(account_id, login, session, issued_at)
-                .unwrap();
+        self.token_for(TOKEN_AUDIENCE, account_id, login, session, issued_at)
+    }
+
+    /// A token from the same key for deployment `audience`.
+    fn token_for(
+        &self,
+        audience: &str,
+        account_id: u64,
+        login: &str,
+        session: &str,
+        issued_at: u64,
+    ) -> Vec<u8> {
+        let claims = purgatory_auth_token::SessionClaims::new(
+            account_id, login, session, audience, issued_at,
+        )
+        .unwrap();
         self.signer.sign_session(&claims).unwrap().into_bytes()
     }
 }
@@ -4822,6 +4839,7 @@ async fn tampered_expired_foreign_and_unknown_account_tokens_are_refused() {
     let wrong_login = fixture.token(account_id, "acct.zzz", &session, now);
     let unknown_account = fixture.token(account_id + 99, "acct.two", &session, now);
     let unknown_session = fixture.token(account_id, "acct.two", &"0".repeat(32), now);
+    let other_world = fixture.token_for("p2-other-world", account_id, "acct.two", &session, now);
 
     let cases: Vec<(Vec<u8>, &[&str])> = vec![
         (tampered, &["bad_signature", "malformed", "invalid_claims"]),
@@ -4831,6 +4849,7 @@ async fn tampered_expired_foreign_and_unknown_account_tokens_are_refused() {
         (wrong_login, &["unknown_account"]),
         (unknown_account, &["unknown_account"]),
         (unknown_session, &["session_inactive"]),
+        (other_world, &["wrong_audience"]),
         (b"pgt1.not.a.token".to_vec(), &["malformed", "unknown_key"]),
     ];
     for (token, allowed) in cases {

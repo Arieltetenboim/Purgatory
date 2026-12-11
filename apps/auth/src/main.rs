@@ -4,6 +4,7 @@
 //! ```text
 //! purgatory-auth --generate-key <path> [--key-id <kid>]   write a signing key, print its public entry
 //! purgatory-auth --public-key                             print the configured key's public entry
+//! purgatory-auth --unlock <login>                         operator unlock of a locked-out account
 //! purgatory-auth                                          serve (see config.rs for the environment)
 //! ```
 //!
@@ -20,8 +21,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use purgatory_auth_token::{SigningKey, unix_now};
+use purgatory_common::DevLogin;
 use purgatory_persistence::PostgresSettings;
-use purgatory_persistence::accounts::PostgresAccounts;
+use purgatory_persistence::accounts::{AccountStore, PostgresAccounts};
 
 use crate::config::AuthConfig;
 
@@ -30,9 +32,10 @@ fn main() {
     let result = match args.first().map(String::as_str) {
         Some("--generate-key") => generate_key(&args[1..]),
         Some("--public-key") => print_public_key(),
+        Some("--unlock") => unlock(&args[1..]),
         Some("--help" | "-h") => {
             println!(
-                "purgatory-auth [--generate-key <path> [--key-id <kid>] | --public-key]\n\
+                "purgatory-auth [--generate-key <path> [--key-id <kid>] | --public-key | --unlock <login>]\n\
                  Serves the account API. Environment: PURGATORY_AUTH_BIND, PURGATORY_AUTH_TLS_CERT_FILE,\n\
                  PURGATORY_AUTH_TLS_KEY_FILE, PURGATORY_AUTH_SIGNING_KEY_FILE, PURGATORY_AUTH_KEY_ID,\n\
                  PURGATORY_AUTH_CHANNELS, PURGATORY_DATABASE_URL, PURGATORY_DEPLOYMENT_ID."
@@ -109,6 +112,30 @@ fn print_public_key() -> Result<(), String> {
     Ok(())
 }
 
+fn database_settings() -> Result<PostgresSettings, String> {
+    PostgresSettings::from_env()
+        .map_err(|err| err.to_string())?
+        .ok_or_else(|| "PURGATORY_DATABASE_URL is required".to_string())
+}
+
+/// Clear an account's failed-login count and lock (ADR-0079 amendment: the
+/// remedy when someone keeps a player's name locked from many networks).
+/// The per-network locks of a running service are in its memory and expire
+/// on their own; they never lock other networks.
+fn unlock(args: &[String]) -> Result<(), String> {
+    let [name] = args else {
+        return Err("usage: --unlock <login>".into());
+    };
+    let login = DevLogin::parse(name).map_err(|_| format!("{name:?} is not a login name"))?;
+    let mut store = PostgresAccounts::open(&database_settings()?).map_err(|err| err.to_string())?;
+    if store.unlock_login(&login).map_err(|err| err.to_string())? {
+        println!("unlocked account {}", login.as_str());
+        Ok(())
+    } else {
+        Err(format!("no account named {}", login.as_str()))
+    }
+}
+
 fn run() -> Result<(), String> {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
@@ -118,9 +145,7 @@ fn run() -> Result<(), String> {
         .try_init();
     let config = AuthConfig::from_env()?;
     let signer = load_signing_key(&config)?;
-    let settings = PostgresSettings::from_env()
-        .map_err(|err| err.to_string())?
-        .ok_or("PURGATORY_DATABASE_URL is required")?;
+    let settings = database_settings()?;
     let store = PostgresAccounts::open(&settings).map_err(|err| err.to_string())?;
     let tls = match &config.tls {
         Some((cert, key)) => Some(tokio_rustls::TlsAcceptor::from(config::load_tls(
@@ -128,9 +153,11 @@ fn run() -> Result<(), String> {
         )?)),
         None => None,
     };
+    // Tokens name this world; its channel servers verify the same id.
     let state = api::AuthState::new(
         Box::new(store),
         signer,
+        &settings.deployment_id,
         config.channels.clone(),
         Arc::new(unix_now),
     )?;
@@ -152,8 +179,10 @@ fn run() -> Result<(), String> {
             tls = config.tls.is_some(),
             key_id = %config.key_id,
             channels = config.channels.len(),
+            audience = %settings.deployment_id,
             "account service listening"
         );
+        let sweeper = state.spawn_sweeper();
         if config.tls.is_none() {
             tracing::warn!(target: "purgatory_auth", "plain HTTP on loopback; use TLS for any other address");
         }
@@ -161,6 +190,7 @@ fn run() -> Result<(), String> {
             let _ = tokio::signal::ctrl_c().await;
         })
         .await;
+        sweeper.abort();
         tracing::info!(target: "purgatory_auth", "account service stopped");
         Ok(())
     });

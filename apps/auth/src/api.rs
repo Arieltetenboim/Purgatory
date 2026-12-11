@@ -2,37 +2,61 @@
 //!
 //! `POST /v1/register`, `POST /v1/login`, `POST /v1/refresh`,
 //! `POST /v1/logout`, `GET /v1/channels`, `GET /healthz`. Bodies are JSON and
-//! at most [`MAX_BODY_BYTES`]. Failed logins get one generic answer whether
-//! the name exists or not; a locked name, account or not, gets `429 locked`.
+//! at most [`MAX_BODY_BYTES`]; the per-client rate limit runs before a body
+//! is read, and a body must arrive within [`BODY_READ_TIMEOUT`].
+//!
+//! Login lockout has two layers, both counted *before* the password is
+//! checked so concurrent attempts cannot exceed them:
+//!
+//! - per login name and client network ([`crate::limits::network_key`]),
+//!   in memory, the same for every name: a single source can lock a name
+//!   only for itself;
+//! - per login name for everyone, at a higher count: on the account row for
+//!   accounts ([`AccountStore::begin_login`], atomic in the database), in
+//!   memory for names without an account.
+//!
+//! Failed logins get one generic answer whether the name exists or not; a
+//! locked name, account or not, gets `429 locked`.
 
+use std::hash::Hash;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::extract::{DefaultBodyLimit, Extension, State};
+use axum::extract::{DefaultBodyLimit, Extension, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use purgatory_auth_token::{SESSION_TOKEN_TTL_SECS, SessionClaims, SigningKey, hex};
+use purgatory_auth_token::{
+    SESSION_TOKEN_TTL_SECS, SessionClaims, SigningKey, hex, is_valid_audience,
+};
 use purgatory_common::DevLogin;
 use purgatory_persistence::PersistError;
 use purgatory_persistence::accounts::{
-    AccountStore, FailedLogin, LOCKOUT_SECS, MAX_FAILED_LOGINS, REFRESH_TOKEN_TTL_SECS,
-    RefreshHash, RefreshOutcome, RegisterOutcome, SessionId,
+    AccountStore, LoginAttempt, LoginLockPolicy, REFRESH_TOKEN_TTL_SECS, RefreshHash,
+    RefreshOutcome, RegisterOutcome, SessionId,
 };
 use ring::digest::{SHA256, digest};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::limits::{LOGIN_LIMIT, NameLockout, REFRESH_LIMIT, REGISTER_LIMIT, RateLimiter};
+use crate::limits::{
+    AttemptLock, CLIENT_LOCK, LOGIN_LIMIT, LockRule, NAME_LOCK, REFRESH_LIMIT, REGISTER_LIMIT,
+    RateLimiter, Reservation, network_key,
+};
 use crate::password;
 
 /// Largest request body.
 pub const MAX_BODY_BYTES: usize = 4096;
+/// A request body must be complete within this after its headers.
+pub const BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often expired limiter and lockout entries are dropped.
+pub const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 /// Refresh token text prefix.
 pub const REFRESH_PREFIX: &str = "pgr1.";
 /// Concurrent password hashes. Each uses 19 MiB and tens of milliseconds.
@@ -58,11 +82,119 @@ pub struct ChannelInfo {
     pub server_name: String,
 }
 
+/// Login lockout thresholds (see the module notes).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LockoutPolicy {
+    /// Per login name and client network.
+    pub client: LockRule,
+    /// Per login name, all clients together.
+    pub name: LockRule,
+}
+
+impl LockoutPolicy {
+    pub const DEFAULT: Self = Self {
+        client: CLIENT_LOCK,
+        name: NAME_LOCK,
+    };
+}
+
+/// A login name and the client network an attempt came from.
+type ClientNameKey = (String, IpAddr);
+
 struct Limits {
     login: RateLimiter,
     register: RateLimiter,
     refresh: RateLimiter,
-    names: NameLockout,
+    /// Every login name alike, account or not.
+    clients: AttemptLock<ClientNameKey>,
+    /// Names without an account; an account's count is on its row. Kept
+    /// like the row keeps it (no idle reset), so both lock after the same
+    /// failures.
+    unknown_names: AttemptLock<String>,
+}
+
+impl Limits {
+    fn new(policy: LockoutPolicy) -> Self {
+        Self {
+            login: RateLimiter::new(LOGIN_LIMIT),
+            register: RateLimiter::new(REGISTER_LIMIT),
+            refresh: RateLimiter::new(REFRESH_LIMIT),
+            clients: AttemptLock::new(policy.client, Some(policy.client.lock_secs)),
+            unknown_names: AttemptLock::new(policy.name, None),
+        }
+    }
+
+    fn sweep(&mut self, now: u64) {
+        self.login.sweep(now);
+        self.register.sweep(now);
+        self.refresh.sweep(now);
+        self.clients.sweep(now);
+        self.unknown_names.sweep(now);
+    }
+}
+
+fn client_locks(limits: &mut Limits) -> &mut AttemptLock<ClientNameKey> {
+    &mut limits.clients
+}
+
+fn unknown_name_locks(limits: &mut Limits) -> &mut AttemptLock<String> {
+    &mut limits.unknown_names
+}
+
+/// A counted attempt in one in-memory lockout map. Dropped without being
+/// settled (busy, store failure, a lock found in the other layer), it is
+/// released: a password that was never checked does not count.
+struct HeldAttempt<K: Clone + Eq + Hash> {
+    limits: Arc<Mutex<Limits>>,
+    map: fn(&mut Limits) -> &mut AttemptLock<K>,
+    key: K,
+    reservation: Reservation,
+    settled: bool,
+}
+
+impl<K: Clone + Eq + Hash> HeldAttempt<K> {
+    /// `Err(until)` while the key is locked.
+    fn reserve(
+        limits: &Arc<Mutex<Limits>>,
+        map: fn(&mut Limits) -> &mut AttemptLock<K>,
+        key: K,
+        now: u64,
+    ) -> Result<Self, u64> {
+        let reservation = {
+            let mut guard = limits.lock().unwrap_or_else(|err| err.into_inner());
+            map(&mut guard).reserve(&key, now)?
+        };
+        Ok(Self {
+            limits: Arc::clone(limits),
+            map,
+            key,
+            reservation,
+            settled: false,
+        })
+    }
+
+    /// The password was wrong: the attempt stays counted. `Some(until)`
+    /// when it was the one that locked the key.
+    fn fail(mut self) -> Option<u64> {
+        self.settled = true;
+        self.reservation.locks_until
+    }
+
+    /// The password was right: the key's failures are forgotten.
+    fn succeed(mut self) {
+        self.settled = true;
+        let mut guard = self.limits.lock().unwrap_or_else(|err| err.into_inner());
+        (self.map)(&mut guard).succeed(&self.key);
+    }
+}
+
+impl<K: Clone + Eq + Hash> Drop for HeldAttempt<K> {
+    fn drop(&mut self) {
+        if !self.settled {
+            let mut guard = self.limits.lock().unwrap_or_else(|err| err.into_inner());
+            (self.map)(&mut guard).release(&self.key, self.reservation);
+        }
+    }
 }
 
 /// Shared state of the service.
@@ -70,36 +202,80 @@ struct Limits {
 pub struct AuthState {
     store: Arc<Mutex<Box<dyn AccountStore>>>,
     signer: Arc<SigningKey>,
+    /// `aud` of every token: the deployment id this service serves.
+    audience: Arc<str>,
     clock: Clock,
     hashing: Arc<Semaphore>,
     limits: Arc<Mutex<Limits>>,
+    lockout: LockoutPolicy,
     dummy_hash: Arc<String>,
     channels: Arc<Vec<ChannelInfo>>,
 }
 
 impl AuthState {
+    /// `audience` is the deployment id (`PURGATORY_DEPLOYMENT_ID`) channel
+    /// servers of this world verify tokens against.
     pub fn new(
         store: Box<dyn AccountStore>,
         signer: SigningKey,
+        audience: &str,
         channels: Vec<ChannelInfo>,
         clock: Clock,
     ) -> Result<Self, String> {
+        if !is_valid_audience(audience) {
+            return Err(format!(
+                "token audience {audience:?} is not a deployment id"
+            ));
+        }
         // Unknown names are checked against this, so they cost the same as
         // real accounts.
         let dummy_hash = password::hash("purgatory-dummy-password-for-timing")?;
         Ok(Self {
             store: Arc::new(Mutex::new(store)),
             signer: Arc::new(signer),
+            audience: Arc::from(audience),
             clock,
             hashing: Arc::new(Semaphore::new(HASHING_PERMITS)),
-            limits: Arc::new(Mutex::new(Limits {
-                login: RateLimiter::new(LOGIN_LIMIT),
-                register: RateLimiter::new(REGISTER_LIMIT),
-                refresh: RateLimiter::new(REFRESH_LIMIT),
-                names: NameLockout::new(MAX_FAILED_LOGINS, LOCKOUT_SECS),
-            })),
+            limits: Arc::new(Mutex::new(Limits::new(LockoutPolicy::DEFAULT))),
+            lockout: LockoutPolicy::DEFAULT,
             dummy_hash: Arc::new(dummy_hash),
             channels: Arc::new(channels),
+        })
+    }
+
+    /// Other lockout thresholds (tests use small ones). Resets the in-memory
+    /// lockout state.
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_lockout(mut self, policy: LockoutPolicy) -> Self {
+        self.lockout = policy;
+        self.limits = Arc::new(Mutex::new(Limits::new(policy)));
+        self
+    }
+
+    /// Drop expired limiter and lockout entries.
+    #[cfg(test)]
+    pub fn sweep_limits(&self) {
+        let now = self.now();
+        self.limits().sweep(now);
+    }
+
+    /// Sweep every [`SWEEP_INTERVAL`] on the runtime, so no request ever
+    /// scans a map.
+    pub fn spawn_sweeper(&self) -> tokio::task::JoinHandle<()> {
+        let limits = Arc::clone(&self.limits);
+        let clock = Arc::clone(&self.clock);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(SWEEP_INTERVAL);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                let now = clock();
+                limits
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .sweep(now);
+            }
         })
     }
 
@@ -134,13 +310,26 @@ impl AuthState {
         &self,
         body: impl FnOnce() -> T + Send + 'static,
     ) -> Result<T, ApiError> {
-        let permit = tokio::time::timeout(
+        let permit = self.hashing_permit().await?;
+        Self::run_hashing(permit, body).await
+    }
+
+    /// One of the [`HASHING_PERMITS`] slots, or `503 busy` after
+    /// [`HASHING_QUEUE_WAIT`].
+    async fn hashing_permit(&self) -> Result<OwnedSemaphorePermit, ApiError> {
+        tokio::time::timeout(
             HASHING_QUEUE_WAIT,
             Arc::clone(&self.hashing).acquire_owned(),
         )
         .await
         .map_err(|_| ApiError::busy())?
-        .map_err(|_| ApiError::busy())?;
+        .map_err(|_| ApiError::busy())
+    }
+
+    async fn run_hashing<T: Send + 'static>(
+        permit: OwnedSemaphorePermit,
+        body: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, ApiError> {
         let result = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             body()
@@ -151,13 +340,57 @@ impl AuthState {
     }
 }
 
+/// Which per-client window a route counts against.
+#[derive(Clone, Copy, Debug)]
+enum Limited {
+    Login,
+    Register,
+    Refresh,
+}
+
+/// The per-client rate limit, as a route layer: it runs before the handler
+/// extracts (reads) the body, so a client over its limit is refused without
+/// the server waiting for its body.
+async fn rate_limit(
+    State((state, kind)): State<(AuthState, Limited)>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let Some(ClientIp(ip)) = request.extensions().get::<ClientIp>().copied() else {
+        return ApiError::unavailable("no client address").into_response();
+    };
+    let now = state.now();
+    let verdict = {
+        let mut limits = state.limits();
+        match kind {
+            Limited::Login => limits.login.check(ip, now),
+            Limited::Register => limits.register.check(ip, now),
+            Limited::Refresh => limits.refresh.check(ip, now),
+        }
+    };
+    match verdict {
+        Ok(()) => next.run(request).await,
+        Err(retry_after) => ApiError::rate_limited(retry_after).into_response(),
+    }
+}
+
 /// The router. The server adds [`ClientIp`] per connection.
 pub fn router(state: AuthState) -> Router {
+    let limit = |kind: Limited| middleware::from_fn_with_state((state.clone(), kind), rate_limit);
     Router::new()
-        .route("/v1/register", post(register))
-        .route("/v1/login", post(login))
-        .route("/v1/refresh", post(refresh))
-        .route("/v1/logout", post(logout))
+        .route(
+            "/v1/register",
+            post(register).route_layer(limit(Limited::Register)),
+        )
+        .route("/v1/login", post(login).route_layer(limit(Limited::Login)))
+        .route(
+            "/v1/refresh",
+            post(refresh).route_layer(limit(Limited::Refresh)),
+        )
+        .route(
+            "/v1/logout",
+            post(logout).route_layer(limit(Limited::Refresh)),
+        )
         .route("/v1/channels", get(channels))
         .route("/healthz", get(|| async { "ok" }))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
@@ -247,7 +480,11 @@ where
     type Rejection = ApiError;
 
     async fn from_request(req: axum::extract::Request, state: &S) -> Result<Self, Self::Rejection> {
-        match Json::<T>::from_request(req, state).await {
+        let read = tokio::time::timeout(BODY_READ_TIMEOUT, Json::<T>::from_request(req, state));
+        let Ok(parsed) = read.await else {
+            return Err(ApiError::new(StatusCode::REQUEST_TIMEOUT, "body_timeout"));
+        };
+        match parsed {
             Ok(Json(value)) => Ok(Self(value)),
             Err(rejection) => {
                 if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
@@ -358,8 +595,14 @@ fn session_token(
     session_id: &SessionId,
     now: u64,
 ) -> Result<String, ApiError> {
-    let claims = SessionClaims::new(account_id, login.as_str(), &hex(session_id), now)
-        .map_err(|_| ApiError::unavailable("random number generator failed"))?;
+    let claims = SessionClaims::new(
+        account_id,
+        login.as_str(),
+        &hex(session_id),
+        &state.audience,
+        now,
+    )
+    .map_err(|_| ApiError::unavailable("random number generator failed"))?;
     state
         .signer
         .sign_session(&claims)
@@ -370,15 +613,9 @@ fn session_token(
 
 async fn register(
     State(state): State<AuthState>,
-    Extension(ClientIp(ip)): Extension<ClientIp>,
     Body(request): Body<Credentials>,
 ) -> Result<Response, ApiError> {
     let now = state.now();
-    state
-        .limits()
-        .register
-        .check(ip, now)
-        .map_err(ApiError::rate_limited)?;
     let login = DevLogin::parse(&request.username)
         .ok()
         .filter(|login| !reserved_name(login))
@@ -396,6 +633,11 @@ async fn register(
         .await?;
     match outcome {
         RegisterOutcome::Created { account_id } => {
+            // Its failures are counted on the account row from now on.
+            state
+                .limits()
+                .unknown_names
+                .forget(&login.as_str().to_string());
             tracing::info!(target: "purgatory_auth", account_id, "account registered");
             Ok(no_store(
                 StatusCode::CREATED,
@@ -415,55 +657,84 @@ async fn login(
     Body(request): Body<Credentials>,
 ) -> Result<Response, ApiError> {
     let now = state.now();
-    state
-        .limits()
-        .login
-        .check(ip, now)
-        .map_err(ApiError::rate_limited)?;
     let Ok(login) = DevLogin::parse(&request.username) else {
         return Err(ApiError::invalid_credentials());
     };
     if request.password.len() > password::MAX_PASSWORD_BYTES {
         return Err(ApiError::invalid_credentials());
     }
-    if let Some(until) = state.limits().names.locked_until(login.as_str(), now) {
-        return Err(ApiError::locked(until, now));
-    }
+    // 1. This name from this client network. Every name alike, so it
+    //    answers the same whether an account exists.
+    let network = network_key(ip);
+    let client = HeldAttempt::reserve(
+        &state.limits,
+        client_locks,
+        (login.as_str().to_string(), network),
+        now,
+    )
+    .map_err(|until| ApiError::locked(until, now))?;
+    // 2. A hashing slot. Timing out here counts nothing (`client` is released).
+    let permit = state.hashing_permit().await?;
+    // 3. This name from everyone: atomically on the account row, or in
+    //    memory for a name without an account.
     let name = login.clone();
-    let credentials = state
-        .with_store(move |store| store.credentials(&name))
-        .await?;
-    let Some(credentials) = credentials else {
-        // Same work and the same answers as a real account.
-        let secret = request.password;
-        let dummy = Arc::clone(&state.dummy_hash);
-        state
-            .hashing(move || password::verify(&secret, &dummy))
-            .await?;
-        if let Some(until) = state.limits().names.record_failure(login.as_str(), now) {
-            return Err(ApiError::locked(until, now));
-        }
-        return Err(ApiError::invalid_credentials());
+    let policy = LoginLockPolicy {
+        max_failures: state.lockout.name.max_failures,
+        lock_secs: state.lockout.name.lock_secs,
     };
-    if credentials.locked_until > now {
-        return Err(ApiError::locked(credentials.locked_until, now));
-    }
-    let secret = request.password;
-    let stored = credentials.password_hash;
-    let valid = state
-        .hashing(move || password::verify(&secret, &stored))
+    let attempt = state
+        .with_store(move |store| store.begin_login(&name, policy, now))
         .await?;
-    let account_id = credentials.account_id;
-    if !valid {
-        let outcome = state
-            .with_store(move |store| store.record_failed_login(account_id, now))
-            .await?;
-        if let FailedLogin::Locked { until } = outcome {
-            tracing::warn!(target: "purgatory_auth", account_id, "account locked after failed logins");
-            return Err(ApiError::locked(until, now));
+    let (credentials, name_locks_until, unknown) = match attempt {
+        LoginAttempt::Locked { until } => return Err(ApiError::locked(until, now)),
+        LoginAttempt::Reserved {
+            credentials,
+            locks_until,
+        } => (Some(credentials), locks_until, None),
+        LoginAttempt::NoAccount => {
+            let unknown = HeldAttempt::reserve(
+                &state.limits,
+                unknown_name_locks,
+                login.as_str().to_string(),
+                now,
+            )
+            .map_err(|until| ApiError::locked(until, now))?;
+            (None, unknown.reservation.locks_until, Some(unknown))
         }
-        return Err(ApiError::invalid_credentials());
-    }
+    };
+    // Same work and the same answers for a name without an account.
+    let stored = credentials.as_ref().map_or_else(
+        || state.dummy_hash.as_ref().clone(),
+        |credentials| credentials.password_hash.clone(),
+    );
+    let secret = request.password;
+    let valid = AuthState::run_hashing(permit, move || password::verify(&secret, &stored)).await?;
+    let credentials = match credentials {
+        Some(credentials) if valid => credentials,
+        _ => {
+            let client_locks_until = client.fail();
+            if let Some(unknown) = unknown {
+                unknown.fail();
+            }
+            if name_locks_until.is_some() {
+                if let Some(credentials) = &credentials {
+                    tracing::warn!(
+                        target: "purgatory_auth",
+                        account_id = credentials.account_id,
+                        "account locked after failed logins"
+                    );
+                }
+            } else if client_locks_until.is_some() {
+                tracing::info!(target: "purgatory_auth", %network, "login name locked for one client network");
+            }
+            return match name_locks_until.max(client_locks_until) {
+                Some(until) => Err(ApiError::locked(until, now)),
+                None => Err(ApiError::invalid_credentials()),
+            };
+        }
+    };
+    client.succeed();
+    let account_id = credentials.account_id;
     if credentials.disabled {
         return Err(ApiError::new(StatusCode::FORBIDDEN, "account_disabled"));
     }
@@ -491,15 +762,9 @@ async fn login(
 
 async fn refresh(
     State(state): State<AuthState>,
-    Extension(ClientIp(ip)): Extension<ClientIp>,
     Body(request): Body<RefreshRequest>,
 ) -> Result<Response, ApiError> {
     let now = state.now();
-    state
-        .limits()
-        .refresh
-        .check(ip, now)
-        .map_err(ApiError::rate_limited)?;
     let Some(old) = parse_refresh(&request.refresh_token) else {
         return Err(ApiError::new(StatusCode::UNAUTHORIZED, "invalid_refresh"));
     };
@@ -535,15 +800,9 @@ async fn refresh(
 
 async fn logout(
     State(state): State<AuthState>,
-    Extension(ClientIp(ip)): Extension<ClientIp>,
     Body(request): Body<RefreshRequest>,
 ) -> Result<Response, ApiError> {
     let now = state.now();
-    state
-        .limits()
-        .refresh
-        .check(ip, now)
-        .map_err(ApiError::rate_limited)?;
     if let Some(hash) = parse_refresh(&request.refresh_token) {
         state
             .with_store(move |store| store.revoke_by_refresh(hash, now))
@@ -576,6 +835,15 @@ mod tests {
 
     const START: u64 = 1_800_000_000;
     const PASSWORD: &str = "correct horse battery";
+    const AUDIENCE: &str = "test-world";
+    /// Small name-wide threshold so tests that cross it stay quick.
+    const SMALL_NAME_LOCK: LockoutPolicy = LockoutPolicy {
+        client: CLIENT_LOCK,
+        name: LockRule {
+            max_failures: 8,
+            lock_secs: 900,
+        },
+    };
 
     struct Harness {
         app: Router,
@@ -585,21 +853,26 @@ mod tests {
         next_ip: AtomicU64,
     }
 
-    fn harness() -> Harness {
+    fn memory_store() -> Box<dyn AccountStore> {
         let mut store = MemoryAccounts::new();
         store.add_dev_login(&DevLogin::parse("devuser").unwrap());
-        harness_with(Box::new(store))
+        Box::new(store)
     }
 
-    fn harness_with(store: Box<dyn AccountStore>) -> Harness {
+    fn harness() -> Harness {
+        harness_with(memory_store(), LockoutPolicy::DEFAULT)
+    }
+
+    fn harness_with(store: Box<dyn AccountStore>, lockout: LockoutPolicy) -> Harness {
         let pem = SigningKey::generate_pkcs8_pem().unwrap();
         let signer = SigningKey::from_pkcs8_pem("test", &pem).unwrap();
-        let keys = VerifyingKeys::parse_list(&signer.public_entry()).unwrap();
+        let keys = VerifyingKeys::parse_list(&signer.public_entry(), AUDIENCE).unwrap();
         let clock = Arc::new(AtomicU64::new(START));
         let tick = Arc::clone(&clock);
         let state = AuthState::new(
             store,
             signer,
+            AUDIENCE,
             vec![ChannelInfo {
                 id: 1,
                 name: "Channel 1".into(),
@@ -608,7 +881,8 @@ mod tests {
             }],
             Arc::new(move || tick.load(Ordering::SeqCst)),
         )
-        .unwrap();
+        .unwrap()
+        .with_lockout(lockout);
         Harness {
             app: router(state.clone()),
             state,
@@ -834,48 +1108,328 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
+    /// The first address of client network `n` (a /24 of its own).
+    fn network(n: u8) -> [u8; 4] {
+        [10, 50, n, 1]
+    }
+
     #[tokio::test]
-    async fn five_failures_lock_an_account_even_against_the_right_password() {
+    async fn five_failures_lock_a_name_for_that_network_only_even_against_the_right_password() {
         let h = harness();
         h.register("alice", PASSWORD).await;
-        for attempt in 1..MAX_FAILED_LOGINS {
+        for attempt in 1..CLIENT_LOCK.max_failures {
+            // Addresses inside one /24 are one network.
             let (status, _, _) = h
                 .login_from([10, 0, 0, attempt as u8], "alice", "wrong password!")
                 .await;
             assert_eq!(status, StatusCode::UNAUTHORIZED);
         }
         let (status, body, retry) = h
-            .login_from([10, 0, 1, 1], "alice", "wrong password!")
+            .login_from([10, 0, 0, 200], "alice", "wrong password!")
             .await;
         assert_eq!(
             (status, body["error"].as_str()),
             (StatusCode::TOO_MANY_REQUESTS, Some("locked"))
         );
         assert_eq!(retry.as_deref(), Some("900"));
-        let (status, body) = h.login("alice", PASSWORD).await;
+        let (status, body, _) = h.login_from([10, 0, 0, 1], "alice", PASSWORD).await;
         assert_eq!(
             (status, body["error"].as_str()),
-            (StatusCode::TOO_MANY_REQUESTS, Some("locked"))
+            (StatusCode::TOO_MANY_REQUESTS, Some("locked")),
+            "the right password does not get through from the locked network"
         );
-        h.advance(LOCKOUT_SECS);
-        let (status, _) = h.login("alice", PASSWORD).await;
+        // Review fix (Phase 2, lockout DoS): the owner, on another network,
+        // is not locked out by someone else's failures.
+        let (status, body, _) = h.login_from([10, 0, 9, 1], "alice", PASSWORD).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        h.advance(CLIENT_LOCK.lock_secs);
+        let (status, _, _) = h.login_from([10, 0, 0, 1], "alice", PASSWORD).await;
         assert_eq!(status, StatusCode::OK, "the lock ends");
     }
 
     #[tokio::test]
+    async fn failures_from_many_networks_lock_the_name_for_everyone() {
+        let h = harness_with(memory_store(), SMALL_NAME_LOCK);
+        h.register("alice", PASSWORD).await;
+        let limit = SMALL_NAME_LOCK.name.max_failures;
+        for n in 1..limit {
+            let (status, _, _) = h
+                .login_from(network(n as u8), "alice", "wrong password!")
+                .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "network {n}");
+        }
+        let (status, body, retry) = h
+            .login_from(network(limit as u8), "alice", "wrong password!")
+            .await;
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (StatusCode::TOO_MANY_REQUESTS, Some("locked"))
+        );
+        assert_eq!(retry.as_deref(), Some("900"));
+        let (status, _, _) = h.login_from(network(200), "alice", PASSWORD).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "locked everywhere");
+        h.advance(SMALL_NAME_LOCK.name.lock_secs);
+        let (status, _, _) = h.login_from(network(200), "alice", PASSWORD).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
     async fn unknown_names_lock_like_accounts_so_lockout_does_not_reveal_accounts() {
-        let h = harness();
+        let h = harness_with(memory_store(), SMALL_NAME_LOCK);
         h.register("alice", PASSWORD).await;
         let mut real = Vec::new();
         let mut ghost = Vec::new();
-        for attempt in 0..MAX_FAILED_LOGINS + 1 {
+        // One network: the per-network lock.
+        for attempt in 0..CLIENT_LOCK.max_failures + 1 {
             let ip = [10, 0, 2, attempt as u8];
             let (s, b, r) = h.login_from(ip, "alice", "wrong password!").await;
-            real.push((s, b, r.is_some()));
+            real.push((s, b, r));
             let (s, b, r) = h.login_from(ip, "ghost", "wrong password!").await;
-            ghost.push((s, b, r.is_some()));
+            ghost.push((s, b, r));
+        }
+        // Many networks: the name-wide lock.
+        for n in 0..SMALL_NAME_LOCK.name.max_failures + 1 {
+            let ip = network(100 + n as u8);
+            let (s, b, r) = h.login_from(ip, "alice", "wrong password!").await;
+            real.push((s, b, r));
+            let (s, b, r) = h.login_from(ip, "ghost", "wrong password!").await;
+            ghost.push((s, b, r));
         }
         assert_eq!(real, ghost);
+        assert!(
+            real.iter()
+                .any(|(status, _, _)| *status == StatusCode::TOO_MANY_REQUESTS)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unknown_name_lock_does_not_follow_the_name_into_a_new_account() {
+        let h = harness_with(memory_store(), SMALL_NAME_LOCK);
+        for n in 0..SMALL_NAME_LOCK.name.max_failures {
+            h.login_from(network(n as u8), "newbie", "wrong password!")
+                .await;
+        }
+        let (status, _, _) = h.login_from(network(250), "newbie", PASSWORD).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "the name is locked");
+        assert_eq!(h.register("newbie", PASSWORD).await, StatusCode::CREATED);
+        let (status, body, _) = h.login_from(network(250), "newbie", PASSWORD).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "the account starts with its own (empty) count: {body}"
+        );
+    }
+
+    /// Concurrent logins. Returns the status and error code of each.
+    async fn concurrent_logins(
+        h: &Arc<Harness>,
+        ips: Vec<[u8; 4]>,
+        name: &'static str,
+        password: &'static str,
+    ) -> Vec<(StatusCode, String)> {
+        let tasks: Vec<_> = ips
+            .into_iter()
+            .map(|ip| {
+                let h = Arc::clone(h);
+                tokio::spawn(async move {
+                    let (status, body, _) = h.login_from(ip, name, password).await;
+                    (status, body["error"].as_str().unwrap_or("").to_string())
+                })
+            })
+            .collect();
+        let mut out = Vec::new();
+        for task in tasks {
+            out.push(task.await.unwrap());
+        }
+        out
+    }
+
+    fn count(results: &[(StatusCode, String)], status: StatusCode, code: &str) -> usize {
+        results
+            .iter()
+            .filter(|(s, c)| *s == status && c == code)
+            .count()
+    }
+
+    /// Review fix (Phase 2, S9): the lock used to be read before hashing and
+    /// written after it, so attempts sent together all passed the read and
+    /// each checked a password. Attempts are now counted first.
+    async fn concurrent_attempts_check_at_most_the_lock_limits(h: Arc<Harness>) {
+        let name_limit = h.state.lockout.name.max_failures as usize;
+        let client_limit = CLIENT_LOCK.max_failures as usize;
+        for name in ["alice", "ghost"] {
+            // One network, 20 at once: 4 wrong answers, then locked.
+            let one_network = concurrent_logins(
+                &h,
+                (0..20).map(|i| [10, 60, 0, i]).collect(),
+                name,
+                "wrong password!",
+            )
+            .await;
+            assert_eq!(
+                count(
+                    &one_network,
+                    StatusCode::UNAUTHORIZED,
+                    "invalid_credentials"
+                ),
+                client_limit - 1,
+                "{name}: {one_network:?}"
+            );
+            assert_eq!(
+                count(&one_network, StatusCode::TOO_MANY_REQUESTS, "locked"),
+                20 - (client_limit - 1),
+                "{name}: {one_network:?}"
+            );
+            // Many networks at once: the name-wide limit holds. The network
+            // above already used `client_limit` of its failures.
+            let attempts = 3 * name_limit;
+            let wrong = name_limit - client_limit - 1;
+            let many = concurrent_logins(
+                &h,
+                (0..attempts).map(|n| network(n as u8)).collect(),
+                name,
+                "wrong password!",
+            )
+            .await;
+            assert_eq!(
+                count(&many, StatusCode::UNAUTHORIZED, "invalid_credentials"),
+                wrong,
+                "{name}: {many:?}"
+            );
+            assert_eq!(
+                count(&many, StatusCode::TOO_MANY_REQUESTS, "locked"),
+                attempts - wrong,
+                "{name}: {many:?}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_attempts_check_at_most_the_lock_limits_in_memory() {
+        let h = Arc::new(harness_with(memory_store(), SMALL_NAME_LOCK));
+        h.register("alice", PASSWORD).await;
+        concurrent_attempts_check_at_most_the_lock_limits(h).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_hashing_queue_does_not_count_the_attempt() {
+        let h = harness();
+        h.register("alice", PASSWORD).await;
+        // Hold every hashing slot so the next login times out waiting.
+        let mut held = Vec::new();
+        for _ in 0..HASHING_PERMITS {
+            held.push(h.state.hashing_permit().await.unwrap());
+        }
+        let started = tokio::time::Instant::now();
+        let (status, body, _) = h
+            .login_from([10, 70, 0, 1], "alice", "wrong password!")
+            .await;
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (StatusCode::SERVICE_UNAVAILABLE, Some("busy"))
+        );
+        assert!(started.elapsed() >= HASHING_QUEUE_WAIT);
+        drop(held);
+        // Five more wrong answers are needed to lock: the busy one was released.
+        for _ in 1..CLIENT_LOCK.max_failures {
+            let (status, _, _) = h
+                .login_from([10, 70, 0, 1], "alice", "wrong password!")
+                .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+        let (status, _, _) = h
+            .login_from([10, 70, 0, 1], "alice", "wrong password!")
+            .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn sweeping_keeps_live_locks() {
+        let h = harness();
+        h.register("alice", PASSWORD).await;
+        for _ in 0..CLIENT_LOCK.max_failures {
+            h.login_from([10, 80, 0, 1], "alice", "wrong password!")
+                .await;
+        }
+        h.state.sweep_limits();
+        let (status, _, _) = h.login_from([10, 80, 0, 1], "alice", PASSWORD).await;
+        assert_eq!(
+            status,
+            StatusCode::TOO_MANY_REQUESTS,
+            "the sweep kept the lock"
+        );
+        h.advance(CLIENT_LOCK.lock_secs);
+        h.state.sweep_limits();
+        assert_eq!(h.state.limits().clients.len(), 0);
+        let (status, _, _) = h.login_from([10, 80, 0, 1], "alice", PASSWORD).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    /// A request body that never arrives.
+    struct StalledBody;
+
+    impl axum::body::HttpBody for StalledBody {
+        type Data = axum::body::Bytes;
+        type Error = std::convert::Infallible;
+
+        fn poll_frame(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    async fn call_stalled(h: &Harness, ip: [u8; 4], path: &str) -> (StatusCode, serde_json::Value) {
+        let request = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONTENT_LENGTH, "64")
+            .body(AxumBody::new(StalledBody))
+            .unwrap();
+        let response = h
+            .app
+            .clone()
+            .layer(Extension(ClientIp(IpAddr::V4(Ipv4Addr::from(ip)))))
+            .oneshot(request)
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_body_that_never_arrives_is_cut_off() {
+        let h = harness();
+        let (status, body) = call_stalled(&h, [10, 90, 0, 1], "/v1/login").await;
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (StatusCode::REQUEST_TIMEOUT, Some("body_timeout"))
+        );
+    }
+
+    #[tokio::test]
+    async fn the_rate_limit_answers_before_the_body_is_read() {
+        let h = harness();
+        let ip = [10, 91, 0, 1];
+        for _ in 0..limits::REGISTER_LIMIT.limit {
+            let (status, _, _) = h.call_from(ip, "POST", "/v1/register", "{}").await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+        // Over the limit with a body that never comes: refused at once, not
+        // after the body timeout.
+        let (status, body) =
+            tokio::time::timeout(Duration::from_secs(2), call_stalled(&h, ip, "/v1/register"))
+                .await
+                .expect("answered without reading the body");
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (StatusCode::TOO_MANY_REQUESTS, Some("rate_limited"))
+        );
     }
 
     #[tokio::test]
@@ -1071,7 +1625,7 @@ mod tests {
         let settings = PostgresSettings::for_tests(url, schema).unwrap();
         PersistenceService::bootstrap_postgresql(&settings).unwrap();
         let store = purgatory_persistence::accounts::PostgresAccounts::open(&settings).unwrap();
-        let h = harness_with(Box::new(store));
+        let h = Arc::new(harness_with(Box::new(store), SMALL_NAME_LOCK));
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -1080,17 +1634,23 @@ mod tests {
             runtime.block_on(async {
                 assert_eq!(h.register("alice", PASSWORD).await, StatusCode::CREATED);
                 assert_eq!(h.register("alice", PASSWORD).await, StatusCode::CONFLICT);
-                for attempt in 1..MAX_FAILED_LOGINS {
+                for attempt in 1..CLIENT_LOCK.max_failures {
                     let (status, _, _) = h
                         .login_from([10, 0, 0, attempt as u8], "alice", "wrong password!")
                         .await;
                     assert_eq!(status, StatusCode::UNAUTHORIZED);
                 }
                 let (_, body, _) = h
-                    .login_from([10, 0, 1, 1], "alice", "wrong password!")
+                    .login_from([10, 0, 0, 99], "alice", "wrong password!")
                     .await;
                 assert_eq!(body["error"], "locked");
-                h.advance(LOCKOUT_SECS);
+                let (status, body, _) = h.login_from([10, 0, 7, 1], "alice", PASSWORD).await;
+                assert_eq!(
+                    status,
+                    StatusCode::OK,
+                    "another network is not locked: {body}"
+                );
+                h.advance(CLIENT_LOCK.lock_secs);
                 let (status, login) = h.login("alice", PASSWORD).await;
                 assert_eq!(status, StatusCode::OK, "{login}");
                 let token = login["session_token"].as_str().unwrap().to_string();
@@ -1104,6 +1664,9 @@ mod tests {
                     (status, reused["error"].as_str()),
                     (StatusCode::UNAUTHORIZED, Some("refresh_reused"))
                 );
+                // The name-wide count lives on the account row here.
+                h.advance(CLIENT_LOCK.lock_secs);
+                concurrent_attempts_check_at_most_the_lock_limits(Arc::clone(&h)).await;
             });
         }));
         drop(runtime);

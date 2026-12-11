@@ -2496,6 +2496,81 @@ fn account_contract_holds_on_postgresql() {
     });
 }
 
+/// Review fix (Phase 2, S9): login attempts are reserved atomically before
+/// the password check, so many connections racing on one account cannot
+/// check more passwords than the lock policy allows. Before the fix the lock
+/// was read first and the failure written after hashing, so every racer
+/// passed the read.
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn concurrent_login_attempts_on_separate_connections_reserve_at_most_the_policy() {
+    use crate::accounts::{
+        AccountStore, LoginAttempt, LoginLockPolicy, PostgresAccounts, RegisterOutcome,
+    };
+    const THREADS: usize = 8;
+    const ATTEMPTS: usize = 5;
+    let policy = LoginLockPolicy {
+        max_failures: 5,
+        lock_secs: 900,
+    };
+    with_db(|dir, settings| {
+        drop(open(dir, settings));
+        let now = crate::accounts::contract::NOW;
+        let mut setup = PostgresAccounts::open(settings).unwrap();
+        let RegisterOutcome::Created { .. } = setup
+            .register(&login("race"), crate::accounts::contract::HASH, now)
+            .unwrap()
+        else {
+            panic!("race was not created");
+        };
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+        let workers: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let settings = settings.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    let mut store = PostgresAccounts::open(&settings).unwrap();
+                    barrier.wait();
+                    (0..ATTEMPTS)
+                        .map(|_| store.begin_login(&login("race"), policy, now).unwrap())
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let outcomes: Vec<LoginAttempt> = workers
+            .into_iter()
+            .flat_map(|worker| worker.join().unwrap())
+            .collect();
+        let reserved: Vec<Option<u64>> = outcomes
+            .iter()
+            .filter_map(|outcome| match outcome {
+                LoginAttempt::Reserved { locks_until, .. } => Some(*locks_until),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            reserved.len(),
+            policy.max_failures as usize,
+            "exactly the policy's attempts were let through"
+        );
+        assert_eq!(
+            reserved.iter().filter(|lock| lock.is_some()).count(),
+            1,
+            "exactly one attempt took the last slot and locked"
+        );
+        let locked = outcomes
+            .iter()
+            .filter(|outcome| {
+                **outcome
+                    == LoginAttempt::Locked {
+                        until: now + policy.lock_secs,
+                    }
+            })
+            .count();
+        assert_eq!(locked, THREADS * ATTEMPTS - policy.max_failures as usize);
+    });
+}
+
 #[test]
 #[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
 fn runtime_role_registers_accounts_and_characters_name_their_account() {
@@ -2573,11 +2648,63 @@ fn runtime_role_registers_accounts_and_characters_name_their_account() {
             moved.is_err(),
             "foreign key must refuse a mismatched account"
         );
-        // The runtime role cannot write accounts or development users directly.
+        // The auth service's whole flow works under the narrowed grants.
+        {
+            use crate::accounts::{LoginAttempt, LoginLockPolicy, RefreshOutcome};
+            let policy = LoginLockPolicy {
+                max_failures: 5,
+                lock_secs: 900,
+            };
+            assert!(matches!(
+                auth.begin_login(&login("carol"), policy, now).unwrap(),
+                LoginAttempt::Reserved { .. }
+            ));
+            assert!(auth.unlock_login(&login("carol")).unwrap());
+            auth.open_session(account_id, [7; 16], [70; 32], now)
+                .unwrap();
+            assert!(matches!(
+                auth.rotate_refresh([70; 32], [71; 32], now + 1).unwrap(),
+                RefreshOutcome::Rotated { .. }
+            ));
+            assert_eq!(
+                auth.rotate_refresh([70; 32], [72; 32], now + 2).unwrap(),
+                RefreshOutcome::Reused
+            );
+            auth.open_session(account_id, [8; 16], [80; 32], now + 3)
+                .unwrap();
+            // The game server's only account writes: token admission.
+            let admission = crate::accounts::SessionTokenAdmission {
+                account_id,
+                login: login("carol"),
+                session_id: [8; 16],
+                token_id: [9; 16],
+                keep_until: now + 1_000,
+            };
+            assert_eq!(
+                auth.admit_session_token(&admission, now + 3).unwrap(),
+                crate::accounts::TokenAdmission::Admitted
+            );
+            assert_eq!(
+                auth.admit_session_token(&admission, now + 3).unwrap(),
+                crate::accounts::TokenAdmission::Replayed
+            );
+            assert!(auth.revoke_by_refresh([80; 32], now + 4).unwrap());
+        }
+        // The runtime role cannot write accounts or development users
+        // directly, and its UPDATE grants are column-level (review fix,
+        // ADR-0079): only lockout counters, revocation and spending.
         for sql in [
             "INSERT INTO dev_users (login) VALUES ('mallory')",
             "INSERT INTO accounts (login, password_hash, created_at) VALUES ('alice', 'xxxxxxxxxxxxxxxxxxxxxxxxx', 0)",
             "DELETE FROM accounts",
+            "UPDATE accounts SET password_hash = 'xxxxxxxxxxxxxxxxxxxxxxxxx'",
+            "UPDATE accounts SET disabled = false",
+            "UPDATE accounts SET login = 'alice'",
+            "UPDATE account_sessions SET expires_at = 9223372036854775807",
+            "UPDATE account_sessions SET account_id = 1",
+            "UPDATE refresh_tokens SET expires_at = 9223372036854775807",
+            "UPDATE refresh_tokens SET session_id = session_id",
+            "UPDATE consumed_session_tokens SET keep_until = 0",
         ] {
             let err = client.batch_execute(sql).unwrap_err();
             assert!(

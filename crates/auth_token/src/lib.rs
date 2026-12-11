@@ -7,8 +7,14 @@
 //!
 //! The auth service signs; channel servers verify with public keys only.
 //! Verification never panics on untrusted input and checks, in order: size
-//! and shape, key id, signature, claims JSON, token type, and times. Nothing
-//! in the claims is read before the signature has been checked.
+//! and shape, key id, signature, claims JSON, token type, field shapes,
+//! audience, and times. Nothing in the claims is read before the signature
+//! has been checked.
+//!
+//! `aud` names the world deployment the token was issued for
+//! (`PURGATORY_DEPLOYMENT_ID`). A verifier is built for one audience and
+//! refuses tokens for any other, so a token from one world (or a test
+//! deployment sharing a key) cannot enter another.
 
 use std::fmt;
 
@@ -37,6 +43,9 @@ pub const TYP_SESSION: &str = "session";
 pub const RANDOM_ID_BYTES: usize = 16;
 /// Largest key id. Key ids are `[a-z0-9-]`, 1..=32 bytes.
 pub const MAX_KEY_ID_BYTES: usize = 32;
+/// Largest audience. Audiences are deployment ids: ASCII letters, digits,
+/// `.`, `_` and `-`, 1..=64 bytes.
+pub const MAX_AUDIENCE_BYTES: usize = 64;
 
 const SIGNATURE_BYTES: usize = 64;
 const PUBLIC_KEY_BYTES: usize = 32;
@@ -55,6 +64,8 @@ pub enum TokenError {
     InvalidClaims,
     /// The token is of another type (for example a future channel ticket).
     WrongType,
+    /// The token was issued for another deployment.
+    WrongAudience,
     /// `exp` is in the past (beyond the clock skew).
     Expired,
     /// `iat` is in the future (beyond the clock skew).
@@ -72,6 +83,7 @@ impl TokenError {
             Self::BadSignature => "bad_signature",
             Self::InvalidClaims => "invalid_claims",
             Self::WrongType => "wrong_type",
+            Self::WrongAudience => "wrong_audience",
             Self::Expired => "expired",
             Self::NotYetValid => "not_yet_valid",
             Self::LifetimeTooLong => "lifetime_too_long",
@@ -104,6 +116,8 @@ impl std::error::Error for KeyError {}
 #[serde(deny_unknown_fields)]
 pub struct SessionClaims {
     pub typ: String,
+    /// The deployment (world) this token is for: `PURGATORY_DEPLOYMENT_ID`.
+    pub aud: String,
     /// Account id (`accounts.account_id`), never zero.
     pub sub: u64,
     /// The account's login name, a valid `DevLogin` string.
@@ -119,10 +133,23 @@ pub struct SessionClaims {
 }
 
 impl SessionClaims {
-    /// Claims for a new session token issued at `now` (Unix seconds).
-    pub fn new(account_id: u64, login: &str, session_id: &str, now: u64) -> Result<Self, KeyError> {
+    /// Claims for a new session token for deployment `audience`, issued at
+    /// `now` (Unix seconds).
+    pub fn new(
+        account_id: u64,
+        login: &str,
+        session_id: &str,
+        audience: &str,
+        now: u64,
+    ) -> Result<Self, KeyError> {
+        if !is_valid_audience(audience) {
+            return Err(KeyError(
+                "audience must be 1-64 ASCII letters, digits, dots, underscores or hyphens".into(),
+            ));
+        }
         Ok(Self {
             typ: TYP_SESSION.into(),
+            aud: audience.into(),
             sub: account_id,
             login: login.into(),
             sid: session_id.into(),
@@ -134,6 +161,7 @@ impl SessionClaims {
 
     fn validate_fields(&self) -> Result<(), TokenError> {
         let ok = self.sub != 0
+            && is_valid_audience(&self.aud)
             && purgatory_common::DevLogin::parse(&self.login).is_ok()
             && is_random_id_hex(&self.sid)
             && is_random_id_hex(&self.jti);
@@ -152,6 +180,16 @@ pub fn is_valid_key_id(kid: &str) -> bool {
         && kid
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// A deployment id: ASCII letters, digits, `.`, `_` or `-`, 1..=64 bytes
+/// (the rule `PURGATORY_DEPLOYMENT_ID` follows).
+#[must_use]
+pub fn is_valid_audience(audience: &str) -> bool {
+    (1..=MAX_AUDIENCE_BYTES).contains(&audience.len())
+        && audience
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
 }
 
 /// 32 lowercase hex chars.
@@ -258,25 +296,40 @@ impl SigningKey {
     }
 }
 
-/// Public keys a verifier trusts, by key id.
-#[derive(Clone, Default)]
+/// Public keys a verifier trusts, by key id, and the one audience it
+/// accepts.
+#[derive(Clone)]
 pub struct VerifyingKeys {
     keys: Vec<(String, UnparsedPublicKey<Vec<u8>>)>,
+    audience: String,
 }
 
 impl fmt::Debug for VerifyingKeys {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list()
-            .entries(self.keys.iter().map(|(kid, _)| kid))
+        f.debug_struct("VerifyingKeys")
+            .field(
+                "kids",
+                &self.keys.iter().map(|(kid, _)| kid).collect::<Vec<_>>(),
+            )
+            .field("audience", &self.audience)
             .finish()
     }
 }
 
 impl VerifyingKeys {
-    /// Parse `kid:base64url,kid:base64url`. Whitespace around entries is
-    /// ignored. Duplicate key ids and empty lists are refused.
-    pub fn parse_list(list: &str) -> Result<Self, KeyError> {
-        let mut keys = Self::default();
+    /// Parse `kid:base64url,kid:base64url` for tokens of deployment
+    /// `audience`. Whitespace around entries is ignored. Duplicate key ids,
+    /// empty lists and invalid audiences are refused.
+    pub fn parse_list(list: &str, audience: &str) -> Result<Self, KeyError> {
+        if !is_valid_audience(audience) {
+            return Err(KeyError(
+                "audience must be 1-64 ASCII letters, digits, dots, underscores or hyphens".into(),
+            ));
+        }
+        let mut keys = Self {
+            keys: Vec::new(),
+            audience: audience.into(),
+        };
         for entry in list.split(',').map(str::trim).filter(|e| !e.is_empty()) {
             let (kid, encoded) = entry
                 .split_once(':')
@@ -322,6 +375,12 @@ impl VerifyingKeys {
         self.keys.is_empty()
     }
 
+    /// The deployment whose tokens this verifier accepts.
+    #[must_use]
+    pub fn audience(&self) -> &str {
+        &self.audience
+    }
+
     #[must_use]
     pub fn len(&self) -> usize {
         self.keys.len()
@@ -336,6 +395,9 @@ impl VerifyingKeys {
             return Err(TokenError::WrongType);
         }
         claims.validate_fields()?;
+        if claims.aud != self.audience {
+            return Err(TokenError::WrongAudience);
+        }
         check_times(claims.iat, claims.exp, now)?;
         Ok(claims)
     }
@@ -455,17 +517,18 @@ mod tests {
     use super::*;
 
     const NOW: u64 = 1_800_000_000;
+    const AUD: &str = "world-1";
 
     fn key(kid: &str) -> SigningKey {
         SigningKey::from_pkcs8_pem(kid, &SigningKey::generate_pkcs8_pem().unwrap()).unwrap()
     }
 
     fn claims(now: u64) -> SessionClaims {
-        SessionClaims::new(42, "alice", &random_id_hex().unwrap(), now).unwrap()
+        SessionClaims::new(42, "alice", &random_id_hex().unwrap(), AUD, now).unwrap()
     }
 
     fn keys_for(key: &SigningKey) -> VerifyingKeys {
-        VerifyingKeys::parse_list(&key.public_entry()).unwrap()
+        VerifyingKeys::parse_list(&key.public_entry(), AUD).unwrap()
     }
 
     #[test]
@@ -523,9 +586,11 @@ mod tests {
             keys_for(&old).verify_session(token.as_bytes(), NOW),
             Err(TokenError::UnknownKey)
         );
-        let both =
-            VerifyingKeys::parse_list(&format!("{} , {}", old.public_entry(), new.public_entry()))
-                .unwrap();
+        let both = VerifyingKeys::parse_list(
+            &format!("{} , {}", old.public_entry(), new.public_entry()),
+            AUD,
+        )
+        .unwrap();
         assert!(both.verify_session(token.as_bytes(), NOW).is_ok());
         let old_token = old.sign_session(&claims(NOW)).unwrap();
         assert!(both.verify_session(old_token.as_bytes(), NOW).is_ok());
@@ -584,6 +649,38 @@ mod tests {
     }
 
     #[test]
+    fn a_token_for_another_deployment_is_refused() {
+        let key = key("k1");
+        let mut other = claims(NOW);
+        other.aud = "world-2".into();
+        let token = key.sign_session(&other).unwrap();
+        assert_eq!(
+            keys_for(&key).verify_session(token.as_bytes(), NOW),
+            Err(TokenError::WrongAudience)
+        );
+        let same_key_other_world =
+            VerifyingKeys::parse_list(&key.public_entry(), "world-2").unwrap();
+        let ours = key.sign_session(&claims(NOW)).unwrap();
+        assert_eq!(
+            same_key_other_world.verify_session(ours.as_bytes(), NOW),
+            Err(TokenError::WrongAudience)
+        );
+        assert!(
+            same_key_other_world
+                .verify_session(token.as_bytes(), NOW)
+                .is_ok()
+        );
+        // A token without `aud` (the format before the review fix) is refused.
+        let mut value = serde_json::to_value(claims(NOW)).unwrap();
+        value.as_object_mut().unwrap().remove("aud");
+        let legacy = key.sign_raw(&serde_json::to_vec(&value).unwrap());
+        assert_eq!(
+            keys_for(&key).verify_session(legacy.as_bytes(), NOW),
+            Err(TokenError::InvalidClaims)
+        );
+    }
+
+    #[test]
     fn signed_claims_with_bad_fields_or_extra_fields_are_refused() {
         let key = key("k1");
         let keys = keys_for(&key);
@@ -593,6 +690,16 @@ mod tests {
             b"{}".to_vec(),
             serde_json::to_vec(&SessionClaims {
                 sub: 0,
+                ..good.clone()
+            })
+            .unwrap(),
+            serde_json::to_vec(&SessionClaims {
+                aud: String::new(),
+                ..good.clone()
+            })
+            .unwrap(),
+            serde_json::to_vec(&SessionClaims {
+                aud: "a".repeat(MAX_AUDIENCE_BYTES + 1),
                 ..good.clone()
             })
             .unwrap(),
@@ -693,14 +800,21 @@ mod tests {
 
     #[test]
     fn key_lists_and_pem_are_validated() {
-        assert!(VerifyingKeys::parse_list("").is_err());
-        assert!(VerifyingKeys::parse_list("nocolon").is_err());
-        assert!(VerifyingKeys::parse_list("BAD:AAAA").is_err());
-        assert!(VerifyingKeys::parse_list("k1:!!!").is_err());
-        assert!(VerifyingKeys::parse_list("k1:AAAA").is_err());
+        assert!(VerifyingKeys::parse_list("", AUD).is_err());
+        assert!(VerifyingKeys::parse_list("nocolon", AUD).is_err());
+        assert!(VerifyingKeys::parse_list("BAD:AAAA", AUD).is_err());
+        assert!(VerifyingKeys::parse_list("k1:!!!", AUD).is_err());
+        assert!(VerifyingKeys::parse_list("k1:AAAA", AUD).is_err());
         let key = key("k1");
         let dup = format!("{0},{0}", key.public_entry());
-        assert!(VerifyingKeys::parse_list(&dup).is_err());
+        assert!(VerifyingKeys::parse_list(&dup, AUD).is_err());
+        for bad in ["", "has space", "x/y", &"a".repeat(MAX_AUDIENCE_BYTES + 1)] {
+            assert!(VerifyingKeys::parse_list(&key.public_entry(), bad).is_err());
+            assert!(SessionClaims::new(1, "alice", &random_id_hex().unwrap(), bad, NOW).is_err());
+        }
+        let keys = VerifyingKeys::parse_list(&key.public_entry(), AUD).unwrap();
+        assert_eq!(keys.audience(), AUD);
+        assert!(format!("{keys:?}").contains("k1"));
         assert!(SigningKey::from_pkcs8_pem("k1", "garbage").is_err());
         assert!(
             SigningKey::from_pkcs8_pem("Bad Kid", &SigningKey::generate_pkcs8_pem().unwrap())

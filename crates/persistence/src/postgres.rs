@@ -972,6 +972,14 @@ pub(crate) fn grant_runtime(
     // Character fact clears and account housekeeping are the only deletes.
     // Command retry locks the stored row with SELECT FOR UPDATE, which
     // requires UPDATE on durable_commands even though the row is not rewritten.
+    //
+    // Account tables (ADR-0079, Phase 2 review fixes): the auth service and
+    // the channel servers share this role, so it gets what both need and no
+    // more. UPDATE is column-level: lockout counters on accounts, revocation
+    // on sessions, spending on refresh tokens. Login names, password hashes,
+    // `disabled`, owners and expiry times cannot be rewritten; consumed token
+    // ids can only be added and pruned. Earlier table-wide grants are revoked
+    // first, so bootstrapping an existing deployment narrows them.
     let sql = format!(
         "GRANT USAGE ON SCHEMA {schema_sql} TO {user_sql};
          GRANT SELECT ON {schema_sql}.schema_migrations TO {user_sql};
@@ -982,8 +990,13 @@ pub(crate) fn grant_runtime(
          GRANT SELECT, INSERT, UPDATE, DELETE ON {schema_sql}.character_facts TO {user_sql};
          GRANT SELECT, INSERT, UPDATE, DELETE ON {schema_sql}.character_leases, {schema_sql}.channel_generations TO {user_sql};
          GRANT SELECT, INSERT ON {schema_sql}.item_id_reservations TO {user_sql};
-         GRANT SELECT, UPDATE ON {schema_sql}.accounts TO {user_sql};
-         GRANT SELECT, INSERT, UPDATE, DELETE ON {schema_sql}.account_sessions, {schema_sql}.refresh_tokens, {schema_sql}.consumed_session_tokens TO {user_sql};
+         REVOKE ALL ON {schema_sql}.accounts, {schema_sql}.account_sessions, {schema_sql}.refresh_tokens, {schema_sql}.consumed_session_tokens FROM {user_sql};
+         GRANT SELECT ON {schema_sql}.accounts TO {user_sql};
+         GRANT UPDATE (failed_logins, locked_until) ON {schema_sql}.accounts TO {user_sql};
+         GRANT SELECT, INSERT, DELETE ON {schema_sql}.account_sessions, {schema_sql}.refresh_tokens TO {user_sql};
+         GRANT UPDATE (revoked_at, revoke_reason) ON {schema_sql}.account_sessions TO {user_sql};
+         GRANT UPDATE (used_at) ON {schema_sql}.refresh_tokens TO {user_sql};
+         GRANT SELECT, INSERT, DELETE ON {schema_sql}.consumed_session_tokens TO {user_sql};
          GRANT EXECUTE ON FUNCTION {schema_sql}.register_account(text, text, bigint) TO {user_sql};"
     );
     client.batch_execute(&sql).map_err(map_sql)
