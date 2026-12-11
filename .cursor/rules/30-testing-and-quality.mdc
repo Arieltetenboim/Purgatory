@@ -12,14 +12,7 @@ alwaysApply: true
 Windows: `./scripts/check.ps1`  
 Linux / macOS: `./scripts/check.sh`
 
-Those scripts run, in order, failing on the first error:
-
-```text
-cargo fmt --all -- --check
-cargo check --workspace
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo test --workspace
-```
+Those scripts are the single source of truth for the gate's steps and their order. Read them; do not rely on a copied list. At the time of writing it covers: Rust format check, workspace check, clippy with warnings denied, workspace tests, the Python authoring-tool tests, the authoring-chart Node test, and content validation, failing on the first error.
 
 Clippy warnings are denied. Never claim a task is complete merely because the code compiles.
 
