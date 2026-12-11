@@ -89,13 +89,15 @@ does not parse TMX/TSX at runtime.
 | `apps/client` | Native game client |
 | `apps/server` | Headless authoritative server |
 | `apps/auth` | Account service: register, login, refresh, signed session tokens (ADR-0079) |
+| `apps/world_director` | World Director: channel list, channel change lease moves and tickets (ADR-0081) |
 | `apps/dev_hub` | Developer Hub |
 | `crates/common` | Shared primitives |
 | `crates/simulation` | Authoritative gameplay simulation |
 | `crates/protocol` | Client/server protocol |
 | `crates/content` | Content definitions |
 | `crates/persistence` | Character and account persistence |
-| `crates/auth_token` | Ed25519 session token format, signing and verification |
+| `crates/auth_token` | Ed25519 session token and channel ticket format, signing and verification |
+| `crates/world_link` | Director link message types and client |
 | `crates/skeleton` | Character skeleton and pose math |
 | `crates/animation` | Animation runtime |
 | `crates/dev_runtime` | Developer Hub orchestration |

@@ -3182,6 +3182,36 @@ name = "purgatory-skeleton"
 version = "0.1.0"
 
 [[package]]
+name = "purgatory-world-director"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "http-body-util",
+ "purgatory-auth-token",
+ "purgatory-common",
+ "purgatory-persistence",
+ "purgatory-world-link",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "purgatory-world-link"
+version = "0.1.0"
+dependencies = [
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "pxfm"
 version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
