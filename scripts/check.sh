@@ -16,6 +16,9 @@ cargo test --locked --workspace
 cargo build --locked -p purgatory-client --no-default-features
 cargo clippy --locked -p purgatory-server --no-default-features --all-targets -- -D warnings
 cargo test --locked -p purgatory-server --no-default-features
+# Phase 2 (ADR-0079/0080): no development login, certificate or skip-verify
+# in shipping builds.
+python3 scripts/check_shipping_markers.py
 python3 -m unittest discover -s ./tools/mob_lab -p "test_*.py"
 python3 -m unittest discover -s ./tools/item_lab -p "test_*.py"
 python3 -m unittest discover -s ./tools/npc_lab -p "test_*.py"

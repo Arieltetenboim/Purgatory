@@ -47,6 +47,8 @@ Invoke-GateStep -Id "tests" -Label "Workspace Tests" -FilePath $cargo.Source -Ar
 Invoke-GateStep -Id "client-shipping" -Label "Shipping Client" -FilePath $cargo.Source -ArgumentList @("build", "--locked", "-p", "purgatory-client", "--no-default-features")
 Invoke-GateStep -Id "server-shipping" -Label "Shipping Server" -FilePath $cargo.Source -ArgumentList @("clippy", "--locked", "-p", "purgatory-server", "--no-default-features", "--all-targets", "--", "-D", "warnings")
 Invoke-GateStep -Id "server-shipping-tests" -Label "Shipping Server Tests" -FilePath $cargo.Source -ArgumentList @("test", "--locked", "-p", "purgatory-server", "--no-default-features")
+# Phase 2 (ADR-0079/0080): no development login, certificate or skip-verify in shipping builds.
+Invoke-GateStep -Id "shipping-markers" -Label "Shipping Markers" -FilePath $python.Source -ArgumentList ($pythonArgs + @("scripts/check_shipping_markers.py"))
 Invoke-GateStep -Id "mob-lab" -Label "Mob Lab Tests" -FilePath $python.Source -ArgumentList ($pythonArgs + @("-m", "unittest", "discover", "-s", ".\tools\mob_lab", "-p", "test_*.py"))
 Invoke-GateStep -Id "item-lab" -Label "Item Lab Tests" -FilePath $python.Source -ArgumentList ($pythonArgs + @("-m", "unittest", "discover", "-s", ".\tools\item_lab", "-p", "test_*.py"))
 Invoke-GateStep -Id "npc-lab" -Label "NPC Lab Tests" -FilePath $python.Source -ArgumentList ($pythonArgs + @("-m", "unittest", "discover", "-s", ".\tools\npc_lab", "-p", "test_*.py"))
