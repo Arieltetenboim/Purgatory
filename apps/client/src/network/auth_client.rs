@@ -1,9 +1,10 @@
 //! Account service client (ADR-0079).
 //!
 //! `PURGATORY_AUTH_URL` (default `http://127.0.0.1:7780`) names the account
-//! service. Plain `http` is accepted only for a loopback host; anything else
-//! must be `https` and is verified with the same trust as the channel
-//! endpoints ([`ServerTrust`]). The password goes only to this service, and
+//! service. Plain `http` is accepted only for a loopback host, and is sent
+//! only to an address that resolves to loopback (a `localhost` that a hosts
+//! file points elsewhere is refused); anything else must be `https` and is
+//! verified with the same trust as the channel endpoints ([`ServerTrust`]). The password goes only to this service, and
 //! the session token it returns goes only to the channel in a `Hello`.
 
 use std::net::{IpAddr, SocketAddr};
@@ -86,6 +87,21 @@ fn split_host_port(authority: &str, default_port: u16) -> Result<(String, u16), 
 fn is_loopback_host(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost")
         || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// The address to connect to: the first one resolved, or for plain HTTP the
+/// first loopback one. A loopback *name* says nothing about where it
+/// resolves, and plain HTTP would carry the password in the clear.
+fn connect_address(
+    tls: bool,
+    resolved: impl IntoIterator<Item = SocketAddr>,
+) -> Option<SocketAddr> {
+    let mut resolved = resolved.into_iter();
+    if tls {
+        resolved.next()
+    } else {
+        resolved.find(|addr| addr.ip().to_canonical().is_loopback())
+    }
 }
 
 /// A channel the account service lists.
@@ -183,11 +199,16 @@ async fn post_inner(
     body: String,
 ) -> Result<Bytes, AuthFailure> {
     let unavailable = |what: &str| AuthFailure::Unavailable(what.to_string());
-    let addr = tokio::net::lookup_host((endpoint.host.as_str(), endpoint.port))
+    let resolved = tokio::net::lookup_host((endpoint.host.as_str(), endpoint.port))
         .await
-        .map_err(|_| unavailable("lookup"))?
-        .next()
-        .ok_or_else(|| unavailable("lookup"))?;
+        .map_err(|_| unavailable("lookup"))?;
+    let addr = connect_address(endpoint.tls, resolved).ok_or_else(|| {
+        if endpoint.tls {
+            unavailable("lookup")
+        } else {
+            unavailable("http:// host does not resolve to loopback")
+        }
+    })?;
     let tcp = tokio::net::TcpStream::connect(addr)
         .await
         .map_err(|_| unavailable("connect"))?;
@@ -283,6 +304,33 @@ mod tests {
         ] {
             assert!(AuthEndpoint::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn plain_http_connects_only_to_a_resolved_loopback_address() {
+        let addr = |text: &str| text.parse::<SocketAddr>().unwrap();
+        // `localhost` pointed at another host (hosts file, DNS): refused.
+        assert_eq!(connect_address(false, [addr("203.0.113.7:7780")]), None);
+        assert_eq!(connect_address(false, Vec::new()), None);
+        // The loopback one is picked even when listed after another.
+        assert_eq!(
+            connect_address(false, [addr("203.0.113.7:7780"), addr("[::1]:7780")]),
+            Some(addr("[::1]:7780"))
+        );
+        assert_eq!(
+            connect_address(false, [addr("[::ffff:127.0.0.1]:7780")]),
+            Some(addr("[::ffff:127.0.0.1]:7780")),
+            "an IPv4-mapped loopback is loopback"
+        );
+        assert_eq!(
+            connect_address(false, [addr("127.0.0.1:7780")]),
+            Some(addr("127.0.0.1:7780"))
+        );
+        // TLS verifies the name, so any address will do.
+        assert_eq!(
+            connect_address(true, [addr("203.0.113.7:443")]),
+            Some(addr("203.0.113.7:443"))
+        );
     }
 
     #[test]

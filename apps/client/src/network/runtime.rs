@@ -701,13 +701,12 @@ async fn network_loop(
         }
     };
     // ADR-0080: trust anchors for channel and account service certificates.
-    let trust = match ServerTrust::from_env() {
-        Ok(trust) => trust,
-        Err(err) => {
-            eprintln!("PURGATORY client TLS trust failed: {err}");
-            return;
-        }
-    };
+    // A bad PURGATORY_TLS_CA_FILE keeps the loop running: every Connect then
+    // ends in `TlsNotConfigured`, so the player sees why (Phase 2 review fix).
+    let trust = ServerTrust::from_env();
+    if let Err(err) = &trust {
+        eprintln!("PURGATORY client TLS trust failed: {err}");
+    }
     loop {
         if control.borrow().shutdown {
             endpoint.close(0u32.into(), b"shutdown");
@@ -733,8 +732,14 @@ async fn network_loop(
                                 "PURGATORY net verbose attempt={attempt_id} starting connect"
                             );
                         }
-                        let target = match resolve_target(&login, &config, &trust).await {
-                            Ok(target) => target,
+                        let resolved = match trust_for_connect(&trust) {
+                            Ok(trust) => resolve_target(&login, &config, trust)
+                                .await
+                                .map(|target| (target, trust)),
+                            Err(failure) => Err(failure),
+                        };
+                        let (target, trust) = match resolved {
+                            Ok(resolved) => resolved,
                             Err((kind, cause)) => {
                                 events
                                     .emit(NetworkEvent::Connecting { attempt_id }, &control)
@@ -751,7 +756,7 @@ async fn network_loop(
                         };
                         let end = run_session(
                             &endpoint,
-                            &trust,
+                            trust,
                             config.idle_timeout,
                             &target,
                             attempt_id,
@@ -1674,6 +1679,20 @@ struct SessionTarget {
 
 /// Turn a login request into a channel target. An account login signs in to
 /// the account service first and takes its first listed channel.
+/// The trust anchors to connect with, or why there are none: a CA file that
+/// was named but could not be loaded fails each attempt visibly instead of
+/// falling back to anything.
+fn trust_for_connect(
+    trust: &Result<ServerTrust, String>,
+) -> Result<&ServerTrust, (NetworkFailureKind, String)> {
+    trust.as_ref().map_err(|err| {
+        (
+            NetworkFailureKind::TlsNotConfigured,
+            format!("PURGATORY_TLS_CA_FILE: {err}"),
+        )
+    })
+}
+
 async fn resolve_target(
     login: &LoginRequest,
     config: &ClientEndpointConfig,
@@ -1901,6 +1920,18 @@ mod tests {
 
     fn attempt() -> ConnectionAttemptId {
         ConnectionAttemptId::from_raw(1)
+    }
+
+    #[test]
+    fn a_bad_ca_file_fails_each_connect_as_tls_not_configured() {
+        let missing = ServerTrust::from_ca_file("/nonexistent/purgatory-ca.pem");
+        let Err((kind, cause)) = trust_for_connect(&missing) else {
+            panic!("a missing CA file is not trust");
+        };
+        assert_eq!(kind, NetworkFailureKind::TlsNotConfigured);
+        assert!(cause.starts_with("PURGATORY_TLS_CA_FILE: "), "{cause}");
+        let none: Result<ServerTrust, String> = Ok(ServerTrust::none());
+        assert!(trust_for_connect(&none).is_ok());
     }
 
     fn axis_cmd(seq: u32, axis: purgatory_protocol::MoveAxis, down_held: bool) -> InputCommand {
