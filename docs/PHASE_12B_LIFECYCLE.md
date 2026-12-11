@@ -19,18 +19,22 @@ The durations match. The identifiers do not. A character lease and a channel gen
 
 `admit` inserts a lease or, once `clock_timestamp()` is past `expires_at`, replaces an expired one and advances the generation. It does not replace an unexpired lease, whether the requested character is the same or different. Release expires the row in place. The next admit uses the following generation, so the generation that just released cannot commit again.
 
-Same-process reconnect:
+Same-process reconnect (current order; amended 2026-12-11, previously the old binding left `World` before the save):
 
-1. Remove the character from `World` first. Pending durable work blocks this and blocks detach.
-2. Await the save under the old generation. A failed save does not take a new generation.
-3. `supersede` checks that generation and loads the owned restore in the same transaction.
-4. Only then spawn the new session.
+1. Hold the old binding (`stop_for_reconnect`). Pending durable work blocks this and blocks detach. The binding stays in `World` with player control, inputs and new durable commands stopped, and it counts as busy.
+2. Take its final snapshot, without writing it.
+3. Await the save under the old generation. A failed save does not take a new generation.
+4. `supersede` checks that generation and loads the owned restore in the same transaction.
+5. `complete_reconnect` queues `Disconnect(AlreadyConnected, "superseded")` to the old connection, which writes it and closes, and removes the old binding without a save (its snapshot already committed and the old generation can no longer write).
+6. Only then spawn the new session.
+
+On failure at step 3 or 4 the held binding is released (`abort_reconnect`): the old session keeps its character and lease and resumes, and the new connection is refused. A save that committed before a failed supersede is adopted as the binding's committed revision. A drop guard aborts the hold if the connecting task is cancelled. Environment-driven changes (for example HP) between the snapshot and the supersede are not saved under the old generation.
 
 A second process cannot perform step 1. Its `admit` stays held until the holder releases the lease or the lease expires. Two database rejections are not treated as two inactive copies: the new session does not become active while the old lease is live.
 
 A different character requires confirmed release after pending commands settle. If the holder crashed, the switch is allowed after expiry. An unexpired lease for another character is not silently replaced.
 
-On renewal failure, or any other loss of lease authority, the session stops accepting gameplay input. A save is not reported successful. `SaveHandoff::Accepted` is only a queue handoff. Logout awaits the save before release. Shutdown returns `Drained`, `TimedOut`, or `WorkerClosed` and does not describe a queued snapshot as saved.
+On renewal failure, or any other loss of lease authority, the session stops accepting gameplay input. A save is not reported successful. `SaveHandoff::Accepted` is only a queue handoff. Logout awaits the save before release. A logout that meets a busy binding (an in-flight durable command, or a held reconnect) is deferred: the binding stores a waiter, the connection task keeps renewing the lease while it waits, and when the binding goes idle it hands the leased snapshot to that waiter, which then does the leased save and release as for an idle logout. The wait is capped at one lease expiry (`CHARACTER_LEASE_EXPIRY`); after that the lease is left to expire and the earlier queued-save fallback runs. Lost authority hands off nothing (no save, no release), and a completed reconnect that removed the binding closes the waiter without a handoff. Shutdown returns `Drained`, `TimedOut`, or `WorkerClosed` and does not describe a queued snapshot as saved.
 
 The holding process also keeps a local monotonic deadline. It is the instant the admit, supersede, claim, or renewal request was sent, plus the 60-second policy expiry. Time spent queued before the reply counts against that expiry. If the reply arrives at or after the deadline, gameplay is not entered and a late channel claim refuses to start. The renewal task stops gameplay, or channel admission, when that deadline passes even if the persistence worker has not answered. The database clock is still what another process sees. A renewal that the worker has already started can still commit after the local stop; this process has already stopped accepting input, and the other process can admit only once that database row expires.
 
@@ -93,7 +97,13 @@ PostgreSQL tests are `#[ignore]`d and run with the existing disposable database 
 Gameplay tests, without a database:
 
 - `pending_durable_blocks_detach_and_same_character_reconnect`
-- `same_process_reconnect_removes_the_old_entity_before_the_new_enter`
+- `same_process_reconnect_holds_the_old_entity_until_the_supersede_completes`
+- `an_aborted_reconnect_gives_the_old_session_its_character_back`
+- `logout_during_a_held_reconnect_hands_off_after_the_abort`
+- `a_logout_behind_a_durable_command_hands_off_the_lease_instead_of_detaching`
+- `a_completed_reconnect_closes_a_waiting_logout_without_a_handoff`
+- `a_failed_reconnect_supersede_leaves_the_old_session_in_world` (connection level)
+- `a_logout_behind_a_durable_command_saves_then_releases_the_lease` (connection level)
 - `committed_revision_is_visible_on_the_next_snapshot`
 - `lost_authority_rejects_gameplay_input`
 - `stalled_lease_renewal_stops_gameplay_before_another_world_takes_input`

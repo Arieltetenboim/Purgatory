@@ -27,7 +27,7 @@ Reference freeze for capacity characterization. Localhost figures are **not** pl
 | Maps | FOOTNOTE Map A + Map B (dev-eager) |
 | AOI | view envelope + 2 wu prefetch / leave hysteresis |
 | Persist | isolated `PURGATORY_DATA_DIR` under run dir / Hub `logs/dev-tools/hub_server_persist` |
-| Capacity artifacts | `PURGATORY_CAPACITY_ARTIFACT_DIR` → `tick_domains.json`, `process_resources.json`, `aoi_locality.json`, `replication_fanout.json`, NDJSON tails. **7.1 adds** `capacity_live.json`, `network_pressure.json`, `connection_lifecycle.json`, `harness_resources.json`, `harness_connection.json`, `connection_ramp.json`. **`connection_ramp` schema 2:** issuance funnel is harness-owned; server lifecycle totals are correlators only (do not max-mix — reconnects inflate server accepts). **7.2 adds** `gameplay_workload.json` (+ NDJSON) and `npc_activity` tick leaf (file artifacts; not UDP). |
+| Capacity artifacts | `PURGATORY_CAPACITY_ARTIFACT_DIR` → `tick_domains.json` (last-120-tick window percentiles), `tick_total_run.json` (run-long tick-total distribution), `process_resources.json`, `aoi_locality.json`, `replication_fanout.json`, NDJSON tails. **7.1 adds** `capacity_live.json`, `network_pressure.json`, `connection_lifecycle.json`, `harness_resources.json`, `harness_connection.json`, `connection_ramp.json`. **`connection_ramp` schema 2:** issuance funnel is harness-owned; server lifecycle totals are correlators only (do not max-mix — reconnects inflate server accepts). **7.2 adds** `gameplay_workload.json` (+ NDJSON) and `npc_activity` tick leaf (file artifacts; not UDP). |
 | Ladder helper | `scripts/capacity_ladder.ps1` (`--ramp-ms 50`) |
 
 ## Coarse tick domains (Pass 1)

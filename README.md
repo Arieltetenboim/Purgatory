@@ -51,6 +51,23 @@ Fallback developer shell:
 DEV.BAT
 ```
 
+### macOS
+
+Windows is the primary host. macOS (Apple silicon) works for building, running and the quality gate (the CI macOS job is still non-blocking). The `.BAT` / `.vbs` launchers are Windows-only, so run everything with `cargo` and `python3`.
+
+- Toolchain: install `rustup` (for example `brew install rustup`), then run `rustup show` in the repository root; it installs the channel and components from [`rust-toolchain.toml`](rust-toolchain.toml).
+- PostgreSQL: `brew install postgresql@18`, then follow the macOS notes in [`docs/POSTGRESQL_LOCAL_RUN.md`](docs/POSTGRESQL_LOCAL_RUN.md).
+- Run the pieces from the repository root:
+
+```bash
+cargo run -p purgatory-server
+cargo run -p purgatory-client
+cargo run -p purgatory-dev-hub
+```
+
+- Python labs (Mob Lab, Item Lab, NPC Lab) run with `python3 tools/<lab>/server.py --root . --port <port> --open`. Ports: NPC Lab 8765, Mob Lab 8766, Item Lab 8767. Item Lab has no `--root` option, and NPC Lab's current entry point is `tools/npc_lab/server_n6.py`; see each lab's README. Developer Hub starts them for you (it needs `python3` on `PATH`).
+- Quality gate: `./scripts/check.sh`.
+
 ### Direct client
 
 ```powershell
@@ -190,7 +207,7 @@ The detailed validation policy and extended network/load gates live in the docs 
 - Rust stable via `rustup` — see [`rust-toolchain.toml`](rust-toolchain.toml)
 - `rustfmt`
 - `clippy`
-- Windows is the primary development host
+- Windows is the primary development host; macOS also works (see [macOS](#macos))
 
 ---
 

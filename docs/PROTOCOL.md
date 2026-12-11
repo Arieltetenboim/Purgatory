@@ -411,14 +411,14 @@ Peer disappearance without a close frame is detected via the explicit `IDLE_TIME
 | Failure | Action |
 | --- | --- |
 | ConnectFailed | cleanup + frontend `Connection failed` (retryable) |
-| HandshakeTimeout | close + frontend `Handshake timed out` |
+| HandshakeTimeout | close + frontend `Handshake timed out`. The server also uses it, with detail `pre-game idle`, for a session that has sent no control message for 600 s before entering a character |
 | IdleTimeout | cleanup + frontend `Connection lost` |
 | TransportLost | cleanup + frontend `Connection lost` |
 | VersionMismatch | Rejected, retryable=false |
 | MalformedMessage | reject/close; server stays up; healthy peers unaffected |
-| UnexpectedMessage | reject/close (known message in illegal lifecycle state) |
+| UnexpectedMessage | reject/close (known message in illegal lifecycle state). A server built without its `dev-commands` feature also answers any Dev* control message with detail `dev-commands` (ADR-0075) |
 | ServerShutdown | controlled close code when possible; frontend `Server shutting down` |
-| AlreadyConnected | reject new session; existing Character session stays; frontend `Already connected` |
+| AlreadyConnected | reject new session; existing Character session stays; frontend `Already connected`. Exception: a same-process reconnect that supersedes the old session sends `Disconnect(AlreadyConnected, "superseded")` to the old connection and lets the new one in (`PHASE_12B_LIFECYCLE.md`) |
 | ClientRequestedDisconnect | clean close + frontend `Disconnected` (not a failure) |
 | LocalShutdown | local teardown; not a failure; no "connection lost" |
 | InternalNetworkError | log + local teardown + frontend `Connection lost` |

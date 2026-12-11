@@ -9,6 +9,7 @@ The 30 Hz / ~33.33 ms figures below are **tick spacing**, not permission for sim
 | Server simulation tick rate | 30 Hz | 30 Hz configured | Initial engineering value, not a permanent promise. Constant: `TICK_RATE_HZ`. |
 | Wall interval per simulation tick | ≈ 33.33 ms | 33_333_333 ns | `1_000_000_000 / 30` ns. Spacing between ticks, not a CPU allowance. |
 | CPU time per simulation tick | TBD | schema-3 `tick_work_*` + 6G.2 / 7.1–7.5 domain artifacts | Profile p50/p95/p99 before setting. Must stay well below the 33.33 ms wall interval. Domain breakdown is file artifacts, not additional UDP fields. Observation (localhost, idle@256 Release): 6G.2 tick p99 ≈ 16 ms / AOI ≈ 13 ms; after 6G.3 steady-interest skip ≈ 8.0 / 5.8 ms; after 6G.7C hotspot selective @256 tick p99 ≈ 4.8 ms. 7.2 smoke (representative-mixed@8): tick p99 ≈ 0.51 ms, dominant `npc_activity`. **7.5:** mixed@128 util ~8–11%, dominant `replication_policy`; dense@64 util ~10%; unattributed residual ~15–25% (timer noise after Instant span close) — **not** budgets. See [`PHASE_75_REPORT.md`](PHASE_75_REPORT.md). |
+| Capacity artifact windows | last 120 ticks | `TICK_DOMAIN_WINDOW_SAMPLES` | `*_ms` percentiles in `tick_domains.json` and `tick_p99_ms` in `capacity_live.json` cover only the last 120 ticks (~4 s at 30 Hz). Nearest-rank "p99" over 120 samples is the second-highest sample, a near-max of recent ticks, not a run-long p99. The run-long tick-total distribution (mean/p50/p95/p99/max, bucketed) is the separate artifact `tick_total_run.json`. Artifacts are written about once per second by a background thread (`purgatory-capacity-artifacts`, queue of 2); if the writer lags, the newest job is dropped (a second of artifacts may be missing, counted as `artifact_jobs_dropped`) and the tick never blocks. |
 | Process CPU utilization | TBD | 6G.2 / 7.1 `process_resources.json` + `capacity_live.json` | `cpu_utilization_pct` is raw (**100 = one logical core busy**). `cpu_normalized_per_logical_pct` is machine-relative (**100 = all logical cores busy**). Observation: ladder cells often 0–80% of one core on a 20-logical machine. |
 | Max catch-up elapsed time per outer update | 1 s | 1 s | Surplus elapsed time is discarded. See ADR-0011. |
 | Client FPS | TBD | independent of 30 Hz sim | Observed on this machine: render frames >> simulation ticks |
@@ -18,15 +19,15 @@ The 30 Hz / ~33.33 ms figures below are **tick spacing**, not permission for sim
 | Air acceleration | 20 world units / s² | `air_acceleration` | Air idle does not kill horizontal velocity |
 | Gravity | 36 world units / s² | `FootnoteConfig::gravity` | `+Y` up; gravity decreases `velocity.y` |
 | Jump velocity | 11 world units / s | `FootnoteConfig::jump_velocity` | Instantaneous; grounded only; preserves `vx` |
-| Player FOOTNOTE tick allocations | 0 heap | stack `PlatformScratch` (cap 64) | No `Vec` in ordinary player movement path; cap raised for Phase 4.6 arena |
+| Player FOOTNOTE tick allocations | 0 heap in steady state | World-owned reusable platform buffer (`platform_scratch`), filled per tick from a per-`WorldAddress` platform index (`World::platforms_at`) | No cap: every platform at the player's address is collidable (the earlier stack `PlatformScratch`, cap 64, is gone). The buffer keeps its capacity between ticks, so only a new maximum platform count allocates. |
 | Contact epsilon | 0.001 wu | `CONTACT_EPSILON` | Touch ≠ penetrate; ceiling snap separates by epsilon |
 | Max Solid recovery translation | 0.5 wu | `MAX_RECOVERY_TRANSLATION` | Exceptional path only |
 | Collision history (client debug) | 16 events | ring buffer | Presentation-only; detector OFF by default |
 | Client parallax layers | 3 primitive layers | far 0.15 / mid 0.40 / near 0.70 | Presentation-only; batched into existing quad upload |
 | Debug time scale | 1.0 / 0.5 / 0.25 | wall elapsed × scale → clock | Does not change `TICK_RATE_HZ` |
 | Bytes/sec/player | TBD | 7.4 mixed@64 ~3.5 KiB/s/client; mixed@128 ~4.3; dense@32 ~8.4 (app outbound) | Localhost Release selective/high; see [`PHASE_74_REPORT.md`](PHASE_74_REPORT.md). Not a capacity claim |
-| Snapshot entity decode bound | 256 | `MAX_ENTITIES_PER_SNAPSHOT` | Mechanical bound; byte cap still 8192 |
-| Replication frame soft budget | 4096 bytes default | `REPLICATION_FRAME_BUDGET_BYTES` / env override | Pre-commit encoded size; wall 8192. 7.4: binds near ≤1024 on mixed@64; default 4096 unbound. |
+| Snapshot entity decode bound | 256 | `MAX_ENTITIES_PER_SNAPSHOT` | Mechanical bound; byte cap still 8192. Replication frames are also capped at 256 records when published (`encode_replication_frame` rejects more, which would commit nothing and rebuild the same frame every tick). |
+| Replication frame soft budget | 4096 bytes default | `REPLICATION_FRAME_BUDGET_BYTES` / env override | Pre-commit encoded size; wall 8192. The fixed 8-byte `aoi_debug` trailer that every shipped frame carries counts against the budget. The env var `PURGATORY_REPLICATION_FRAME_BUDGET_BYTES` (clamped to 512–8192) is read once per process and cached, as is `PURGATORY_REPLICATION_STRANGER_CADENCE_MULT` (clamped to 1–8); changing either needs a server restart. 7.4: binds near ≤1024 on mixed@64; default 4096 unbound. |
 | Writer queue cap | 4 frames | `WRITER_QUEUE_CAP` | If full, intent stays pending; no encode-and-drop. 7.4 envelope: depth max 1, push fails 0 (localhost). |
 | Spatial grid cell size | 4.0 wu | `SPATIAL_CELL_SIZE_WU` | Initial tunable, not an architectural invariant (ADR-0038) |
 | AOI enter | view envelope + 2 wu prefetch | `AOI_PREFETCH_MARGIN` | Server-derived from observer pose, FOOTNOTE viewport, Dead Zone, camera clamp. Not client-authored camera. |
@@ -48,6 +49,7 @@ The 30 Hz / ~33.33 ms figures below are **tick spacing**, not permission for sim
 | Deferred scheduler drain | 32 / tick (min 1) | `DEFERRED_DRAIN_BUDGET` | FIFO progress guarantee; `ceil(N/B)` ticks to drain N due jobs |
 | Handshake timeout | 5 s | `HANDSHAKE_TIMEOUT` | Hello/Welcome incomplete; not idle timeout |
 | Idle timeout | 15 s | `IDLE_TIMEOUT` | Explicit Quinn `max_idle_timeout`; transport liveness, not AFK |
+| Pre-game idle timeout | 600 s | `PRE_GAME_IDLE_TIMEOUT` / `NetworkAbuseConfig::pre_game_idle_timeout` | Session that has not entered a character; reset by any control message, not by datagram pings. Closes with `HandshakeTimeout` detail `pre-game idle`. Not an anti-flood measure: the control-message rate limit below is, and it also applies to Enter/Create on a readiness-probe session. |
 | Control message max | 4096 bytes | `MAX_CONTROL_MESSAGE_BYTES` | Length prefix checked before alloc |
 | Datagram payload max | 256 bytes | `MAX_DATAGRAM_BYTES` | Ping/pong only in Phase 5.0 |
 | Ping cadence | 1 s | `PING_INTERVAL` | Datagram nonce only; not a gameplay timer |

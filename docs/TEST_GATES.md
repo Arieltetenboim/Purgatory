@@ -2,6 +2,15 @@
 
 Current-status reading rule: this file preserves historical gate entries with the status that was true when they were recorded. For current project sequencing use [`README.md`](README.md), [`ROADMAP.md`](ROADMAP.md), and root `PHASE`. The current gate is whatever `scripts/check.sh` / `scripts/check.ps1` run; early entries (for example Gate 0D) list the smaller gate that existed at that time.
 
+## 2026-12-11 — review-fix branch `fix/review-2026-12-11`, macOS gate run
+
+- Status: **pass** for `./scripts/check.sh` on the branch: all 11 steps PASS on macOS arm64 with `rustc 1.100.1` (result as reported by the session that ran it; this documentation update did not re-run it).
+- Steps, in order (step ids as printed in the `HUB_GATE|...` markers): `fmt`, `check`, `clippy`, `clippy-shipping` (`cargo clippy -p purgatory-client --no-default-features --all-targets -- -D warnings`), `tests` (`cargo test --workspace`), `mob-lab`, `item-lab`, `npc-lab`, `load-analysis` (`tools/test_analyze_load_run.py`), `authoring-chart`, `content`. `clippy-shipping`, `npc-lab` and `load-analysis` are new in the gate on this branch; `scripts/check.ps1` has the same steps.
+- Gate changes on this branch: `check.sh` emits `HUB_GATE|START|PASS|FAIL|DONE` markers that Developer Hub's gate pipeline reads (it now lists 11 steps), and Developer Hub runs `check.sh` on non-Windows hosts. CI `quality.yml` triggers on `master` and `DEV`, can be started manually, cancels superseded runs, has read-only permissions and job timeouts, and adds non-blocking `macos-latest` and `windows-latest` jobs that run the same gate.
+- Not covered by this run: the PostgreSQL 12A/12B/12C ignored tests (separate CI job), a `purgatory-server --no-default-features` build (the gate builds the server with default features, including `dev-commands`; ADR-0075), manual native-client and multiplayer observation, and a green run of the new non-blocking macOS and Windows CI jobs.
+- Client test artifacts: the density diagnostics test (`selected_density_raster_matches_the_dense_art`, `apps/client/src/character_presentation/smooth_arm.rs`) writes its PNGs to `$PURGATORY_ARTIFACT_DIR/character-density` when that environment variable is set, otherwise to `character-density` under the OS temp directory (it previously wrote to a fixed `/opt/cursor/artifacts` path). The window-capture test module `smooth_capture` is compiled out on macOS (winit needs the main-thread event loop there and libtest runs tests on worker threads), so that test only runs on other hosts.
+- Documentation for the behavior changes on this branch: ADR-0075, `ARCHITECTURE.md` (cancel-safe stream framing, pre-game idle timeout), `PERFORMANCE_BUDGETS.md`, `PHASE_12B_LIFECYCLE.md`, `POSTGRESQL_HOST_MOVE.md`.
+
 ## 2026-10-03 — editable-content fixture regression repair
 
 - Status: **pass** for the automated repair on PR #127. GitHub Actions run `37142280327` passed both required jobs on repair head `5afdc30389742a5c839ac54051c69585421d9720`.
