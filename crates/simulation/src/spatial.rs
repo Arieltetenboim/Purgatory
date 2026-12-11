@@ -3,7 +3,7 @@
 //! Cell size is configuration, not an architectural invariant. Initial
 //! development value: [`SPATIAL_CELL_SIZE_WU`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crate::aabb::Aabb;
 use crate::entity::EntityId;
@@ -102,37 +102,37 @@ impl SpatialIndex {
 
     #[must_use]
     pub fn query_aabb(&self, address: WorldAddress, aabb: Aabb) -> Vec<EntityId> {
-        self.query_aabb_inner(address, aabb, true)
+        let mut out = Vec::new();
+        self.query_aabb_into(address, aabb, &mut out);
+        out.sort_by_key(|id| (id.index(), id.generation()));
+        out
     }
 
     /// Cell-overlap candidates without the deterministic sort (caller may filter/sort).
     #[must_use]
     pub fn query_aabb_unsorted(&self, address: WorldAddress, aabb: Aabb) -> Vec<EntityId> {
-        self.query_aabb_inner(address, aabb, false)
+        let mut out = Vec::new();
+        self.query_aabb_into(address, aabb, &mut out);
+        out
     }
 
-    fn query_aabb_inner(&self, address: WorldAddress, aabb: Aabb, sorted: bool) -> Vec<EntityId> {
+    /// Unsorted cell-overlap candidates written into a caller-owned buffer.
+    ///
+    /// `out` is cleared first. Reuse one buffer across calls on hot paths so
+    /// steady state does not allocate. An entity lives in exactly one cell
+    /// (`insert` removes any prior membership), so no de-duplication is needed.
+    pub fn query_aabb_into(&self, address: WorldAddress, aabb: Aabb, out: &mut Vec<EntityId>) {
+        out.clear();
         let min = self.cell_of_pos([aabb.min_x(), aabb.min_y()]);
         let max = self.cell_of_pos([aabb.max_x(), aabb.max_y()]);
-        let mut seen = HashSet::new();
-        let mut out = Vec::new();
         for x in min.x..=max.x {
             for y in min.y..=max.y {
                 let cell = CellCoord { x, y };
-                let Some(list) = self.cells.get(&(address, cell)) else {
-                    continue;
-                };
-                for &id in list {
-                    if seen.insert(id) {
-                        out.push(id);
-                    }
+                if let Some(list) = self.cells.get(&(address, cell)) {
+                    out.extend_from_slice(list);
                 }
             }
         }
-        if sorted {
-            out.sort_by_key(|id| (id.index(), id.generation()));
-        }
-        out
     }
 
     #[must_use]
@@ -218,5 +218,40 @@ mod tests {
         grid.insert(id(2), a, [0.2, 0.0]);
         let found = grid.query_aabb(a, Aabb::new([0.0, 0.0], [2.0, 2.0]));
         assert_eq!(found, vec![id(1), id(2), id(3)]);
+    }
+
+    #[test]
+    fn query_has_no_duplicates_after_churn() {
+        let mut grid = SpatialIndex::new(4.0);
+        let a = WorldAddress::DEV;
+        for i in 0..8 {
+            grid.insert(id(i), a, [i as f32 * 3.0, 0.0]);
+        }
+        for step in 0..6 {
+            for i in 0..8 {
+                grid.relocate(id(i), a, [(i + step) as f32 * 2.5, step as f32]);
+            }
+            grid.insert(id(0), a, [0.0, 0.0]);
+        }
+        let found = grid.query_aabb(a, Aabb::new([0.0, 0.0], [200.0, 200.0]));
+        let mut dedup = found.clone();
+        dedup.dedup();
+        assert_eq!(found, dedup);
+        assert_eq!(found.len(), 8);
+    }
+
+    #[test]
+    fn query_into_reuses_buffer_and_clears() {
+        let mut grid = SpatialIndex::new(4.0);
+        let a = WorldAddress::DEV;
+        grid.insert(id(1), a, [0.0, 0.0]);
+        grid.insert(id(2), a, [40.0, 0.0]);
+        let mut buf = Vec::new();
+        grid.query_aabb_into(a, Aabb::new([0.0, 0.0], [1.0, 1.0]), &mut buf);
+        assert_eq!(buf, vec![id(1)]);
+        let cap = buf.capacity();
+        grid.query_aabb_into(a, Aabb::new([40.0, 0.0], [1.0, 1.0]), &mut buf);
+        assert_eq!(buf, vec![id(2)]);
+        assert!(buf.capacity() >= cap);
     }
 }

@@ -1013,3 +1013,61 @@ fn idle_grounded_position_is_bit_stable() {
         .expect("revs");
     assert_eq!(later_revs.transform, revs.transform);
 }
+
+/// Regression: the old stack scratch dropped platforms past 64 per address, so
+/// players fell through every collider after the 64th in slot order.
+#[test]
+fn platforms_past_sixty_four_per_address_still_collide() {
+    use crate::bounds::WorldBounds;
+    use crate::platform::Platform;
+
+    let mut world = World::new();
+    world.set_bounds(WorldBounds {
+        min_x: -10.0,
+        max_x: 400.0,
+        min_y: -20.0,
+        max_y: 30.0,
+    });
+    let platforms: Vec<EntityId> = (0..80)
+        .map(|i| {
+            world.spawn_platform(
+                Transform::from_position([i as f32 * 4.0, 0.0]),
+                Platform::solid([1.0, 0.1]),
+            )
+        })
+        .collect();
+    let (transform, state) = PlayerState::standing_on_at(platforms[0], 0.1, 0.0);
+    world.spawn_player(transform, state);
+
+    for &index in &[0usize, 63, 64, 65, 70, 79] {
+        let x = index as f32 * 4.0;
+        let top = 0.1;
+        set_player(
+            &mut world,
+            [x, top + PLAYER_HALF_EXTENTS[1] + 2.0],
+            [0.0, 0.0],
+            false,
+            None,
+        );
+        let mut landed_on = None;
+        for _ in 0..90 {
+            world.tick(DT_30, PlayerInput::idle());
+            let body = player(&world);
+            if body.grounded {
+                landed_on = body.grounded_on;
+                break;
+            }
+        }
+        assert_eq!(
+            landed_on,
+            Some(platforms[index]),
+            "platform #{index} must collide (past the old 64 cap)"
+        );
+        let body = player(&world);
+        assert!(
+            (body.position[1] - (top + PLAYER_HALF_EXTENTS[1])).abs() < 0.05,
+            "player rests on platform #{index}, got y={}",
+            body.position[1]
+        );
+    }
+}
