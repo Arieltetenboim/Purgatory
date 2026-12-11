@@ -6,6 +6,7 @@
 //! held commands may be acknowledged without individual physics steps.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use purgatory_common::{
@@ -685,7 +686,21 @@ pub struct GameplayOwner {
     /// review fixes saw only the shared queue and so read 0 once input moved
     /// to per-connection mailboxes.
     input_depth_at_drain: u64,
+    /// Results the client waits for (pickup, inventory, equipment, ability,
+    /// interact, dialogue) that found the connection's interact channel full
+    /// and were dropped. Atomic so the `&self` send helpers can count.
+    interact_results_dropped: AtomicU64,
+    /// Presentation one-shots not queued because the connection already held
+    /// its share of them (see [`ONESHOT_QUEUE_BUDGET`]), or the channel was full.
+    oneshots_dropped: AtomicU64,
 }
+
+/// Most presentation one-shots that may wait in one connection's interact
+/// channel at once. The channel holds 16 messages shared with the results the
+/// client waits for; a one-shot is cosmetic and short-lived, so it may use only
+/// this many slots and is dropped (and counted) beyond that. A burst of them
+/// can then never fill the channel and displace a pickup or dialogue result.
+const ONESHOT_QUEUE_BUDGET: usize = 4;
 
 /// Ordinary ground stays visible for 200 seconds. Monster loot is exclusive to
 /// the killer until 40 seconds have elapsed.
@@ -1527,6 +1542,8 @@ impl GameplayOwner {
             loot_abandoned: 0,
             input_mailboxes: BTreeMap::new(),
             input_depth_at_drain: 0,
+            interact_results_dropped: AtomicU64::new(0),
+            oneshots_dropped: AtomicU64::new(0),
         }
     }
 
@@ -1908,12 +1925,10 @@ impl GameplayOwner {
         let Some(tx) = &binding.interact else {
             return;
         };
-        if tx
-            .try_send(ServerControl::Inventory(
-                self.inventory_snapshot(binding.entity),
-            ))
-            .is_err()
-        {
+        if !self.deliver_result(
+            tx,
+            ServerControl::Inventory(self.inventory_snapshot(binding.entity)),
+        ) {
             println!("11C_INVENTORY response dropped (interact channel full or closed)");
         }
     }
@@ -1934,12 +1949,10 @@ impl GameplayOwner {
             );
             return;
         }
-        if tx
-            .try_send(ServerControl::AbilityGrants(ServerAbilityGrants {
-                abilities,
-            }))
-            .is_err()
-        {
+        if !self.deliver_result(
+            tx,
+            ServerControl::AbilityGrants(ServerAbilityGrants { abilities }),
+        ) {
             println!("9C_ABILITY grant baseline dropped (interact channel full or closed)");
         }
     }
@@ -2469,10 +2482,13 @@ impl GameplayOwner {
                 .close_sessions_involving(binding.entity, InteractionCloseReason::Disconnected);
             if let Some(tx) = &binding.interact {
                 for (session, reason) in closed {
-                    let _ = tx.try_send(ServerControl::Interact(ServerInteract::Closed {
-                        session_id: session.id.get(),
-                        reason: map_close_reason(reason),
-                    }));
+                    let _ = self.deliver_result(
+                        tx,
+                        ServerControl::Interact(ServerInteract::Closed {
+                            session_id: session.id.get(),
+                            reason: map_close_reason(reason),
+                        }),
+                    );
                 }
             }
             self.interest_fanout.clear_observer(binding.entity);
@@ -3098,6 +3114,56 @@ impl GameplayOwner {
         self.input_depth_at_drain = shared_depth.max(mailbox_depth) as u64;
     }
 
+    /// Results dropped because a connection's interact channel was full.
+    #[must_use]
+    pub fn interact_results_dropped(&self) -> u64 {
+        self.interact_results_dropped.load(Ordering::Relaxed)
+    }
+
+    /// One-shots dropped by the per-connection budget or a full channel.
+    #[must_use]
+    pub fn oneshots_dropped(&self) -> u64 {
+        self.oneshots_dropped.load(Ordering::Relaxed)
+    }
+
+    /// Queue a result the client waits for. A full channel drops it and is
+    /// counted in [`Self::interact_results_dropped`]; a closed channel is a
+    /// connection that is going away and is not counted.
+    fn deliver_result(
+        &self,
+        tx: &tokio::sync::mpsc::Sender<ServerControl>,
+        event: ServerControl,
+    ) -> bool {
+        match tx.try_send(event) {
+            Ok(()) => true,
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                self.interact_results_dropped
+                    .fetch_add(1, Ordering::Relaxed);
+                false
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    }
+
+    /// Queue a presentation one-shot on the lossy path: at most
+    /// [`ONESHOT_QUEUE_BUDGET`] of them wait in the channel at once, so the
+    /// rest of its slots stay free for [`Self::deliver_result`].
+    fn deliver_oneshot(
+        &self,
+        tx: &tokio::sync::mpsc::Sender<ServerControl>,
+        event: ServerControl,
+    ) -> bool {
+        // Slots in use now. Results share them, so this counts them too and
+        // the budget only ever makes a one-shot drop earlier, never later.
+        let queued = tx.max_capacity().saturating_sub(tx.capacity());
+        let budget = ONESHOT_QUEUE_BUDGET.min(tx.max_capacity() / 2);
+        if queued >= budget || tx.try_send(event).is_err() {
+            self.oneshots_dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
+
     /// Deepest input queue at the start of the last drain: the shared queue
     /// or the fullest connection mailbox, whichever held more.
     #[must_use]
@@ -3607,11 +3673,12 @@ impl GameplayOwner {
     }
 
     fn send_equipment_result(
+        &self,
         tx: Option<&tokio::sync::mpsc::Sender<ServerControl>>,
         event: ServerEquipment,
     ) {
         if let Some(tx) = tx
-            && tx.try_send(ServerControl::Equipment(event)).is_err()
+            && !self.deliver_result(tx, ServerControl::Equipment(event))
         {
             println!("8C_EQUIP response dropped (interact channel full or closed)");
         }
@@ -3647,12 +3714,12 @@ impl GameplayOwner {
         match SessionInput::classify(binding.last_equipment_seq, seq) {
             SeqDecision::Duplicate => {
                 if let Some(event) = binding.last_equipment_result {
-                    Self::send_equipment_result(interact_tx.as_ref(), event);
+                    self.send_equipment_result(interact_tx.as_ref(), event);
                 }
                 return;
             }
             SeqDecision::Stale => {
-                Self::send_equipment_result(
+                self.send_equipment_result(
                     interact_tx.as_ref(),
                     ServerEquipment::Rejected {
                         seq,
@@ -3662,7 +3729,7 @@ impl GameplayOwner {
                 return;
             }
             SeqDecision::Gap | SeqDecision::Overflow | SeqDecision::OldEpoch => {
-                Self::send_equipment_result(
+                self.send_equipment_result(
                     interact_tx.as_ref(),
                     ServerEquipment::Rejected {
                         seq,
@@ -3693,7 +3760,7 @@ impl GameplayOwner {
             binding.last_equipment_seq = Some(seq);
             binding.last_equipment_result = Some(event);
         }
-        Self::send_equipment_result(interact_tx.as_ref(), event);
+        self.send_equipment_result(interact_tx.as_ref(), event);
         if matches!(event, ServerEquipment::Accepted { .. }) {
             self.send_inventory_snapshot(connection_id);
             let grants_changed = self.bindings.get(&connection_id).is_some_and(|binding| {
@@ -3706,11 +3773,12 @@ impl GameplayOwner {
     }
 
     fn send_ability_result(
+        &self,
         tx: Option<&tokio::sync::mpsc::Sender<ServerControl>>,
         event: ServerAbility,
     ) {
         if let Some(tx) = tx
-            && tx.try_send(ServerControl::Ability(event)).is_err()
+            && !self.deliver_result(tx, ServerControl::Ability(event))
         {
             println!("9C_ABILITY response dropped (interact channel full or closed)");
         }
@@ -3726,6 +3794,7 @@ impl GameplayOwner {
         };
         let interact_tx = binding.interact.clone();
         let pending = std::mem::take(&mut binding.pending_abilities);
+        let mut events = Vec::with_capacity(pending.len());
         for request in pending {
             let event = ServerAbility::Rejected {
                 seq: request.seq,
@@ -3734,7 +3803,10 @@ impl GameplayOwner {
             if binding.last_ability_seq == Some(request.seq) {
                 binding.last_ability_result = Some(event);
             }
-            Self::send_ability_result(interact_tx.as_ref(), event);
+            events.push(event);
+        }
+        for event in events {
+            self.send_ability_result(interact_tx.as_ref(), event);
         }
     }
 
@@ -3753,12 +3825,12 @@ impl GameplayOwner {
         match SessionInput::classify(binding.last_ability_seq, request.seq) {
             SeqDecision::Duplicate => {
                 if let Some(event) = binding.last_ability_result {
-                    Self::send_ability_result(interact_tx.as_ref(), event);
+                    self.send_ability_result(interact_tx.as_ref(), event);
                 }
                 return;
             }
             SeqDecision::Stale => {
-                Self::send_ability_result(
+                self.send_ability_result(
                     interact_tx.as_ref(),
                     ServerAbility::Rejected {
                         seq: request.seq,
@@ -3768,7 +3840,7 @@ impl GameplayOwner {
                 return;
             }
             SeqDecision::Gap | SeqDecision::Overflow | SeqDecision::OldEpoch => {
-                Self::send_ability_result(
+                self.send_ability_result(
                     interact_tx.as_ref(),
                     ServerAbility::Rejected {
                         seq: request.seq,
@@ -3837,7 +3909,7 @@ impl GameplayOwner {
                 binding.last_ability_seq = Some(request.seq);
                 binding.last_ability_result = Some(event);
             }
-            Self::send_ability_result(interact_tx.as_ref(), event);
+            self.send_ability_result(interact_tx.as_ref(), event);
             return;
         }
 
@@ -3869,18 +3941,19 @@ impl GameplayOwner {
         {
             binding.last_ability_result = Some(event);
         }
-        Self::send_ability_result(interact_tx.as_ref(), event);
+        self.send_ability_result(interact_tx.as_ref(), event);
         if matches!(event, ServerAbility::Accepted { .. }) {
             self.fanout_presentation_runtime_events();
         }
     }
 
     fn send_pickup_result(
+        &self,
         tx: Option<&tokio::sync::mpsc::Sender<ServerControl>>,
         event: ServerItem,
     ) {
         if let Some(tx) = tx
-            && tx.try_send(ServerControl::Item(event)).is_err()
+            && !self.deliver_result(tx, ServerControl::Item(event))
         {
             println!("11B2_PICKUP response dropped (interact channel full or closed)");
         }
@@ -3897,12 +3970,12 @@ impl GameplayOwner {
         match SessionInput::classify(binding.last_pickup_seq, request.seq) {
             SeqDecision::Duplicate => {
                 if let Some(event) = binding.last_pickup_result {
-                    Self::send_pickup_result(interact_tx.as_ref(), event);
+                    self.send_pickup_result(interact_tx.as_ref(), event);
                 }
                 return;
             }
             SeqDecision::Stale => {
-                Self::send_pickup_result(
+                self.send_pickup_result(
                     interact_tx.as_ref(),
                     ServerItem::PickupRejected {
                         seq: request.seq,
@@ -3912,7 +3985,7 @@ impl GameplayOwner {
                 return;
             }
             SeqDecision::Gap | SeqDecision::Overflow | SeqDecision::OldEpoch => {
-                Self::send_pickup_result(
+                self.send_pickup_result(
                     interact_tx.as_ref(),
                     ServerItem::PickupRejected {
                         seq: request.seq,
@@ -3945,7 +4018,7 @@ impl GameplayOwner {
             binding.last_pickup_seq = Some(request.seq);
             binding.last_pickup_result = Some(event);
         }
-        Self::send_pickup_result(interact_tx.as_ref(), event);
+        self.send_pickup_result(interact_tx.as_ref(), event);
         if matches!(event, ServerItem::PickupAccepted { .. }) {
             self.send_inventory_snapshot(connection_id);
         }
@@ -3962,12 +4035,12 @@ impl GameplayOwner {
         match SessionInput::classify(binding.last_drop_seq, request.seq) {
             SeqDecision::Duplicate => {
                 if let Some(event) = binding.last_drop_result {
-                    Self::send_pickup_result(interact_tx.as_ref(), event);
+                    self.send_pickup_result(interact_tx.as_ref(), event);
                 }
                 return;
             }
             SeqDecision::Stale => {
-                Self::send_pickup_result(
+                self.send_pickup_result(
                     interact_tx.as_ref(),
                     ServerItem::DropRejected {
                         seq: request.seq,
@@ -3977,7 +4050,7 @@ impl GameplayOwner {
                 return;
             }
             SeqDecision::Gap | SeqDecision::Overflow | SeqDecision::OldEpoch => {
-                Self::send_pickup_result(
+                self.send_pickup_result(
                     interact_tx.as_ref(),
                     ServerItem::DropRejected {
                         seq: request.seq,
@@ -4008,7 +4081,7 @@ impl GameplayOwner {
             binding.last_drop_seq = Some(request.seq);
             binding.last_drop_result = Some(event);
         }
-        Self::send_pickup_result(interact_tx.as_ref(), event);
+        self.send_pickup_result(interact_tx.as_ref(), event);
         if matches!(event, ServerItem::DropAccepted { .. }) {
             self.send_inventory_snapshot(connection_id);
         }
@@ -4178,10 +4251,13 @@ impl GameplayOwner {
                     reason.as_str()
                 );
                 if let Some(tx) = interact_tx {
-                    let _ = tx.try_send(ServerControl::Interact(ServerInteract::Rejected {
-                        target,
-                        reason: InteractRejectReason::Unavailable,
-                    }));
+                    let _ = self.deliver_result(
+                        &tx,
+                        ServerControl::Interact(ServerInteract::Rejected {
+                            target,
+                            reason: InteractRejectReason::Unavailable,
+                        }),
+                    );
                 }
                 return;
             }
@@ -4212,10 +4288,13 @@ impl GameplayOwner {
                 "N10_DIALOGUE rejected actor={actor} target={target} reason=reopen_cooldown remaining_ticks={remaining_ticks}"
             );
             if let Some(tx) = interact_tx {
-                let _ = tx.try_send(ServerControl::Interact(ServerInteract::Rejected {
-                    target,
-                    reason: InteractRejectReason::Unavailable,
-                }));
+                let _ = self.deliver_result(
+                    &tx,
+                    ServerControl::Interact(ServerInteract::Rejected {
+                        target,
+                        reason: InteractRejectReason::Unavailable,
+                    }),
+                );
             }
             return;
         }
@@ -4238,7 +4317,7 @@ impl GameplayOwner {
                 };
                 println!("6B_INTERACT response {event:?}");
                 if let Some(tx) = interact_tx {
-                    let _ = tx.try_send(ServerControl::Interact(event));
+                    let _ = self.deliver_result(&tx, ServerControl::Interact(event));
                 }
                 return;
             }
@@ -4262,7 +4341,7 @@ impl GameplayOwner {
                     };
                     println!("N10_DIALOGUE rejected actor={actor} target={target} reason=no_entry");
                     if let Some(tx) = interact_tx {
-                        let _ = tx.try_send(ServerControl::Interact(event));
+                        let _ = self.deliver_result(&tx, ServerControl::Interact(event));
                     }
                     return;
                 }
@@ -4284,14 +4363,14 @@ impl GameplayOwner {
         };
         println!("6B_INTERACT response {event:?}");
         if let Some(tx) = &interact_tx {
-            if tx.try_send(ServerControl::Interact(event)).is_err() {
+            if !self.deliver_result(tx, ServerControl::Interact(event)) {
                 println!("6B_INTERACT response dropped (interact channel full or closed)");
             }
         } else {
             println!("6B_INTERACT response dropped (no interact channel)");
         }
         if let (Some(tx), Some(line)) = (interact_tx, dialogue_line)
-            && tx.try_send(ServerControl::DialogueLine(line)).is_err()
+            && !self.deliver_result(&tx, ServerControl::DialogueLine(line))
         {
             println!("N10_DIALOGUE line dropped (interact channel full or closed)");
         }
@@ -4359,7 +4438,8 @@ impl GameplayOwner {
         match result {
             AdvanceResult::WaitingForChoice(active) => {
                 if let Some(tx) = tx {
-                    let _ = tx.try_send(ServerControl::DialogueLine(dialogue_line(active)));
+                    let _ = self
+                        .deliver_result(&tx, ServerControl::DialogueLine(dialogue_line(active)));
                 }
             }
             AdvanceResult::Complete(active) => {
@@ -4378,10 +4458,13 @@ impl GameplayOwner {
                 );
                 self.finish_dialogue(actor);
                 if let Some(tx) = tx {
-                    let _ = tx.try_send(ServerControl::Interact(ServerInteract::Closed {
-                        session_id: active.session_id,
-                        reason: InteractCloseReason::Requested,
-                    }));
+                    let _ = self.deliver_result(
+                        &tx,
+                        ServerControl::Interact(ServerInteract::Closed {
+                            session_id: active.session_id,
+                            reason: InteractCloseReason::Requested,
+                        }),
+                    );
                 }
             }
             AdvanceResult::Invalid => {}
@@ -4458,14 +4541,16 @@ impl GameplayOwner {
                 next,
             } => {
                 if let Some(tx) = tx {
-                    let _ = tx.try_send(ServerControl::DialogueChoiceAccepted(
-                        ServerDialogueChoiceAccepted {
+                    let _ = self.deliver_result(
+                        &tx,
+                        ServerControl::DialogueChoiceAccepted(ServerDialogueChoiceAccepted {
                             session_id: accepted.session_id,
                             beat_index: accepted.beat_index.raw(),
                             choice_index,
-                        },
-                    ));
-                    let _ = tx.try_send(ServerControl::DialogueLine(dialogue_line(next)));
+                        }),
+                    );
+                    let _ =
+                        self.deliver_result(&tx, ServerControl::DialogueLine(dialogue_line(next)));
                 }
             }
             ChoiceResult::Complete {
@@ -4473,22 +4558,26 @@ impl GameplayOwner {
                 choice_index,
             } => {
                 if let Some(tx) = tx {
-                    let _ = tx.try_send(ServerControl::DialogueChoiceAccepted(
-                        ServerDialogueChoiceAccepted {
+                    let _ = self.deliver_result(
+                        &tx,
+                        ServerControl::DialogueChoiceAccepted(ServerDialogueChoiceAccepted {
                             session_id: accepted.session_id,
                             beat_index: accepted.beat_index.raw(),
                             choice_index,
-                        },
-                    ));
+                        }),
+                    );
                     let _ = self.world.close_interaction(
                         actor,
                         purgatory_simulation::InteractionSessionId(accepted.session_id),
                     );
                     self.finish_dialogue(actor);
-                    let _ = tx.try_send(ServerControl::Interact(ServerInteract::Closed {
-                        session_id: accepted.session_id,
-                        reason: InteractCloseReason::Requested,
-                    }));
+                    let _ = self.deliver_result(
+                        &tx,
+                        ServerControl::Interact(ServerInteract::Closed {
+                            session_id: accepted.session_id,
+                            reason: InteractCloseReason::Requested,
+                        }),
+                    );
                 } else {
                     let _ = self.world.close_interaction(
                         actor,
@@ -4619,9 +4708,42 @@ impl GameplayOwner {
                 continue;
             }
             if let Some(tx) = binding.interact.as_ref()
-                && tx.try_send(event.clone()).is_err()
+                && !self.deliver_oneshot(tx, event.clone())
             {
                 println!("A5_ONESHOT fanout dropped (interact channel full or closed)");
+            }
+        }
+    }
+
+    /// Give `observer` the live one-shots of the entities its last publish
+    /// sent an Enter for (ADR-0078). A one-shot that started before the
+    /// actor entered the observer's known set was filtered out of
+    /// [`Self::broadcast_presentation_oneshot`]; the Enter record carries no
+    /// one-shot, so without this the observer would never see it.
+    fn deliver_live_oneshots_on_enter(
+        &self,
+        observer: EntityId,
+        tx: &tokio::sync::mpsc::Sender<ServerControl>,
+        entered: &[EntityId],
+    ) {
+        for &actor in entered {
+            if actor == observer {
+                // The actor's own connection always gets its one-shots.
+                continue;
+            }
+            let Some(live) = self.world.presentation_oneshot_of(actor) else {
+                continue;
+            };
+            let event = ServerControl::PresentationOneShot(ServerPresentationOneShot {
+                entity: WireEntityId {
+                    index: actor.index(),
+                    generation: actor.generation(),
+                },
+                kind: live.kind.as_u8(),
+                until_tick: u32::try_from(live.until_tick.get()).unwrap_or(u32::MAX),
+            });
+            if !self.deliver_oneshot(tx, event) {
+                println!("A5_ONESHOT enter delivery dropped (interact channel full or closed)");
             }
         }
     }
@@ -4724,10 +4846,13 @@ impl GameplayOwner {
             self.clear_dialogue(actor);
         }
         if let (Some(tx), Some(session)) = (interact_tx, existing) {
-            let _ = tx.try_send(ServerControl::Interact(ServerInteract::Closed {
-                session_id: session.id.get(),
-                reason: InteractCloseReason::AddressChanged,
-            }));
+            let _ = self.deliver_result(
+                &tx,
+                ServerControl::Interact(ServerInteract::Closed {
+                    session_id: session.id.get(),
+                    reason: InteractCloseReason::AddressChanged,
+                }),
+            );
             println!(
                 "6D_CHANNEL session_closed actor={actor} session={} reason=AddressChanged",
                 session.id.get()
@@ -5126,10 +5251,13 @@ impl GameplayOwner {
                 .get(&connection_id)
                 .and_then(|binding| binding.interact.clone());
             if let Some(tx) = tx {
-                let _ = tx.try_send(ServerControl::Interact(ServerInteract::Closed {
-                    session_id: session.id.get(),
-                    reason: InteractCloseReason::Requested,
-                }));
+                let _ = self.deliver_result(
+                    &tx,
+                    ServerControl::Interact(ServerInteract::Closed {
+                        session_id: session.id.get(),
+                        reason: InteractCloseReason::Requested,
+                    }),
+                );
             }
         }
         self.clear_dialogue(actor);
@@ -5163,10 +5291,13 @@ impl GameplayOwner {
                 "6C_PORTAL rejected actor={actor} target={target} reason=input_gated locked={locked} addr={addr_before}"
             );
             if let Some(tx) = interact_tx {
-                let _ = tx.try_send(ServerControl::Interact(ServerInteract::Rejected {
-                    target,
-                    reason: InteractRejectReason::Unavailable,
-                }));
+                let _ = self.deliver_result(
+                    &tx,
+                    ServerControl::Interact(ServerInteract::Rejected {
+                        target,
+                        reason: InteractRejectReason::Unavailable,
+                    }),
+                );
             }
             return;
         }
@@ -5176,10 +5307,13 @@ impl GameplayOwner {
                 interact_reject_trace(reason)
             );
             if let Some(tx) = interact_tx {
-                let _ = tx.try_send(ServerControl::Interact(ServerInteract::Rejected {
-                    target,
-                    reason: map_reject(reason),
-                }));
+                let _ = self.deliver_result(
+                    &tx,
+                    ServerControl::Interact(ServerInteract::Rejected {
+                        target,
+                        reason: map_reject(reason),
+                    }),
+                );
             }
             return;
         }
@@ -5190,10 +5324,13 @@ impl GameplayOwner {
         else {
             println!("6C_PORTAL rejected actor={actor} target={target} reason=no_link");
             if let Some(tx) = interact_tx {
-                let _ = tx.try_send(ServerControl::Interact(ServerInteract::Rejected {
-                    target,
-                    reason: InteractRejectReason::Unavailable,
-                }));
+                let _ = self.deliver_result(
+                    &tx,
+                    ServerControl::Interact(ServerInteract::Rejected {
+                        target,
+                        reason: InteractRejectReason::Unavailable,
+                    }),
+                );
             }
             return;
         };
@@ -5228,10 +5365,13 @@ impl GameplayOwner {
                     self.clear_dialogue(actor);
                 }
                 if let (Some(tx), Some(session)) = (interact_tx, existing) {
-                    let _ = tx.try_send(ServerControl::Interact(ServerInteract::Closed {
-                        session_id: session.id.get(),
-                        reason: InteractCloseReason::AddressChanged,
-                    }));
+                    let _ = self.deliver_result(
+                        &tx,
+                        ServerControl::Interact(ServerInteract::Closed {
+                            session_id: session.id.get(),
+                            reason: InteractCloseReason::AddressChanged,
+                        }),
+                    );
                 }
                 let restore = RestoreIntent {
                     map_authored: tr.map_authored.clone(),
@@ -5254,10 +5394,13 @@ impl GameplayOwner {
                     interact_reject_trace(reason)
                 );
                 if let Some(tx) = interact_tx {
-                    let _ = tx.try_send(ServerControl::Interact(ServerInteract::Rejected {
-                        target,
-                        reason: map_reject(reason),
-                    }));
+                    let _ = self.deliver_result(
+                        &tx,
+                        ServerControl::Interact(ServerInteract::Rejected {
+                            target,
+                            reason: map_reject(reason),
+                        }),
+                    );
                 }
             }
         }
@@ -5293,7 +5436,7 @@ impl GameplayOwner {
         };
         println!("6B_INTERACT response {event:?}");
         if let Some(tx) = interact_tx {
-            let _ = tx.try_send(ServerControl::Interact(event));
+            let _ = self.deliver_result(&tx, ServerControl::Interact(event));
         }
     }
 
@@ -5337,10 +5480,13 @@ impl GameplayOwner {
             else {
                 continue;
             };
-            let _ = tx.try_send(ServerControl::Interact(ServerInteract::Closed {
-                session_id: session.id.get(),
-                reason: map_close_reason(reason),
-            }));
+            let _ = self.deliver_result(
+                &tx,
+                ServerControl::Interact(ServerInteract::Closed {
+                    session_id: session.id.get(),
+                    reason: map_close_reason(reason),
+                }),
+            );
         }
     }
 
@@ -5404,6 +5550,13 @@ impl GameplayOwner {
         let policy_mode = self.replication_policy_mode;
         let population = self.population_class;
         let overrun_hint = self.tick_overrun_hint;
+        // Observers that were sent Enter records this publish, with the
+        // entities entered (ADR-0078).
+        let mut entered_by_observer: Vec<(
+            EntityId,
+            tokio::sync::mpsc::Sender<ServerControl>,
+            Vec<EntityId>,
+        )> = Vec::new();
         for cid in ids {
             // Phase 7.5A: attribute per-observer prep + post-frame counters to
             // enqueue (existing leaf) so detail remainder is not inflated by glue.
@@ -5464,6 +5617,11 @@ impl GameplayOwner {
                 .saturating_add(u64::from(stats.churn_reentry));
             self.aoi_update_bytes = self.aoi_update_bytes.saturating_add(u64::from(stats.bytes));
             self.last_observer_bytes.insert(cid, stats.bytes);
+            if stats.enters > 0
+                && let Some(tx) = binding.interact.clone()
+            {
+                entered_by_observer.push((binding.entity, tx, binding.interest.take_entered()));
+            }
             self.oldest_pending_ticks = self.oldest_pending_ticks.max(stats.oldest_pending_ticks);
             self.max_deferred_ticks = self.max_deferred_ticks.max(stats.oldest_pending_ticks);
             self.replication_queue_depth_max = self
@@ -5520,6 +5678,9 @@ impl GameplayOwner {
                 .saturating_add(stats.enqueue_us)
                 .saturating_add(prep_us)
                 .saturating_add(post_us);
+        }
+        for (observer, tx, entered) in &entered_by_observer {
+            self.deliver_live_oneshots_on_enter(*observer, tx, entered);
         }
         self.last_snapshot_entities = last_entities;
         self.observer_pending_updates = observer_pending_updates;
@@ -5860,6 +6021,52 @@ mod tests {
         drop(flood);
         owner.drain(&mut life_rx, &mut input_rx);
         assert_eq!(owner.input_mailbox_count(), 0);
+    }
+
+    /// Review fix (Phase 0/1, B.3): the depth stat is the deepest of the
+    /// shared queue and any one connection's mailbox when a drain begins.
+    #[tokio::test]
+    async fn input_depth_at_drain_is_the_deepest_queue_when_the_drain_began() {
+        let (shared, mut life_rx, mut input_rx) = gameplay_channels(16, 16);
+        let mut owner = GameplayOwner::new();
+        assert_eq!(owner.input_depth_at_drain(), 0);
+        let a = ConnectionId::from_raw(51);
+        let b = ConnectionId::from_raw(52);
+        owner.attach(a);
+        owner.attach(b);
+        let box_a = shared.with_connection_mailbox(a).await.unwrap();
+        let box_b = shared.with_connection_mailbox(b).await.unwrap();
+        let queue = |tx: &GameplayTx, id: ConnectionId, count: u32| {
+            for seq in 1..=count {
+                tx.input
+                    .try_send(InputUpdate::Command {
+                        connection_id: id,
+                        command: cmd(seq, MoveAxis::Right, false, false),
+                    })
+                    .expect("queue has room");
+            }
+        };
+
+        // One mailbox holds 5: the depth is that mailbox's, not the sum.
+        queue(&box_a, a, 5);
+        owner.drain(&mut life_rx, &mut input_rx);
+        assert_eq!(owner.input_depth_at_drain(), 5);
+
+        // The fullest mailbox wins over a shallower one.
+        queue(&box_a, a, 3);
+        queue(&box_b, b, 7);
+        owner.drain(&mut life_rx, &mut input_rx);
+        assert_eq!(owner.input_depth_at_drain(), 7);
+
+        // A deeper shared queue wins over the mailboxes.
+        queue(&shared, a, 9);
+        queue(&box_b, b, 2);
+        owner.drain(&mut life_rx, &mut input_rx);
+        assert_eq!(owner.input_depth_at_drain(), 9);
+
+        // Everything was applied, so the next drain starts empty.
+        owner.drain(&mut life_rx, &mut input_rx);
+        assert_eq!(owner.input_depth_at_drain(), 0);
     }
 
     fn latch_cmd(epoch: u16, seq: u32, portal_held: bool) -> InputCommand {
@@ -11111,6 +11318,187 @@ mod tests {
             })
             .collect();
         assert_eq!(got, vec![1, 1, 0], "actor, watcher, stranger");
+    }
+
+    /// Review fix (Phase 2 review): a one-shot started in the tick the actor
+    /// appears somewhere new used to be filtered out, because the observer
+    /// did not know the actor yet when the one-shot fanned out, and the Enter
+    /// record carries no one-shot. Reproduced at owner level: no known-set
+    /// edge is seeded; the observer learns the actor through replication.
+    #[test]
+    fn respawn_recovery_reaches_an_observer_at_the_new_place_on_enter() {
+        let mut owner = GameplayOwner::new();
+        let observer = ConnectionId::from_raw(1);
+        let dead = ConnectionId::from_raw(2);
+        let (tx_observer, mut rx_observer) = tokio::sync::mpsc::channel(16);
+        let (tx_dead, mut rx_dead) = tokio::sync::mpsc::channel(16);
+        owner.attach(observer);
+        owner.attach(dead);
+        owner.bindings.get_mut(&observer).unwrap().interact = Some(tx_observer);
+        owner.bindings.get_mut(&dead).unwrap().interact = Some(tx_dead);
+        let pipe = bind_pipe(&mut owner, observer);
+        bind_pipe(&mut owner, dead);
+        let actor = owner.entity_of(dead).unwrap();
+        let wire = wire_id(actor);
+
+        // Both share a place at first. The player who will respawn then
+        // leaves for channel 1, so the observer drops it.
+        let dt = purgatory_simulation::TICK_DURATION.as_secs_f32();
+        let mut view = ReplicaView::new();
+        owner.simulate_tick(dt);
+        drain(&pipe, &mut view);
+        assert!(view.entities.contains_key(&wire));
+        owner.apply_input(InputUpdate::DevSetChannel {
+            connection_id: dead,
+            channel: 1,
+        });
+        expire_input_gate(&mut owner);
+        drain(&pipe, &mut view);
+        assert!(
+            !view.entities.contains_key(&wire),
+            "the setup needs the observer not to know the actor"
+        );
+        assert!(
+            !owner
+                .interest_fanout
+                .knows(owner.entity_of(observer).unwrap(), actor)
+        );
+        for rx in [&mut rx_observer, &mut rx_dead] {
+            while rx.try_recv().is_ok() {}
+        }
+
+        // Respawn starts the recovery one-shot, and the run of runtime events
+        // fans out while the observer still does not know the actor.
+        assert!(owner.world_mut().set_health(
+            actor,
+            Health {
+                current: 0.0,
+                max: PLAYER_HEALTH_MAX,
+            },
+        ));
+        owner.handle_respawn(dead);
+        assert_eq!(
+            owner.world().presentation_oneshot_of(actor).map(|o| o.kind),
+            Some(PresentationOneShotKind::RespawnRecovery),
+        );
+        owner.fanout_presentation_runtime_events();
+        let recoveries = |rx: &mut tokio::sync::mpsc::Receiver<ServerControl>| {
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .filter(|m| {
+                    matches!(m, ServerControl::PresentationOneShot(event)
+                        if event.entity == wire
+                            && event.kind == PresentationOneShotKind::RespawnRecovery.as_u8()
+                            && event.until_tick > 0)
+                })
+                .count()
+        };
+        assert_eq!(recoveries(&mut rx_dead), 1, "the actor's own connection");
+        assert_eq!(recoveries(&mut rx_observer), 0, "not known yet");
+
+        // The actor appears at the observer's place.
+        owner.apply_input(InputUpdate::DevSetChannel {
+            connection_id: dead,
+            channel: 0,
+        });
+        owner.simulate_tick(dt);
+        drain(&pipe, &mut view);
+        assert!(
+            view.entities.contains_key(&wire),
+            "the observer learned the actor through an Enter record"
+        );
+        assert_eq!(recoveries(&mut rx_observer), 1, "delivered once, on Enter");
+        assert_eq!(owner.oneshots_dropped(), 0);
+    }
+
+    /// A one-shot that ended before the Enter is not replayed to the
+    /// observer, and a later Enter of an idle actor sends nothing.
+    #[test]
+    fn enter_delivers_no_oneshot_for_an_actor_without_a_live_one() {
+        let mut owner = GameplayOwner::new();
+        let observer = ConnectionId::from_raw(1);
+        let other = ConnectionId::from_raw(2);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        owner.attach(observer);
+        owner.attach(other);
+        owner.bindings.get_mut(&observer).unwrap().interact = Some(tx);
+        bind_pipe(&mut owner, observer);
+        owner.simulate_tick(purgatory_simulation::TICK_DURATION.as_secs_f32());
+        let mut oneshots = 0;
+        while let Ok(msg) = rx.try_recv() {
+            if matches!(msg, ServerControl::PresentationOneShot(_)) {
+                oneshots += 1;
+            }
+        }
+        assert_eq!(oneshots, 0);
+    }
+
+    /// Review fix (Phase 2 review): one-shots have their own budget in the
+    /// interact channel, so a burst cannot displace a pickup, inventory or
+    /// other result the client waits for.
+    #[test]
+    fn a_burst_of_oneshots_cannot_displace_a_pickup_result() {
+        let mut owner = GameplayOwner::new();
+        let id = ConnectionId::from_raw(1);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        owner.attach(id);
+        owner.bindings.get_mut(&id).unwrap().interact = Some(tx.clone());
+        let actor = owner.entity_of(id).unwrap();
+        while rx.try_recv().is_ok() {}
+        let event = ServerControl::PresentationOneShot(ServerPresentationOneShot {
+            entity: wire_id(actor),
+            kind: PresentationOneShotKind::Hurt.as_u8(),
+            until_tick: 9,
+        });
+        for _ in 0..100 {
+            owner.broadcast_presentation_oneshot(actor, event.clone());
+        }
+        assert_eq!(owner.oneshots_dropped(), 100 - ONESHOT_QUEUE_BUDGET as u64);
+
+        owner.send_pickup_result(
+            Some(&tx),
+            ServerItem::PickupAccepted {
+                seq: 7,
+                item_instance_id: purgatory_common::ItemInstanceId::from_raw(1),
+                slot: 0,
+            },
+        );
+        owner.send_inventory_snapshot(id);
+        let mut oneshots = 0;
+        let mut pickup = false;
+        let mut inventory = false;
+        while let Ok(msg) = rx.try_recv() {
+            match msg {
+                ServerControl::PresentationOneShot(_) => oneshots += 1,
+                ServerControl::Item(ServerItem::PickupAccepted { seq: 7, .. }) => pickup = true,
+                ServerControl::Inventory(_) => inventory = true,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert!(pickup, "the pickup result must arrive");
+        assert!(inventory, "the inventory result must arrive");
+        assert_eq!(oneshots, ONESHOT_QUEUE_BUDGET);
+        assert_eq!(owner.interact_results_dropped(), 0);
+    }
+
+    /// Results are never dropped for one-shots, but the channel can still
+    /// fill with results; that loss is counted, not silent.
+    #[test]
+    fn a_full_interact_channel_counts_the_dropped_result() {
+        let mut owner = GameplayOwner::new();
+        let id = ConnectionId::from_raw(1);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        owner.attach(id);
+        owner.bindings.get_mut(&id).unwrap().interact = Some(tx.clone());
+        while rx.try_recv().is_ok() {}
+        for seq in 0..3 {
+            owner.send_pickup_result(Some(&tx), ServerItem::DropAccepted { seq });
+        }
+        assert_eq!(owner.interact_results_dropped(), 1);
+        assert_eq!(owner.oneshots_dropped(), 0);
+        // A closed channel is a leaving connection, not an overflow.
+        drop(rx);
+        owner.send_pickup_result(Some(&tx), ServerItem::DropAccepted { seq: 9 });
+        assert_eq!(owner.interact_results_dropped(), 1);
     }
 
     #[test]

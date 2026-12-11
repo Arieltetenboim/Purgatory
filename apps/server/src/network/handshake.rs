@@ -3018,9 +3018,10 @@ mod logout_wait {
 mod input_handoff {
     use purgatory_protocol::ConnectionId;
 
-    use super::{InputHandoff, hand_off_input, reserve_input};
+    use super::{InputHandoff, hand_off_input, queue_update, reserve_input};
     use crate::network::gameplay::{GameplayTx, InputUpdate};
     use crate::network::stats::ServerNetStats;
+    use purgatory_protocol::{EquipRequest, PickupRequest, WireEntityId};
 
     fn tx_with_capacity(cap: usize) -> (GameplayTx, tokio::sync::mpsc::Receiver<InputUpdate>) {
         let (lifecycle, _life_rx) = tokio::sync::mpsc::channel(1);
@@ -3068,6 +3069,83 @@ mod input_handoff {
             hand_off_input(&tx, cancel(), &stats),
             InputHandoff::Closed
         ));
+    }
+
+    /// Review fix (Phase 0/1, B.5): every control message that reaches
+    /// gameplay, not only movement, waits in the stash when the mailbox is
+    /// full and is applied after the updates already queued, so a pickup or
+    /// equip is neither dropped nor reordered.
+    #[tokio::test]
+    async fn a_non_input_update_into_a_full_mailbox_is_stashed_in_order() {
+        let stats = ServerNetStats::default();
+        let (tx, mut rx) = tx_with_capacity(1);
+        let mut stash: Option<InputUpdate> = None;
+
+        assert!(queue_update(&tx, cancel(), &stats, &mut stash));
+        assert!(stash.is_none(), "the first update fits");
+
+        let pickup = InputUpdate::Pickup {
+            connection_id: ConnectionId::from_raw(5),
+            request: PickupRequest {
+                seq: 1,
+                target: WireEntityId {
+                    index: 3,
+                    generation: 1,
+                },
+            },
+        };
+        assert!(queue_update(&tx, pickup, &stats, &mut stash));
+        assert!(matches!(stash, Some(InputUpdate::Pickup { .. })));
+        assert_eq!(
+            stats
+                .input_mailbox_stalls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+
+        // The reader stays paused: the reserve arm only resolves once the
+        // owner takes the queued update.
+        let mut reserve = Box::pin(reserve_input(Some(&tx)));
+        assert!(futures_poll_once(reserve.as_mut()).await.is_none());
+        assert!(matches!(
+            rx.recv().await,
+            Some(InputUpdate::HeldCancel { .. })
+        ));
+        reserve
+            .await
+            .expect("slot after drain")
+            .send(stash.take().expect("stashed update"));
+
+        // A second non-input update stashes behind the pickup the same way.
+        let equip = InputUpdate::Equip {
+            connection_id: ConnectionId::from_raw(5),
+            request: EquipRequest {
+                seq: 2,
+                slot: 0,
+                item_instance_id: purgatory_common::ItemInstanceId::from_raw(8),
+            },
+        };
+        assert!(queue_update(&tx, equip, &stats, &mut stash));
+        assert!(matches!(stash, Some(InputUpdate::Equip { .. })));
+        let permit = {
+            assert!(matches!(
+                rx.recv().await,
+                Some(InputUpdate::Pickup { request, .. }) if request.seq == 1
+            ));
+            reserve_input(Some(&tx)).await.expect("slot after drain")
+        };
+        permit.send(stash.take().expect("stashed update"));
+        assert!(matches!(
+            rx.recv().await,
+            Some(InputUpdate::Equip { request, .. }) if request.seq == 2
+        ));
+        assert_eq!(
+            stats
+                .input_mailbox_stalls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            2
+        );
+        assert!(rx.try_recv().is_err(), "nothing dropped or duplicated");
     }
 
     #[tokio::test]

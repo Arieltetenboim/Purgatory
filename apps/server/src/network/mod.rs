@@ -668,6 +668,12 @@ fn mirror_owner_stats(stats: &stats::ServerNetStats, owner: &gameplay::GameplayO
     stats
         .snapshot_build_time_max_micros
         .store(owner.snapshot_build_time_max_us, Ordering::Relaxed);
+    stats
+        .interact_results_dropped
+        .store(owner.interact_results_dropped(), Ordering::Relaxed);
+    stats
+        .oneshots_dropped
+        .store(owner.oneshots_dropped(), Ordering::Relaxed);
     stats.aoi_enters.store(owner.aoi_enters, Ordering::Relaxed);
     stats.aoi_leaves.store(owner.aoi_leaves, Ordering::Relaxed);
     stats

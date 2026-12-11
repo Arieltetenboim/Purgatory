@@ -319,6 +319,10 @@ pub struct ObserverReplicationState {
     candidate_scratch: Vec<EntityId>,
     tracked_scratch: Vec<EntityId>,
     rank_scratch: Vec<RankEntry>,
+    /// Entities whose Enter record the last publish sent to this observer.
+    /// The owner reads it to give each one its live presentation one-shot
+    /// (ADR-0078), which a fan-out before the Enter skipped.
+    entered_last_publish: Vec<EntityId>,
 }
 
 /// One entity competing for a place in an observer's known set.
@@ -496,6 +500,12 @@ impl ObserverReplicationState {
             known_cap: Some(cap.max(1)),
             ..Self::default()
         }
+    }
+
+    /// Entities the last [`publish_observer_frame`] sent an Enter for, taken
+    /// so a later publish starts empty. Empty when that publish sent no frame.
+    pub fn take_entered(&mut self) -> Vec<EntityId> {
+        std::mem::take(&mut self.entered_last_publish)
     }
 
     #[must_use]
@@ -1151,6 +1161,7 @@ pub fn publish_observer_frame_with_budget(
     budget_bytes: usize,
     policy: PublishPolicyInput<'_>,
 ) -> ReplicationTickStats {
+    state.entered_last_publish.clear();
     let aoi_t0 = std::time::Instant::now();
     let mut stats = ReplicationTickStats {
         known: state.known_count() as u32,
@@ -1555,6 +1566,7 @@ pub fn publish_observer_frame_with_budget(
             state.known_dead.remove(&id);
         }
         fanout.insert_known(observer, id);
+        state.entered_last_publish.push(id);
     }
     for (id, next) in commit_updates {
         if let Some(Life::Known { since_tick, .. }) = state.entities.get(&id).copied() {

@@ -58,7 +58,7 @@ impl GameplayOwner {
             binding.last_drop_seq = Some(seq);
             binding.last_drop_result = Some(event);
         }
-        Self::send_pickup_result(tx.as_ref(), event);
+        self.send_pickup_result(tx.as_ref(), event);
     }
 
     fn reject_pickup(
@@ -76,7 +76,7 @@ impl GameplayOwner {
             binding.last_pickup_seq = Some(seq);
             binding.last_pickup_result = Some(event);
         }
-        Self::send_pickup_result(tx.as_ref(), event);
+        self.send_pickup_result(tx.as_ref(), event);
     }
 
     fn reject_equipment(
@@ -94,7 +94,7 @@ impl GameplayOwner {
             binding.last_equipment_seq = Some(seq);
             binding.last_equipment_result = Some(event);
         }
-        Self::send_equipment_result(tx.as_ref(), event);
+        self.send_equipment_result(tx.as_ref(), event);
     }
 
     fn note_inflight_seq(&mut self, connection_id: ConnectionId, kind: InFlight, seq: u32) {
@@ -791,7 +791,7 @@ impl GameplayOwner {
                 if let Some(binding) = self.bindings.get_mut(connection_id) {
                     binding.last_drop_result = Some(event);
                 }
-                Self::send_pickup_result(tx.as_ref(), event);
+                self.send_pickup_result(tx.as_ref(), event);
                 self.send_inventory_snapshot(*connection_id);
             }
             super::durable_play::DurableEffect::Pickup {
@@ -828,7 +828,7 @@ impl GameplayOwner {
                 if let Some(binding) = self.bindings.get_mut(connection_id) {
                     binding.last_pickup_result = Some(event);
                 }
-                Self::send_pickup_result(tx.as_ref(), event);
+                self.send_pickup_result(tx.as_ref(), event);
                 self.send_inventory_snapshot(*connection_id);
             }
             super::durable_play::DurableEffect::Equip {
@@ -845,7 +845,7 @@ impl GameplayOwner {
                 if let Some(binding) = self.bindings.get_mut(connection_id) {
                     binding.last_equipment_result = Some(event);
                 }
-                Self::send_equipment_result(tx.as_ref(), event);
+                self.send_equipment_result(tx.as_ref(), event);
                 self.send_inventory_snapshot(*connection_id);
                 self.send_ability_grants(*connection_id);
             }
@@ -868,14 +868,14 @@ impl GameplayOwner {
                         next,
                     } => {
                         if let Some(tx) = tx {
-                            let _ = tx.try_send(ServerControl::DialogueChoiceAccepted(
+                            let _ = self.deliver_result(&tx, ServerControl::DialogueChoiceAccepted(
                                 ServerDialogueChoiceAccepted {
                                     session_id: accepted.session_id,
                                     beat_index: accepted.beat_index.raw(),
                                     choice_index,
                                 },
                             ));
-                            let _ = tx.try_send(ServerControl::DialogueLine(dialogue_line(next)));
+                            let _ = self.deliver_result(&tx, ServerControl::DialogueLine(dialogue_line(next)));
                         }
                     }
                     ChoiceResult::Complete {
@@ -883,7 +883,7 @@ impl GameplayOwner {
                         choice_index,
                     } => {
                         if let Some(tx) = &tx {
-                            let _ = tx.try_send(ServerControl::DialogueChoiceAccepted(
+                            let _ = self.deliver_result(tx, ServerControl::DialogueChoiceAccepted(
                                 ServerDialogueChoiceAccepted {
                                     session_id: accepted.session_id,
                                     beat_index: accepted.beat_index.raw(),
@@ -897,7 +897,7 @@ impl GameplayOwner {
                         );
                         self.finish_dialogue(actor);
                         if let Some(tx) = &tx {
-                            let _ = tx.try_send(ServerControl::Interact(ServerInteract::Closed {
+                            let _ = self.deliver_result(tx, ServerControl::Interact(ServerInteract::Closed {
                                 session_id: accepted.session_id,
                                 reason: InteractCloseReason::Requested,
                             }));
@@ -912,7 +912,7 @@ impl GameplayOwner {
                             );
                             self.finish_dialogue(actor);
                             if let Some(tx) = &tx {
-                                let _ = tx.try_send(ServerControl::Interact(ServerInteract::Closed {
+                                let _ = self.deliver_result(tx, ServerControl::Interact(ServerInteract::Closed {
                                     session_id,
                                     reason: InteractCloseReason::Requested,
                                 }));
@@ -942,7 +942,7 @@ impl GameplayOwner {
                 );
                 self.finish_dialogue(actor);
                 if let Some(tx) = tx {
-                    let _ = tx.try_send(ServerControl::Interact(ServerInteract::Closed {
+                    let _ = self.deliver_result(&tx, ServerControl::Interact(ServerInteract::Closed {
                         session_id: *session_id,
                         reason: InteractCloseReason::Requested,
                     }));
