@@ -200,6 +200,14 @@ impl InterestFanoutIndex {
         self.observers_of.remove(&subject);
     }
 
+    /// Whether `observer` has `subject` in `Life::Known`.
+    #[must_use]
+    pub fn knows(&self, observer: EntityId, subject: EntityId) -> bool {
+        self.observers_of
+            .get(&subject)
+            .is_some_and(|set| set.contains(&observer))
+    }
+
     #[must_use]
     pub fn observer_count(&self, subject: EntityId) -> usize {
         self.observers_of

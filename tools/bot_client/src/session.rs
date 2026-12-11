@@ -599,9 +599,11 @@ fn us(d: Duration) -> u64 {
 async fn write_client_control(send: &mut SendStream, msg: &ClientControl) -> Result<(), String> {
     let payload = encode_client_control(msg).map_err(|e| format!("encode: {e}"))?;
     let frame = encode_frame(&payload).map_err(|e| format!("frame: {e}"))?;
-    send.write_all(&frame)
-        .await
-        .map_err(|e| format!("write: {e}"))
+    send.write_all(&frame).await.map_err(|e| match e {
+        // The bare Display ("connection lost") hides why the connection ended.
+        quinn::WriteError::ConnectionLost(cause) => format!("write: connection lost ({cause})"),
+        other => format!("write: {other}"),
+    })
 }
 
 async fn read_server_control(recv: &mut RecvStream) -> Result<ServerControl, String> {

@@ -901,6 +901,32 @@ fn hand_off_input(tx: &GameplayTx, update: InputUpdate, stats: &ServerNetStats) 
     }
 }
 
+/// Hand one gameplay update from the control stream to this connection's
+/// mailbox without waiting (Phase 1, review M6). Every control message that
+/// reaches gameplay goes through here, not only movement input, so a full
+/// mailbox never parks the `select!` loop inside an awaited send. On a full
+/// mailbox the update waits in `stash` and the control arm is disabled until
+/// [`reserve_input`] frees a slot, which keeps per-connection order. Returns
+/// `false` when the owner is gone.
+fn queue_update(
+    tx: &GameplayTx,
+    update: InputUpdate,
+    stats: &ServerNetStats,
+    stash: &mut Option<InputUpdate>,
+) -> bool {
+    // The control arm only runs with an empty stash, and one control message
+    // makes at most one update.
+    debug_assert!(stash.is_none());
+    match hand_off_input(tx, update, stats) {
+        InputHandoff::Sent => true,
+        InputHandoff::Stashed(update) => {
+            *stash = Some(update);
+            true
+        }
+        InputHandoff::Closed => false,
+    }
+}
+
 /// A slot in this connection's input mailbox; never resolves without one.
 async fn reserve_input(
     tx: Option<&GameplayTx>,
@@ -936,6 +962,9 @@ async fn serve_connection(live: LiveSession) {
     let mut lease_renewal: Option<tokio::sync::watch::Sender<bool>> = None;
     let remote = session.remote;
     let mut transport_loss = false;
+    // Which part of the loop ended the session; logged on the disconnect line
+    // with the transport's own close reason.
+    let mut exit: &'static str = "protocol";
     let mut abuse = ConnectionAbuse::default();
     let mut rate = ControlRateLimit::new(Instant::now());
     let mut input_rate = ControlRateLimit::new(Instant::now());
@@ -944,9 +973,11 @@ async fn serve_connection(live: LiveSession) {
     let mut uni_opened = !want_uni;
     let mut control_reader = ControlReader::spawn(recv, stats.clone());
     // Phase 1 (review M6): this connection's gameplay input goes to its own
-    // mailbox. Input and HeldCancel are handed over without waiting; when
-    // the mailbox is full the update waits in `input_stash` and the control
-    // reader pauses, while datagrams and replication writes keep flowing.
+    // mailbox. Every update from the control stream (movement, interact,
+    // dialogue, portal, items, abilities, DEV commands) is handed over
+    // without waiting (`queue_update`); when the mailbox is full the update
+    // waits in `input_stash` and the control reader pauses, while datagrams,
+    // replication writes and server events keep flowing.
     // If the owner is already gone, keep the shared senders: the loop then
     // sees the closed queue and leaves through the normal teardown below.
     let gameplay = match gameplay {
@@ -996,6 +1027,7 @@ async fn serve_connection(live: LiveSession) {
                         }
                     }
                     Err(err) => {
+                        exit = "datagram";
                         transport_loss = !matches!(
                             err,
                             quinn::ConnectionError::LocallyClosed
@@ -1019,7 +1051,10 @@ async fn serve_connection(live: LiveSession) {
                 match (permit, input_stash.take()) {
                     (Some(permit), Some(update)) => permit.send(update),
                     // Receiver gone (sim shutdown) — not a capacity drop.
-                    _ => break,
+                    _ => {
+                        exit = "input_closed";
+                        break;
+                    }
                 }
             }
             control = control_reader.next(), if input_stash.is_none() => {
@@ -1159,17 +1194,16 @@ async fn serve_connection(live: LiveSession) {
                             stats
                                 .input_received
                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if let Some(tx) = &gameplay {
-                                let update = InputUpdate::Command {
-                                    connection_id: id,
-                                    command,
-                                };
-                                match hand_off_input(tx, update, &stats) {
-                                    InputHandoff::Sent => {}
-                                    InputHandoff::Stashed(update) => input_stash = Some(update),
-                                    // Receiver gone (sim shutdown) — not a capacity drop.
-                                    InputHandoff::Closed => break,
-                                }
+                            let update = InputUpdate::Command {
+                                connection_id: id,
+                                command,
+                            };
+                            // Receiver gone (sim shutdown) — not a capacity drop.
+                            if let Some(tx) = &gameplay
+                                && !queue_update(tx, update, &stats, &mut input_stash)
+                            {
+                                exit = "input_closed";
+                                break;
                             }
                         }
                     },
@@ -1193,13 +1227,12 @@ async fn serve_connection(live: LiveSession) {
                             stats
                                 .input_received
                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if let Some(tx) = &gameplay {
-                                let update = InputUpdate::HeldCancel { connection_id: id };
-                                match hand_off_input(tx, update, &stats) {
-                                    InputHandoff::Sent => {}
-                                    InputHandoff::Stashed(update) => input_stash = Some(update),
-                                    InputHandoff::Closed => break,
-                                }
+                            let update = InputUpdate::HeldCancel { connection_id: id };
+                            if let Some(tx) = &gameplay
+                                && !queue_update(tx, update, &stats, &mut input_stash)
+                            {
+                                exit = "input_closed";
+                                break;
                             }
                         }
                     },
@@ -1226,8 +1259,9 @@ async fn serve_connection(live: LiveSession) {
                             }
                             RateDecision::Allow => {
                                 if let Some(tx) = &gameplay
-                                    && !tx.send_interact_open(id, open.target).await
+                                    && !queue_update(tx, InputUpdate::InteractOpen { connection_id: id, target: open.target }, &stats, &mut input_stash)
                                 {
+                                    exit = "input_closed";
                                     break;
                                 }
                             }
@@ -1256,8 +1290,9 @@ async fn serve_connection(live: LiveSession) {
                             }
                             RateDecision::Allow => {
                                 if let Some(tx) = &gameplay
-                                    && !tx.send_interact_close(id, close.session_id).await
+                                    && !queue_update(tx, InputUpdate::InteractClose { connection_id: id, session_id: close.session_id }, &stats, &mut input_stash)
                                 {
+                                    exit = "input_closed";
                                     break;
                                 }
                             }
@@ -1282,8 +1317,9 @@ async fn serve_connection(live: LiveSession) {
                             }
                             RateDecision::Allow => {
                                 if let Some(tx) = &gameplay
-                                    && !tx.send_dialogue_advance(id, request).await
+                                    && !queue_update(tx, InputUpdate::DialogueAdvance { connection_id: id, request }, &stats, &mut input_stash)
                                 {
+                                    exit = "input_closed";
                                     break;
                                 }
                             }
@@ -1308,8 +1344,9 @@ async fn serve_connection(live: LiveSession) {
                             }
                             RateDecision::Allow => {
                                 if let Some(tx) = &gameplay
-                                    && !tx.send_dialogue_choose(id, request).await
+                                    && !queue_update(tx, InputUpdate::DialogueChoose { connection_id: id, request }, &stats, &mut input_stash)
                                 {
+                                    exit = "input_closed";
                                     break;
                                 }
                             }
@@ -1338,8 +1375,9 @@ async fn serve_connection(live: LiveSession) {
                             }
                             RateDecision::Allow => {
                                 if let Some(tx) = &gameplay
-                                    && !tx.send_portal_activate(id, activate.target).await
+                                    && !queue_update(tx, InputUpdate::PortalActivate { connection_id: id, target: activate.target }, &stats, &mut input_stash)
                                 {
+                                    exit = "input_closed";
                                     break;
                                 }
                             }
@@ -1368,8 +1406,9 @@ async fn serve_connection(live: LiveSession) {
                             }
                             RateDecision::Allow => {
                                 if let Some(tx) = &gameplay
-                                    && !tx.send_dev_set_channel(id, req.channel).await
+                                    && !queue_update(tx, InputUpdate::DevSetChannel { connection_id: id, channel: req.channel }, &stats, &mut input_stash)
                                 {
+                                    exit = "input_closed";
                                     break;
                                 }
                             }
@@ -1398,8 +1437,9 @@ async fn serve_connection(live: LiveSession) {
                             }
                             RateDecision::Allow => {
                                 if let Some(tx) = &gameplay
-                                    && !tx.send_dev_set_speed(id, req.speed).await
+                                    && !queue_update(tx, InputUpdate::DevSetSpeed { connection_id: id, speed: req.speed }, &stats, &mut input_stash)
                                 {
+                                    exit = "input_closed";
                                     break;
                                 }
                             }
@@ -1428,8 +1468,9 @@ async fn serve_connection(live: LiveSession) {
                             }
                             RateDecision::Allow => {
                                 if let Some(tx) = &gameplay
-                                    && !tx.send_dev_set_jump(id, req.jump).await
+                                    && !queue_update(tx, InputUpdate::DevSetJump { connection_id: id, jump: req.jump }, &stats, &mut input_stash)
                                 {
+                                    exit = "input_closed";
                                     break;
                                 }
                             }
@@ -1458,10 +1499,9 @@ async fn serve_connection(live: LiveSession) {
                             }
                             RateDecision::Allow => {
                                 if let Some(tx) = &gameplay
-                                    && !tx
-                                        .send_dev_spawn_npc(id, req.npc_content_id)
-                                        .await
+                                    && !queue_update(tx, InputUpdate::DevSpawnNpc { connection_id: id, npc_content_id: req.npc_content_id }, &stats, &mut input_stash)
                                 {
+                                    exit = "input_closed";
                                     break;
                                 }
                             }
@@ -1490,10 +1530,9 @@ async fn serve_connection(live: LiveSession) {
                             }
                             RateDecision::Allow => {
                                 if let Some(tx) = &gameplay
-                                    && !tx
-                                        .send_dev_spawn_monster(id, req.monster_content_id)
-                                        .await
+                                    && !queue_update(tx, InputUpdate::DevSpawnMonster { connection_id: id, monster_content_id: req.monster_content_id }, &stats, &mut input_stash)
                                 {
+                                    exit = "input_closed";
                                     break;
                                 }
                             }
@@ -1518,8 +1557,9 @@ async fn serve_connection(live: LiveSession) {
                             }
                             RateDecision::Allow => {
                                 if let Some(tx) = &gameplay
-                                    && !tx.send_equip(id, req).await
+                                    && !queue_update(tx, InputUpdate::Equip { connection_id: id, request: req }, &stats, &mut input_stash)
                                 {
+                                    exit = "input_closed";
                                     break;
                                 }
                             }
@@ -1544,8 +1584,9 @@ async fn serve_connection(live: LiveSession) {
                             }
                             RateDecision::Allow => {
                                 if let Some(tx) = &gameplay
-                                    && !tx.send_unequip(id, req).await
+                                    && !queue_update(tx, InputUpdate::Unequip { connection_id: id, request: req }, &stats, &mut input_stash)
                                 {
+                                    exit = "input_closed";
                                     break;
                                 }
                             }
@@ -1570,8 +1611,9 @@ async fn serve_connection(live: LiveSession) {
                             }
                             RateDecision::Allow => {
                                 if let Some(tx) = &gameplay
-                                    && !tx.send_pickup(id, req).await
+                                    && !queue_update(tx, InputUpdate::Pickup { connection_id: id, request: req }, &stats, &mut input_stash)
                                 {
+                                    exit = "input_closed";
                                     break;
                                 }
                             }
@@ -1596,8 +1638,9 @@ async fn serve_connection(live: LiveSession) {
                             }
                             RateDecision::Allow => {
                                 if let Some(tx) = &gameplay
-                                    && !tx.send_drop(id, req).await
+                                    && !queue_update(tx, InputUpdate::Drop { connection_id: id, request: req }, &stats, &mut input_stash)
                                 {
+                                    exit = "input_closed";
                                     break;
                                 }
                             }
@@ -1622,8 +1665,9 @@ async fn serve_connection(live: LiveSession) {
                             }
                             RateDecision::Allow => {
                                 if let Some(tx) = &gameplay
-                                    && !tx.send_dev_presentation_oneshot(id, req.kind).await
+                                    && !queue_update(tx, InputUpdate::DevPresentationOneShot { connection_id: id, kind: req.kind }, &stats, &mut input_stash)
                                 {
+                                    exit = "input_closed";
                                     break;
                                 }
                             }
@@ -1648,8 +1692,9 @@ async fn serve_connection(live: LiveSession) {
                             }
                             RateDecision::Allow => {
                                 if let Some(tx) = &gameplay
-                                    && !tx.send_dev_reset_player(id).await
+                                    && !queue_update(tx, InputUpdate::DevResetPlayer { connection_id: id }, &stats, &mut input_stash)
                                 {
+                                    exit = "input_closed";
                                     break;
                                 }
                             }
@@ -1667,8 +1712,9 @@ async fn serve_connection(live: LiveSession) {
                             RateDecision::Drop => {}
                             RateDecision::Allow => {
                                 if let Some(tx) = &gameplay
-                                    && !tx.send_respawn(id).await
+                                    && !queue_update(tx, InputUpdate::Respawn { connection_id: id }, &stats, &mut input_stash)
                                 {
+                                    exit = "input_closed";
                                     break;
                                 }
                             }
@@ -1693,8 +1739,9 @@ async fn serve_connection(live: LiveSession) {
                             }
                             RateDecision::Allow => {
                                 if let Some(tx) = &gameplay
-                                    && !tx.send_ability_activate(id, req).await
+                                    && !queue_update(tx, InputUpdate::AbilityActivate { connection_id: id, request: req }, &stats, &mut input_stash)
                                 {
+                                    exit = "input_closed";
                                     break;
                                 }
                             }
@@ -1764,6 +1811,7 @@ async fn serve_connection(live: LiveSession) {
                         // The peer stopped talking. Trust the connection's own
                         // close reason instead of assuming loss, so a graceful
                         // client close is not reported as transport loss.
+                        exit = "control_closed";
                         transport_loss = !matches!(
                             connection.close_reason(),
                             Some(
@@ -1814,6 +1862,7 @@ async fn serve_connection(live: LiveSession) {
                 }
             } => {
                 if changed.is_none() {
+                    exit = "replication_closed";
                     break;
                 }
                 let Some((pipe, _)) = replication.as_ref() else {
@@ -1847,6 +1896,7 @@ async fn serve_connection(live: LiveSession) {
                     }
                 }
                 if write_failed {
+                    exit = "replication_write";
                     break;
                 }
             }
@@ -1858,17 +1908,36 @@ async fn serve_connection(live: LiveSession) {
             } => {
                 match maybe_interact {
                     Some(event) => {
-                        let superseded = matches!(event, ServerControl::Disconnect(_));
-                        if write_server_control(&mut send, &event).await.is_err() {
-                            break;
-                        }
-                        if superseded {
+                        // Write this event and whatever else is already queued
+                        // as one buffer, so a burst leaves as a few full
+                        // packets instead of one small packet per message.
+                        let batch = coalesce_server_events(event, interact_rx.as_mut());
+                        if batch.superseded {
                             // A same-process reconnect took this character.
+                            // Close whether or not the peer reads the notice:
+                            // a peer that stopped reading must not keep the
+                            // connection open on a character it lost.
+                            exit = "superseded";
+                            if let Some(bytes) = &batch.bytes {
+                                let _ = tokio::time::timeout(
+                                    SUPERSEDE_WRITE_TIMEOUT,
+                                    send.write_all(bytes),
+                                )
+                                .await;
+                            }
                             let _ = send.finish();
                             connection.close(
                                 DisconnectReasonCode::AlreadyConnected.as_u8().into(),
                                 DisconnectReasonCode::AlreadyConnected.as_str().as_bytes(),
                             );
+                            break;
+                        }
+                        let written = match &batch.bytes {
+                            Some(bytes) => send.write_all(bytes).await.is_ok(),
+                            None => false,
+                        };
+                        if !written {
+                            exit = "control_write";
                             break;
                         }
                     }
@@ -1908,10 +1977,14 @@ async fn serve_connection(live: LiveSession) {
             .clean_disconnect
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+    let close_reason = connection
+        .close_reason()
+        .map_or_else(|| "open".to_string(), |reason| reason.to_string());
     println!(
-        "disconnect connection_id={id} peer={} lived_ms={}",
+        "disconnect connection_id={id} peer={} lived_ms={} exit={exit} transport_loss={transport_loss} close_reason={}",
         sanitize_log_text(&remote.to_string()),
-        session.connected_since.elapsed().as_millis()
+        session.connected_since.elapsed().as_millis(),
+        sanitize_log_text(&close_reason)
     );
     lifecycle.note_disconnect(us(session.connected_since.elapsed()));
     pressure.remove_client(id.get());
@@ -1958,6 +2031,65 @@ async fn read_client_control(
         std::sync::atomic::Ordering::Relaxed,
     );
     decode_client_control(&payload).map_err(|_| ControlReadError::Decode)
+}
+
+/// Most server events written as one control-stream buffer.
+const CONTROL_COALESCE_MAX: usize = 32;
+/// How long a superseded connection may spend writing its close notice.
+const SUPERSEDE_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Server events ready for one control-stream write.
+struct EventBatch {
+    /// The framed events, or `None` when one failed to encode.
+    bytes: Option<Vec<u8>>,
+    /// The batch ends with a supersede `Disconnect`; nothing after it is read.
+    superseded: bool,
+}
+
+/// Frame `first` and any events already waiting in `queue` (up to
+/// [`CONTROL_COALESCE_MAX`]) into one buffer. Stops after a `Disconnect`, so
+/// the connection closes right after the notice and later events stay queued.
+/// The frames are the same bytes separate writes would send; only the packet
+/// boundaries change.
+fn coalesce_server_events(
+    first: ServerControl,
+    mut queue: Option<&mut tokio::sync::mpsc::Receiver<ServerControl>>,
+) -> EventBatch {
+    let mut bytes = Vec::new();
+    let mut encoded = true;
+    let mut next = Some(first);
+    let mut count = 0usize;
+    while let Some(event) = next.take() {
+        let superseded = matches!(event, ServerControl::Disconnect(_));
+        encoded &= append_server_control(&mut bytes, &event);
+        count += 1;
+        if superseded {
+            return EventBatch {
+                bytes: encoded.then_some(bytes),
+                superseded: true,
+            };
+        }
+        if !encoded || count >= CONTROL_COALESCE_MAX {
+            break;
+        }
+        next = queue.as_mut().and_then(|rx| rx.try_recv().ok());
+    }
+    EventBatch {
+        bytes: encoded.then_some(bytes),
+        superseded: false,
+    }
+}
+
+/// Append one framed control message. False if it could not be encoded.
+fn append_server_control(buf: &mut Vec<u8>, msg: &ServerControl) -> bool {
+    let Ok(payload) = encode_server_control(msg) else {
+        return false;
+    };
+    let Ok(frame) = encode_frame(&payload) else {
+        return false;
+    };
+    buf.extend_from_slice(&frame);
+    true
 }
 
 async fn write_server_control(
@@ -2940,5 +3072,62 @@ mod input_handoff {
             })
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod control_coalesce {
+    use purgatory_protocol::{
+        CharacterEnterRejection, ServerControl, decode_payload, decode_server_control,
+    };
+
+    use super::{CONTROL_COALESCE_MAX, coalesce_server_events};
+    use crate::network::gameplay::superseded_disconnect;
+
+    fn marker() -> ServerControl {
+        ServerControl::EnterCharacterRejected(CharacterEnterRejection::NotOwned)
+    }
+
+    fn decode_all(mut bytes: &[u8]) -> Vec<ServerControl> {
+        let mut out = Vec::new();
+        while !bytes.is_empty() {
+            let (payload, rest) = decode_payload(bytes).unwrap();
+            out.push(decode_server_control(payload).unwrap());
+            bytes = rest;
+        }
+        out
+    }
+
+    #[test]
+    fn queued_events_leave_as_one_buffer_of_the_same_frames_in_order() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        for _ in 0..(CONTROL_COALESCE_MAX + 5) {
+            tx.try_send(marker()).unwrap();
+        }
+        let batch = coalesce_server_events(marker(), Some(&mut rx));
+        assert!(!batch.superseded);
+        let events = decode_all(&batch.bytes.unwrap());
+        assert_eq!(events.len(), CONTROL_COALESCE_MAX, "bounded per write");
+        assert_eq!(rx.len(), 6, "the rest wait for the next write");
+    }
+
+    #[test]
+    fn a_supersede_notice_ends_the_batch_and_later_events_stay_queued() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        tx.try_send(superseded_disconnect()).unwrap();
+        tx.try_send(marker()).unwrap();
+        let batch = coalesce_server_events(marker(), Some(&mut rx));
+        assert!(batch.superseded);
+        let events = decode_all(&batch.bytes.unwrap());
+        assert_eq!(events.len(), 2);
+        assert!(matches!(events[1], ServerControl::Disconnect(_)));
+        assert_eq!(rx.len(), 1);
+    }
+
+    #[test]
+    fn a_lone_event_without_a_queue_is_written_alone() {
+        let batch = coalesce_server_events(marker(), None);
+        assert!(!batch.superseded);
+        assert_eq!(decode_all(&batch.bytes.unwrap()).len(), 1);
     }
 }

@@ -1252,106 +1252,18 @@ impl GameplayTx {
 
     // Authoritative gameplay input must not be silently discarded: sequences
     // are contiguous and `jump_pressed` is an edge. The connection task hands
-    // Input and HeldCancel to its own mailbox with `try_send` and, when that
-    // mailbox is full, keeps the update and pauses its control reader instead
-    // of dropping it or awaiting inside its select loop (Phase 1, review M6;
-    // `handshake::hand_off_input`).
-
-    pub async fn send_interact_open(
-        &self,
-        connection_id: ConnectionId,
-        target: WireEntityId,
-    ) -> bool {
-        self.input
-            .send(InputUpdate::InteractOpen {
-                connection_id,
-                target,
-            })
-            .await
-            .is_ok()
-    }
-
-    pub async fn send_interact_close(&self, connection_id: ConnectionId, session_id: u32) -> bool {
-        self.input
-            .send(InputUpdate::InteractClose {
-                connection_id,
-                session_id,
-            })
-            .await
-            .is_ok()
-    }
-
-    pub async fn send_dialogue_advance(
-        &self,
-        connection_id: ConnectionId,
-        request: DialogueAdvance,
-    ) -> bool {
-        self.input
-            .send(InputUpdate::DialogueAdvance {
-                connection_id,
-                request,
-            })
-            .await
-            .is_ok()
-    }
-
-    pub async fn send_dialogue_choose(
-        &self,
-        connection_id: ConnectionId,
-        request: DialogueChoose,
-    ) -> bool {
-        self.input
-            .send(InputUpdate::DialogueChoose {
-                connection_id,
-                request,
-            })
-            .await
-            .is_ok()
-    }
-
-    pub async fn send_portal_activate(
-        &self,
-        connection_id: ConnectionId,
-        target: WireEntityId,
-    ) -> bool {
-        self.input
-            .send(InputUpdate::PortalActivate {
-                connection_id,
-                target,
-            })
-            .await
-            .is_ok()
-    }
+    // every control-stream update (input, interact, dialogue, equipment,
+    // abilities, dev commands) to its own mailbox with `try_send` and, when
+    // that mailbox is full, keeps the update and pauses its control reader
+    // instead of dropping it or awaiting inside its select loop (Phase 1,
+    // review M6; `handshake::hand_off_input`). The `send_*` methods below are
+    // for the dev-admin HTTP path, which has no connection mailbox.
 
     pub async fn send_dev_set_channel(&self, connection_id: ConnectionId, channel: u32) -> bool {
         self.input
             .send(InputUpdate::DevSetChannel {
                 connection_id,
                 channel,
-            })
-            .await
-            .is_ok()
-    }
-
-    pub async fn send_dev_set_speed(
-        &self,
-        connection_id: ConnectionId,
-        speed: Option<u16>,
-    ) -> bool {
-        self.input
-            .send(InputUpdate::DevSetSpeed {
-                connection_id,
-                speed,
-            })
-            .await
-            .is_ok()
-    }
-
-    pub async fn send_dev_set_jump(&self, connection_id: ConnectionId, jump: Option<u16>) -> bool {
-        self.input
-            .send(InputUpdate::DevSetJump {
-                connection_id,
-                jump,
             })
             .await
             .is_ok()
@@ -1437,40 +1349,6 @@ impl GameplayTx {
             .map_err(|_| "gameplay owner dropped command reply".to_string())?
     }
 
-    pub async fn send_equip(&self, connection_id: ConnectionId, request: EquipRequest) -> bool {
-        self.input
-            .send(InputUpdate::Equip {
-                connection_id,
-                request,
-            })
-            .await
-            .is_ok()
-    }
-
-    pub async fn send_unequip(&self, connection_id: ConnectionId, request: UnequipRequest) -> bool {
-        self.input
-            .send(InputUpdate::Unequip {
-                connection_id,
-                request,
-            })
-            .await
-            .is_ok()
-    }
-
-    pub async fn send_dev_presentation_oneshot(
-        &self,
-        connection_id: ConnectionId,
-        kind: u8,
-    ) -> bool {
-        self.input
-            .send(InputUpdate::DevPresentationOneShot {
-                connection_id,
-                kind,
-            })
-            .await
-            .is_ok()
-    }
-
     pub async fn send_dev_reset_player(&self, connection_id: ConnectionId) -> bool {
         self.input
             .send(InputUpdate::DevResetPlayer { connection_id })
@@ -1503,47 +1381,6 @@ impl GameplayTx {
         result
             .await
             .map_err(|_| "gameplay owner dropped command reply".to_string())?
-    }
-
-    pub async fn send_respawn(&self, connection_id: ConnectionId) -> bool {
-        self.input
-            .send(InputUpdate::Respawn { connection_id })
-            .await
-            .is_ok()
-    }
-
-    pub async fn send_ability_activate(
-        &self,
-        connection_id: ConnectionId,
-        request: AbilityActivateRequest,
-    ) -> bool {
-        self.input
-            .send(InputUpdate::AbilityActivate {
-                connection_id,
-                request,
-            })
-            .await
-            .is_ok()
-    }
-
-    pub async fn send_pickup(&self, connection_id: ConnectionId, request: PickupRequest) -> bool {
-        self.input
-            .send(InputUpdate::Pickup {
-                connection_id,
-                request,
-            })
-            .await
-            .is_ok()
-    }
-
-    pub async fn send_drop(&self, connection_id: ConnectionId, request: DropRequest) -> bool {
-        self.input
-            .send(InputUpdate::Drop {
-                connection_id,
-                request,
-            })
-            .await
-            .is_ok()
     }
 }
 
@@ -4703,7 +4540,7 @@ impl GameplayOwner {
             "A5_ONESHOT start actor={actor} kind={:?} until_tick={until_tick}",
             started.kind
         );
-        self.broadcast_presentation_oneshot(event);
+        self.broadcast_presentation_oneshot(actor, event);
     }
 
     fn handle_dev_reset_player(&mut self, connection_id: ConnectionId) {
@@ -4767,8 +4604,20 @@ impl GameplayOwner {
         println!("RESPAWN actor={actor} connection={connection_id}");
     }
 
-    fn broadcast_presentation_oneshot(&self, event: ServerControl) {
+    /// Send a presentation one-shot to the actor's own connection and to
+    /// every observer that has the actor in its known set.
+    ///
+    /// Before the Phase 1 review fixes this went to every connection on the
+    /// server, whatever map or channel it was on: about 16,000 small control
+    /// messages a second with 300 bots on one map, in the runs where bot
+    /// connections failed with quinn's "too many gaps in stream buffer" (see
+    /// `docs/MMO_OVERHAUL_PROGRESS.md`). An observer that does not know the
+    /// actor has no replica to play the one-shot on.
+    fn broadcast_presentation_oneshot(&self, actor: EntityId, event: ServerControl) {
         for binding in self.bindings.values() {
+            if binding.entity != actor && !self.interest_fanout.knows(binding.entity, actor) {
+                continue;
+            }
             if let Some(tx) = binding.interact.as_ref()
                 && tx.try_send(event.clone()).is_err()
             {
@@ -4800,7 +4649,7 @@ impl GameplayOwner {
                     println!(
                         "9D_PRESENTATION start actor={entity} kind={kind:?} until_tick={until}"
                     );
-                    self.broadcast_presentation_oneshot(wire);
+                    self.broadcast_presentation_oneshot(entity, wire);
                 }
                 RuntimeEvent::PresentationOneShotCleared { entity } => {
                     let wire = ServerControl::PresentationOneShot(ServerPresentationOneShot {
@@ -4812,7 +4661,7 @@ impl GameplayOwner {
                         until_tick: 0,
                     });
                     println!("9D_PRESENTATION clear actor={entity}");
-                    self.broadcast_presentation_oneshot(wire);
+                    self.broadcast_presentation_oneshot(entity, wire);
                 }
                 RuntimeEvent::NpcDied { entity, killer } => {
                     self.plan_monster_loot(entity, killer);
@@ -11226,6 +11075,42 @@ mod tests {
             owner.world().presentation_oneshot_of(actor).map(|o| o.kind),
             Some(PresentationOneShotKind::Attack)
         );
+    }
+
+    /// Review fix (Phase 1, B1): a one-shot reaches the actor and the
+    /// observers that know it, not every connection on the server.
+    #[test]
+    fn presentation_oneshot_reaches_only_the_actor_and_its_observers() {
+        let mut owner = GameplayOwner::new();
+        let ids = [1, 2, 3].map(ConnectionId::from_raw);
+        let mut queues = Vec::new();
+        for id in ids {
+            let (tx, rx) = tokio::sync::mpsc::channel(8);
+            owner.attach(id);
+            owner.bindings.get_mut(&id).unwrap().interact = Some(tx);
+            queues.push(rx);
+        }
+        let [actor, watcher, stranger] = ids.map(|id| owner.entity_of(id).unwrap());
+        owner.interest_fanout.insert_known(watcher, actor);
+        owner.interest_fanout.insert_known(actor, stranger);
+        for rx in &mut queues {
+            while rx.try_recv().is_ok() {}
+        }
+        let event = ServerControl::PresentationOneShot(ServerPresentationOneShot {
+            entity: wire_id(actor),
+            kind: PresentationOneShotKind::Hurt.as_u8(),
+            until_tick: 9,
+        });
+        owner.broadcast_presentation_oneshot(actor, event);
+        let got: Vec<usize> = queues
+            .iter_mut()
+            .map(|rx| {
+                std::iter::from_fn(|| rx.try_recv().ok())
+                    .filter(|m| matches!(m, ServerControl::PresentationOneShot(_)))
+                    .count()
+            })
+            .collect();
+        assert_eq!(got, vec![1, 1, 0], "actor, watcher, stranger");
     }
 
     #[test]
