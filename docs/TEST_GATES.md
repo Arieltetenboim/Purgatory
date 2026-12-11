@@ -1,6 +1,6 @@
 # Test gates
 
-Current-status reading rule: this file preserves historical gate entries with the status that was true when they were recorded. For current project sequencing use [`README.md`](README.md), [`ROADMAP.md`](ROADMAP.md), and root `PHASE`.
+Current-status reading rule: this file preserves historical gate entries with the status that was true when they were recorded. For current project sequencing use [`README.md`](README.md), [`ROADMAP.md`](ROADMAP.md), and root `PHASE`. The current gate is whatever `scripts/check.sh` / `scripts/check.ps1` run; early entries (for example Gate 0D) list the smaller gate that existed at that time.
 
 ## 2026-10-03 — editable-content fixture regression repair
 
