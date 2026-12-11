@@ -453,8 +453,14 @@ pub struct PlayerBinding {
     last_drop_result: Option<ServerItem>,
     /// Latest owner-private inventory baseline failed to enter the interact channel.
     inventory_sync_pending: bool,
+    /// Latest owner-private ability-grant baseline failed to enter the interact channel.
+    ability_grants_sync_pending: bool,
     /// Undelivered owner-private outcomes, oldest first. Bounded and session-local.
     pending_owner_notices: VecDeque<OwnerPrivateNotice>,
+    /// One bounded recovery slot for an outcome that arrived while the queue was full.
+    overflow_owner_notice: Option<OwnerPrivateNotice>,
+    /// The session cannot present owner-private delivery as synchronized.
+    owner_delivery_overflowed: bool,
     dialogue_reopen_after_tick: u64,
     authority: Option<purgatory_persistence::LeaseAuthority>,
     /// Local character-lease deadline. `None` is file mode, which has no lease.
@@ -1973,7 +1979,10 @@ impl GameplayOwner {
                 last_drop_seq: None,
                 last_drop_result: None,
                 inventory_sync_pending: false,
+                ability_grants_sync_pending: false,
                 pending_owner_notices: VecDeque::new(),
+                overflow_owner_notice: None,
+                owner_delivery_overflowed: false,
                 dialogue_reopen_after_tick: 0,
                 authority: None,
                 lease_deadline: None,
@@ -2028,6 +2037,7 @@ impl GameplayOwner {
                 if let Some(binding) = self.bindings.get_mut(&connection_id) {
                     binding.inventory_sync_pending = false;
                 }
+                self.clear_owner_delivery_overflow(connection_id);
             }
             Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
                 let already_pending = self
@@ -2044,7 +2054,10 @@ impl GameplayOwner {
             Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
                 if let Some(binding) = self.bindings.get_mut(&connection_id) {
                     binding.inventory_sync_pending = false;
+                    binding.ability_grants_sync_pending = false;
                     binding.pending_owner_notices.clear();
+                    binding.overflow_owner_notice = None;
+                    binding.owner_delivery_overflowed = false;
                 }
             }
         }
@@ -2059,17 +2072,67 @@ impl GameplayOwner {
     }
 
     fn enqueue_owner_notice(&mut self, connection_id: ConnectionId, notice: OwnerPrivateNotice) {
+        let overflowed = {
+            let Some(binding) = self.bindings.get_mut(&connection_id) else {
+                return;
+            };
+            if binding.pending_owner_notices.len() < OWNER_NOTICE_CAP {
+                binding.pending_owner_notices.push_back(notice);
+                false
+            } else if binding.overflow_owner_notice.is_none() {
+                // Keep the queued outcomes. The extra notice stays in one recovery slot,
+                // and the session is not treated as synchronized until recovery finishes.
+                binding.overflow_owner_notice = Some(notice);
+                binding.owner_delivery_overflowed = true;
+                binding.inventory_sync_pending = true;
+                binding.ability_grants_sync_pending = true;
+                eprintln!(
+                    "owner-private outcome queue reached {OWNER_NOTICE_CAP}; session is not synchronized until bounded recovery delivers the retained outcomes"
+                );
+                false
+            } else {
+                binding.owner_delivery_overflowed = true;
+                binding.inventory_sync_pending = false;
+                eprintln!(
+                    "owner-private outcome queue overflowed past the bounded recovery slot; stopping the session"
+                );
+                true
+            }
+        };
+        if overflowed {
+            self.detach(connection_id);
+        }
+    }
+
+    fn admit_overflow_notice(&mut self, connection_id: ConnectionId) {
         let Some(binding) = self.bindings.get_mut(&connection_id) else {
             return;
         };
         if binding.pending_owner_notices.len() >= OWNER_NOTICE_CAP {
-            binding.pending_owner_notices.pop_front();
+            return;
         }
-        binding.pending_owner_notices.push_back(notice);
+        if let Some(notice) = binding.overflow_owner_notice.take() {
+            binding.pending_owner_notices.push_back(notice);
+        }
+    }
+
+    fn clear_owner_delivery_overflow(&mut self, connection_id: ConnectionId) {
+        let Some(binding) = self.bindings.get_mut(&connection_id) else {
+            return;
+        };
+        if binding.owner_delivery_overflowed
+            && binding.pending_owner_notices.is_empty()
+            && binding.overflow_owner_notice.is_none()
+            && !binding.inventory_sync_pending
+            && !binding.ability_grants_sync_pending
+        {
+            binding.owner_delivery_overflowed = false;
+        }
     }
 
     fn flush_owner_notices(&mut self, connection_id: ConnectionId) {
         loop {
+            self.admit_overflow_notice(connection_id);
             let Some(notice) = self
                 .bindings
                 .get(&connection_id)
@@ -2094,7 +2157,10 @@ impl GameplayOwner {
                 Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
                     if let Some(binding) = self.bindings.get_mut(&connection_id) {
                         binding.pending_owner_notices.clear();
+                        binding.overflow_owner_notice = None;
                         binding.inventory_sync_pending = false;
+                        binding.ability_grants_sync_pending = false;
+                        binding.owner_delivery_overflowed = false;
                     }
                     return;
                 }
@@ -2145,24 +2211,34 @@ impl GameplayOwner {
             Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
                 if let Some(binding) = self.bindings.get_mut(&connection_id) {
                     binding.pending_owner_notices.clear();
+                    binding.overflow_owner_notice = None;
                     binding.inventory_sync_pending = false;
+                    binding.ability_grants_sync_pending = false;
+                    binding.owner_delivery_overflowed = false;
                 }
             }
         }
     }
 
     /// One bounded retry per connection. Resends queued owner-private outcomes
-    /// in order, then the current authoritative inventory.
+    /// in order, then the current authoritative inventory and ability grants.
     fn retry_owner_private_delivery(&mut self) {
         let ids: Vec<ConnectionId> = self.bindings.keys().copied().collect();
         for connection_id in ids {
             let needs_retry = self.bindings.get(&connection_id).is_some_and(|binding| {
-                !binding.pending_owner_notices.is_empty() || binding.inventory_sync_pending
+                !binding.pending_owner_notices.is_empty()
+                    || binding.overflow_owner_notice.is_some()
+                    || binding.inventory_sync_pending
+                    || binding.ability_grants_sync_pending
+                    || binding.owner_delivery_overflowed
             });
             if !needs_retry {
                 continue;
             }
             self.flush_owner_notices(connection_id);
+            if !self.bindings.contains_key(&connection_id) {
+                continue;
+            }
             if self
                 .bindings
                 .get(&connection_id)
@@ -2170,6 +2246,14 @@ impl GameplayOwner {
             {
                 self.send_inventory_snapshot(connection_id);
             }
+            if self
+                .bindings
+                .get(&connection_id)
+                .is_some_and(|binding| binding.ability_grants_sync_pending)
+            {
+                self.send_ability_grants(connection_id);
+            }
+            self.clear_owner_delivery_overflow(connection_id);
         }
     }
 
@@ -2202,11 +2286,11 @@ impl GameplayOwner {
         self.send_inventory_snapshot(connection_id);
     }
 
-    fn send_ability_grants(&self, connection_id: ConnectionId) {
+    fn send_ability_grants(&mut self, connection_id: ConnectionId) {
         let Some(binding) = self.bindings.get(&connection_id) else {
             return;
         };
-        let Some(tx) = &binding.interact else {
+        let Some(tx) = binding.interact.clone() else {
             return;
         };
         let abilities = self.world.granted_abilities(binding.entity);
@@ -2218,13 +2302,36 @@ impl GameplayOwner {
             );
             return;
         }
-        if tx
-            .try_send(ServerControl::AbilityGrants(ServerAbilityGrants {
-                abilities,
-            }))
-            .is_err()
-        {
-            println!("9C_ABILITY grant baseline dropped (interact channel full or closed)");
+        match tx.try_send(ServerControl::AbilityGrants(ServerAbilityGrants {
+            abilities,
+        })) {
+            Ok(()) => {
+                if let Some(binding) = self.bindings.get_mut(&connection_id) {
+                    binding.ability_grants_sync_pending = false;
+                }
+                self.clear_owner_delivery_overflow(connection_id);
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                let already_pending = self
+                    .bindings
+                    .get(&connection_id)
+                    .is_some_and(|binding| binding.ability_grants_sync_pending);
+                if !already_pending {
+                    println!("9C_ABILITY grant baseline dropped (interact channel full or closed)");
+                }
+                if let Some(binding) = self.bindings.get_mut(&connection_id) {
+                    binding.ability_grants_sync_pending = true;
+                }
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                if let Some(binding) = self.bindings.get_mut(&connection_id) {
+                    binding.ability_grants_sync_pending = false;
+                    binding.inventory_sync_pending = false;
+                    binding.pending_owner_notices.clear();
+                    binding.overflow_owner_notice = None;
+                    binding.owner_delivery_overflowed = false;
+                }
+            }
         }
     }
 
@@ -2285,6 +2392,7 @@ impl GameplayOwner {
             binding.authority_lost
                 || binding.reconcile_required
                 || binding.commit_uncertain
+                || binding.owner_delivery_overflowed
                 || Self::deadline_expired(binding.lease_deadline)
         })
     }
@@ -2294,6 +2402,7 @@ impl GameplayOwner {
             || binding.authority_lost
             || binding.reconcile_required
             || binding.commit_uncertain
+            || binding.owner_delivery_overflowed
             || Self::deadline_expired(binding.lease_deadline)
     }
 
@@ -10182,7 +10291,7 @@ mod tests {
     }
 
     #[test]
-    fn c2_ability_grant_baseline_drop_is_not_retried() {
+    fn c3_ability_grant_baseline_recovers_after_saturation() {
         let mut owner = GameplayOwner::new();
         let id = ConnectionId::from_raw(218);
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
@@ -10193,15 +10302,168 @@ mod tests {
         assert!(!owner.world().ability_granted(actor, dash_id()));
         assert!(owner.grant_player_ability(id, dash_id()));
         assert!(owner.world().ability_granted(actor, dash_id()));
+        assert!(owner.bindings.get(&id).unwrap().ability_grants_sync_pending);
         let _ = drain_interact(&mut rx);
         owner.simulate_tick(tick_dt());
         let messages = drain_interact(&mut rx);
+        let recovered = messages.iter().any(|message| {
+            matches!(
+                message,
+                ServerControl::AbilityGrants(ServerAbilityGrants { abilities })
+                    if abilities.contains(&dash_id())
+            )
+        });
         assert!(
-            messages
-                .iter()
-                .all(|message| !matches!(message, ServerControl::AbilityGrants(_))),
-            "ability-grant baseline has no inventory-style retry"
+            recovered,
+            "ability-grant baseline must recover after forced delivery saturation: {messages:?}"
         );
+        assert!(!owner.bindings.get(&id).unwrap().ability_grants_sync_pending);
+    }
+
+    fn pickup_reject(seq: u32) -> InputUpdate {
+        InputUpdate::Pickup {
+            connection_id: ConnectionId::from_raw(221),
+            request: PickupRequest {
+                seq,
+                target: WireEntityId {
+                    index: u32::MAX,
+                    generation: 1,
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn c3_owner_notice_overflow_keeps_queued_outcomes_until_recovery() {
+        let mut owner = GameplayOwner::new();
+        let id = ConnectionId::from_raw(221);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        owner.attach(id);
+        owner.bindings.get_mut(&id).unwrap().interact = Some(tx.clone());
+        fill_interact(&tx, 8);
+        for seq in 1..=OWNER_NOTICE_CAP as u32 {
+            owner.apply_input(pickup_reject(seq));
+        }
+        {
+            let binding = owner.bindings.get(&id).unwrap();
+            assert_eq!(binding.pending_owner_notices.len(), OWNER_NOTICE_CAP);
+            assert!(matches!(
+                binding.pending_owner_notices.front(),
+                Some(OwnerPrivateNotice::Item(ServerItem::PickupRejected {
+                    seq: 1,
+                    ..
+                }))
+            ));
+            assert!(!binding.owner_delivery_overflowed);
+        }
+        owner.apply_input(pickup_reject(OWNER_NOTICE_CAP as u32 + 1));
+        {
+            let binding = owner.bindings.get(&id).unwrap();
+            assert_eq!(binding.pending_owner_notices.len(), OWNER_NOTICE_CAP);
+            assert!(matches!(
+                binding.pending_owner_notices.front(),
+                Some(OwnerPrivateNotice::Item(ServerItem::PickupRejected {
+                    seq: 1,
+                    ..
+                }))
+            ));
+            assert!(matches!(
+                binding.overflow_owner_notice,
+                Some(OwnerPrivateNotice::Item(ServerItem::PickupRejected {
+                    seq: 33,
+                    ..
+                }))
+            ));
+            assert!(binding.owner_delivery_overflowed);
+            assert!(binding.inventory_sync_pending);
+        }
+        owner.apply_input(pickup_reject(OWNER_NOTICE_CAP as u32 + 2));
+        assert_eq!(
+            owner.bindings.get(&id).unwrap().pending_owner_notices.len(),
+            OWNER_NOTICE_CAP,
+            "blocked actions must not discard retained outcomes"
+        );
+        let _ = drain_interact(&mut rx);
+        let mut messages = Vec::new();
+        for _ in 0..12 {
+            owner.simulate_tick(tick_dt());
+            messages.extend(drain_interact(&mut rx));
+        }
+        let rejected: Vec<u32> = messages
+            .iter()
+            .filter_map(|message| match message {
+                ServerControl::Item(ServerItem::PickupRejected { seq, .. }) => Some(*seq),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rejected.first().copied(), Some(1), "{rejected:?}");
+        assert!(
+            rejected.contains(&1) && rejected.contains(&(OWNER_NOTICE_CAP as u32)),
+            "retained outcomes must still be delivered: {rejected:?}"
+        );
+        assert!(
+            rejected.contains(&(OWNER_NOTICE_CAP as u32 + 1)),
+            "bounded recovery must deliver the overflow outcome: {rejected:?}"
+        );
+        assert!(
+            rejected.windows(2).all(|pair| pair[0] < pair[1]),
+            "recovered outcomes must stay ordered: {rejected:?}"
+        );
+        assert!(
+            latest_inventory(&messages).is_some(),
+            "recovery must publish the current inventory baseline"
+        );
+        let binding = owner
+            .bindings
+            .get(&id)
+            .expect("session remains after recovery");
+        assert!(binding.pending_owner_notices.is_empty());
+        assert!(binding.overflow_owner_notice.is_none());
+        assert!(!binding.owner_delivery_overflowed);
+        assert!(!binding.inventory_sync_pending);
+    }
+
+    #[test]
+    fn c3_owner_notice_overflow_stops_the_session_instead_of_dropping_outcomes() {
+        let mut owner = GameplayOwner::new();
+        let id = ConnectionId::from_raw(222);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        owner.attach(id);
+        owner.bindings.get_mut(&id).unwrap().interact = Some(tx.clone());
+        fill_interact(&tx, 8);
+        for seq in 1..=OWNER_NOTICE_CAP as u32 {
+            owner.apply_input(InputUpdate::Pickup {
+                connection_id: id,
+                request: PickupRequest {
+                    seq,
+                    target: WireEntityId {
+                        index: u32::MAX,
+                        generation: 1,
+                    },
+                },
+            });
+        }
+        owner.apply_input(InputUpdate::Pickup {
+            connection_id: id,
+            request: PickupRequest {
+                seq: OWNER_NOTICE_CAP as u32 + 1,
+                target: WireEntityId {
+                    index: u32::MAX,
+                    generation: 1,
+                },
+            },
+        });
+        assert!(owner.bindings.get(&id).unwrap().owner_delivery_overflowed);
+        owner.send_owner_notice(
+            id,
+            OwnerPrivateNotice::Item(ServerItem::DropAccepted { seq: 9 }),
+        );
+        assert!(
+            owner.entity_of(id).is_none(),
+            "a second overflow must stop the session rather than discard a retained outcome"
+        );
+        assert!(!owner.bindings.contains_key(&id));
+        let _ = drain_interact(&mut rx);
     }
 
     #[test]

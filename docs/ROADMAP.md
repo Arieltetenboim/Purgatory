@@ -9,7 +9,7 @@ The root [`PHASE`](../PHASE) file is the exact gameplay-phase marker. Parallel t
 - **ERA II — Combat & First Playable Loop**
 - **Phase 12 — Character Continuity: 12A–12C accepted; Phase 12 exit open**
 - **Root `PHASE`: `12.12C`**
-- **Version:** `12.1.18` on `DEV` (root [`VERSION`](../VERSION)); `master` is the separate PROD checkpoint — see [`VERSIONING.md`](VERSIONING.md).
+- **Version:** `12.1.19` on `DEV` (root [`VERSION`](../VERSION)); `master` is the separate PROD checkpoint — see [`VERSIONING.md`](VERSIONING.md).
 - **FORGE M:** M4 implementation merged; #75 remains open for manual two-Monster visual/runtime acceptance evidence before final M4/M5 closeout
 - **Character Lab:** current Hub-launched Template V1 / visual-pack authoring path is integrated
 - **Character presentation:** smooth arm + full-body V1 owner-art path on `DEV`
@@ -117,8 +117,16 @@ baseline/resync and failure visibility, two-character isolation, database
 recovery/backup rehearsal, measured load, and a long-cooldown policy. Live
 Quests, progression, currency, Trade and production authentication remain
 separately scoped. Do not call Phase 12 GREEN yet.
-C2 follow-up recorded for C3: an ability-grant baseline dropped on a full
-interact channel is not retried.
+C3 keeps owner-private ability grants on the same bounded retry used for
+inventory baselines. A grant baseline that cannot enter a full interact
+channel is retried with the current authoritative grant set.
+
+The owner-private outcome queue stays capped at 32. Queued outcomes are not
+dropped to make room. The next outcome that cannot be queued is held in one
+recovery slot, player actions stop, and the session is not treated as
+synchronized until the retained outcomes and current inventory and ability
+baselines are delivered. A further outcome while that slot is occupied stops
+the session instead of discarding a retained outcome.
 
 ---
 

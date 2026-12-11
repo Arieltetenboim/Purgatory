@@ -16,12 +16,13 @@ use rustls::{DigitallySignedStruct, SignatureScheme};
 use tokio::time::timeout;
 
 use purgatory_protocol::{
-    AbilityActivateRequest, ClientControl, ConnectionId, DisconnectReasonCode, EquipRequest,
-    EquipmentRejectReason, Hello, InputCommand, MAX_CONTROL_MESSAGE_BYTES, MoveAxis,
+    AbilityActivateRequest, ClientControl, ConnectionId, DisconnectReasonCode, DropRequest,
+    EquipRequest, EquipmentRejectReason, Hello, InputCommand, MAX_CONTROL_MESSAGE_BYTES, MoveAxis,
     PROTOCOL_VERSION, ReplicatedEquipment, ReplicatedKind, ReplicationFrame, ReplicationRecord,
-    ServerAbility, ServerControl, ServerEquipment, SnapshotEntity, UnequipRequest, WireEntityId,
-    decode_client_datagram, decode_replication_frame, decode_server_control, encode_client_control,
-    encode_client_datagram, encode_frame, peek_frame_len, peek_gameplay_frame_len,
+    ServerAbility, ServerControl, ServerEquipment, ServerItem, SnapshotEntity, UnequipRequest,
+    WireEntityId, decode_client_datagram, decode_replication_frame, decode_server_control,
+    encode_client_control, encode_client_datagram, encode_frame, peek_frame_len,
+    peek_gameplay_frame_len,
 };
 
 use super::abuse::NetworkAbuseConfig;
@@ -4513,5 +4514,170 @@ async fn frontend_enter_exact_owned_character_same_connection_replication_and_de
         ServerControl::Welcome(_)
     ));
     other.conn.close(0u32.into(), b"done");
+    server.shutdown();
+}
+
+async fn collect_control(recv: &mut RecvStream, window: Duration) -> Vec<ServerControl> {
+    let mut messages = Vec::new();
+    let deadline = tokio::time::Instant::now() + window;
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match timeout(left, read_server_control(recv)).await {
+            Ok(Ok(message)) => messages.push(message),
+            _ => break,
+        }
+    }
+    messages
+}
+
+async fn enter_character(
+    send: &mut SendStream,
+    recv: &mut RecvStream,
+    character_id: purgatory_common::CharacterId,
+) -> ServerControl {
+    write_control(send, ClientControl::EnterCharacter { character_id }).await;
+    timeout(Duration::from_secs(3), read_server_control(recv))
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn c3_two_clients_keep_owner_private_state_and_reject_foreign_admission() {
+    use purgatory_protocol::{CharacterEnterRejection as R, CreateCharacterResult};
+    let (server, sim) = spawn_gameplay().await;
+    let (alice, mut alice_send, mut alice_recv, alice_ready) =
+        frontend_peer(&server, "c3.transport.alice").await;
+    let (_bob, mut bob_send, mut bob_recv, bob_ready) =
+        frontend_peer(&server, "c3.transport.bob").await;
+    let CreateCharacterResult::Created { .. } =
+        create_frontend(&mut alice_send, &mut alice_recv, "AliceC3").await
+    else {
+        panic!("alice create");
+    };
+    let CreateCharacterResult::Created {
+        roster: alice_roster,
+    } = create_frontend(&mut alice_send, &mut alice_recv, "AliceC3b").await
+    else {
+        panic!("alice second");
+    };
+    let CreateCharacterResult::Created { roster: bob_roster } =
+        create_frontend(&mut bob_send, &mut bob_recv, "BobC3").await
+    else {
+        panic!("bob create");
+    };
+    let alice_first = alice_roster[0].character_id;
+    let alice_second = alice_roster[1].character_id;
+    let bob_character = bob_roster[0].character_id;
+
+    write_control(
+        &mut bob_send,
+        ClientControl::EnterCharacter {
+            character_id: alice_first,
+        },
+    )
+    .await;
+    assert_eq!(
+        read_server_control(&mut bob_recv).await.unwrap(),
+        ServerControl::EnterCharacterRejected(R::NotOwned)
+    );
+    assert_eq!(lock_sim(&sim).owner.player_count(), 0);
+
+    assert!(matches!(
+        enter_character(&mut alice_send, &mut alice_recv, alice_first).await,
+        ServerControl::Welcome(_)
+    ));
+    assert!(wait_attached(&sim, alice_ready.connection_id).await);
+    assert!(matches!(
+        enter_character(&mut bob_send, &mut bob_recv, bob_character).await,
+        ServerControl::Welcome(_)
+    ));
+    assert!(wait_attached(&sim, bob_ready.connection_id).await);
+    assert_eq!(lock_sim(&sim).owner.player_count(), 2);
+
+    let alice_entry = collect_control(&mut alice_recv, Duration::from_millis(400)).await;
+    let bob_entry = collect_control(&mut bob_recv, Duration::from_millis(400)).await;
+    assert!(
+        alice_entry
+            .iter()
+            .any(|message| matches!(message, ServerControl::Inventory(_)))
+    );
+    assert!(
+        bob_entry
+            .iter()
+            .any(|message| matches!(message, ServerControl::Inventory(_)))
+    );
+    assert!(
+        alice_entry
+            .iter()
+            .any(|message| matches!(message, ServerControl::AbilityGrants(_)))
+    );
+    assert!(
+        bob_entry
+            .iter()
+            .any(|message| matches!(message, ServerControl::AbilityGrants(_)))
+    );
+
+    write_control(
+        &mut alice_send,
+        ClientControl::Drop(DropRequest {
+            seq: 1,
+            item_instance_id: purgatory_common::ItemInstanceId::from_raw(99_001),
+        }),
+    )
+    .await;
+    let alice_drop = collect_control(&mut alice_recv, Duration::from_millis(600)).await;
+    let bob_during_alice_drop = collect_control(&mut bob_recv, Duration::from_millis(200)).await;
+    assert!(
+        alice_drop.iter().any(|message| matches!(
+            message,
+            ServerControl::Item(
+                ServerItem::DropRejected { seq: 1, .. } | ServerItem::DropAccepted { seq: 1 }
+            )
+        )),
+        "acting client must receive its own private outcome: {alice_drop:?}"
+    );
+    assert!(
+        bob_during_alice_drop
+            .iter()
+            .all(|message| !matches!(message, ServerControl::Item(_))),
+        "other client must not receive Alice's private item outcome: {bob_during_alice_drop:?}"
+    );
+
+    alice.conn.close(0u32.into(), b"switch");
+    assert!(
+        wait_until(
+            || lock_sim(&sim)
+                .owner
+                .entity_of(alice_ready.connection_id)
+                .is_none(),
+            Duration::from_secs(2)
+        )
+        .await
+    );
+    let (_alice_again, mut again_send, mut again_recv, again_ready) =
+        frontend_peer(&server, "c3.transport.alice").await;
+    assert!(matches!(
+        enter_character(&mut again_send, &mut again_recv, alice_second).await,
+        ServerControl::Welcome(_)
+    ));
+    assert!(wait_attached(&sim, again_ready.connection_id).await);
+    let switched = collect_control(&mut again_recv, Duration::from_millis(400)).await;
+    assert!(
+        switched
+            .iter()
+            .any(|message| matches!(message, ServerControl::Inventory(_)))
+    );
+    assert!(
+        switched.iter().all(|message| !matches!(
+            message,
+            ServerControl::Item(ServerItem::DropRejected { seq: 1, .. })
+        )),
+        "character switch must not replay the previous session outcome: {switched:?}"
+    );
+    assert_eq!(lock_sim(&sim).owner.player_count(), 2);
     server.shutdown();
 }

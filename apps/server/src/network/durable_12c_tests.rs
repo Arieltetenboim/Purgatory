@@ -1,8 +1,8 @@
     use purgatory_common::{CharacterId, DevLogin, ItemInstanceId};
     use purgatory_persistence::{
         ChannelClaim, CharacterItemLocation, DurableCommand, ItemContentRule,
-        ItemOwner, PersistError, PersistenceService, PlaceNewItem,
-        PostgresSettings, SessionAdmission, drop_test_schema,
+        ItemOwner, LearnedAbilityWrite, NarrativeWrite, PersistError, PersistenceService,
+        PlaceNewItem, PostgresSettings, SessionAdmission, drop_test_schema,
     };
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -4568,5 +4568,451 @@
             assert_eq!(db_after_stale.health_revision, 1);
             assert_eq!(db_after_stale.restore.map_authored, "map.map1");
             assert_eq!(db_after_stale.restore.point_id, "default");
+        });
+    }
+
+    fn traveler_dialogue(
+        pg: &Pg,
+    ) -> (purgatory_common::ContentId, String, purgatory_content::DialogueBeatIndex) {
+        let dialogue = pg
+            .owner
+            .registry
+            .npc_dialogue("npc.welcome.traveler_stayed")
+            .expect("traveler dialogue");
+        (
+            dialogue.content_id,
+            dialogue.beats[0].id.clone(),
+            purgatory_content::DialogueBeatIndex::from_raw(0),
+        )
+    }
+
+    fn commit_private_narrative(
+        pg: &mut Pg,
+        entered: &Entered,
+        fact: &str,
+        npc: &str,
+        learn_dash: bool,
+    ) {
+        let (npc_id, beat_id, _) = traveler_dialogue(pg);
+        let revision = pg
+            .owner
+            .bindings
+            .get(&entered.connection)
+            .unwrap()
+            .committed_revision;
+        let lease = pg
+            .owner
+            .bindings
+            .get(&entered.connection)
+            .unwrap()
+            .authority
+            .clone()
+            .unwrap();
+        let dash = pg
+            .owner
+            .registry
+            .ability("skill.movement.dash")
+            .unwrap()
+            .id;
+        let command = DurableCommand {
+            key: format!("c3-narrative-{}-{fact}", entered.character.raw()),
+            expected_revisions: vec![(entered.character, revision)],
+            place_new: Vec::new(),
+            moves: Vec::new(),
+            retire: Vec::new(),
+            narrative: vec![
+                NarrativeWrite::SetFact {
+                    character_id: entered.character,
+                    fact_key: fact.into(),
+                    value: true,
+                },
+                NarrativeWrite::MarkNpcMet {
+                    character_id: entered.character,
+                    npc_authored: npc.into(),
+                },
+                NarrativeWrite::MarkDialogueHeard {
+                    character_id: entered.character,
+                    npc_content_id: npc_id,
+                    beat_id,
+                },
+            ],
+            learned: if learn_dash {
+                vec![LearnedAbilityWrite {
+                    character_id: entered.character,
+                    ability_content_id: dash,
+                }]
+            } else {
+                Vec::new()
+            },
+            reserved_uses: Vec::new(),
+        };
+        let result = pg
+            .service
+            .commit_durable_leased(&command, Some(&lease))
+            .unwrap();
+        let next = result
+            .revisions
+            .iter()
+            .find(|(id, _)| *id == entered.character)
+            .unwrap()
+            .1;
+        if let Some(binding) = pg.owner.bindings.get_mut(&entered.connection) {
+            binding.committed_revision = next;
+            binding.persistence_revision = next;
+        }
+    }
+
+    fn admit_character(
+        pg: &mut Pg,
+        login: &str,
+        character: CharacterId,
+    ) -> (
+        Entered,
+        tokio::sync::mpsc::Receiver<ServerControl>,
+    ) {
+        let login = DevLogin::parse(login).unwrap();
+        let admission = pg.service.admit(&login, character).unwrap();
+        let SessionAdmission::Granted {
+            authority: Some(lease),
+            restore,
+        } = admission
+        else {
+            panic!("expected granted admission for {character:?}");
+        };
+        let connection = ConnectionId::from_raw(pg.next_connection);
+        pg.next_connection += 1;
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        pg.owner
+            .enter_restored(
+                connection,
+                *restore,
+                Some(lease.clone()),
+                None,
+                Some(tx),
+                None,
+            )
+            .unwrap();
+        let actor = pg.owner.entity_of(connection).unwrap();
+        (
+            Entered {
+                connection,
+                character,
+                lease,
+                actor,
+            },
+            rx,
+        )
+    }
+
+    fn inventory_ids(owner: &GameplayOwner, actor: purgatory_simulation::EntityId) -> Vec<ItemInstanceId> {
+        owner
+            .world()
+            .inventory_snapshot(actor)
+            .into_iter()
+            .map(|(_, item, _)| item)
+            .collect()
+    }
+
+    fn channel_inventory_ids(
+        rx: &mut tokio::sync::mpsc::Receiver<ServerControl>,
+    ) -> Vec<ItemInstanceId> {
+        let mut ids = Vec::new();
+        while let Ok(message) = rx.try_recv() {
+            if let ServerControl::Inventory(snapshot) = message {
+                ids = snapshot
+                    .entries
+                    .iter()
+                    .map(|entry| entry.item_instance_id)
+                    .collect();
+            }
+        }
+        ids
+    }
+
+    #[test]
+    #[ignore]
+    fn postgres_12c_c3_same_account_characters_stay_isolated_across_switch() {
+        with_db(|pg| {
+            let first = pg.enter("Mira");
+            let bag = pg.place_item(&first, headwear(), 0, 1);
+            let weapon = pg.place_item(&first, sword(), 1, 2);
+            pg.owner.apply_input(InputUpdate::Equip {
+                connection_id: first.connection,
+                request: EquipRequest {
+                    seq: 1,
+                    slot: purgatory_simulation::EquipmentSlot::Weapon as u8,
+                    item_instance_id: weapon,
+                },
+            });
+            pg.settle_next();
+            commit_private_narrative(
+                pg,
+                &first,
+                "c3.mira.fact",
+                "npc.welcome.traveler_stayed",
+                true,
+            );
+            assert!(pg.owner.world_mut().apply_damage(first.actor, 4.0));
+            let mira_hp = live_hp(&pg.owner, first.actor);
+            let sibling = pg.service.create_character(&pg.login, "Nia").unwrap();
+            assert!(matches!(
+                pg.service.admit(&pg.login, sibling.character_id).unwrap(),
+                SessionAdmission::Held
+            ));
+            let mira = first.character;
+            commit_logout(pg, &first);
+
+            let (second, mut second_rx) = admit_character(pg, "dev.local", sibling.character_id);
+            assert!(inventory_ids(&pg.owner, second.actor).is_empty());
+            assert!(!pg.owner.world().inventory_contains(second.actor, bag));
+            assert!(!pg.owner.world().inventory_contains(second.actor, weapon));
+            assert!(
+                pg.owner
+                    .world()
+                    .equipped_instance(second.actor, purgatory_simulation::EquipmentSlot::Weapon)
+                    .is_none()
+            );
+            assert!(!pg.owner.world().ability_granted(second.actor, dash_id()));
+            assert!(!pg.owner.narrative.fact(second.actor, "c3.mira.fact"));
+            assert!(!pg.owner.narrative.npc_met(second.actor, "npc.welcome.traveler_stayed"));
+            let (npc_id, _, beat_index) = traveler_dialogue(pg);
+            assert!(!pg.owner.narrative.dialogue_heard(second.actor, npc_id, beat_index));
+            assert!((live_hp(&pg.owner, second.actor) - mira_hp).abs() > 1.0);
+            let second_seen = channel_inventory_ids(&mut second_rx);
+            assert!(!second_seen.contains(&bag) && !second_seen.contains(&weapon));
+
+            let nia_bag = pg.place_item(&second, headwear(), 0, 3);
+            commit_private_narrative(
+                pg,
+                &second,
+                "c3.nia.fact",
+                "npc.welcome.workshop_craftsperson",
+                false,
+            );
+            assert!(pg.owner.world_mut().apply_damage(second.actor, 7.0));
+            let nia_hp = live_hp(&pg.owner, second.actor);
+            let nia = second.character;
+            commit_logout(pg, &second);
+
+            let (mira_back, mut mira_rx) = admit_character(pg, "dev.local", mira);
+            assert!(pg.owner.world().inventory_contains(mira_back.actor, bag));
+            assert_eq!(
+                pg.owner.world().equipped_instance(
+                    mira_back.actor,
+                    purgatory_simulation::EquipmentSlot::Weapon,
+                ),
+                Some(weapon)
+            );
+            assert!(!pg.owner.world().inventory_contains(mira_back.actor, nia_bag));
+            assert!(pg.owner.world().ability_granted(mira_back.actor, dash_id()));
+            assert!(pg.owner.narrative.fact(mira_back.actor, "c3.mira.fact"));
+            assert!(!pg.owner.narrative.fact(mira_back.actor, "c3.nia.fact"));
+            assert!(pg.owner.narrative.npc_met(mira_back.actor, "npc.welcome.traveler_stayed"));
+            assert!(!pg
+                .owner
+                .narrative
+                .npc_met(mira_back.actor, "npc.welcome.workshop_craftsperson"));
+            assert!(pg.owner.narrative.dialogue_heard(mira_back.actor, npc_id, beat_index));
+            assert!((live_hp(&pg.owner, mira_back.actor) - mira_hp).abs() < 1e-3);
+            let mira_seen = channel_inventory_ids(&mut mira_rx);
+            assert!(mira_seen.contains(&bag));
+            assert!(!mira_seen.contains(&nia_bag));
+            commit_logout(pg, &mira_back);
+
+            let (nia_back, mut nia_rx) = admit_character(pg, "dev.local", nia);
+            assert!(pg.owner.world().inventory_contains(nia_back.actor, nia_bag));
+            assert!(!pg.owner.world().inventory_contains(nia_back.actor, bag));
+            assert!(!pg.owner.world().inventory_contains(nia_back.actor, weapon));
+            assert!(!pg.owner.world().ability_granted(nia_back.actor, dash_id()));
+            assert!(pg.owner.narrative.fact(nia_back.actor, "c3.nia.fact"));
+            assert!(!pg.owner.narrative.fact(nia_back.actor, "c3.mira.fact"));
+            assert!(pg.owner.narrative.npc_met(nia_back.actor, "npc.welcome.workshop_craftsperson"));
+            assert!(!pg.owner.narrative.npc_met(nia_back.actor, "npc.welcome.traveler_stayed"));
+            assert!((live_hp(&pg.owner, nia_back.actor) - nia_hp).abs() < 1e-3);
+            let nia_seen = channel_inventory_ids(&mut nia_rx);
+            assert!(nia_seen.contains(&nia_bag));
+            assert!(!nia_seen.contains(&bag) && !nia_seen.contains(&weapon));
+        });
+    }
+
+    #[test]
+    #[ignore]
+    fn postgres_12c_c3_simultaneous_accounts_and_reconnect_stay_isolated() {
+        with_db(|pg| {
+            let alice = pg.enter_as("c3.alice", "AliceOne");
+            let bob = pg.enter_as("c3.bob", "BobOne");
+            let alice_bag = pg.place_item(&alice, headwear(), 0, 11);
+            let bob_weapon = pg.place_item(&bob, sword(), 0, 12);
+            pg.owner.apply_input(InputUpdate::Equip {
+                connection_id: bob.connection,
+                request: EquipRequest {
+                    seq: 1,
+                    slot: purgatory_simulation::EquipmentSlot::Weapon as u8,
+                    item_instance_id: bob_weapon,
+                },
+            });
+            pg.settle_next();
+            commit_private_narrative(
+                pg,
+                &alice,
+                "c3.alice.fact",
+                "npc.welcome.traveler_stayed",
+                true,
+            );
+            commit_private_narrative(
+                pg,
+                &bob,
+                "c3.bob.fact",
+                "npc.welcome.workshop_craftsperson",
+                false,
+            );
+            assert!(pg.owner.world_mut().apply_damage(alice.actor, 3.0));
+            assert!(pg.owner.world_mut().apply_damage(bob.actor, 6.0));
+            let alice_hp = live_hp(&pg.owner, alice.actor);
+            let bob_hp = live_hp(&pg.owner, bob.actor);
+            assert!((alice_hp - bob_hp).abs() > 1.0);
+
+            assert!(pg.owner.world().inventory_contains(alice.actor, alice_bag));
+            assert!(!pg.owner.world().inventory_contains(alice.actor, bob_weapon));
+            assert!(pg.owner.world().inventory_contains(bob.actor, bob_weapon)
+                || pg.owner.world().equipped_instance(
+                    bob.actor,
+                    purgatory_simulation::EquipmentSlot::Weapon,
+                ) == Some(bob_weapon));
+            assert!(!pg.owner.world().inventory_contains(bob.actor, alice_bag));
+            assert_ne!(
+                pg.owner.world().equipped_instance(
+                    alice.actor,
+                    purgatory_simulation::EquipmentSlot::Weapon,
+                ),
+                Some(bob_weapon)
+            );
+
+            let (alice_tx, mut alice_rx) = tokio::sync::mpsc::channel(16);
+            let (bob_tx, mut bob_rx) = tokio::sync::mpsc::channel(16);
+            pg.owner.bindings.get_mut(&alice.connection).unwrap().interact = Some(alice_tx);
+            pg.owner.bindings.get_mut(&bob.connection).unwrap().interact = Some(bob_tx);
+            pg.owner.send_inventory_snapshot(alice.connection);
+            pg.owner.send_inventory_snapshot(bob.connection);
+            pg.owner.send_ability_grants(alice.connection);
+            pg.owner.send_ability_grants(bob.connection);
+            let alice_seen = channel_inventory_ids(&mut alice_rx);
+            let bob_seen = channel_inventory_ids(&mut bob_rx);
+            assert!(alice_seen.contains(&alice_bag));
+            assert!(!alice_seen.contains(&bob_weapon));
+            assert!(bob_seen.contains(&bob_weapon) || bob_seen.is_empty());
+            assert!(!bob_seen.contains(&alice_bag));
+
+            let bob_login = DevLogin::parse("c3.bob").unwrap();
+            assert!(matches!(
+                pg.service.admit(&bob_login, alice.character).unwrap(),
+                SessionAdmission::NotOwned
+            ));
+            assert!(
+                pg.service
+                    .load_owned_character(&bob_login, alice.character)
+                    .unwrap()
+                    .is_none()
+            );
+            let alice_login = DevLogin::parse("c3.alice").unwrap();
+            assert!(matches!(
+                pg.service.admit(&alice_login, bob.character).unwrap(),
+                SessionAdmission::NotOwned
+            ));
+
+            let alice_character = alice.character;
+            let bob_character = bob.character;
+            commit_logout(pg, &alice);
+            let (alice_again, mut alice_again_rx) =
+                admit_character(pg, "c3.alice", alice_character);
+            assert!(pg.owner.world().inventory_contains(alice_again.actor, alice_bag));
+            assert!(!pg.owner.world().inventory_contains(alice_again.actor, bob_weapon));
+            assert!(pg.owner.narrative.fact(alice_again.actor, "c3.alice.fact"));
+            assert!(!pg.owner.narrative.fact(alice_again.actor, "c3.bob.fact"));
+            assert!((live_hp(&pg.owner, alice_again.actor) - alice_hp).abs() < 1e-3);
+            assert!((live_hp(&pg.owner, bob.actor) - bob_hp).abs() < 1e-3);
+            let restored = channel_inventory_ids(&mut alice_again_rx);
+            assert!(restored.contains(&alice_bag));
+            assert!(!restored.contains(&bob_weapon));
+            assert!(pg.owner.entity_of(alice.connection).is_none());
+
+            commit_logout(pg, &bob);
+            let (bob_again, mut bob_again_rx) = admit_character(pg, "c3.bob", bob_character);
+            assert_eq!(
+                pg.owner.world().equipped_instance(
+                    bob_again.actor,
+                    purgatory_simulation::EquipmentSlot::Weapon,
+                ),
+                Some(bob_weapon)
+            );
+            assert!(!pg.owner.world().inventory_contains(bob_again.actor, alice_bag));
+            assert!(pg.owner.narrative.fact(bob_again.actor, "c3.bob.fact"));
+            assert!(!pg.owner.narrative.fact(bob_again.actor, "c3.alice.fact"));
+            assert!(!pg.owner.world().ability_granted(bob_again.actor, dash_id()));
+            assert!((live_hp(&pg.owner, bob_again.actor) - bob_hp).abs() < 1e-3);
+            let bob_restored = channel_inventory_ids(&mut bob_again_rx);
+            assert!(!bob_restored.contains(&alice_bag));
+        });
+    }
+
+    #[test]
+    #[ignore]
+    fn postgres_12c_c3_reconnect_does_not_replay_previous_session_notices() {
+        with_db(|pg| {
+            let alice = pg.enter_as("c3.alice", "AliceTwo");
+            let bag = pg.place_item(&alice, headwear(), 0, 21);
+            let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+            pg.owner.bindings.get_mut(&alice.connection).unwrap().interact = Some(tx.clone());
+            fill_interact(&tx, 8);
+            pg.owner.apply_input(InputUpdate::Pickup {
+                connection_id: alice.connection,
+                request: PickupRequest {
+                    seq: 1,
+                    target: WireEntityId {
+                        index: u32::MAX,
+                        generation: 1,
+                    },
+                },
+            });
+            assert!(
+                !pg.owner
+                    .bindings
+                    .get(&alice.connection)
+                    .unwrap()
+                    .pending_owner_notices
+                    .is_empty()
+            );
+            let character = alice.character;
+            let previous = alice.connection;
+            commit_logout(pg, &alice);
+            assert!(pg.owner.entity_of(previous).is_none());
+            let (again, mut again_rx) = admit_character(pg, "c3.alice", character);
+            let mut saw_old_reject = false;
+            let mut saw_bag = false;
+            while let Ok(message) = again_rx.try_recv() {
+                match message {
+                    ServerControl::Item(ServerItem::PickupRejected { seq: 1, .. }) => {
+                        saw_old_reject = true;
+                    }
+                    ServerControl::Inventory(snapshot) => {
+                        saw_bag = snapshot
+                            .entries
+                            .iter()
+                            .any(|entry| entry.item_instance_id == bag);
+                    }
+                    _ => {}
+                }
+            }
+            assert!(!saw_old_reject, "previous-session private outcome survived reconnect");
+            assert!(saw_bag, "reconnect must deliver the restored owner inventory");
+            assert!(
+                pg.owner
+                    .bindings
+                    .get(&again.connection)
+                    .unwrap()
+                    .pending_owner_notices
+                    .is_empty()
+            );
+            let _ = drain_interact(&mut rx);
         });
     }
