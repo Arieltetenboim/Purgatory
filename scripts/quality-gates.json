@@ -2,6 +2,7 @@
   "profiles": [
     {"name": "full", "description": "Complete workspace and authoring checks", "steps": ["fmt", "check", "clippy", "tests", "character-lab", "assets", "items", "mobs", "chart", "npcs", "load", "validate"]},
     {"name": "character", "description": "Character rig, animation, client presentation and Character Lab", "steps": ["character-lab", "rig", "character-client", "character-contract"]},
+    {"name": "character-visual", "description": "Export arm density PNG pairs for visual review", "steps": ["density-export"]},
     {"name": "character-lab", "description": "Character Lab export and runtime parity", "steps": ["character-lab"]},
     {"name": "assets", "description": "Asset Slicer geometry and export", "steps": ["assets"]},
     {"name": "items", "description": "Item Lab and shared drop chart", "steps": ["items", "chart"]},
@@ -32,6 +33,7 @@
     "chart": ["Shared drop chart", "node", "tools/test_authoring_chart.mjs"],
     "validate": ["Content validation", "cargo", "run", "-p", "purgatory-content-validator", "-q"],
     "rig": ["Rig and animation", "cargo", "test", "-p", "purgatory-skeleton", "-p", "purgatory-character-presentation", "-p", "purgatory-animation", "-p", "purgatory-animation-lab"],
+    "density-export": ["Export density comparison PNGs", "cargo-filter", "-p", "purgatory-client", "--bin", "purgatory-client", "export_character_density_comparison", "--", "--ignored"],
     "character-contract": ["Character Lab generated contract", "cargo-filter", "-p", "purgatory-dev-hub", "--bin", "purgatory-dev-hub", "authoring_template::"],
     "character-client": ["Client character presentation and skeleton debug", "cargo-filter", "-p", "purgatory-client", "--bin", "purgatory-client", "--", "character", "skeleton_debug"],
     "maps": ["Map Lab compiler and editor", "cargo", "test", "-p", "purgatory-map-lab"],

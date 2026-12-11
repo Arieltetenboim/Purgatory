@@ -17,6 +17,7 @@ On Linux or macOS use `./scripts/check.sh` with the same arguments. On Windows t
 | --- | --- |
 | `character-lab` | Character Lab assembly, atlas generation, template conversion and preview/export parity. Fast JavaScript-only check. |
 | `character` | Rig, animation, Animation Lab, character presentation, client character assets and skeleton debugging. Includes Character Lab. Inspect the in-game result for art or pose changes. |
+| `character-visual` | Export five dense/selected arm raster pairs to `target/quality/character-density/` for visual review. Export success confirms file generation. The regular character gate tests numeric mesh and texture-coordinate tolerances. |
 | `assets` | Asset Slicer geometry and export. Combine with `character` when a change affects both tools. |
 | `items`, `mobs`, `npcs` | Item Lab and Mob Lab include their shared drop chart. NPC Lab checks its own authoring, pools and preview. Add `content` for changed authored files. |
 | `gameplay`, `network`, `persistence` | Simulation and server, protocol and network consumers, or offline storage and server tests respectively. For changes to wire behavior in the client, also select `client`. |
