@@ -9,18 +9,21 @@ use purgatory_protocol::{
     ClientControl, ConnectionId, DevSetChannel, DisconnectReasonCode, HANDSHAKE_TIMEOUT, Hello,
     InteractRejectReason, MoveAxis, PROTOCOL_VERSION, PortalActivate, ReplicatedKind,
     ReplicationFrame, ReplicationRecord, ServerControl, ServerInteract, WireEntityId,
-    decode_replication_frame, decode_server_control, encode_client_control, encode_frame,
-    peek_frame_len, peek_gameplay_frame_len,
+    decode_server_control, encode_client_control, encode_frame, peek_frame_len,
 };
 
 use crate::behavior::{BotBehavior, BotProfile};
 use crate::client_build;
 use crate::roles::{BotRole, ReplicaView};
+use crate::stream_reader::{
+    ControlRead, Poll, ReadError, SnapshotRead, StreamReader, spawn_control_reader,
+    spawn_replication_reader,
+};
 
-/// Non-blocking poll so the single-threaded controller cannot stall.
+/// Non-blocking uni-stream accept so the single-threaded controller cannot stall.
+/// Frame reads do not use a timeout: each receive stream has a reader task and
+/// the controller polls it without blocking (see [`crate::stream_reader`]).
 pub const STREAM_POLL_TIMEOUT: Duration = Duration::from_millis(1);
-/// Payload `read_exact` must not block other bots past the idle timeout.
-pub const SNAPSHOT_PAYLOAD_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionState {
@@ -62,12 +65,14 @@ pub struct BotSession {
     pub local_entity: Option<WireEntityId>,
     pub previous_local_entity: Option<WireEntityId>,
     pub last_disconnect: Option<DisconnectReasonCode>,
+    /// Server detail text from the last `Disconnect`, for example `dev-commands`.
+    pub last_disconnect_detail: Option<String>,
     pub visible_portals: Vec<WireEntityId>,
     pub replica: ReplicaView,
     connection: Option<Connection>,
     send_stream: Option<SendStream>,
-    control_recv: Option<RecvStream>,
-    snapshot_recv: Option<RecvStream>,
+    control_recv: Option<StreamReader<ControlRead>>,
+    snapshot_recv: Option<StreamReader<SnapshotRead>>,
     /// Client-owned connect-attempt start (not a server timestamp).
     pub attempt_to_quic_ready_us: Option<u64>,
     pub quic_ready_to_welcome_us: Option<u64>,
@@ -88,6 +93,7 @@ impl BotSession {
             local_entity: None,
             previous_local_entity: None,
             last_disconnect: None,
+            last_disconnect_detail: None,
             visible_portals: Vec::new(),
             replica: ReplicaView::default(),
             connection: None,
@@ -135,6 +141,7 @@ impl BotSession {
         self.state = SessionState::Connecting;
         self.login = dev_login.to_string();
         self.last_disconnect = None;
+        self.last_disconnect_detail = None;
         self.previous_local_entity = self.local_entity.take();
         self.local_entity = None;
         self.visible_portals.clear();
@@ -224,7 +231,7 @@ impl BotSession {
                 self.connection_id = Some(ready.connection_id);
                 self.connection = Some(connection);
                 self.send_stream = Some(send);
-                self.control_recv = Some(recv);
+                self.control_recv = Some(spawn_control_reader(recv));
                 self.state = SessionState::Connected;
                 Ok(())
             }
@@ -236,7 +243,7 @@ impl BotSession {
                 self.connection_id = Some(welcome.connection_id);
                 self.connection = Some(connection);
                 self.send_stream = Some(send);
-                self.control_recv = Some(recv);
+                self.control_recv = Some(spawn_control_reader(recv));
                 self.state = SessionState::Connected;
                 self.quic_ready_to_welcome_us = Some(us(quic_ready.elapsed()));
                 self.attempt_to_welcome_us = Some(us(attempt.elapsed()));
@@ -244,6 +251,7 @@ impl BotSession {
             }
             ServerControl::Disconnect(reason) => {
                 self.last_disconnect = Some(reason.code);
+                self.last_disconnect_detail = Some(reason.detail.clone());
                 self.state = SessionState::Failed;
                 Err(format!("server rejected: {}", reason.code))
             }
@@ -294,7 +302,7 @@ impl BotSession {
         let conn = self.connection.as_ref().ok_or("not connected")?;
         match tokio::time::timeout(STREAM_POLL_TIMEOUT, conn.accept_uni()).await {
             Ok(Ok(stream)) => {
-                self.snapshot_recv = Some(stream);
+                self.snapshot_recv = Some(spawn_replication_reader(stream));
                 Ok(())
             }
             Ok(Err(e)) => Err(format!("accept uni: {e}")),
@@ -315,35 +323,22 @@ impl BotSession {
     }
 
     pub async fn poll_snapshot(&mut self) -> Result<Option<ReplicationFrame>, String> {
-        let Some(recv) = self.snapshot_recv.as_mut() else {
+        let Some(reader) = self.snapshot_recv.as_mut() else {
             return Ok(None);
         };
-
-        let mut prefix = [0u8; 4];
-        match tokio::time::timeout(STREAM_POLL_TIMEOUT, recv.read_exact(&mut prefix)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => {
+        let frame = match reader.try_recv() {
+            Poll::Empty => return Ok(None),
+            Poll::Ended | Poll::Ready(Err(ReadError::Closed)) => {
                 self.snapshot_recv = None;
                 return Ok(None);
             }
-            Err(_) => return Ok(None),
-        }
-
-        let len = peek_gameplay_frame_len(&prefix).map_err(|_| "framing broken")?;
-        let mut payload = vec![0u8; len as usize];
-        match tokio::time::timeout(SNAPSHOT_PAYLOAD_TIMEOUT, recv.read_exact(&mut payload)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
+            Poll::Ready(Err(ReadError::Broken(e))) => {
                 self.snapshot_recv = None;
-                return Err(format!("read snapshot payload: {e}"));
+                return Err(e);
             }
-            Err(_) => {
-                self.snapshot_recv = None;
-                return Err("snapshot payload timeout".into());
-            }
-        }
-
-        let frame = decode_replication_frame(&payload).map_err(|e| format!("decode frame: {e}"))?;
+            Poll::Ready(Err(ReadError::Undecodable(e))) => return Err(e),
+            Poll::Ready(Ok(frame)) => frame,
+        };
 
         self.metrics.snapshots_received += 1;
         self.metrics.last_snapshot_at = Some(Instant::now());
@@ -378,27 +373,20 @@ impl BotSession {
             return Ok(poll);
         };
 
-        let mut prefix = [0u8; 4];
-        match tokio::time::timeout(STREAM_POLL_TIMEOUT, recv.read_exact(&mut prefix)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => {
+        let message = match recv.try_recv() {
+            Poll::Empty => return Ok(poll),
+            Poll::Ended | Poll::Ready(Err(ReadError::Closed)) => {
                 self.control_recv = None;
                 return Ok(poll);
             }
-            Err(_) => return Ok(poll),
-        }
+            Poll::Ready(Err(ReadError::Broken(e) | ReadError::Undecodable(e))) => return Err(e),
+            Poll::Ready(Ok(message)) => message,
+        };
 
-        let len = peek_frame_len(&prefix).map_err(|e| format!("peek len: {e}"))?;
-        let mut payload = vec![0u8; len as usize];
-        match tokio::time::timeout(SNAPSHOT_PAYLOAD_TIMEOUT, recv.read_exact(&mut payload)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => return Err(format!("read control payload: {e}")),
-            Err(_) => return Err("control payload timeout".into()),
-        }
-
-        match decode_server_control(&payload).map_err(|e| format!("decode control: {e}"))? {
+        match message {
             ServerControl::Disconnect(reason) => {
                 self.last_disconnect = Some(reason.code);
+                self.last_disconnect_detail = Some(reason.detail);
                 poll.disconnected = true;
             }
             ServerControl::Interact(ServerInteract::Rejected { reason, .. }) => {
@@ -464,6 +452,13 @@ impl BotSession {
         Ok(())
     }
 
+    /// DEV-only channel switch. The server accepts it only when built with
+    /// its `dev-commands` feature (on by default). A server built with
+    /// `--no-default-features` answers with `Disconnect(UnexpectedMessage,
+    /// "dev-commands")` and closes the connection; the next
+    /// [`Self::poll_control`] reports that disconnect and
+    /// [`Self::disconnect_summary`] names the cause. No bot scenario sends this
+    /// today, and the protocol has no capability flag to check beforehand.
     pub async fn send_dev_set_channel(&mut self, channel: u32) -> Result<(), String> {
         let Some(send) = self.send_stream.as_mut() else {
             return Err("not connected".into());
@@ -488,6 +483,18 @@ impl BotSession {
         self.close_and_wait(Duration::from_millis(200)).await;
         self.connect_with_login(endpoint, server, &login).await?;
         Ok(())
+    }
+
+    /// Human-readable cause of the last server `Disconnect`, including the
+    /// server's detail text (for example `unexpected message (dev-commands)`
+    /// when a DEV command reached a server built without `dev-commands`).
+    #[must_use]
+    pub fn disconnect_summary(&self) -> String {
+        match (&self.last_disconnect, &self.last_disconnect_detail) {
+            (Some(code), Some(detail)) if !detail.is_empty() => format!("{code} ({detail})"),
+            (Some(code), _) => code.to_string(),
+            (None, _) => "connection closed".to_string(),
+        }
     }
 
     #[must_use]
@@ -532,6 +539,9 @@ async fn write_client_control(send: &mut SendStream, msg: &ClientControl) -> Res
         .map_err(|e| format!("write: {e}"))
 }
 
+/// Handshake-only sequential read. Its callers wrap it in a timeout whose
+/// expiry abandons the whole connection, so a frame cut short there is never
+/// read again. Live polling uses [`crate::stream_reader`] instead.
 async fn read_server_control(recv: &mut RecvStream) -> Result<ServerControl, String> {
     let mut prefix = [0u8; 4];
     recv.read_exact(&mut prefix)
@@ -552,7 +562,18 @@ mod tests {
     #[test]
     fn stream_timeouts_are_shorter_than_idle() {
         assert!(STREAM_POLL_TIMEOUT < Duration::from_secs(1));
-        assert!(SNAPSHOT_PAYLOAD_TIMEOUT < purgatory_protocol::IDLE_TIMEOUT);
-        assert!(SNAPSHOT_PAYLOAD_TIMEOUT > STREAM_POLL_TIMEOUT);
+        assert!(STREAM_POLL_TIMEOUT < purgatory_protocol::IDLE_TIMEOUT);
+    }
+
+    #[test]
+    fn disconnect_summary_names_the_dev_commands_gate() {
+        let mut session = BotSession::new(1, BotProfile::Idle, 0);
+        assert_eq!(session.disconnect_summary(), "connection closed");
+        session.last_disconnect = Some(DisconnectReasonCode::UnexpectedMessage);
+        session.last_disconnect_detail = Some("dev-commands".into());
+        assert_eq!(
+            session.disconnect_summary(),
+            format!("{} (dev-commands)", DisconnectReasonCode::UnexpectedMessage)
+        );
     }
 }

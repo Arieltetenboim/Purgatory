@@ -1353,7 +1353,10 @@ impl Controller {
                             self.persistent_unexpected_disconnects =
                                 self.persistent_unexpected_disconnects.saturating_add(1);
                         }
-                        failed_ids.push((id, "server disconnect".into()));
+                        failed_ids.push((
+                            id,
+                            format!("server disconnect: {}", session.disconnect_summary()),
+                        ));
                         continue;
                     }
                 }
