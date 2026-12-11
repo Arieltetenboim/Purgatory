@@ -4,6 +4,7 @@
 //! Malformed requests never panic; they increment a counter and are ignored.
 //! Missed polls are the harness's problem — this side only answers when asked.
 
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -188,8 +189,8 @@ async fn build_snapshot(ctx: &MetricsExportCtx) -> LoadMetricsV1 {
 
 /// Ring buffer of recent tick samples for percentile export.
 pub struct TickSampleRing {
-    work_us: Vec<u64>,
-    lateness_us: Vec<u64>,
+    work_us: VecDeque<u64>,
+    lateness_us: VecDeque<u64>,
     cap: usize,
 }
 
@@ -197,8 +198,8 @@ impl TickSampleRing {
     #[must_use]
     pub fn new(cap: usize) -> Self {
         Self {
-            work_us: Vec::with_capacity(cap),
-            lateness_us: Vec::with_capacity(cap),
+            work_us: VecDeque::with_capacity(cap),
+            lateness_us: VecDeque::with_capacity(cap),
             cap: cap.max(1),
         }
     }
@@ -207,11 +208,11 @@ impl TickSampleRing {
         let w = u64::try_from(work.as_micros()).unwrap_or(u64::MAX);
         let l = u64::try_from(lateness.as_micros()).unwrap_or(u64::MAX);
         if self.work_us.len() >= self.cap {
-            self.work_us.remove(0);
-            self.lateness_us.remove(0);
+            self.work_us.pop_front();
+            self.lateness_us.pop_front();
         }
-        self.work_us.push(w);
-        self.lateness_us.push(l);
+        self.work_us.push_back(w);
+        self.lateness_us.push_back(l);
     }
 
     pub fn publish(&self, stats: &ServerNetStats) {
@@ -234,8 +235,8 @@ impl TickSampleRing {
     }
 }
 
-fn percentiles(samples: &[u64]) -> (u64, u64, u64, u64, u64) {
-    let mut sorted = samples.to_vec();
+fn percentiles(samples: &VecDeque<u64>) -> (u64, u64, u64, u64, u64) {
+    let mut sorted: Vec<u64> = samples.iter().copied().collect();
     sorted.sort_unstable();
     let n = sorted.len();
     let mean = sorted.iter().sum::<u64>() / n as u64;
@@ -258,7 +259,7 @@ mod tests {
 
     #[test]
     fn percentiles_basic() {
-        let samples: Vec<u64> = (1..=100).collect();
+        let samples: VecDeque<u64> = (1..=100).collect();
         let (mean, p50, p95, p99, max) = percentiles(&samples);
         assert!((50..=51).contains(&mean));
         // Nearest-rank: round((n-1)*p) on 0-based indices → p50 index 50 → value 51.
