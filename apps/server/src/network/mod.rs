@@ -99,6 +99,20 @@ pub(crate) fn install_crypto_provider() -> Result<(), String> {
     Ok(())
 }
 
+/// Entropy for `World::with_item_mint_epoch`: wall clock mixed with the process
+/// id. Lives here (composition root) because the simulation crate must not
+/// read the clock. Durable non-reuse across restarts comes from the reserved
+/// id ranges, not from this epoch.
+fn item_mint_epoch() -> u32 {
+    let nanos = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(duration) => duration.as_nanos(),
+        Err(_) => 1,
+    };
+    let mixed = nanos ^ (u128::from(std::process::id()) << 32);
+    let folded = (mixed as u64) ^ ((mixed >> 64) as u64);
+    ((folded & 0xffff_ffff) as u32).max(1)
+}
+
 fn spawn_id_replenish(
     owner: &mut gameplay::GameplayOwner,
     persist: &persist::PersistenceHandle,

@@ -1,7 +1,6 @@
 //! Authoritative runtime item state owned by simulation [`crate::World`].
 
 use std::collections::HashMap;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::entity::EntityId;
 use purgatory_common::{ContentId, ItemInstanceId};
@@ -73,19 +72,33 @@ pub(crate) struct ItemRuntimeState {
     next_counter: u32,
 }
 
+/// Mint epoch for a [`World`](crate::World) that was not given one. Fixed so the
+/// simulation never reads the wall clock or process state; the server
+/// composition root injects an unpredictable epoch via
+/// [`ItemRuntimeState::with_mint_epoch`] (`World::with_item_mint_epoch`).
+const DEFAULT_MINT_EPOCH: u32 = 1;
+
 impl Default for ItemRuntimeState {
     fn default() -> Self {
-        Self {
-            records: HashMap::new(),
-            world_drops: HashMap::new(),
-            inventories: HashMap::new(),
-            mint_epoch: initial_mint_epoch(),
-            next_counter: 1,
-        }
+        Self::with_mint_epoch(DEFAULT_MINT_EPOCH)
     }
 }
 
 impl ItemRuntimeState {
+    /// Empty state minting ids as `(epoch << 32) | counter`. Epoch `0` is
+    /// reserved and is coerced to `1`, matching the rollover rule in
+    /// [`Self::mint_item_instance_id`].
+    #[must_use]
+    pub(crate) fn with_mint_epoch(epoch: u32) -> Self {
+        Self {
+            records: HashMap::new(),
+            world_drops: HashMap::new(),
+            inventories: HashMap::new(),
+            mint_epoch: epoch.max(1),
+            next_counter: 1,
+        }
+    }
+
     #[must_use]
     pub(crate) fn len(&self) -> usize {
         self.records.len()
@@ -584,12 +597,42 @@ impl ItemRuntimeState {
     }
 }
 
-fn initial_mint_epoch() -> u32 {
-    let nanos = match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(duration) => duration.as_nanos(),
-        Err(_) => 1,
-    };
-    let mixed = nanos ^ (u128::from(std::process::id()) << 32);
-    let folded = (mixed as u64) ^ ((mixed >> 64) as u64);
-    ((folded & 0xffff_ffff) as u32).max(1)
+#[cfg(test)]
+mod mint_epoch_tests {
+    use super::*;
+
+    #[test]
+    fn default_epoch_is_deterministic() {
+        let mut a = ItemRuntimeState::default();
+        let mut b = ItemRuntimeState::default();
+        for _ in 0..4 {
+            assert_eq!(a.mint_item_instance_id(), b.mint_item_instance_id());
+        }
+        assert_eq!(
+            ItemRuntimeState::default().mint_item_instance_id().raw(),
+            (u64::from(DEFAULT_MINT_EPOCH) << 32) | 1
+        );
+    }
+
+    #[test]
+    fn injected_epoch_lands_in_high_bits_and_counter_increments() {
+        let mut state = ItemRuntimeState::with_mint_epoch(0xABCD_0001);
+        let first = state.mint_item_instance_id().raw();
+        let second = state.mint_item_instance_id().raw();
+        assert_eq!(first, (0xABCD_0001_u64 << 32) | 1);
+        assert_eq!(second, (0xABCD_0001_u64 << 32) | 2);
+    }
+
+    #[test]
+    fn zero_epoch_is_coerced_to_one() {
+        let mut state = ItemRuntimeState::with_mint_epoch(0);
+        assert_eq!(state.mint_item_instance_id().raw() >> 32, 1);
+    }
+
+    #[test]
+    fn different_epochs_never_collide_at_same_counter() {
+        let mut a = ItemRuntimeState::with_mint_epoch(7);
+        let mut b = ItemRuntimeState::with_mint_epoch(8);
+        assert_ne!(a.mint_item_instance_id(), b.mint_item_instance_id());
+    }
 }

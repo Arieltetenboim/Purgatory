@@ -1524,7 +1524,7 @@ impl GameplayOwner {
 
     #[must_use]
     pub fn with_registry(registry: ContentRegistry) -> Self {
-        let mut world = World::new();
+        let mut world = World::with_item_mint_epoch(super::item_mint_epoch());
         instantiate_startup_maps(&mut world, &registry);
         #[cfg(test)]
         install_map1_test_interaction_fixtures(&mut world, &registry);
