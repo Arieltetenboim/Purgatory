@@ -33,6 +33,7 @@ mod session;
 mod snapshot;
 mod stats;
 mod tick_domains;
+mod tick_histogram;
 
 pub use config::ServerEndpointConfig;
 
@@ -404,6 +405,11 @@ async fn finish_shutdown(
             .summary(active, bound.inflight_tasks.load(Ordering::Relaxed), peak,)
     );
     owner.flush_persistent_snapshots();
+    let run = domains.run_tick_percentiles();
+    println!(
+        "PURGATORY tick histogram run ticks={} mean_ms={:.3} p50_ms={:.3} p95_ms={:.3} p99_ms={:.3} p999_ms={:.3} max_ms={:.3}",
+        run.count, run.mean_ms, run.p50_ms, run.p95_ms, run.p99_ms, run.p999_ms, run.max_ms
+    );
     domains.force_write();
     let _ = stop_channel_tx.send(true);
     let status = persist.clone().shutdown(timeout, held_channel).await;
