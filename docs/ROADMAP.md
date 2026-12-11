@@ -127,6 +127,12 @@ HP, and a valid restore location. See
 [`PHASE_12_C4_MAP_CHANNEL.md`](PHASE_12_C4_MAP_CHANNEL.md). This is not a
 Phase 12 exit.
 
+C5 records a disposable `pg_dump` backup and verified restore of committed
+character state, including recognition of a backup that lacks a later
+acknowledged command. See
+[`PHASE_12_C5_BACKUP_RESTORE.md`](PHASE_12_C5_BACKUP_RESTORE.md). This is
+not a Phase 12 exit and not production disaster-recovery certification.
+
 The owner-private outcome queue stays capped at 32. Queued outcomes are not
 dropped to make room. The next outcome that cannot be queued is held in one
 recovery slot, player actions stop, and the session is not treated as
