@@ -1257,7 +1257,7 @@ impl GameplayTx {
     // that mailbox is full, keeps the update and pauses its control reader
     // instead of dropping it or awaiting inside its select loop (Phase 1,
     // review M6; `handshake::hand_off_input`). The `send_*` methods below are
-    // for the dev-admin HTTP path, which has no connection mailbox.
+    // for the DEV_ADMIN listener, which has no connection mailbox.
 
     pub async fn send_dev_set_channel(&self, connection_id: ConnectionId, channel: u32) -> bool {
         self.input

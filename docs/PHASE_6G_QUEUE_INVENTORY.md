@@ -11,7 +11,7 @@ Untrusted/runtime input that can grow indefinitely should be bounded. Otherwise 
 | Deferred drain | due Deferred jobs | budget 32 / tick | No | FIFO progress | Bounded by live scheduler slots | yes | keep |
 | Session `InputCommand` queue | validated network commands | `take_for_tick` | Yes (untrusted) | epoch bump, HeldCancel, detach | `SESSION_QUEUE_CAP` 128 → Overflow | yes | keep |
 | Lifecycle mpsc | handshake tasks | `GameplayOwner::drain` | Indirect | disconnect | `lifecycle_cap` from admission | channel cap | keep |
-| Input handoff mpsc (shared) | dev-admin HTTP commands; connections whose mailbox bind failed | sim drain | Yes | disconnect | `input_cap` from admission | channel cap | keep |
+| Input handoff mpsc (shared) | DEV_ADMIN listener commands (connection tasks use their own mailbox) | sim drain | Yes | disconnect | `input_cap` from admission | channel cap | keep |
 | Per-connection input mailbox (Phase 1, M6) | one connection task (every control-stream update) | `GameplayOwner::drain_input_mailboxes`, every tick | Yes | disconnect; the owner forgets a closed mailbox | `CONNECTION_INPUT_MAILBOX_CAP` 64 per connection | `try_send`; on full the connection stashes one update and pauses its control reader (`input_mailbox_stalls`) | keep |
 | Persist save mpsc | sim `try_save` | persist worker | No | shutdown drain | channel 64; `try_send` can drop | yes | keep; shutdown drain tested in **temp dir** |
 | Replication writer queue | sim publish | async writer | No (derived) | detach | `WRITER_QUEUE_CAP` 4; sim does not encode-and-drop | yes | keep |

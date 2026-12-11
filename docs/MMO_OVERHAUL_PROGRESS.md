@@ -30,9 +30,9 @@ Version `12.1.16` (PATCH). Protocol stays **v35**; Phase 0 has no wire change.
 
 ### Tests added
 
-- Server: `control_frame_dripped_between_datagrams_stays_framed` (failed before the fix), `dev_commands_are_refused_when_not_allowed`, `dev_command_gate_follows_the_cargo_feature`, five `dev_admin::tests` (no token, wrong token, valid token, oversized line, bounded reader).
+- Server: `control_frame_dripped_between_datagrams_stays_framed` (failed before the fix), `dev_commands_are_refused_when_not_allowed`, `dev_command_gate_follows_the_cargo_feature`, six `dev_admin::tests` (no token, wrong token, valid token, auth timeout, oversized line, bounded reader; the auth-timeout test came with the Phase 0 review fixes).
 - Common: `generated_tokens_are_long_distinct_and_redacted`, `token_match_rejects_prefixes_and_short_configuration`.
-- Client: `dripped_frames_survive_datagrams_between_pieces` (failed before the fix).
+- Client: `dripped_frames_survive_datagrams_between_pieces`. Its first version failed before the fix. The Phase 0 review rewrote it (fewer sleeps), and the rewritten version was not run against the old code.
 - Durable: `logout_with_pending_durable_hands_back_the_snapshot_after_settle` (F4), `reconnect_freeze_keeps_the_character_until_the_save_settles` and `logout_during_a_failed_reconnect_save_still_detaches` (F5), `one_reserved_deferred_item_does_not_starve_other_ground_expiry` (F3, failed before the fix), `a_failed_loot_drop_returns_its_id_and_does_not_block_the_queue` (F6, failed before the fix), `postgres_12c_logout_after_a_pending_drop_releases_the_lease` (F4 against PostgreSQL, `--ignored`).
 - DEV caps: `dev_spawn_cap_is_per_connection_and_prunes_departed_entities`.
 - Replication: `a_frame_never_carries_more_records_than_the_codec_accepts` (failed without the cap); protocol `arithmetic_record_len_matches_the_encoder`.
@@ -41,7 +41,7 @@ Version `12.1.16` (PATCH). Protocol stays **v35**; Phase 0 has no wire change.
 
 Run on macOS (Darwin 27, cargo 1.100.1, PostgreSQL 18 from Homebrew), 2026-12-11:
 
-- `./scripts/check.sh` runs `cargo fmt --all -- --check`, `cargo check --locked --workspace`, `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings`, `cargo test --locked --workspace`, the shipping client build, shipping server clippy, the Python and Node tests, and the content validator.
+- `./scripts/check.sh` runs `cargo fmt --all -- --check`, `cargo check --locked --workspace`, `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings`, `cargo test --locked --workspace`, the shipping client build, shipping server clippy, the shipping server tests (`cargo test --locked -p purgatory-server --no-default-features`, added by the Phase 0 review fixes), the Python and Node tests, and the content validator.
 - PostgreSQL (`PURGATORY_TEST_DATABASE_URL` pointing at a local disposable database, `--ignored --test-threads=1`): persistence `postgres_tests`, server `postgres_12c`, server `--test postgres_startup`.
 
 The exact outcomes are recorded in the "Final gate" section at the end of this file.
@@ -88,7 +88,7 @@ The exact outcomes are recorded in the "Final gate" section at the end of this f
 
 Run on the tree of commit `06f0adf` (the progress doc itself was edited during the run), macOS, 2026-12-11:
 
-- `./scripts/check.sh` (includes `cargo fmt --all -- --check`, workspace clippy `--all-features -D warnings`, `cargo test --locked --workspace`): exit 0, "PURGATORY quality gate OK". Cargo tests: 2692 passed, 0 failed, 78 ignored. Python: Mob Lab, Item Lab, NPC Lab (50), load analyzer (5, 1 skipped, no matplotlib) OK. Node: authoring chart and asset slicer OK. Content validator OK.
+- `./scripts/check.sh` (includes `cargo fmt --all -- --check`, workspace clippy `--all-features -D warnings`, `cargo test --locked --workspace`; the shipping server test step did not exist yet at `06f0adf`): exit 0, "PURGATORY quality gate OK". Cargo tests: 2692 passed, 0 failed, 78 ignored. Python: Mob Lab, Item Lab, NPC Lab (50), load analyzer (5, 1 skipped, no matplotlib) OK. Node: authoring chart and asset slicer OK. Content validator OK.
 - `PURGATORY_TEST_DATABASE_URL=postgres://<local user>@localhost:5432/<disposable db> cargo test --locked -p purgatory-persistence --lib postgres_tests -- --ignored --test-threads=1`: 39 passed.
 - Same URL, `cargo test --locked -p purgatory-server --bin purgatory-server postgres_12c -- --ignored --test-threads=1`: 21 passed (includes the new F4 test).
 - Same URL, `cargo test --locked -p purgatory-server --test postgres_startup -- --ignored --test-threads=1`: 1 passed.
@@ -106,7 +106,7 @@ Review of commits `9d97763..06f0adf` found nine items; all are fixed in the comm
 - `DevAdminToken::generate` reads 32 bytes from the OS CSPRNG through `getrandom` 0.3 (already in `Cargo.lock`; the lock only gains the edge from `purgatory-common`). `DevAdminToken` no longer derives `PartialEq`/`Eq`; the only comparison is the constant-time `matches`.
 - Hub: a test shows the token reaches the server `SpawnSpec` env and is not logged. The Hub forgets the token when the tracked server exits, is stopped, is killed, fails to spawn, or is replaced by an adopted server; a restart makes a new token.
 - DEV_ADMIN closes a connection that sends no first line within 5 seconds (`AUTH_TIMEOUT`).
-- `complete_reconnect_stop`: if the old connection's event queue is full, the owner returns that sender and the new connection's task delivers `AlreadyConnected` with an awaited send in a spawned task (5 s limit, logged on timeout). Before, the `try_send` result was dropped.
+- `complete_reconnect_stop`: if the old connection's event queue is full, the owner returns that sender and the new connection's task delivers `AlreadyConnected` with an awaited send in a spawned task (5 s limit, logged on timeout). Before, the `try_send` result was dropped. (The timeout could still leave the old connection open. Since the Phase 0/1 review fixes, the old connection is closed from outside after 5 s.)
 - `finish_logout_within` has paused-time tests: it settles after the pending command finishes, and it falls back to a deferred detach when the command never settles.
 - The client drip test writes the first 8 bytes of each frame singly and the rest in two halves, with one sleep per step, so it no longer needs about 1500 sleeps (a Windows timer rounds 2 ms up to about 15 ms).
 
@@ -125,11 +125,11 @@ inside a channel, so the per-map cost is what this phase bounds.
 | Item | Change | Where |
 | --- | --- | --- |
 | B3 known-set cap | Each observer knows at most `PURGATORY_AOI_KNOWN_CAP` others (default 64, clamped 8..=192). Ranking: party/target; then, inside the view, NPCs and interactables, then players, then world drops; then the same in the prefetch band. Nearer first, a 2 wu credit for Known entities, then id. A displaced Known entity gets a Leave. Saturated observers re-rank every 15 ticks, staggered. ADR-0077. | `apps/server/src/network/replication.rs` (`classify`, `known_set_tier`) |
-| B3 per-subject classification | Publish reads the observer's address and enter rect once and classifies each pending subject with one position test (`classify_relation_in`). | `apps/server/src/network/replication_policy.rs` |
+| B3 per-pair cost reduction | Not a new classification scheme: each observer–subject pair is still classified on every publish. What changed is the cost per pair. Publish reads the observer's address and enter rect once, so each pending subject costs one position test (`classify_relation_in`). | `apps/server/src/network/replication_policy.rs` |
 | B3 influence box | The AOI rects are clamped to map bounds (already true) and, when a map fits inside every view (`aoi_rects_cover_bounds`), a move inside it runs no influence query. A mover is dirtied as an observer only when its own rects change. | `crates/simulation/src/{aoi,world}.rs` |
 | M1 allocations | Influence queries fill a reused buffer (`query_aabb_into`, clamped to the occupied cell extent, no duplicates); spatial and dirty maps use FxHash (`rustc-hash` 2.1). | `crates/simulation/src/{spatial,world}.rs`, `Cargo.toml` |
 | M2 / #12 platforms | A per-address platform list (sorted by slot), kept on spawn, despawn and address change. Player FOOTNOTE and NPC physics read only their address's platforms through a reused buffer. No slot scan, no cap of 64. | `crates/simulation/src/{world,runtime}.rs`, `footnote/controller.rs` |
-| M6 input mailboxes | Each connection binds its own input mailbox (64) with `LifecycleCmd::BindInput`; the owner drains them every tick and forgets closed ones. The connection hands input over with `try_send`; on a full mailbox it keeps the update, pauses its control reader and waits for a slot in its own `select!` arm, so datagrams and replication writes keep flowing. Counted in `input_mailbox_stalls`, reported as `input_stall=` at the end of the `PURGATORY server stats` line. | `apps/server/src/network/{gameplay,handshake,stats}.rs` |
+| M6 input mailboxes | (At Phase 1 only Input and HeldCancel used this path. Since the review fixes, every control-stream update does.) Each connection binds its own input mailbox (64) with `LifecycleCmd::BindInput`; the owner drains them every tick and forgets closed ones. The connection hands input over with `try_send`; on a full mailbox it keeps the update, pauses its control reader and waits for a slot in its own `select!` arm, so datagrams and replication writes keep flowing. Counted in `input_mailbox_stalls`, reported as `input_stall=` at the end of the `PURGATORY server stats` line. | `apps/server/src/network/{gameplay,handshake,stats}.rs` |
 | M5 / B10 measurement | Capacity artifacts are built on the tick thread and written by the `purgatory-artifacts` thread (queue 4; a full queue drops the batch and counts it; shutdown waits up to 5 s). One OS resource sample per write instead of several. A whole-run tick histogram (log-linear, 1/64 precision) goes to `tick_histogram.json` / `.ndjson` and to a `PURGATORY tick histogram run` line at shutdown; `tools/tick_histogram_window.py` gives percentiles for any time span. | `apps/server/src/network/{tick_domains,tick_histogram,mod}.rs`, `tools/tick_histogram_window.py` |
 | B10 client budget | First client frame-time budget: 16.7 ms p99 at 60 Hz with 100 remote players in view. Documented, **not measured**. | `docs/PERFORMANCE_BUDGETS.md` |
 | Decisions | ADR-0077 (capped, ranked known set). | `docs/DECISIONS.md` |
@@ -178,8 +178,8 @@ Notes on these runs:
 
 - **Characters persist between runs.** Bots reuse the same characters, and NPC contact damage kills most of them during a 2-minute run. The next run restores them dead, and dead players do not move. Four earlier runs, two on each build, were made this way: 300 players who never moved. They gave Phase 1 p99 of about 5–8 ms and are **discarded**. The table above uses only runs with health reset first. Even in those runs, moves fall off after about 80 s as bots die, so the last 40 s are lighter than the first.
 - **Leases.** A run started within about a minute of the previous server's exit loses bots whose characters are still leased (one Phase 1 run got 202 of 300) and is discarded. The table uses only runs that waited 75 s first.
-- **Unexpected disconnects.** Bots lost connections at about 75–95 s with `write: connection lost`. The server counted these as `transport_loss`: 3 and 0 in the two baseline runs, 7 and 6 in the two Phase 1 runs. The cause is not found. The counts happen around the time bots die in bulk and NPC "Hurt" one-shots flood the control stream; 4,000–5,800 `A5_ONESHOT fanout dropped` lines appear in every run on both builds. One unconfirmed idea is that a server task writing a control message and a bot writing input on the same control stream both stop reading, both stream windows fill, and the connection goes idle until it times out. Two runs per side cannot show whether Phase 1 changes the rate. **Open: investigate before accepting Phase 1.**
-- **Shutdown.** In 4 of about 37 runs (3 on Phase 1 builds, 1 on the baseline), the server ignored the shutdown file and kept ticking until it was killed. In the baseline case it also ignored SIGINT. A killed server leaves its channel lease live, so the next start fails for about a minute. The likely cause is a race in `run` (`apps/server/src/network/mod.rs`). The shutdown arm has the guard `if !*shutdown_file_rx.borrow()`. If the watcher sets the flag while the loop body is running, every later `select!` disables that arm. This bug predates Phase 1 and is not fixed here.
+- **Unexpected disconnects.** Bots lost connections at about 75–95 s with `write: connection lost`. The server counted these as `transport_loss`: 3 and 0 in the two baseline runs, 7 and 6 in the two Phase 1 runs. The cause is not found. The counts happen around the time bots die in bulk and NPC "Hurt" one-shots flood the control stream; 4,000–5,800 `A5_ONESHOT fanout dropped` lines appear in every run on both builds. One unconfirmed idea is that a server task writing a control message and a bot writing input on the same control stream both stop reading, both stream windows fill, and the connection goes idle until it times out. Two runs per side cannot show whether Phase 1 changes the rate. **Open: investigate before accepting Phase 1.** (Resolved under "Phase 0/1 review fixes" below: quinn's "too many gaps in stream buffer" on the bot side, driven by one-shots sent to every connection. Five more runs per build gave 60 Phase 1 disconnects against 9 on the baseline, and 0 after the fix.)
+- **Shutdown.** In 4 of about 37 runs (3 on Phase 1 builds, 1 on the baseline), the server ignored the shutdown file and kept ticking until it was killed. In the baseline case it also ignored SIGINT. A killed server leaves its channel lease live, so the next start fails for about a minute. The likely cause is a race in `run` (`apps/server/src/network/mod.rs`). The shutdown arm has the guard `if !*shutdown_file_rx.borrow()`. If the watcher sets the flag while the loop body is running, every later `select!` disables that arm. This bug predates Phase 1 and is not fixed here. (Fixed under "Phase 0/1 review fixes" below.)
 - Run artifacts (`tick_histogram.json`, `network_pressure.json`, `tick_domains.ndjson` and the rest) stayed in the session's scratch directory and are not committed.
 
 Quality gate: `./scripts/check.sh` on the final Phase 1 tree, before the docs commit, on macOS: exit 0, "PURGATORY quality gate OK". It includes fmt, workspace clippy `--all-features -D warnings`, `cargo test --locked --workspace`, and the shipping server tests. Cargo results summed over all test binaries in the log: 3139 passed, 0 failed, 109 ignored. The Python, Node and content-validator steps all passed. The PostgreSQL `--ignored` suites were not rerun in this phase, and Phase 1 does not touch persistence.
@@ -209,4 +209,67 @@ Quality gate: `./scripts/check.sh` on the final Phase 1 tree, before the docs co
 - `World::platforms_at`, `platform_count_at`, `take_platform_scratch` / `return_platform_scratch` are the way to read platforms; `iter_platforms` still scans every slot and is for tools and tests.
 - Open costs: `InterestFanoutIndex::clear_observer` is O(subjects); the 120-sample ring still uses `remove(0)`; NPC contact damage is still world-wide; the cap is one budget shared by NPCs and players (a crowd of NPCs can hide players).
 - Load harness: before trusting a run, read the gate notes on dead characters, leases, unexpected disconnects and the shutdown race.
-- Before Phase 2: find the cause of the mid-run `transport_loss` disconnects (see the gate notes).
+- Before Phase 2: find the cause of the mid-run `transport_loss` disconnects (see the gate notes). Done: see "Phase 0/1 review fixes".
+
+## Phase 0/1 review fixes
+
+Status: committed locally on `feat/mmo-overhaul` (not pushed). Protocol stays v35; no wire change. ADR-0078 records the one-shot and supersede decisions.
+
+### Unexpected disconnects (review B.1): cause found and fixed
+
+**What the disconnects were.** The bot now prints the inner quinn error for `write: connection lost`. The server's `disconnect` line now gives `exit=` (which part of the connection loop ended) and `close_reason=` (the transport's own reason). In every disconnect counted below, on both builds, the bot's error was quinn's `the endpoint encountered an internal error and cannot continue with the connection: too many gaps in stream buffer`. On the Phase 1 diagnostic server the same connections show `exit=datagram transport_loss=true close_reason=aborted by peer: the endpoint encountered an internal error`. The bot's own QUIC stack aborted the connection; the server did not close it. (Verified from the bot event logs and the server logs of the runs below.)
+
+**Why there was so much control traffic.** `broadcast_presentation_oneshot` sent every presentation one-shot to every connection on the server. In each run about 5,690 Hurt one-shots started in roughly 105 s on both builds. With 300 connections that is about 16,000 control messages a second, about 54 a second per bot. The bot harness reads one control frame per bot per tick: `poll_control` takes one frame, and the reader task's channel holds one. So each bot's unread control data grew by about 24 messages a second. (Counts verified from the server logs. The read rate comes from reading `tools/bot_client/src/session.rs`.)
+
+**Why that ends in "too many gaps" (inferred, not verified).** From reading quinn-proto 0.11.17 `connection/assembler.rs`: the receive buffer defragments when its over-allocation passes a threshold, and it never merges buffers it has already defragmented. A growing unread backlog of tiny frames can therefore push the chunk count past `MAX_CHUNKS` (1024) without any packet loss, and quinn reports that as "too many gaps". Packet loss on loopback could add real holes as well. Neither was measured directly.
+
+**Fix.** A one-shot now goes only to the actor's own connection and to the observers whose known set holds the actor (`InterestFanoutIndex::knows`). The connection task writes the events already queued (up to 32) as one buffer instead of one write each.
+
+**Runs.** Each build ran 300 bots for 2 minutes with the same command as the Phase 1 gate. Before each run the script waited 75 s and reset health. Baseline and Phase 1 runs were interleaved. All runs used the same bot binary, which only adds the error detail. "Phase 1" is `b0d9a76` plus disconnect logging. "Baseline" is the original `9ef16bb` server. Tick p99 is from `tools/tick_histogram_window.py --from 20 --to 120`. The baseline server has no histogram.
+
+| Build | Unexpected disconnects per run | All "too many gaps"? | `A5_ONESHOT fanout dropped` per run | Tick p99, 20-120 s (ms) | Overruns per run |
+| --- | --- | --- | --- | --- | --- |
+| Baseline `9ef16bb` | 4, 1, 1, 1, 2 (9 in total) | yes | 4,516-5,816 | n/a | 237-352 |
+| Phase 1 `b0d9a76` + logging | 8, 10, 17, 5, 20 (60 in total) | yes | 4,481-6,103 | 9.6, 12.9, 11.1, 14.1, 10.1 | 0-6 |
+| Review fixes (this section) | **0, 0, 0, 0, 0** | n/a | 549-1,090 | 9.9, 11.6, 9.0, 10.4, 10.0 | 1-5 |
+
+All 300 bots connected in every run, and every server shut down cleanly on the shutdown file. With the fixes, every run ended `run_status=COMPLETE`. `input_stall` and `artifact_batches_dropped` were 0 in all five fixed runs, and no superseded connection had to be force-closed.
+
+**Not explained.** Phase 1 disconnected more often than the baseline (60 against 9 over five runs each) with the same one-shot volume. The fix removes the disconnects on Phase 1 either way, so this was not bisected. One unchecked idea: the baseline server's overrunning ticks (about 36 ms p99) spaced out its control writes.
+
+**Still a harness limit.** The bot still reads one control frame per tick. A future burst of any other control message could rebuild the backlog. Draining every ready frame per tick in `poll_control` is a follow-up. It was not changed here because it would change what the gate measures.
+
+### Other fixes
+
+| Review item | Change | Where |
+| --- | --- | --- |
+| Phase 0: supersede close could be lost | Each live connection registers a close handle in `SessionTable`. After a same-process reconnect, a spawned task delivers the notice if the owner could not queue it. If the old connection is still in the table 5 s later, the task closes it from outside, which fails any write the old task is parked in. The old loop also closes after its notice even if writing it does not finish (2 s). | `apps/server/src/network/{session,handshake}.rs` |
+| Phase 0: vacuous supersede test | The full-queue test fills the queue with `EnterCharacterRejected` markers and checks that the `AlreadyConnected` close comes last. | `gameplay.rs` |
+| B.2 shutdown race | `ctrl_c()` and the shutdown-file wait are built and pinned once, outside the loop (`wait_for_shutdown`), so a request that arrives during a tick is latched. The line reads `PURGATORY server shutting down cause=signal|file`. | `apps/server/src/network/mod.rs` |
+| B.3 input queue stats | `input_queue_current` is the deepest of the shared queue and any one connection mailbox at the start of each drain, and `input_queue_max` is its run maximum. Before, both read only the shared queue, which has carried no gameplay input since Phase 1. | `gameplay.rs`, `mod.rs`, `stats.rs`, `docs/PHASE_6G_QUEUE_INVENTORY.md` |
+| B.4 artifact writer | `artifact_batches_dropped` appears in `tick_histogram.json` / `.ndjson` and at the end of the `PURGATORY tick histogram run` line. The interval histogram is cleared only after its batch was queued. The shutdown flush uses `try_send` against its deadline and cannot block forever. | `tick_domains.rs`, `tick_histogram.rs`, `mod.rs` |
+| B.5 M6 was partial | Every control-stream update (interact, dialogue, portal, equipment, items, abilities, respawn, DEV commands), not only Input and HeldCancel, goes through `queue_update`: a `try_send` to the connection mailbox, with the stash and paused reader on a full mailbox. The `GameplayTx::send_*` methods that only the connection task used are removed; the DEV_ADMIN listener keeps the ones it uses. | `handshake.rs`, `gameplay.rs` |
+| B.6 wording | The Phase 1 "per-subject classification" row and ADR-0077 now say per-pair cost reduction: every pair is still classified; each costs one position test. | this file, `docs/DECISIONS.md` |
+
+### Tests added
+
+- Supersede: `held_reconnect_with_a_full_old_queue_delivers_the_close_last`, `held_reconnect_force_closes_an_old_connection_that_never_drains` (both drive the Held branch of `activate_owned_character` with paused time); `reconnect_hands_back_the_sender_when_the_old_queue_is_full` rewritten.
+- One-shots and control writes: `presentation_oneshot_reaches_only_the_actor_and_its_observers`; three `control_coalesce` tests (bounded batch with the same frames in order; a supersede notice ends the batch; a lone event).
+- Shutdown: four `shutdown_tests` (flag set between polls, flag already set, signal between polls latched, no shutdown file means only the signal stops the server).
+- Artifacts: `shutdown_flush_gives_up_when_the_writer_queue_stays_full`, `shutdown_flush_waits_at_most_the_limit_for_confirmation`, `a_dropped_batch_keeps_its_ticks_for_the_next_interval_line`.
+- Known set: `eviction_with_the_leave_deferred_by_the_frame_budget`, `want_enter_dropped_before_it_is_sent_sends_nothing`, `known_cap_env_is_clamped_and_falls_back_to_the_default` (parsing moved into `known_cap_from`), `dirty_only_classify_matches_always_classify_on_random_moves` (400 ticks of seeded random moves, below the cap).
+
+None of these was run against the code before its fix, so none is claimed to have failed before it.
+
+### Gate result
+
+- `./scripts/check.sh` on the code of commit `4e0bfdf`, macOS, 2026-12-11: exit 0, "PURGATORY quality gate OK". Only docs were being edited during the run, plus one comment in `gameplay.rs` (DEV_ADMIN wording) after it. The run includes fmt, workspace clippy `--all-features -D warnings`, `cargo test --locked --workspace` and the shipping server tests. Cargo results summed over all test binaries in the log: 3173 passed, 0 failed, 109 ignored. The Python, Node and content-validator steps passed.
+- Each intermediate commit (`baff8dc`, `a8d0df2`, `925ebe5`) was checked alone in a temporary worktree with `cargo clippy -p purgatory-server -p purgatory-bot-client --all-targets --all-features -D warnings` and `cargo test -p purgatory-server`. All three were clean and passed: 418, 425 and 429 server tests, 0 failed.
+- Load: the five runs in the table above (release build of the same code as `4e0bfdf`, bots from the diagnostic build). The PostgreSQL `--ignored` suites were not rerun; nothing here touches persistence.
+
+### Unverified
+
+- The quinn mechanism above was inferred from reading quinn-proto, not reproduced in isolation.
+- Why Phase 1 disconnected more often than the baseline before the fix.
+- The force-close path is tested with a fake close handle in the session table, not through a real QUIC client that stops reading.
+- Remote machines, Windows, Linux and CI: not run, the same as Phase 1.
