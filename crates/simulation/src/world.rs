@@ -104,6 +104,15 @@ pub struct World {
     pub(crate) instantiated: HashMap<WorldAddress, InstantiatedMap>,
     portal_reentry: HashMap<EntityId, EntityId>,
     spatial: SpatialIndex,
+    /// Platform slot indices per address, ascending. Keeps per-tick collision
+    /// gathers O(platforms at address) while preserving slot-order iteration
+    /// (determinism). Maintained on spawn, despawn, and address change.
+    platform_index: HashMap<WorldAddress, Vec<u32>>,
+    /// Reusable collision gather buffer; capacity is retained across ticks so
+    /// steady-state FOOTNOTE/NPC ticks do not heap-allocate.
+    platform_scratch: Vec<PlatformView>,
+    /// Reusable candidate buffer for influence queries on transform changes.
+    influence_scratch: Vec<EntityId>,
     /// Observers (players) whose AOI classify is stale (6G.5 incremental dirty).
     interest_dirty_observers: HashSet<EntityId>,
     /// 6G.6 characterization: observers dirtied per invalidation.
@@ -142,6 +151,9 @@ impl Default for World {
             instantiated: HashMap::new(),
             portal_reentry: HashMap::new(),
             spatial: SpatialIndex::default(),
+            platform_index: HashMap::new(),
+            platform_scratch: Vec::new(),
+            influence_scratch: Vec::new(),
             interest_dirty_observers: HashSet::new(),
             interest_locality: InterestLocalityAccounting::default(),
             replication_dirty: HashMap::new(),
@@ -258,14 +270,15 @@ impl World {
         let max_x = old[0].max(new[0]) + half[0];
         let max_y = old[1].max(new[1]) + half[1];
         let aabb = Aabb::from_min_max(min_x, min_y, max_x, max_y);
-        let found = self.spatial.query_aabb_unsorted(address, aabb);
+        let mut found = std::mem::take(&mut self.influence_scratch);
+        self.spatial.query_aabb_into(address, aabb, &mut found);
         let bounds = self.bounds_for(address);
 
         let mut prefilter = 0u32;
         let mut xor_hits = 0u32;
         let mut subject_marked = false;
 
-        for id in found {
+        for &id in &found {
             if self.kind(id) != Some(EntityKind::Player) {
                 continue;
             }
@@ -288,6 +301,8 @@ impl World {
                 self.interest_dirty_observers.insert(id);
             }
         }
+
+        self.influence_scratch = found;
 
         if let Some(id) = subject
             && self.kind(id) == Some(EntityKind::Player)
@@ -324,15 +339,14 @@ impl World {
             pos[0] + half[0],
             pos[1] + half[1],
         );
-        let found = self.spatial.query_aabb_unsorted(address, aabb);
+        let mut found = std::mem::take(&mut self.influence_scratch);
+        self.spatial.query_aabb_into(address, aabb, &mut found);
         let bounds = self.bounds_for(address);
-        let cell = crate::spatial::cell_of(pos, self.spatial.cell_size());
-        let _ = cell;
 
         let mut prefilter = 0u32;
         let mut hits = 0u32;
         let mut subject_seen = false;
-        for id in found {
+        for &id in &found {
             if self.kind(id) != Some(EntityKind::Player) {
                 continue;
             }
@@ -352,6 +366,7 @@ impl World {
                 hits = hits.saturating_add(1);
             }
         }
+        self.influence_scratch = found;
         if let Some(id) = subject
             && self.kind(id) == Some(EntityKind::Player)
             && !subject_seen
@@ -475,6 +490,7 @@ impl World {
             .slot_live(id)
             .map(|d| (d.address, d.transform.map(|t| t.position)));
         let mut bumped = false;
+        let mut moved_platform_from = None;
         {
             let Some(data) = self.slot_live_mut(id) else {
                 return false;
@@ -482,10 +498,17 @@ impl World {
             if data.address != address {
                 data.domain_revs.bump_membership();
                 bumped = true;
+                if data.platform.is_some() {
+                    moved_platform_from = Some(data.address);
+                }
             }
             data.address = address;
             data.lifecycle = EntityLifecycle::Active;
             data.dirty.membership = true;
+        }
+        if let Some(from) = moved_platform_from {
+            self.platform_index_remove(from, id.index());
+            self.platform_index_insert(address, id.index());
         }
         if bumped {
             self.note_domain_rev();
@@ -2140,6 +2163,12 @@ impl World {
         let interest = self
             .slot_live(id)
             .map(|d| (d.address, d.transform.map(|t| t.position)));
+        if let Some(data) = self.slot_live(id)
+            && data.platform.is_some()
+        {
+            let address = data.address;
+            self.platform_index_remove(address, id.index());
+        }
         self.cleanup_owned_runtime(id);
         self.spatial.remove(id);
         if let Some((addr, Some(pos))) = interest {
@@ -2347,15 +2376,14 @@ impl World {
     }
 
     fn allocate(&mut self, data: EntityData) -> EntityId {
-        if let Some(index) = self.free.pop() {
+        let platform_address = data.platform.is_some().then_some(data.address);
+        let id = if let Some(index) = self.free.pop() {
             let slot = &mut self.slots[index as usize];
             debug_assert!(slot.data.is_none());
             let generation = slot.generation;
             slot.data = Some(data);
             self.live = self.live.saturating_add(1);
-            let id = EntityId::new(index, generation);
-            self.spatial_insert_if_active(id);
-            id
+            EntityId::new(index, generation)
         } else {
             let index = u32::try_from(self.slots.len()).expect("entity index fits u32");
             self.slots.push(Slot {
@@ -2363,10 +2391,78 @@ impl World {
                 data: Some(data),
             });
             self.live = self.live.saturating_add(1);
-            let id = EntityId::new(index, 1);
-            self.spatial_insert_if_active(id);
-            id
+            EntityId::new(index, 1)
+        };
+        if let Some(address) = platform_address {
+            self.platform_index_insert(address, id.index());
         }
+        self.spatial_insert_if_active(id);
+        id
+    }
+
+    fn platform_index_insert(&mut self, address: WorldAddress, index: u32) {
+        let list = self.platform_index.entry(address).or_default();
+        if let Err(at) = list.binary_search(&index) {
+            list.insert(at, index);
+        }
+    }
+
+    fn platform_index_remove(&mut self, address: WorldAddress, index: u32) {
+        if let Some(list) = self.platform_index.get_mut(&address) {
+            if let Ok(at) = list.binary_search(&index) {
+                list.remove(at);
+            }
+            if list.is_empty() {
+                self.platform_index.remove(&address);
+            }
+        }
+    }
+
+    fn platform_view_at_slot(&self, index: u32) -> Option<PlatformView> {
+        let slot = self.slots.get(index as usize)?;
+        let data = slot.data.as_ref()?;
+        Some(PlatformView {
+            id: EntityId::new(index, slot.generation),
+            transform: data.transform?,
+            platform: data.platform?,
+        })
+    }
+
+    /// Platform colliders at `address`, in ascending slot order (the same
+    /// order [`Self::iter_platforms`] yields). Backed by a per-address index,
+    /// so cost is O(platforms at address), not O(world slots).
+    pub fn platforms_at(&self, address: WorldAddress) -> impl Iterator<Item = PlatformView> + '_ {
+        self.platform_index
+            .get(&address)
+            .into_iter()
+            .flatten()
+            .filter_map(|&index| self.platform_view_at_slot(index))
+    }
+
+    /// Live platform view for `id`, if it is a platform with a transform.
+    #[must_use]
+    pub fn platform_view_of(&self, id: EntityId) -> Option<PlatformView> {
+        let (transform, platform) = self.get_platform(id)?;
+        Some(PlatformView {
+            id,
+            transform: *transform,
+            platform: *platform,
+        })
+    }
+
+    /// Take the reusable collision buffer filled with the platforms at
+    /// `address`. Return it with [`Self::restore_platform_scratch`] so its
+    /// capacity survives to the next tick. No platform is ever dropped.
+    pub(crate) fn take_platform_scratch(&mut self, address: WorldAddress) -> Vec<PlatformView> {
+        let mut scratch = std::mem::take(&mut self.platform_scratch);
+        scratch.clear();
+        scratch.extend(self.platforms_at(address));
+        scratch
+    }
+
+    pub(crate) fn restore_platform_scratch(&mut self, mut scratch: Vec<PlatformView>) {
+        scratch.clear();
+        self.platform_scratch = scratch;
     }
 
     fn spatial_insert_if_active(&mut self, id: EntityId) {
@@ -2737,5 +2833,75 @@ mod tests {
                 "unrelated left-side player {id:?} dirtied by right-side move"
             );
         }
+    }
+
+    #[test]
+    fn platform_index_matches_slot_order_scan_through_churn() {
+        let other = WorldAddress::new(
+            purgatory_common::MapId::from_raw(2),
+            purgatory_common::ChannelId::DEFAULT,
+            purgatory_common::InstanceId::DEFAULT,
+        );
+        let mut world = World::new();
+        let mut ids = Vec::new();
+        for i in 0..12 {
+            let address = if i % 3 == 0 { other } else { WorldAddress::DEV };
+            ids.push(world.spawn_platform_at(
+                address,
+                Transform::from_position([i as f32, 0.0]),
+                Platform::solid([0.4, 0.1]),
+            ));
+        }
+        // Slot reuse (free list is LIFO) plus an address move.
+        assert!(world.despawn(ids[2]));
+        assert!(world.despawn(ids[7]));
+        ids.push(world.spawn_platform_at(
+            other,
+            Transform::from_position([50.0, 0.0]),
+            Platform::solid([0.4, 0.1]),
+        ));
+        ids.push(world.spawn_platform_at(
+            WorldAddress::DEV,
+            Transform::from_position([51.0, 0.0]),
+            Platform::solid([0.4, 0.1]),
+        ));
+        assert!(world.set_address(ids[4], other));
+        assert!(world.set_address(ids[3], WorldAddress::DEV));
+
+        for address in [WorldAddress::DEV, other] {
+            let scan: Vec<PlatformView> = world
+                .iter_platforms()
+                .filter(|view| world.address_of(view.id) == Some(address))
+                .collect();
+            let indexed: Vec<PlatformView> = world.platforms_at(address).collect();
+            assert!(!scan.is_empty());
+            assert_eq!(indexed, scan);
+        }
+        let none = WorldAddress::new(
+            purgatory_common::MapId::from_raw(9),
+            purgatory_common::ChannelId::DEFAULT,
+            purgatory_common::InstanceId::DEFAULT,
+        );
+        assert_eq!(world.platforms_at(none).count(), 0);
+        assert_eq!(world.platform_view_of(ids[2]), None);
+        assert!(world.platform_view_of(ids[3]).is_some());
+    }
+
+    #[test]
+    fn platform_scratch_keeps_capacity_across_takes() {
+        let mut world = World::new();
+        for i in 0..100 {
+            world.spawn_platform(
+                Transform::from_position([i as f32, 0.0]),
+                Platform::solid([0.4, 0.1]),
+            );
+        }
+        let scratch = world.take_platform_scratch(WorldAddress::DEV);
+        assert_eq!(scratch.len(), 100);
+        let ptr = scratch.as_ptr();
+        world.restore_platform_scratch(scratch);
+        let again = world.take_platform_scratch(WorldAddress::DEV);
+        assert_eq!(again.len(), 100);
+        assert_eq!(again.as_ptr(), ptr, "steady-state take must not reallocate");
     }
 }

@@ -1161,9 +1161,9 @@ impl World {
                     let mut max_x = npc.home[0] + npc.hotspot_radius;
                     if npc.grounded
                         && let Some(support_id) = npc.grounded_on
-                        && let Some(support) = self.iter_platforms().find(|view| {
-                            view.id == support_id && self.address_of(view.id) == self.address_of(id)
-                        })
+                        && let Some(support) = self
+                            .platform_view_of(support_id)
+                            .filter(|view| self.address_of(view.id) == self.address_of(id))
                     {
                         min_x = min_x.max(
                             support.platform.min_x(support.transform)
@@ -1250,10 +1250,10 @@ impl World {
         let previous_top = previous[1] + npc.runtime_config.half_extents[1];
         let previous_left = previous[0] - npc.runtime_config.half_extents[0];
         let previous_right = previous[0] + npc.runtime_config.half_extents[0];
-        let platforms: Vec<PlatformView> = self
-            .iter_platforms()
-            .filter(|view| self.address_of(view.id) == self.address_of(id))
-            .collect();
+        let platforms: Vec<PlatformView> = match self.address_of(id) {
+            Some(address) => self.take_platform_scratch(address),
+            None => Vec::new(),
+        };
 
         let _ = recover_solid_penetration(&mut transform, npc, platforms.iter().copied());
         if npc.grounded {
@@ -1295,6 +1295,7 @@ impl World {
                 npc.last_contact = crate::footnote::ContactEvent::Landed { platform };
             }
         }
+        self.restore_platform_scratch(platforms);
         let _ = self.set_transform(id, npc.entity_transform_from_collision(transform));
     }
 
