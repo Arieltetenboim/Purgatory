@@ -9,10 +9,14 @@ echo Rules: 2-32 chars, lowercase a-z, 0-9, _ and .
 echo No leading/trailing dot and no consecutive dots.
 echo.
 
-set /p "USERNAME=Username: "
+rem PURG_USER, not USERNAME: USERNAME is the built-in Windows account name.
+set "PURG_USER="
+set /p "PURG_USER=Username: "
 
+rem Validate through the environment so the raw input is never spliced into
+rem the PowerShell command text.
 powershell -NoProfile -Command ^
-  "$u='%USERNAME%'; if ($u -notmatch '^(?!\.)(?!.*\.\.)[a-z0-9_.]{2,32}(?<!\.)$') { exit 1 }"
+  "$u=$env:PURG_USER; if ($u -notmatch '^(?!\.)(?!.*\.\.)[a-z0-9_.]{2,32}(?<!\.)$') { exit 1 }"
 
 if errorlevel 1 (
     echo.
@@ -22,10 +26,10 @@ if errorlevel 1 (
 )
 
 echo.
-echo Creating user "%USERNAME%"...
+echo Creating user "%PURG_USER%"...
 echo.
 
-cargo run -p purgatory-server -- --database-add-user --user "%USERNAME%"
+cargo run -p purgatory-server -- --database-add-user --user "%PURG_USER%"
 
 if errorlevel 1 (
     echo.
@@ -35,5 +39,5 @@ if errorlevel 1 (
 )
 
 echo.
-echo User "%USERNAME%" created successfully.
+echo User "%PURG_USER%" created successfully.
 pause

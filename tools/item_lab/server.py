@@ -16,6 +16,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import lab_http_guard
 from authoring_catalog import CatalogWriteLock
 from authoring_save import (
     AuthoringConflict,
@@ -709,8 +710,17 @@ def commit_icon(root: Path, key: str, data: bytes) -> dict:
 
 
 class Handler(BaseHTTPRequestHandler):
+    # Set by main() only when the operator passes --allow-remote.
+    allow_remote = False
+
     def log_message(self, fmt: str, *args) -> None:
         return
+
+    def parse_request(self) -> bool:
+        # Host / Origin / Content-Type guard for every request.
+        if not super().parse_request():
+            return False
+        return not lab_http_guard.guard_request(self)
 
     def send_json(self, status: int, payload: dict) -> None:
         body = json.dumps(payload).encode("utf-8")
@@ -722,8 +732,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def read_body(self) -> dict:
-        length = int(self.headers.get("Content-Length", "0"))
-        raw = self.rfile.read(length) if length else b"{}"
+        length = lab_http_guard.parse_content_length(self.headers)
+        raw = self.rfile.read(length)
         return json.loads(raw.decode("utf-8"))
 
     def do_GET(self) -> None:
@@ -764,6 +774,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/api/item":
             label = parse_qs(parsed.query).get("label", [""])[0]
+            if not SAVED_LABEL_RE.fullmatch(label):
+                self.send_json(400, {"error": "invalid item label"})
+                return
             path = items_dir(root) / f"{label}.json"
             if not path.is_file():
                 self.send_json(404, {"error": "item was not found"})
@@ -771,8 +784,15 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(200, read_item(root, path))
             return
         if parsed.path == "/api/where-used":
-            content_id = int(parse_qs(parsed.query).get("id", ["0"])[0])
+            try:
+                content_id = int(parse_qs(parsed.query).get("id", ["0"])[0])
+            except ValueError:
+                self.send_json(400, {"error": "invalid content id"})
+                return
             label = parse_qs(parsed.query).get("label", [""])[0]
+            if label and not SAVED_LABEL_RE.fullmatch(label):
+                self.send_json(400, {"error": "invalid item label"})
+                return
             self.send_json(200, where_used(root, content_id, label))
             return
         if parsed.path == "/api/icon":
@@ -854,19 +874,30 @@ def main() -> None:
     import webbrowser
 
     parser = argparse.ArgumentParser()
+    parser.add_argument("--host", default=HOST)
     parser.add_argument("--port", type=int, default=PORT)
     parser.add_argument("--open", action="store_true")
+    parser.add_argument(
+        "--allow-remote",
+        action="store_true",
+        help="Allow binding a non-loopback --host (unauthenticated; writes repository content)",
+    )
     args = parser.parse_args()
+    try:
+        lab_http_guard.check_bind_host(args.host, args.allow_remote)
+    except ValueError as exc:
+        raise SystemExit(str(exc))
     try:
         notes = recover_authoring(repo_root())
     except AuthoringRepair as error:
         raise SystemExit(str(error)) from error
     for note in notes:
         print(f"ITEM_LAB|RECOVERY|{note}", flush=True)
-    server = ThreadingHTTPServer((HOST, args.port), Handler)
-    print(f"Item Lab http://{HOST}:{args.port} build {BUILD}", flush=True)
+    Handler.allow_remote = args.allow_remote
+    server = ThreadingHTTPServer((args.host, args.port), Handler)
+    print(f"Item Lab http://{args.host}:{args.port} build {BUILD}", flush=True)
     if args.open:
-        threading.Timer(0.3, lambda: webbrowser.open(f"http://{HOST}:{args.port}/")).start()
+        threading.Timer(0.3, lambda: webbrowser.open(f"http://{args.host}:{args.port}/")).start()
     server.serve_forever()
 
 

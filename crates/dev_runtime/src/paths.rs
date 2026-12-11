@@ -79,8 +79,15 @@ impl WorkspacePaths {
         self.root.join("logs").join("dev-tools")
     }
 
+    /// Canonical quality gate script for this OS (`check.ps1` on Windows,
+    /// `check.sh` elsewhere).
     pub fn check_script(&self) -> PathBuf {
-        self.root.join("scripts").join("check.ps1")
+        let name = if cfg!(windows) {
+            "check.ps1"
+        } else {
+            "check.sh"
+        };
+        self.root.join("scripts").join(name)
     }
 
     pub fn phase78_gate_script(&self) -> PathBuf {

@@ -288,7 +288,8 @@ class MobLabContractTests(unittest.TestCase):
 
     def test_path_cannot_escape_runtime_monster_directory(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            # resolve(): macOS temp dirs live behind the /var -> /private/var symlink.
+            root = Path(tmp).resolve()
             with self.assertRaises(ValueError):
                 resolve_monster_path(root, "../outside.json")
             self.assertEqual(
