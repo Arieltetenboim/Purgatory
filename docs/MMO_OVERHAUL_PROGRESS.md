@@ -366,3 +366,46 @@ Status: committed locally on `feat/mmo-overhaul` (not pushed). No wire or protoc
 - **Interact channel overflow.** Results the client waits for were dropped silently when the 16-slot channel was full, and a one-shot burst could cause it. One-shots now use at most 4 slots (`ONESHOT_QUEUE_BUDGET`). Every owner-to-client send in `gameplay.rs` and `durable_owner_methods.rs` except the supersede notice goes through `deliver_result` (counts a full channel), and one-shots through `deliver_oneshot`. New stats `interact_results_dropped` and `oneshots_dropped`, on the `PURGATORY server stats` line as `interact_drop=` and `oneshot_drop=`. Tests: `a_burst_of_oneshots_cannot_displace_a_pickup_result`, `a_full_interact_channel_counts_the_dropped_result`, `enter_delivers_no_oneshot_for_an_actor_without_a_live_one`, and the summary assertions in `stats.rs`.
 - **Missing tests.** `input_depth_at_drain_is_the_deepest_queue_when_the_drain_began` (mailbox, deepest-of-several, shared queue, empty); `a_non_input_update_into_a_full_mailbox_is_stashed_in_order` (pickup then equip stashed, order kept, applied after a slot frees, stall counter).
 - **Not changed.** The `send_*_result` helpers in `gameplay.rs` are now `&self` methods (they count drops); `reject_pending_abilities` builds its events first and sends after the binding borrow ends.
+
+## Phase 2 review fixes
+
+Status: committed locally on `feat/mmo-overhaul` (not pushed). Version `12.3.1` (PATCH: security fixes). Protocol stays **v36**: the session token gained an `aud` claim, but `Hello` carries the token as opaque bytes and the protocol goldens use opaque test tokens, so no wire bytes changed. ADR-0079 and ADR-0080 have amendments; `docs/SECURITY_PENTEST_CHECKLIST.md` has a "Review-fix rerun" section.
+
+- **Lockout race (review S9, major).** The lock was read before hashing and written after, so attempts sent together all checked a password. Attempts are now reserved first: `AccountStore::begin_login` is one conditional `UPDATE ... RETURNING` on the account row, and the in-memory layers use `AttemptLock::reserve` under their mutex; an attempt whose password was never checked is released. Tests: `concurrent_attempts_check_at_most_the_lock_limits_in_memory`, the PostgreSQL-backed auth test (now concurrent), persistence `concurrent_login_attempts_on_separate_connections_reserve_at_most_the_policy`, `a_busy_hashing_queue_does_not_count_the_attempt`.
+- **Connection slots (major).** `serve.rs` caps each client (IPv4 address, IPv6 /64) at 8 of the 256 connections, checked on accept. A request body must arrive within 10 s (`408 body_timeout`). The per-client rate limit is route middleware that answers before the body is read. Tests: `one_client_cannot_hold_more_than_its_share_of_connections`, `each_client_has_its_own_connection_cap`, `a_body_that_never_arrives_is_cut_off`, `the_rate_limit_answers_before_the_body_is_read`.
+- **Runtime role grants.** Column-level: `accounts` `SELECT` and `UPDATE (failed_logins, locked_until)`; `account_sessions` and `refresh_tokens` `SELECT, INSERT, DELETE` plus `UPDATE` of their revocation and spend columns; `consumed_session_tokens` `SELECT, INSERT, DELETE` (the game server's only account writes, for admission). `runtime_role_registers_accounts_and_characters_name_their_account` now runs the whole auth flow and token admission under the runtime role and checks 8 forbidden column updates.
+- **Lockout DoS.** Two layers: a name from one client network (/24, /48) locks after 5 failures for that network only; a name from everyone locks after 50 (account row, or memory for missing names). `purgatory-auth --unlock <login>` clears an account. Tests: `five_failures_lock_a_name_for_that_network_only_even_against_the_right_password`, `failures_from_many_networks_lock_the_name_for_everyone`.
+- **Name existence.** Missing names go through the same layers and answers as accounts (`unknown_names_lock_like_accounts_so_lockout_does_not_reveal_accounts`); their name-wide count is forgotten on registration (`an_unknown_name_lock_does_not_follow_the_name_into_a_new_account`); a full map evicts instead of failing open. The register 409 is accepted in ADR-0079.
+- **Limiter maps.** No global refusal at 100 000 keys: a full map evicts one entry (an expired one if any of 32 probed is). Expired entries are swept every 30 s by `AuthState::spawn_sweeper`, not on the request path.
+- **Shipping proxy check.** `check_shipping_markers.py` also looks for `generate_simple_self_signed`, `generate_dev_only_self_signed` and `DevOnlySkipServerVerification` by symbol; `abuse.rs` has a const assert that a non-test build without `dev-login` admits no development login.
+- **Client plain HTTP.** Sent only to a resolved loopback address (`plain_http_connects_only_to_a_resolved_loopback_address`).
+- **Token audience.** `aud` = `PURGATORY_DEPLOYMENT_ID`; `VerifyingKeys::parse_list(list, audience)`; `wrong_audience` refusal (`a_token_for_another_deployment_is_refused`, and a case in `tampered_expired_foreign_and_unknown_account_tokens_are_refused`). Channel servers take the audience from their PostgreSQL settings, so `PURGATORY_AUTH_PUBLIC_KEYS` now requires PostgreSQL to be configured.
+- **Bad CA file.** The client network task keeps running; each connect ends in `TlsNotConfigured` (`a_bad_ca_file_fails_each_connect_as_tls_not_configured`).
+
+### Persistence Impact
+
+- Data class: account lockout counters (`accounts.failed_logins`, `locked_until`); no schema change and no migration. Grants on the account tables change at the next bootstrap (revoke, then grant).
+- Owner and commit boundary: `apps/auth`. `begin_login` reserves an attempt in one statement (autocommit) before the password is checked; `open_session` clears the count and lock in its transaction; `unlock_login` is one statement run by the operator command.
+- Pending and retries: none. An attempt reserved and then interrupted (a crash or a panic between the reservation and the password check) stays counted: at most one extra failure per interrupted attempt.
+- Stale state: in-memory per-network locks, missing-name counts and rate limits are lost on restart and are per process (accepted, ADR-0079 amendment).
+- Rollback: the old binaries read `failed_logins` and `locked_until` the same way; the narrower grants break nothing the old code did except `UPDATE` of other columns, which the old code did not run.
+
+### Gate result
+
+macOS (Darwin 27), PostgreSQL 18 (Homebrew) scratch cluster, database `purgatory_p2_test` (not `Purgatory_dev`), 2026-12-11.
+
+- `./scripts/check.sh`: exit 0, "PURGATORY quality gate OK"; 3283 passed, 0 failed, 113 ignored summed over all cargo test binaries; shipping markers (strings and symbols) clean for server and client. The first run failed one test, `serve::tests::a_client_that_never_finishes_its_headers_is_disconnected`. It was already flaky before these fixes: at `fb98ba4` it failed 8 of 12 runs alone, because a paused tokio clock with real sockets can jump to the client's timeout before the server arms its header timer. It now runs on real time and also checks the close comes at the header timeout; after that it passed 3 of 3 runs of the auth suite and the whole gate.
+- PostgreSQL, `-- --ignored --test-threads=1`: persistence `--lib postgres_tests` 42 passed (new: concurrent reservation; the runtime-role test now runs the auth flow and admission); server `postgres_12c` 21 passed; server `--test postgres_startup` 1 passed; `purgatory-auth postgres` 1 passed (now concurrent).
+- Live pentest of the changed rows against `purgatory-auth` (disposable schema `p12a_rf_pentest`, dropped): 12 of 12 passed; details in `docs/SECURITY_PENTEST_CHECKLIST.md`.
+
+### Not verified
+
+- Many real source addresses (only 127.0.0.1 was used live; network separation is tested through the router with injected client addresses).
+- Windows (`scripts/check.ps1` not run), Linux and CI.
+- A release build was not rebuilt for this change; the marker check uses debug builds.
+- A channel server process started with `PURGATORY_AUTH_PUBLIC_KEYS` and no PostgreSQL now fails at startup; this path has no test.
+
+### Follow-ups
+
+- A dedicated auth database role (ADR-0079 amendment, residual risk): the game server can still insert sessions and refresh tokens and read password hashes.
+- Shared lockout and rate-limit state if several auth processes run (today each has its own).
