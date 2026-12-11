@@ -40,7 +40,11 @@ pub struct ServerNetStats {
     /// in the connection task (Phase 1, review M6). Nothing is dropped.
     pub input_mailbox_stalls: AtomicU64,
     pub input_handoff_dropped: AtomicU64,
+    /// Deepest input queue (shared queue or any one connection's mailbox) at
+    /// the start of the owner's last drain.
     pub input_queue_current: AtomicU64,
+    /// Highest `input_queue_current` seen. A connection mailbox holds at most
+    /// `CONNECTION_INPUT_MAILBOX_CAP` (64); the shared queue `input_cap`.
     pub input_queue_max: AtomicU64,
     pub session_queue_max: AtomicU64,
     pub snapshots_built: AtomicU64,

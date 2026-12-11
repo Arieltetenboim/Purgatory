@@ -217,7 +217,6 @@ async fn run(config: ServerEndpointConfig) -> Result<(), String> {
     let pressure = Arc::new(network_pressure::NetworkPressureBook::new());
     let lifecycle = Arc::new(connection_lifecycle::ConnectionLifecycleBook::new());
     owner.set_pressure(pressure.clone());
-    let input_cap = config.input_cap;
 
     spawn_metrics_export(
         config.metrics_port,
@@ -243,7 +242,7 @@ async fn run(config: ServerEndpointConfig) -> Result<(), String> {
         println!("PURGATORY capacity artifacts dir={}", dir.display());
     }
     let outer_period = Duration::from_millis(8);
-    let (shutdown_file_tx, mut shutdown_file_rx) = tokio::sync::watch::channel(false);
+    let (shutdown_file_tx, shutdown_file_rx) = tokio::sync::watch::channel(false);
     if let Some(path) = std::env::var_os("PURGATORY_SHUTDOWN_FILE") {
         let path = std::path::PathBuf::from(path);
         tokio::spawn(async move {
@@ -256,6 +255,10 @@ async fn run(config: ServerEndpointConfig) -> Result<(), String> {
             }
         });
     }
+    // Created and pinned once, outside the loop: a request that arrives while
+    // the loop body runs a tick stays latched until the next `select!`.
+    let shutdown = wait_for_shutdown(shutdown_file_rx, tokio::signal::ctrl_c());
+    tokio::pin!(shutdown);
 
     loop {
         tokio::select! {
@@ -292,7 +295,7 @@ async fn run(config: ServerEndpointConfig) -> Result<(), String> {
                 owner.drain(&mut life_rx, &mut input_rx);
                 spawn_id_replenish(&mut owner, &persist, &gameplay_tx);
                 spawn_durable_commits(&mut owner, &persist, &gameplay_tx);
-                let input_depth = input_cap.saturating_sub(input_rx.capacity()) as u64;
+                let input_depth = owner.input_depth_at_drain();
                 bound.stats.input_queue_current.store(input_depth, Ordering::Relaxed);
                 bound.stats.input_queue_max.fetch_max(input_depth, Ordering::Relaxed);
 
@@ -333,7 +336,7 @@ async fn run(config: ServerEndpointConfig) -> Result<(), String> {
                     owner.drain(&mut life_rx, &mut input_rx);
                     spawn_id_replenish(&mut owner, &persist, &gameplay_tx);
                     spawn_durable_commits(&mut owner, &persist, &gameplay_tx);
-                    let depth = input_cap.saturating_sub(input_rx.capacity()) as u64;
+                    let depth = owner.input_depth_at_drain();
                     bound.stats.input_queue_current.store(depth, Ordering::Relaxed);
                     bound.stats.input_queue_max.fetch_max(depth, Ordering::Relaxed);
                 }
@@ -345,25 +348,8 @@ async fn run(config: ServerEndpointConfig) -> Result<(), String> {
 
                 mirror_owner_stats(&bound.stats, &owner);
             }
-            _ = tokio::signal::ctrl_c() => {
-                println!("PURGATORY server shutting down");
-                finish_shutdown(
-                    &bound,
-                    &mut owner,
-                    &mut domains,
-                    &stop_channel_tx,
-                    &persist,
-                    config.persistence_shutdown_timeout,
-                    held_channel.as_ref().map(|(id, generation, _)| (*id, *generation)),
-                )
-                .await;
-                break;
-            }
-            result = shutdown_file_rx.changed(), if !*shutdown_file_rx.borrow() => {
-                if result.is_err() || !*shutdown_file_rx.borrow() {
-                    continue;
-                }
-                println!("PURGATORY server shutting down");
+            cause = &mut shutdown => {
+                println!("PURGATORY server shutting down cause={}", cause.as_str());
                 finish_shutdown(
                     &bound,
                     &mut owner,
@@ -379,6 +365,49 @@ async fn run(config: ServerEndpointConfig) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// What asked the server to stop.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ShutdownCause {
+    Signal,
+    File,
+}
+
+impl ShutdownCause {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Signal => "signal",
+            Self::File => "file",
+        }
+    }
+}
+
+/// Resolves once on Ctrl-C or once the shutdown-file watcher sets its flag.
+///
+/// The caller creates this future once and pins it outside its `select!`
+/// loop. Before, the loop built a fresh `ctrl_c()` future each iteration (a
+/// SIGINT that arrived while a tick ran had no listener) and guarded the file
+/// arm with `if !*rx.borrow()` (a flag set while a tick ran disabled the arm
+/// for good). `wait_for` checks the current value first, so a flag that is
+/// already set resolves at once. A closed watch (no shutdown file configured)
+/// waits only for the signal.
+async fn wait_for_shutdown<S>(
+    mut file: tokio::sync::watch::Receiver<bool>,
+    signal: S,
+) -> ShutdownCause
+where
+    S: std::future::Future,
+{
+    let file_flag = async move {
+        if file.wait_for(|stop| *stop).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        _ = signal => ShutdownCause::Signal,
+        () = file_flag => ShutdownCause::File,
+    }
 }
 
 async fn finish_shutdown(
@@ -405,12 +434,19 @@ async fn finish_shutdown(
             .summary(active, bound.inflight_tasks.load(Ordering::Relaxed), peak,)
     );
     owner.flush_persistent_snapshots();
+    domains.force_write();
     let run = domains.run_tick_percentiles();
     println!(
-        "PURGATORY tick histogram run ticks={} mean_ms={:.3} p50_ms={:.3} p95_ms={:.3} p99_ms={:.3} p999_ms={:.3} max_ms={:.3}",
-        run.count, run.mean_ms, run.p50_ms, run.p95_ms, run.p99_ms, run.p999_ms, run.max_ms
+        "PURGATORY tick histogram run ticks={} mean_ms={:.3} p50_ms={:.3} p95_ms={:.3} p99_ms={:.3} p999_ms={:.3} max_ms={:.3} artifact_batches_dropped={}",
+        run.count,
+        run.mean_ms,
+        run.p50_ms,
+        run.p95_ms,
+        run.p99_ms,
+        run.p999_ms,
+        run.max_ms,
+        domains.dropped_artifact_batches()
     );
-    domains.force_write();
     let _ = stop_channel_tx.send(true);
     let status = persist.clone().shutdown(timeout, held_channel).await;
     match status {
@@ -709,3 +745,82 @@ fn mirror_owner_stats(stats: &stats::ServerNetStats, owner: &gameplay::GameplayO
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod shutdown_tests {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::Poll;
+
+    use super::{ShutdownCause, wait_for_shutdown};
+
+    /// Poll once without waiting, as one pass of the server's `select!` does.
+    async fn poll_once<F: Future + ?Sized>(fut: Pin<&mut F>) -> Option<F::Output> {
+        let mut fut = fut;
+        std::future::poll_fn(|cx| match fut.as_mut().poll(cx) {
+            Poll::Ready(value) => Poll::Ready(Some(value)),
+            Poll::Pending => Poll::Ready(None),
+        })
+        .await
+    }
+
+    /// The race the old loop lost: the file watcher sets the flag while the
+    /// loop body runs a tick, so nothing is polling the shutdown arm.
+    #[tokio::test]
+    async fn a_file_flag_set_between_polls_is_not_missed() {
+        let (file, rx) = tokio::sync::watch::channel(false);
+        let shutdown = wait_for_shutdown(rx, std::future::pending::<()>());
+        tokio::pin!(shutdown);
+        assert!(poll_once(shutdown.as_mut()).await.is_none());
+        file.send(true).unwrap();
+        assert_eq!(
+            poll_once(shutdown.as_mut()).await,
+            Some(ShutdownCause::File)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_flag_already_set_resolves_on_the_first_poll() {
+        let (_file, rx) = tokio::sync::watch::channel(true);
+        let shutdown = wait_for_shutdown(rx, std::future::pending::<()>());
+        tokio::pin!(shutdown);
+        assert_eq!(
+            poll_once(shutdown.as_mut()).await,
+            Some(ShutdownCause::File)
+        );
+    }
+
+    /// A signal that fires while nobody polls is kept by the one pinned
+    /// future (the old loop made a new `ctrl_c()` each pass and lost it).
+    #[tokio::test]
+    async fn a_signal_between_polls_is_latched() {
+        let (_file, rx) = tokio::sync::watch::channel(false);
+        let (fire, signal) = tokio::sync::oneshot::channel::<()>();
+        let shutdown = wait_for_shutdown(rx, signal);
+        tokio::pin!(shutdown);
+        assert!(poll_once(shutdown.as_mut()).await.is_none());
+        fire.send(()).unwrap();
+        assert_eq!(
+            poll_once(shutdown.as_mut()).await,
+            Some(ShutdownCause::Signal)
+        );
+    }
+
+    /// No shutdown file configured: the watch sender is gone, and only the
+    /// signal stops the server (a closed watch must not read as a request).
+    #[tokio::test]
+    async fn without_a_shutdown_file_only_the_signal_stops_the_server() {
+        let (file, rx) = tokio::sync::watch::channel(false);
+        drop(file);
+        let (fire, signal) = tokio::sync::oneshot::channel::<()>();
+        let shutdown = wait_for_shutdown(rx, signal);
+        tokio::pin!(shutdown);
+        assert!(poll_once(shutdown.as_mut()).await.is_none());
+        assert!(poll_once(shutdown.as_mut()).await.is_none());
+        fire.send(()).unwrap();
+        assert_eq!(
+            poll_once(shutdown.as_mut()).await,
+            Some(ShutdownCause::Signal)
+        );
+    }
+}

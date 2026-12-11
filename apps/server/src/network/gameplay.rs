@@ -679,6 +679,12 @@ pub struct GameplayOwner {
     /// shared input queue in connection-id order. A mailbox goes away when
     /// its connection drops the last sender.
     input_mailboxes: BTreeMap<ConnectionId, tokio::sync::mpsc::Receiver<InputUpdate>>,
+    /// Deepest input queue (the shared queue or any one connection's
+    /// mailbox) found at the start of the last [`Self::drain`]. Feeds the
+    /// `input_queue_current` / `input_queue_max` stats, which before Phase 1's
+    /// review fixes saw only the shared queue and so read 0 once input moved
+    /// to per-connection mailboxes.
+    input_depth_at_drain: u64,
 }
 
 /// Ordinary ground stays visible for 200 seconds. Monster loot is exclusive to
@@ -1683,6 +1689,7 @@ impl GameplayOwner {
             loot_allocation_deferred: 0,
             loot_abandoned: 0,
             input_mailboxes: BTreeMap::new(),
+            input_depth_at_drain: 0,
         }
     }
 
@@ -3246,10 +3253,19 @@ impl GameplayOwner {
                 },
             }
         }
+        let shared_depth = input.len();
         while let Ok(update) = input.try_recv() {
             let _ = self.apply_input(update);
         }
-        self.drain_input_mailboxes();
+        let mailbox_depth = self.drain_input_mailboxes();
+        self.input_depth_at_drain = shared_depth.max(mailbox_depth) as u64;
+    }
+
+    /// Deepest input queue at the start of the last drain: the shared queue
+    /// or the fullest connection mailbox, whichever held more.
+    #[must_use]
+    pub fn input_depth_at_drain(&self) -> u64 {
+        self.input_depth_at_drain
     }
 
     /// Apply everything queued in each connection's mailbox. A mailbox holds
@@ -3257,9 +3273,13 @@ impl GameplayOwner {
     /// share of a tick is bounded, and a full mailbox stalls only that
     /// connection's control reader, never another connection or any
     /// connection's outbound replication.
-    fn drain_input_mailboxes(&mut self) {
+    /// Returns the largest number of updates one mailbox held when its drain
+    /// began.
+    fn drain_input_mailboxes(&mut self) -> usize {
         let mut mailboxes = std::mem::take(&mut self.input_mailboxes);
+        let mut deepest = 0usize;
         mailboxes.retain(|_, rx| {
+            deepest = deepest.max(rx.len());
             loop {
                 match rx.try_recv() {
                     Ok(update) => {
@@ -3274,6 +3294,7 @@ impl GameplayOwner {
         // drained first), so nothing in `self.input_mailboxes` is lost here.
         debug_assert!(self.input_mailboxes.is_empty());
         self.input_mailboxes = mailboxes;
+        deepest
     }
 
     /// Number of bound input mailboxes (tests).

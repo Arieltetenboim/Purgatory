@@ -126,8 +126,10 @@ struct ArtifactBatch {
 /// Batches waiting for the writer thread. A slow disk drops a whole second's
 /// batch (counted) rather than block the tick.
 const ARTIFACT_QUEUE_CAP: usize = 4;
-/// How long the shutdown flush waits for the writer thread.
+/// How long the shutdown flush waits for the writer thread, in total.
 const ARTIFACT_FLUSH_WAIT: Duration = Duration::from_secs(5);
+/// Retry period while the shutdown flush waits for a queue slot.
+const ARTIFACT_FLUSH_POLL: Duration = Duration::from_millis(10);
 
 /// Off-tick-thread artifact writer (Phase 1, review M5).
 #[derive(Debug)]
@@ -168,17 +170,33 @@ impl ArtifactWriter {
         }
     }
 
-    /// Queue a batch and wait (bounded) until it and everything before it is
-    /// written. Shutdown only.
-    fn submit_and_wait(&mut self, writes: Vec<ArtifactWrite>) {
+    /// Queue a batch and wait until it and everything before it is written,
+    /// for at most `limit` in total. Shutdown only. A writer stuck on a slow
+    /// disk keeps its queue full, so queueing uses `try_send` against the same
+    /// deadline instead of a blocking `send`. Returns false when the batch was
+    /// not queued (counted as dropped) or not confirmed in time.
+    fn submit_and_wait(&mut self, writes: Vec<ArtifactWrite>, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
         let (done, wait) = std::sync::mpsc::channel();
-        let batch = ArtifactBatch {
+        let mut batch = ArtifactBatch {
             writes,
             done: Some(done),
         };
-        if self.tx.send(batch).is_ok() {
-            let _ = wait.recv_timeout(ARTIFACT_FLUSH_WAIT);
+        loop {
+            match self.tx.try_send(batch) {
+                Ok(()) => break,
+                Err(TrySendError::Full(back)) if Instant::now() < deadline => {
+                    batch = back;
+                    std::thread::sleep(ARTIFACT_FLUSH_POLL);
+                }
+                Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
+                    self.dropped_batches = self.dropped_batches.saturating_add(1);
+                    return false;
+                }
+            }
         }
+        wait.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .is_ok()
     }
 }
 
@@ -371,7 +389,6 @@ impl TickDomainAccounting {
 
     /// Artifact batches dropped because the writer thread fell behind.
     #[must_use]
-    #[cfg(test)]
     pub fn dropped_artifact_batches(&self) -> u64 {
         self.writer.as_ref().map_or(0, |w| w.dropped_batches)
     }
@@ -419,6 +436,7 @@ impl TickDomainAccounting {
             relative_precision: TICK_HISTOGRAM_RELATIVE_PRECISION,
             run: self.run_histogram.percentiles(),
             buckets: self.run_histogram.sparse_buckets(),
+            artifact_batches_dropped: self.dropped_artifact_batches(),
         };
         let interval = TickHistogramInterval {
             schema: TICK_HISTOGRAM_SCHEMA,
@@ -426,8 +444,8 @@ impl TickDomainAccounting {
             interval: self.interval_histogram.percentiles(),
             run: histogram.run,
             buckets: self.interval_histogram.sparse_buckets(),
+            artifact_batches_dropped: histogram.artifact_batches_dropped,
         };
-        self.interval_histogram.clear();
 
         let mut batch = ArtifactBatchBuilder::new(&dir);
         batch.json("tick_domains.json", &domains);
@@ -456,11 +474,9 @@ impl TickDomainAccounting {
         if self.writer.is_none() {
             self.writer = ArtifactWriter::spawn();
         }
-        match self.writer.as_mut() {
-            Some(writer) if force => writer.submit_and_wait(writes),
-            Some(writer) => {
-                let _ = writer.submit(writes);
-            }
+        let queued = match self.writer.as_mut() {
+            Some(writer) if force => writer.submit_and_wait(writes, ARTIFACT_FLUSH_WAIT),
+            Some(writer) => writer.submit(writes),
             // No thread could be started: write inline rather than lose data.
             None => {
                 for write in writes {
@@ -471,7 +487,13 @@ impl TickDomainAccounting {
                         ArtifactWrite::Append(path, line) => append_line(&path, &line),
                     };
                 }
+                true
             }
+        };
+        // Clear only once the interval line is on its way. A dropped batch
+        // keeps these ticks, and the next line reports both intervals.
+        if queued {
+            self.interval_histogram.clear();
         }
     }
 
@@ -990,6 +1012,98 @@ mod tests {
         let lines = fs::read_to_string(dir.join("tick_histogram.ndjson")).unwrap();
         assert!(lines.lines().count() >= 1);
         assert!(dir.join("tick_domains.json").is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A writer whose queue never drains (the receiver is held, not read).
+    fn stuck_writer(cap: usize) -> (ArtifactWriter, Receiver<ArtifactBatch>) {
+        let (tx, rx) = std::sync::mpsc::sync_channel(cap);
+        (
+            ArtifactWriter {
+                tx,
+                dropped_batches: 0,
+            },
+            rx,
+        )
+    }
+
+    #[test]
+    fn shutdown_flush_gives_up_when_the_writer_queue_stays_full() {
+        let (mut writer, _rx) = stuck_writer(1);
+        assert!(writer.submit(Vec::new()), "fills the only slot");
+        let start = Instant::now();
+        assert!(!writer.submit_and_wait(Vec::new(), Duration::from_millis(50)));
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "bounded by the limit, not a blocking send"
+        );
+        assert_eq!(writer.dropped_batches, 1);
+    }
+
+    #[test]
+    fn shutdown_flush_waits_at_most_the_limit_for_confirmation() {
+        // Queued, but nobody writes it: the confirmation wait is bounded too.
+        let (mut writer, _rx) = stuck_writer(2);
+        let start = Instant::now();
+        assert!(!writer.submit_and_wait(Vec::new(), Duration::from_millis(50)));
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(writer.dropped_batches, 0, "it was queued, not dropped");
+    }
+
+    #[test]
+    fn a_dropped_batch_keeps_its_ticks_for_the_next_interval_line() {
+        let dir = std::env::temp_dir().join(format!(
+            "purgatory-tick-drop-{}-{}",
+            std::process::id(),
+            std::thread::current()
+                .name()
+                .unwrap_or("t")
+                .replace("::", "_")
+        ));
+        let mut acc = TickDomainAccounting::new();
+        acc.artifact_dir = Some(dir.clone());
+        let (mut writer, rx) = stuck_writer(1);
+        assert!(writer.submit(Vec::new()));
+        acc.writer = Some(writer);
+        // The first push writes (nothing written yet) and finds the queue
+        // full; the next five fall inside the write interval.
+        for _ in 0..6 {
+            acc.push(TickDomainSample {
+                total: Duration::from_millis(3),
+                ..TickDomainSample::default()
+            });
+        }
+        assert_eq!(acc.dropped_artifact_batches(), 1);
+        assert_eq!(acc.interval_histogram.percentiles().count, 6);
+
+        rx.recv().unwrap();
+        acc.last_write = None;
+        acc.push(TickDomainSample {
+            total: Duration::from_millis(3),
+            ..TickDomainSample::default()
+        });
+        assert_eq!(
+            acc.interval_histogram.percentiles().count,
+            0,
+            "cleared once queued"
+        );
+        let batch = rx.recv().unwrap();
+        let line = batch
+            .writes
+            .iter()
+            .find_map(|write| match write {
+                ArtifactWrite::Append(path, line) if path.ends_with("tick_histogram.ndjson") => {
+                    Some(line.clone())
+                }
+                _ => None,
+            })
+            .expect("interval line");
+        let json: serde_json::Value = serde_json::from_slice(&line).unwrap();
+        assert_eq!(
+            json["interval"]["count"], 7,
+            "the dropped interval rides along"
+        );
+        assert_eq!(json["artifact_batches_dropped"], 1);
         let _ = fs::remove_dir_all(&dir);
     }
 }

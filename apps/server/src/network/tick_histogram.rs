@@ -162,6 +162,10 @@ pub struct TickHistogramArtifact {
     pub relative_precision: f64,
     pub run: TickPercentilesMs,
     pub buckets: Vec<[u64; 2]>,
+    /// Artifact batches the writer thread could not take so far. A dropped
+    /// batch loses its JSON snapshots, but not ticks: the interval histogram
+    /// is kept and goes out with the next batch.
+    pub artifact_batches_dropped: u64,
 }
 
 /// One `tick_histogram.ndjson` line: the last interval and the run so far.
@@ -173,7 +177,10 @@ pub struct TickHistogramInterval {
     pub run: TickPercentilesMs,
     /// The interval's buckets, `[upper_us, count]`. Add lines over a span to
     /// get that span's exact histogram (`tools/tick_histogram_window.py`).
+    /// After a dropped batch the next line also holds the dropped interval's
+    /// ticks, so no tick is lost, only attributed to the later time.
     pub buckets: Vec<[u64; 2]>,
+    pub artifact_batches_dropped: u64,
 }
 
 pub const TICK_HISTOGRAM_SCHEMA: u32 = 1;
