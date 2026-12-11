@@ -2644,9 +2644,11 @@ impl GameplayOwner {
         }
     }
 
-    /// Apply worker save reports. A successful report raises `committed_revision`
-    /// only when its revision is newer. A failed report clears the handoff and
-    /// leaves the committed revision unchanged.
+    /// Apply worker save reports. An applied snapshot raises `committed_revision`
+    /// only when its revision is newer. A successful ignored snapshot, an
+    /// independent health update, and a failed or unknown save clear the handoff
+    /// and leave the committed revision unchanged. A newer database revision is
+    /// not adopted from an ignored report.
     pub(crate) fn adopt_snapshot_reports(&mut self) {
         let Some(persist) = self.persist.clone() else {
             return;
@@ -2669,7 +2671,8 @@ impl GameplayOwner {
             {
                 binding.snapshots.queued.remove(index);
             }
-            if !report.committed {
+            let _independent_health = report.health_applied;
+            if !report.committed || !report.applied {
                 continue;
             }
             if report.revision > binding.committed_revision {

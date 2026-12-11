@@ -1,6 +1,6 @@
 use purgatory_common::{CharacterId, DevLogin, ItemInstanceId};
 
-use crate::character::{PersistentCharacter, PersistentCharacterSnapshot};
+use crate::character::{PersistentCharacter, PersistentCharacterSnapshot, SnapshotSaveOutcome};
 use crate::domain::{
     CharacterNarrativeState, DurableCommand, DurableCommandResult, DurableContentRules, ItemRecord,
 };
@@ -168,9 +168,23 @@ impl PersistenceService {
         snapshot: PersistentCharacterSnapshot,
         lease: Option<&LeaseAuthority>,
     ) -> Result<(), PersistError> {
+        self.save_snapshot_leased_outcome(snapshot, lease)
+            .map(|_| ())
+    }
+
+    /// Snapshot write result used by the persistence worker.
+    ///
+    /// A successful return distinguishes an applied restore, an ignored stale
+    /// restore, and an independently applied health update. Storage failure
+    /// remains an error, including an unknown commit outcome.
+    pub fn save_snapshot_leased_outcome(
+        &mut self,
+        snapshot: PersistentCharacterSnapshot,
+        lease: Option<&LeaseAuthority>,
+    ) -> Result<SnapshotSaveOutcome, PersistError> {
         match &mut self.backend {
             Backend::Postgres(store) => store.save_restore(snapshot, lease),
-            Backend::Fixture(store) => store.save_snapshot(snapshot),
+            Backend::Fixture(store) => store.save_snapshot_outcome(snapshot),
         }
     }
 

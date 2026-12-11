@@ -3797,6 +3797,8 @@
             character_id: character,
             revision,
             committed,
+            applied: committed,
+            health_applied: false,
         }
     }
 
@@ -3864,6 +3866,27 @@
         assert_eq!(staged[0].command.expected_revisions, vec![(character, 3)]);
         assert_eq!(owner.bindings[&id].committed_revision, 3);
         assert_eq!(owner.bindings[&id].snapshots.deferred, None);
+    }
+
+    #[test]
+    fn successful_unapplied_snapshot_report_does_not_advance_committed_revision() {
+        let (mut owner, id, character, _) = revision_owner();
+        let persist = super::super::persist::PersistenceHandle::queue_only_for_test(8);
+        owner.set_persist(persist.clone());
+        queue_health_snapshot(&mut owner, id);
+        persist.push_save_report_for_test(super::super::persist::SaveReport {
+            character_id: character,
+            revision: 2,
+            committed: true,
+            applied: false,
+            health_applied: true,
+        });
+        owner.adopt_snapshot_reports();
+        assert_eq!(owner.bindings[&id].committed_revision, 1);
+        assert!(owner.bindings[&id].snapshots.queued.is_empty());
+        persist.push_save_report_for_test(report(character, 2, true));
+        owner.adopt_snapshot_reports();
+        assert_eq!(owner.bindings[&id].committed_revision, 2);
     }
 
     #[test]
@@ -4459,5 +4482,14 @@
                 "ignored stale snapshot advanced session committed_revision from {session_while_stalled} to {session_after}; database revision is {}",
                 db_after_stale.persistence_revision
             );
+            assert_eq!(session_after, session_before);
+            assert_ne!(
+                session_after, db_after_stale.persistence_revision,
+                "session must not adopt the newer database revision from an ignored snapshot"
+            );
+            assert_eq!(db_after_stale.current_health_milli, Some(15_000));
+            assert_eq!(db_after_stale.health_revision, 1);
+            assert_eq!(db_after_stale.restore.map_authored, "map.map1");
+            assert_eq!(db_after_stale.restore.point_id, "default");
         });
     }

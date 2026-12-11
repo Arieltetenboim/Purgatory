@@ -60,3 +60,7 @@ C0_S2 session_before=1 db_before=1 health_before=None snapshot_revision=2 queued
 ```
 
 The ignored stale snapshot reported success for revision 2. The session `committed_revision` advanced from 1 to 2. The committed database revision stayed 3. Restore stayed `map.map1/default`. The stale snapshot also wrote health `15000` at health revision 1.
+
+## C1
+
+C1 keeps the C0 reproductions as regressions. A submitted durable command keeps its identity, expected revisions, and payload across an unknown retry. A snapshot report advances the session revision only when the restore was applied. An ignored stale snapshot can still persist a newer health revision, and that health write does not advance `committed_revision`.

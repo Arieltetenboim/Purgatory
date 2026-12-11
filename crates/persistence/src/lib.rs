@@ -24,7 +24,7 @@ pub use admin::{
 };
 pub use character::{
     PERSISTENCE_SCHEMA_VERSION, PersistentCharacter, PersistentCharacterSnapshot,
-    current_from_milli, health_milli,
+    SnapshotSaveOutcome, current_from_milli, health_milli,
 };
 pub use domain::{
     CharacterItemLocation, CharacterNarrativeState, DURABLE_INVENTORY_CAPACITY, DurableCommand,

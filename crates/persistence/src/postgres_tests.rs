@@ -2586,7 +2586,7 @@ fn c0_stale_snapshot_returns_success_without_changing_committed_revision() {
             .load_owned_character(&alice, entry.character_id)
             .unwrap()
             .unwrap();
-        let stale = service.save_snapshot(PersistentCharacterSnapshot {
+        let stale_snapshot = PersistentCharacterSnapshot {
             character_id: entry.character_id,
             persistence_revision: 2,
             restore: RestoreIntent {
@@ -2597,7 +2597,11 @@ fn c0_stale_snapshot_returns_success_without_changing_committed_revision() {
             instance_exit: None,
             current_health_milli: Some(4_000),
             health_revision: 2,
-        });
+        };
+        let stale_outcome = service
+            .save_snapshot_leased_outcome(stale_snapshot.clone(), None)
+            .unwrap();
+        let stale = service.save_snapshot(stale_snapshot);
         let after = service
             .load_owned_character(&alice, entry.character_id)
             .unwrap()
@@ -2619,8 +2623,13 @@ fn c0_stale_snapshot_returns_success_without_changing_committed_revision() {
             stale.is_ok(),
             "stale snapshot did not return success: {stale:?}"
         );
+        assert!(!stale_outcome.applied);
+        assert!(stale_outcome.ignored_stale);
+        assert!(stale_outcome.health_applied);
         assert_eq!(after.persistence_revision, before.persistence_revision);
         assert_eq!(after.restore.point_id, "kept");
         assert_eq!(after.restore.map_authored, "map.map2");
+        assert_eq!(after.current_health_milli, Some(4_000));
+        assert_eq!(after.health_revision, 2);
     });
 }
