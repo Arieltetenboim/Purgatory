@@ -3170,7 +3170,14 @@ impl GameplayOwner {
                     character_id,
                     reply,
                 } => {
-                    let _ = reply.send(self.stop_for_reconnect(character_id));
+                    // If the reconnecting task was dropped before it got the
+                    // handoff, no ReconnectHold guard exists to undo the
+                    // hold; release it here so the old session resumes.
+                    if let Err(Ok((connection_id, _, _))) =
+                        reply.send(self.stop_for_reconnect(character_id))
+                    {
+                        self.abort_reconnect(connection_id, None);
+                    }
                 }
                 LifecycleCmd::CompleteReconnect {
                     connection_id,
@@ -6581,6 +6588,33 @@ mod tests {
         // A save failure adopts nothing, and the binding is usable again.
         let (held, _, _) = owner.stop_for_reconnect(character.character_id).unwrap();
         owner.abort_reconnect(held, None);
+        assert!(owner.begin_durable(connection));
+    }
+
+    #[test]
+    fn a_dropped_reconnect_reply_releases_the_hold() {
+        let mut owner = GameplayOwner::new();
+        let character = PersistentCharacter::new_default(CharacterId::from_raw(7));
+        let connection = ConnectionId::from_raw(1);
+        owner
+            .enter(connection, character.clone(), None, None)
+            .unwrap();
+        owner.set_authority(connection, test_lease(character.character_id, 1));
+        let entity = owner.entity_of(connection).unwrap();
+        let (lifecycle_tx, mut lifecycle_rx) = tokio::sync::mpsc::channel(4);
+        let (_input_tx, mut input_rx) = tokio::sync::mpsc::channel(4);
+        let (reply, reply_rx) = tokio::sync::oneshot::channel();
+        // The reconnecting task is gone before the owner answers.
+        drop(reply_rx);
+        lifecycle_tx
+            .try_send(LifecycleCmd::StopForReconnect {
+                character_id: character.character_id,
+                reply,
+            })
+            .unwrap();
+        owner.drain(&mut lifecycle_rx, &mut input_rx);
+        assert_eq!(owner.entity_of(connection), Some(entity));
+        assert!(!owner.player_actions_blocked(connection));
         assert!(owner.begin_durable(connection));
     }
 

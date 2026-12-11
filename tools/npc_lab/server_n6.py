@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 import threading
 import urllib.parse
 import webbrowser
@@ -12,10 +13,13 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-import catalog
-import lab_http_guard
-import selection
-import server
+# tools/ holds the shared lab_http_guard module; add it before importing it.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import catalog  # noqa: E402
+import lab_http_guard  # noqa: E402
+import selection  # noqa: E402
+import server  # noqa: E402
 
 SUPPORTED_POOLS = {"mandatory", "once", "repeatable", "rare", "lore"}
 _BASE_VALIDATE_NPC_DOCUMENT = server.validate_npc_document

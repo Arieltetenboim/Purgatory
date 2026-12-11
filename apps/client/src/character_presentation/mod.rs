@@ -69,10 +69,13 @@ pub(crate) use weighted_mesh::{
     register_sleeve_arm_texture,
 };
 // Arm prototype controls are only driven from the dev-diagnostics overlay.
+// The non-macOS smooth_capture test also drives the arm prototype.
+#[cfg(any(all(test, not(target_os = "macos")), feature = "dev-diagnostics"))]
+pub(crate) use weighted_mesh::{ArmPrototypeMode, ArmPrototypeParams};
 #[cfg(feature = "dev-diagnostics")]
 pub(crate) use weighted_mesh::{
-    ArmPrototypeMode, ArmPrototypeParams, ElbowCorrection, LimbTarget, advance_arm_diagnostic,
-    diagnostic_depth_enabled, forearm_proof_radians, hand_wander,
+    ElbowCorrection, LimbTarget, advance_arm_diagnostic, diagnostic_depth_enabled,
+    forearm_proof_radians, hand_wander,
 };
 
 #[cfg(test)]
