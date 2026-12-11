@@ -73,7 +73,7 @@ pub use equipment::{
 pub use frame::{
     DomainMask, ObserverAoiDebug, ReplicatedDash, ReplicatedHealth, ReplicationFrame,
     ReplicationRecord, decode_replication_frame, encode_replication_frame,
-    encode_replication_record,
+    encode_replication_record, replication_record_encoded_len,
 };
 pub use framing::{
     FrameError, decode_gameplay_payload, decode_payload, encode_frame, encode_gameplay_frame,

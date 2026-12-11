@@ -395,13 +395,18 @@ pub fn observer_frame_budget_bytes(base: usize, pressure: PressureLevel) -> usiz
 pub const REPLICATION_STRANGER_CADENCE_MULT_ENV: &str =
     "PURGATORY_REPLICATION_STRANGER_CADENCE_MULT";
 
+/// Read once per process (Phase 0, review #5): this runs for every pending
+/// stranger update, so it must not call `std::env::var` each time.
 #[must_use]
 pub fn stranger_cadence_mult_from_env() -> u64 {
-    std::env::var(REPLICATION_STRANGER_CADENCE_MULT_ENV)
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(1)
-        .clamp(1, 8)
+    static MULT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MULT.get_or_init(|| {
+        std::env::var(REPLICATION_STRANGER_CADENCE_MULT_ENV)
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(1)
+            .clamp(1, 8)
+    })
 }
 
 #[must_use]

@@ -7,10 +7,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use purgatory_protocol::{
-    DomainMask, MAX_GAMEPLAY_SNAPSHOT_BYTES, ObserverAoiDebug, PlatformSupportId, ReplicatedDash,
-    ReplicatedEquipment, ReplicatedEquipmentDelta, ReplicatedHealth, ReplicatedKind,
-    ReplicationFrame, ReplicationRecord, SnapshotEntity, encode_gameplay_frame,
-    encode_replication_frame, encode_replication_record,
+    DomainMask, MAX_ENTITIES_PER_SNAPSHOT, MAX_GAMEPLAY_SNAPSHOT_BYTES, ObserverAoiDebug,
+    PlatformSupportId, ReplicatedDash, ReplicatedEquipment, ReplicatedEquipmentDelta,
+    ReplicatedHealth, ReplicatedKind, ReplicationFrame, ReplicationRecord, SnapshotEntity,
+    encode_replication_frame, replication_record_encoded_len,
 };
 use purgatory_simulation::{
     EntityId, EquipmentDirtyMask, EquipmentSlot, EquipmentState, ReplicationDirtyMask,
@@ -34,14 +34,18 @@ pub const WRITER_QUEUE_CAP: usize = 4;
 pub const REPLICATION_FRAME_BUDGET_BYTES: usize = 4096;
 pub const REPLICATION_FRAME_BUDGET_ENV: &str = "PURGATORY_REPLICATION_FRAME_BUDGET_BYTES";
 
-/// Soft byte budget base for this process (env override or default).
+/// Soft byte budget base for this process (env override or default). Read
+/// once per process (Phase 0, review #5), not once per observer publish.
 #[must_use]
 pub fn replication_frame_budget_base() -> usize {
-    std::env::var(REPLICATION_FRAME_BUDGET_ENV)
-        .ok()
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .unwrap_or(REPLICATION_FRAME_BUDGET_BYTES)
-        .clamp(512, MAX_GAMEPLAY_SNAPSHOT_BYTES as usize)
+    static BASE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BASE.get_or_init(|| {
+        std::env::var(REPLICATION_FRAME_BUDGET_ENV)
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(REPLICATION_FRAME_BUDGET_BYTES)
+            .clamp(512, MAX_GAMEPLAY_SNAPSHOT_BYTES as usize)
+    })
 }
 
 const LOW_INTERVAL: u64 = 4;
@@ -933,7 +937,10 @@ pub fn publish_observer_frame_with_budget(
     let mut encode_t0 = repl_t0;
 
     let budget = budget_bytes.min(MAX_GAMEPLAY_SNAPSHOT_BYTES as usize);
-    let empty = header_frame(
+    // Phase 0 (B4): sizes are computed, not encoded; the frame is encoded
+    // once; a frame never carries more records than the codec accepts.
+    let record_cap = usize::from(MAX_ENTITIES_PER_SNAPSHOT);
+    let mut empty = header_frame(
         sequence,
         tick,
         observer,
@@ -944,6 +951,8 @@ pub fn publish_observer_frame_with_budget(
         debt,
         Vec::new(),
     );
+    // The frame always carries the debug trailer, so budget for it too.
+    empty.aoi_debug = Some(ObserverAoiDebug::default());
     let Some(mut total) = encoded_len(&empty) else {
         stats.replicate_us = u64::try_from(repl_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
         return stats;
@@ -963,16 +972,19 @@ pub fn publish_observer_frame_with_budget(
         .collect();
     leave_ids.sort_by_key(|id| (id.index(), id.generation()));
     for id in leave_ids {
+        if records.len() >= record_cap {
+            break;
+        }
         let rec = ReplicationRecord::Leave {
             entity_id: to_wire_id(id),
         };
-        let Ok(bytes) = encode_replication_record(&rec) else {
+        let Ok(len) = replication_record_encoded_len(&rec) else {
             continue;
         };
-        if total + bytes.len() > budget {
+        if total + len > budget {
             break;
         }
-        total += bytes.len();
+        total += len;
         records.push(rec);
         commit_leaves.push(id);
         stats.leaves = stats.leaves.saturating_add(1);
@@ -994,18 +1006,33 @@ pub fn publish_observer_frame_with_budget(
             .copied()
             .collect();
         let mut advanced = 0usize;
+        // An Enter larger than all the room Leaves left in this frame cannot
+        // be sent this tick even alone, so it is skipped rather than blocking.
+        let enter_room = budget.saturating_sub(total);
         for id in rotated {
-            advanced += 1;
-            let Some(rec) = enter_record(world, id) else {
-                continue;
-            };
-            let Ok(bytes) = encode_replication_record(&rec) else {
-                continue;
-            };
-            if total + bytes.len() > budget {
-                continue;
+            if records.len() >= record_cap {
+                break;
             }
-            total += bytes.len();
+            let Some(rec) = enter_record(world, id) else {
+                advanced += 1;
+                continue;
+            };
+            let Ok(len) = replication_record_encoded_len(&rec) else {
+                advanced += 1;
+                continue;
+            };
+            if total + len > budget {
+                if len > enter_room {
+                    advanced += 1;
+                    continue;
+                }
+                // The rest waits for the next frame, starting with this one.
+                // Trying smaller Enters after it would build every one of
+                // them again on every tick (review M4).
+                break;
+            }
+            advanced += 1;
+            total += len;
             records.push(rec);
             if let Some(revs) = committed_from_world(world, id) {
                 commit_enters.push((id, revs));
@@ -1171,17 +1198,17 @@ pub fn publish_observer_frame_with_budget(
             continue;
         };
         stats.serialize_attempts = stats.serialize_attempts.saturating_add(1);
-        let Ok(bytes) = encode_replication_record(&rec) else {
+        let Ok(len) = replication_record_encoded_len(&rec) else {
             keep_pending.push(id);
             continue;
         };
-        if total + bytes.len() > budget {
+        if records.len() >= record_cap || total + len > budget {
             stats.budget_deferred_updates = stats.budget_deferred_updates.saturating_add(1);
             stats.priority_deferred = stats.priority_deferred.saturating_add(1);
             keep_pending.push(id);
             continue;
         }
-        total += bytes.len();
+        total += len;
         records.push(rec);
         commit_updates.push((id, reconcile.next));
         clear_pending.push(id);
@@ -1212,13 +1239,11 @@ pub fn publish_observer_frame_with_budget(
         stats.replicate_us = u64::try_from(repl_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
         return stats;
     };
-    if encode_gameplay_frame(&payload).is_err() {
-        stats.encode_us = stats
-            .encode_us
-            .saturating_add(u64::try_from(encode_t0.elapsed().as_micros()).unwrap_or(u64::MAX));
-        stats.replicate_us = u64::try_from(repl_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
-        return stats;
-    }
+    debug_assert_eq!(
+        payload.len(),
+        total,
+        "computed frame size matches the encoder"
+    );
     stats.encode_us = stats
         .encode_us
         .saturating_add(u64::try_from(encode_t0.elapsed().as_micros()).unwrap_or(u64::MAX));
@@ -1321,7 +1346,7 @@ pub fn publish_observer_frame_with_budget(
 mod tests {
     use super::super::snapshot::from_wire_id;
     use super::*;
-    use purgatory_protocol::{ReplicatedKind, decode_replication_frame};
+    use purgatory_protocol::{ReplicatedKind, decode_replication_frame, encode_replication_record};
     use purgatory_simulation::{
         ContentId, EquipmentSlot, EquipmentState, Health, Interactable, InteractableKind,
         PlayerState, RuntimeSpawnRequest, SimulationTick, Transform, World,
@@ -2102,6 +2127,74 @@ mod tests {
         assert!(
             matches!(state.entities.get(&remote), Some(Life::WantLeave { .. })),
             "re-enter must not cancel uncommitted WantLeave"
+        );
+    }
+
+    #[test]
+    fn a_frame_never_carries_more_records_than_the_codec_accepts() {
+        // Phase 0 (review #6): 9-byte Leaves let more than 256 records fit in
+        // the byte budget. The encoder then refused the frame, nothing
+        // committed, and the observer got no snapshots again on every tick.
+        let mut world = World::footnote_test_stage();
+        if let Some(id) = world.player_id() {
+            world.despawn(id);
+        }
+        let floor = world.iter_platforms().next().unwrap();
+        let (t, s) = PlayerState::standing_on_at(floor.id, floor.top_surface(), 0.0);
+        let observer = world.spawn_player(t, s);
+        let (pipe, _rx) = ReplicationPipe::new();
+        let mut state = ObserverReplicationState::new();
+        let mut fanout = InterestFanoutIndex::new();
+        let _ = pipe.pop();
+        publish_budget(
+            &mut state,
+            &pipe,
+            &mut world,
+            &mut fanout,
+            observer,
+            1,
+            1,
+            REPLICATION_FRAME_BUDGET_BYTES,
+        );
+        let _ = pipe.pop();
+        let gone = 300u32;
+        for index in 0..gone {
+            state.entities.insert(
+                EntityId::from_raw(50_000 + index, 1),
+                Life::WantLeave {
+                    revs: CommittedRevs::default(),
+                    since_tick: 1,
+                },
+            );
+        }
+        let stats = publish_budget(
+            &mut state,
+            &pipe,
+            &mut world,
+            &mut fanout,
+            observer,
+            2,
+            2,
+            REPLICATION_FRAME_BUDGET_BYTES,
+        );
+        assert_eq!(stats.frame_encoded, 1, "the frame must still encode");
+        let frame = decode_replication_frame(&pipe.pop().unwrap().payload).unwrap();
+        assert_eq!(frame.records.len(), usize::from(MAX_ENTITIES_PER_SNAPSHOT));
+        assert_eq!(stats.leaves, u32::from(MAX_ENTITIES_PER_SNAPSHOT));
+        let rest = publish_budget(
+            &mut state,
+            &pipe,
+            &mut world,
+            &mut fanout,
+            observer,
+            3,
+            3,
+            REPLICATION_FRAME_BUDGET_BYTES,
+        );
+        assert_eq!(
+            rest.leaves,
+            gone - u32::from(MAX_ENTITIES_PER_SNAPSHOT),
+            "the remainder leaves on the next frame"
         );
     }
 

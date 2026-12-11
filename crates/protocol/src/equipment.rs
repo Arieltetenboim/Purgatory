@@ -193,6 +193,22 @@ pub fn slot_valid(slot: u8) -> bool {
     usize::from(slot) < EQUIPMENT_SLOT_COUNT
 }
 
+/// Bytes [`encode_equipment_full`] writes, computed without encoding.
+pub(crate) fn equipment_full_len(state: &ReplicatedEquipment) -> usize {
+    1 + 8 * state.slots.iter().filter(|slot| slot.is_some()).count()
+}
+
+/// Bytes [`encode_equipment_delta`] writes, computed without encoding.
+pub(crate) fn equipment_delta_len(delta: &ReplicatedEquipmentDelta) -> usize {
+    let mut len = 1;
+    for i in 0..EQUIPMENT_SLOT_COUNT {
+        if delta.mask & (1 << i) != 0 {
+            len += if delta.values[i].is_some() { 9 } else { 1 };
+        }
+    }
+    len
+}
+
 pub fn encode_equipment_full(state: &ReplicatedEquipment) -> Vec<u8> {
     let mut mask = 0u8;
     for (i, slot) in state.slots.iter().enumerate() {

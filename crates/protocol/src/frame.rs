@@ -6,7 +6,7 @@ use purgatory_common::ContentId;
 
 use crate::equipment::{
     ReplicatedEquipment, ReplicatedEquipmentDelta, decode_equipment_delta, decode_equipment_full,
-    encode_equipment_delta, encode_equipment_full,
+    encode_equipment_delta, encode_equipment_full, equipment_delta_len, equipment_full_len,
 };
 use crate::snapshot::{
     PlatformSupportId, ReplicatedKind, SnapshotEntity, WireEntityId, expect_empty, read_entity_id,
@@ -142,7 +142,86 @@ impl ReplicationFrame {
     }
 }
 
-/// Encode a single record (budget pre-check).
+/// Bytes one record takes inside a frame, computed without encoding it
+/// (Phase 0, review M4). Fails exactly when [`encode_replication_record`]
+/// fails, so a caller can budget and validate without allocating.
+pub fn replication_record_encoded_len(record: &ReplicationRecord) -> Result<usize, CodecError> {
+    const ENTITY_ID: usize = 8;
+    const F32: usize = 4;
+    const HEALTH: usize = 2 * F32 + 1;
+    fn finite(values: &[f32]) -> Result<(), CodecError> {
+        if values.iter().all(|value| value.is_finite()) {
+            Ok(())
+        } else {
+            Err(CodecError::InvalidValue)
+        }
+    }
+    fn health_ok(health: &ReplicatedHealth) -> Result<(), CodecError> {
+        finite(&[health.current, health.max])
+    }
+    match record {
+        ReplicationRecord::Enter {
+            entity,
+            content_id,
+            health,
+            equipment,
+        } => {
+            finite(&[
+                entity.position[0],
+                entity.position[1],
+                entity.velocity[0],
+                entity.velocity[1],
+            ])?;
+            let mut len = 1 + ENTITY_ID + 1 + 4 * F32;
+            len += if content_id.is_some() { 1 + 8 } else { 1 };
+            len += match health {
+                Some(health) => {
+                    health_ok(health)?;
+                    1 + HEALTH
+                }
+                None => 1,
+            };
+            len += match equipment {
+                Some(state) => 1 + equipment_full_len(state),
+                None => 1,
+            };
+            Ok(len)
+        }
+        ReplicationRecord::Update {
+            entity_id: _,
+            domains,
+            position,
+            velocity,
+            health,
+            equipment,
+        } => {
+            if domains.as_u8() == 0
+                || domains.transform != (position.is_some() && velocity.is_some())
+                || domains.health != health.is_some()
+                || domains.equipment != equipment.is_some()
+                || equipment.as_ref().is_some_and(|delta| delta.is_empty())
+            {
+                return Err(CodecError::InvalidValue);
+            }
+            let mut len = 1 + ENTITY_ID + 1;
+            if let (Some(pos), Some(vel)) = (position, velocity) {
+                finite(&[pos[0], pos[1], vel[0], vel[1]])?;
+                len += 4 * F32;
+            }
+            if let Some(health) = health {
+                health_ok(health)?;
+                len += HEALTH;
+            }
+            if let Some(delta) = equipment {
+                len += equipment_delta_len(delta);
+            }
+            Ok(len)
+        }
+        ReplicationRecord::Leave { .. } => Ok(1 + ENTITY_ID),
+    }
+}
+
+/// Encode a single record.
 pub fn encode_replication_record(record: &ReplicationRecord) -> Result<Vec<u8>, CodecError> {
     let mut out = Vec::with_capacity(40);
     match record {
@@ -687,5 +766,100 @@ mod tests {
         };
         let bytes = encode_replication_record(&rec).unwrap();
         assert_eq!(bytes.len(), 9);
+    }
+
+    #[test]
+    fn arithmetic_record_len_matches_the_encoder() {
+        let sword = ContentId::from_raw(20_001);
+        let mut full = ReplicatedEquipment::empty();
+        let mut delta = ReplicatedEquipmentDelta::empty();
+        let health = ReplicatedHealth {
+            current: 3.0,
+            max: 10.0,
+            damage_immunity_active: false,
+        };
+        let mut records = vec![ReplicationRecord::Leave {
+            entity_id: sample_entity().entity_id,
+        }];
+        for slots in 0..=3u8 {
+            if slots > 0 {
+                full.set(slots - 1, Some(sword));
+                delta.set(slots - 1, if slots % 2 == 0 { None } else { Some(sword) });
+            }
+            for with_health in [false, true] {
+                for with_content in [false, true] {
+                    records.push(ReplicationRecord::Enter {
+                        entity: sample_entity(),
+                        content_id: with_content.then_some(sword),
+                        health: with_health.then_some(health),
+                        equipment: (slots > 0).then_some(full),
+                    });
+                }
+                records.push(ReplicationRecord::Update {
+                    entity_id: sample_entity().entity_id,
+                    domains: DomainMask {
+                        transform: true,
+                        health: with_health,
+                        equipment: slots > 0,
+                    },
+                    position: Some([1.0, 2.0]),
+                    velocity: Some([0.0, -1.0]),
+                    health: with_health.then_some(health),
+                    equipment: (slots > 0).then_some(delta),
+                });
+            }
+        }
+        for record in &records {
+            assert_eq!(
+                replication_record_encoded_len(record).unwrap(),
+                encode_replication_record(record).unwrap().len(),
+                "{record:?}"
+            );
+        }
+        let mut bad = sample_entity();
+        bad.position[0] = f32::NAN;
+        let invalid = [
+            ReplicationRecord::Enter {
+                entity: bad,
+                content_id: None,
+                health: None,
+                equipment: None,
+            },
+            ReplicationRecord::Update {
+                entity_id: sample_entity().entity_id,
+                domains: DomainMask {
+                    transform: false,
+                    health: false,
+                    equipment: false,
+                },
+                position: None,
+                velocity: None,
+                health: None,
+                equipment: None,
+            },
+            ReplicationRecord::Update {
+                entity_id: sample_entity().entity_id,
+                domains: DomainMask {
+                    transform: false,
+                    health: true,
+                    equipment: false,
+                },
+                position: None,
+                velocity: None,
+                health: Some(ReplicatedHealth {
+                    current: f32::INFINITY,
+                    max: 1.0,
+                    damage_immunity_active: false,
+                }),
+                equipment: None,
+            },
+        ];
+        for record in &invalid {
+            assert!(encode_replication_record(record).is_err());
+            assert!(
+                replication_record_encoded_len(record).is_err(),
+                "{record:?}"
+            );
+        }
     }
 }
