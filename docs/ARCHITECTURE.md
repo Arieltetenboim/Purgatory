@@ -62,6 +62,8 @@ The server must never require a window, renderer, or GPU. The dedicated server r
 
 Transport is Quinn/QUIC. The game protocol is in `purgatory-protocol` (framing, Hello/Welcome, ConnectionId). Quinn types live only in `apps/server/src/network/` and `apps/client/src/network/`.
 
+Phase 2 (ADR-0079, ADR-0080): the client signs in to `apps/auth` over HTTPS (plain HTTP only on loopback) and gets a short-lived Ed25519 session token and a channel list. The token goes in `Hello.credential`; the channel server verifies it with the account service's public key and admits it once through PostgreSQL. Channel endpoints use a configured certificate (`PURGATORY_TLS_CERT_FILE` / `PURGATORY_TLS_KEY_FILE`); the client verifies it against `PURGATORY_TLS_CA_FILE`. Development builds keep a development login, an in-memory self-signed certificate and loopback-only skip-verify behind the `dev-login`, `dev-tls` and `dev-insecure-tls` features; `scripts/check_shipping_markers.py` checks that shipping builds contain none of them. Admission sends a QUIC Retry to unvalidated addresses, runs one deadline over the QUIC handshake and the Hello, and closes a connection that has not entered a character 180 s after `FrontendSessionReady`.
+
 ```text
 winit thread                         purgatory-net Tokio thread
 Connect         mpsc try_send   →    one session task at a time

@@ -273,3 +273,87 @@ None of these was run against the code before its fix, so none is claimed to hav
 - Why Phase 1 disconnected more often than the baseline before the fix.
 - The force-close path is tested with a fake close handle in the session table, not through a real QUIC client that stops reading.
 - Remote machines, Windows, Linux and CI: not run, the same as Phase 1.
+
+## Phase 2: Accounts, authentication, transport security
+
+Status: implemented locally on `feat/mmo-overhaul`, not pushed, not merged.
+Version `12.3.0` (MINOR: a capability bundle). Protocol **v36**.
+Decisions: ADR-0079 (accounts and signed session tokens) and ADR-0080
+(verified TLS and admission hardening) in `docs/DECISIONS.md`.
+
+### Done
+
+| Item | Change | Where |
+| --- | --- | --- |
+| Token format | Ed25519 (`ring`) signed tokens `pgt1.<kid>.<claims>.<sig>`, 600 s lifetime, at most 900 s accepted, 30 s clock skew, key ids so several public keys can be live during rotation. Claims: account id, login, session id, token id. | `crates/auth_token` |
+| Account store | Migration `0005_accounts`: `accounts`, `account_sessions`, `refresh_tokens` (SHA-256 only), `consumed_session_tokens`, `characters.account_id` with a composite foreign key to `(login, account_id)`, `register_account()` (SECURITY DEFINER). `AccountStore` trait with PostgreSQL and memory implementations and one contract test. | `crates/persistence/{migrations/0005_accounts.sql,src/accounts.rs,src/postgres.rs}` |
+| Account service | `apps/auth` (axum on hyper, TLS via tokio-rustls or plain HTTP on loopback only): `/v1/register`, `/v1/login`, `/v1/refresh`, `/v1/logout`, `/v1/channels`, `/healthz`. argon2id (19 MiB, t=2), lockout after 5 failures for 15 min (unknown names too), per-IP fixed-window limits (login 20/min, register 5/10 min, refresh 60/min; IPv6 per /64), at most 4 concurrent hashes, 4 KiB bodies, 10 s header and TLS deadlines, 256 connections. Refresh tokens rotate; reuse revokes the session; a new login supersedes older sessions. | `apps/auth/src/*` |
+| Protocol v36 | `Hello.credential: HelloCredential` (`SessionToken` kind 1 or `DevLogin` kind 2); `DisconnectReasonCode::Unauthenticated` (8) and `PreGameTimeout` (9). New golden bytes. | `crates/protocol/src/{message,version}.rs`, `crates/protocol/tests/wire_golden.rs` |
+| Token check on the channel | Signature with `PURGATORY_AUTH_PUBLIC_KEYS`, then one persistence round trip that checks account, session and token id and records the token id (single use). Failures close with `Unauthenticated` and a short code. | `apps/server/src/network/{auth,handshake,persist}.rs` |
+| Development login | Server feature `dev-login` (default on). Without it a `DevLogin` Hello and the `dev.probe` probe get `Unauthenticated`. A name that is an account cannot enter by development login. | `apps/server/Cargo.toml`, `abuse.rs`, `auth.rs` |
+| Server TLS | `PURGATORY_TLS_CERT_FILE` / `PURGATORY_TLS_KEY_FILE`; the in-memory self-signed certificate only with feature `dev-tls` (default on). A shipping build refuses to start without a certificate, or without public keys. `PURGATORY_BIND_ADDR`. | `apps/server/src/network/{cert,endpoint,config,mod}.rs` |
+| Admission | QUIC Retry before an admission slot is taken; one deadline over `incoming.await` and the Hello; 180 s pre-game deadline; the probe is rate limited like a player. A refusal finishes the control stream and waits up to 300 ms so the client reads the reason. New stats: `address_retries`, `unauthenticated`, `pre_game_timeouts`. | `apps/server/src/network/{mod,handshake,stats}.rs` |
+| Client | Login screen gains a masked password field (Tab switches fields), a log-in / create-account toggle and an empty-password development login (feature `dev-login`). Account sign-in over HTTP/1.1 (`PURGATORY_AUTH_URL`, `https` required off loopback), then QUIC to the first listed channel with the token. Certificate trust from `PURGATORY_TLS_CA_FILE`; skip-verify only toward loopback and only with feature `dev-insecure-tls`. The QUIC endpoint binds `0.0.0.0` instead of `127.0.0.1`. New failure kinds. | `apps/client/src/{frontend_ui,app}.rs`, `apps/client/src/network/{auth_client,cert,runtime,state,failure}.rs` |
+| Bot client | Sends `HelloCredential::DevLogin`; still needs a server with `dev-login`. | `tools/bot_client/src/session.rs` |
+| Gate | `scripts/check_shipping_markers.py`: the development warning strings must be in default builds and absent from `--no-default-features` builds of server and client. Added to `check.sh`, `check.ps1` and the Hub gate list. | `scripts/*`, `apps/dev_hub/src/ui/gate_pipeline.rs` |
+| Docs | `docs/SECURITY_PENTEST_CHECKLIST.md` (with local results), PROTOCOL v36, ARCHITECTURE networking note, POSTGRESQL_LOCAL_RUN, persistence contract, README / rules crate tables, VERSION. | `docs/*`, `README.md`, `.cursor/rules/00-purgatory-core.mdc` |
+
+### Tests added
+
+- `crates/auth_token`: 11 unit tests (round trip, tamper, wrong key, expiry, not yet valid, over-long lifetime, unknown fields, key list parsing, PEM).
+- `crates/persistence`: memory account tests; PostgreSQL `account_contract_holds_on_postgresql` and `runtime_role_registers_accounts_and_characters_name_their_account` (runtime role, `LoginTaken` for development users and `dev.probe`, `account_id` set only on account characters, the foreign key refuses a mismatch, no direct inserts or deletes by the runtime role); the migration test checks existing characters keep `account_id` NULL.
+- `apps/auth`: 25 tests (registration, generic answers, malformed bodies, lockout including unknown names, rate limits, refresh rotation and reuse, expiry, replay, supersede, logout, no-store, socket address, slow and oversized headers, TLS) plus 1 PostgreSQL test (`--ignored`).
+- Protocol: `hello_v36_session_token_matches_golden_bytes`, `hello_v36_dev_login_matches_golden_bytes`, `disconnect_reasons_added_in_v36_match_golden_bytes`, `hello_v36_credential_bounds_are_enforced`, `session_tokens_are_not_printed_by_debug`, `current_protocol_version_is_36`; the discriminant test covers 8 and 9.
+- Server, over real QUIC: `a_session_token_enters_pre_game_once_and_a_replay_is_refused`, `tampered_expired_foreign_and_unknown_account_tokens_are_refused`, `a_newer_login_supersedes_the_older_session_token`, `tokens_are_refused_when_no_public_key_is_configured`, `development_login_and_the_probe_are_refused_when_disabled`, `an_account_name_cannot_enter_by_development_login`, `an_idle_pre_game_session_is_closed_at_the_deadline`, `an_entered_character_is_not_closed_by_the_pre_game_deadline`, `new_addresses_are_validated_with_a_quic_retry`, `the_readiness_probe_is_rate_limited_like_a_player`; unit tests for TLS sources and PEM loading.
+- Client: `a_pinned_certificate_is_verified_by_key_and_name` (real QUIC), `without_anchors_only_loopback_may_skip_verification`, `a_ca_file_must_hold_a_certificate`, `auth_urls_require_tls_off_loopback`, `signed_in_debug_hides_the_token`, and three login-screen tests (masking, Tab, toggle, password handed over and cleared, password required without development login).
+
+None of these ran against the code before its change, except that the existing suites ran before and after.
+
+### Gate result
+
+macOS (Darwin 27), cargo 1.100.1, PostgreSQL 18 (Homebrew), 2026-12-11.
+
+- `./scripts/check.sh` on the code of commit `38ad4d2`: exit 0, "PURGATORY quality gate OK". 3253 passed, 0 failed, 112 ignored summed over all cargo test binaries; the shipping-marker step printed "development markers present, shipping build clean" for server and client. Docs and `VERSION` were edited while it ran; see "Final gate" below for the rerun.
+- PostgreSQL, database `purgatory_p2_test` on a scratch cluster (not `Purgatory_dev`), `-- --ignored --test-threads=1`:
+  - `cargo test --locked -p purgatory-persistence --lib postgres_tests`: 41 passed.
+  - `cargo test --locked -p purgatory-server postgres_12c`: 21 passed (plus 1 in the startup binary).
+  - `cargo test --locked -p purgatory-server --test postgres_startup`: 1 passed.
+  - `cargo test --locked -p purgatory-auth postgres`: 1 passed.
+- Release shipping build: `cargo build --locked --release -p purgatory-server -p purgatory-client -p purgatory-auth --no-default-features` exit 0. `grep -c -a -F` over the three release binaries found 0 occurrences each of "development logins are enabled", "in-memory self-signed development certificate", "server certificate verification is skipped", `DevOnlySkipServerVerification` and `generate_simple_self_signed`. `cargo tree --no-default-features -e normal` shows no `rcgen` in the server or client.
+- Pentest: `docs/SECURITY_PENTEST_CHECKLIST.md`; every item run locally passed. Items not run are marked there.
+
+### Persistence Impact
+
+- Data class: account credentials (argon2id hashes), sessions, refresh-token hashes and consumed token ids in PostgreSQL; a new nullable `characters.account_id`. No authored content.
+- Owner and commit boundary: `apps/auth` owns accounts, sessions and refresh tokens and commits each request in its own transaction. Channel servers only admit token ids (insert-if-absent) through the persistence worker. Character rows are still written by the game server; `account_id` is filled from `accounts` at insert.
+- Pending: none; every write is synchronous to its request.
+- Stale state and retries: a replayed or superseded token is refused; consumed token ids and finished sessions are pruned on later writes. A crash between login and channel entry leaves an unused token that expires in 10 min.
+- Disconnect and restart: sessions survive restarts of either process; in-memory rate limits and lockout counters for unknown names reset with the auth process (account lockout is in the database and survives).
+- Migration: `0005_accounts` (versioned, forward only). Existing characters keep `account_id` NULL and stay playable through development logins in development builds. Runtime grants are extended in `grant_runtime`.
+- Tests: the PostgreSQL suites above.
+
+### Unverified
+
+- A stalled TLS handshake held against the new combined deadline (the tests cover a stalled Hello, not a peer that stops mid-handshake).
+- Shipping server start-up refusals (no certificate, no keys) were not exercised by starting a process; they are checked by reading the code.
+- Server-side token admission against PostgreSQL through a real QUIC connection: the QUIC tests use the fixture store; PostgreSQL admission is covered at the store level.
+- The client login screen was not run interactively (no window opened); its input logic is unit tested.
+- Windows, Linux and CI were not run.
+- The argon2 concurrency cap (503 `busy`) has no test.
+
+### Deviations
+
+- **Screen order.** The owner's decision is account → character select → channel select. This phase keeps the existing order (login → channel select → character select) and enters the first channel the account service lists. Reason: the roster and character creation are served by the channel connection today; showing characters before choosing a channel needs account-level roster and creation calls (in `apps/auth` or a lobby service), which belongs with the Phase 3 channel split. The roster is already per account (`characters.account_id`).
+- **No webpki roots.** The client trusts only `PURGATORY_TLS_CA_FILE` (a private CA or the pinned server certificate). Adding public roots needs a new dependency (`webpki-roots`), not in the lockfile; left for the deployment phase.
+- **Refresh tokens are not used by the client yet.** It signs in again for each connection (the session token is single use per channel admission). Using refresh for reconnect and channel change is Phase 3 work.
+- **Rate limits are per process and in memory.** Several auth processes multiply the per-IP limits; account lockout is in the database.
+- **One database connection in `apps/auth`**, behind a mutex. Enough for local and small tests, not for load.
+- **The login screen reuses the frontend's existing palette.** `docs/UI_DESIGN_LANGUAGE.md` tokens describe in-game windows; the new password field and toggle copy the existing username-field and button styles on that screen.
+- **Login failure text is coarse.** The client shows one status per failure kind ("Login refused", "Account service unavailable"); the specific code (`locked`, `username_taken`, `password_too_short`) goes to the network trace only.
+
+### For later phases
+
+- Environment: `PURGATORY_AUTH_BIND`, `PURGATORY_AUTH_TLS_CERT_FILE`, `PURGATORY_AUTH_TLS_KEY_FILE`, `PURGATORY_AUTH_SIGNING_KEY_FILE`, `PURGATORY_AUTH_KEY_ID`, `PURGATORY_AUTH_CHANNELS` (auth); `PURGATORY_AUTH_PUBLIC_KEYS`, `PURGATORY_TLS_CERT_FILE`, `PURGATORY_TLS_KEY_FILE`, `PURGATORY_BIND_ADDR` (server); `PURGATORY_AUTH_URL`, `PURGATORY_TLS_CA_FILE` (client). `purgatory-auth --generate-key <path>` writes a 0600 key and prints the public key line.
+- Phase 3 channel servers verify the same tokens with the same public keys; `crates/auth_token` has no server dependencies. Channel change should mint a new session token through `/v1/refresh` (tokens are single use per admission).
+- Character select from the account (owner's screen order) needs roster and creation outside the channel connection.
+- The load bots still use development logins; a token-based bot mode is needed before load tests on a shipping-feature server.

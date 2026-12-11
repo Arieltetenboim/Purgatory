@@ -26,7 +26,7 @@ These are different tokens. Changing one does not change the others.
 - Durable character revision: the committed character revision in PostgreSQL. Item commands send the revision the live session has adopted.
 - Content schema version: item schema 3, presentation schema 2, equipment schema 2, monster schema 4.
 - Database migration version: the persistence service migration history. Creation and migration stay on the explicit workflow. Runtime and migration roles stay separate. There is no automatic destructive migration and no reset-as-repair.
-- Network protocol version: see [PROTOCOL.md](PROTOCOL.md) (v35 as of 2026-12-11). Neither the saving and loot correction nor the MMO overhaul Phase 0 durable fixes change the wire format.
+- Network protocol version: see [PROTOCOL.md](PROTOCOL.md) (v36 as of 2026-12-11; v36 replaces the `Hello` development login with a credential, ADR-0079). Neither the saving and loot correction nor the MMO overhaul Phase 0 durable fixes change the wire format. Phase 2 adds migration `0005_accounts` (accounts, sessions, refresh tokens, consumed token ids, `characters.account_id`).
 
 ## Gameplay authority
 

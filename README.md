@@ -8,7 +8,7 @@ This README is intentionally small. It is the project entry point, not the proje
 
 ## Current
 
-- **Version:** `12.2.0` (root [`VERSION`](VERSION); see [`docs/VERSIONING.md`](docs/VERSIONING.md))
+- **Version:** `12.3.0` (root [`VERSION`](VERSION); see [`docs/VERSIONING.md`](docs/VERSIONING.md))
 - **Branches:** `DEV` = newest development; `master` = PROD stable cut. `master` trails `DEV`; `git log master..DEV` shows what is not yet promoted.
 - **Phase:** `12.12C` — 12A, 12B, and 12C are accepted; the separate Phase 12 exit remains open
 - **FORGE M:** M4 implementation is merged; GitHub Issue #75 remains open for the recorded manual two-Monster visual smoke and final M4/M5 closeout evidence
@@ -19,7 +19,7 @@ This README is intentionally small. It is the project entry point, not the proje
 - **Main gameplay:** Phase 12 — Character Continuity; accepted [lifecycle](docs/PHASE_12B_LIFECYCLE.md) and [gameplay commands](docs/PHASE_12C_GAMEPLAY.md), under the [PostgreSQL contract](docs/PHASE_12_POSTGRESQL_CONTINUITY_CONTRACT.md). Continuity, isolation, recovery, and measured-load exit gates remain open.
 - **Item Lab V1:** merged with Mob Lab drop authoring and runtime loot. The owner's practice-sword smoke works after icon import. PR #127 isolated the editable-content test fixtures; both the canonical Quality and PostgreSQL CI jobs passed on the repair. Full Item Lab acceptance remains open only for the remaining recorded manual smoke/chooser evidence. See [the current audit](docs/ITEM_LAB_CLOSEOUT_2026-10-03.md).
 - **Dash / learned ability:** authoritative Dash + NPC `GrantAbility` integration restored; Shift activates Dash after it has been granted
-- **Protocol:** v35 (the docs state it once, in [`docs/PROTOCOL.md`](docs/PROTOCOL.md))
+- **Protocol:** v36 (the docs state it once, in [`docs/PROTOCOL.md`](docs/PROTOCOL.md))
 - **Simulation:** server authoritative
 - **Client:** native `winit` + `wgpu`
 - **Networking:** QUIC via Quinn
@@ -88,12 +88,14 @@ does not parse TMX/TSX at runtime.
 |---|---|
 | `apps/client` | Native game client |
 | `apps/server` | Headless authoritative server |
+| `apps/auth` | Account service: register, login, refresh, signed session tokens (ADR-0079) |
 | `apps/dev_hub` | Developer Hub |
 | `crates/common` | Shared primitives |
 | `crates/simulation` | Authoritative gameplay simulation |
 | `crates/protocol` | Client/server protocol |
 | `crates/content` | Content definitions |
-| `crates/persistence` | Character persistence |
+| `crates/persistence` | Character and account persistence |
+| `crates/auth_token` | Ed25519 session token format, signing and verification |
 | `crates/skeleton` | Character skeleton and pose math |
 | `crates/animation` | Animation runtime |
 | `crates/dev_runtime` | Developer Hub orchestration |
@@ -140,7 +142,7 @@ Authoritative detail: [`docs/VERSIONING.md`](docs/VERSIONING.md) and ADR-0074.
 - `DEV` is the active development branch. Start feature/fix work from `DEV` and merge back into `DEV`.
 - `master` is PROD: the latest stable cut, advanced only by merging from `DEV` when accepted.
 - `master` trails `DEV` between stable cuts; it is not assumed to match `DEV`.
-- Root `VERSION` is the human-facing `MAJOR.MINOR.PATCH` label (currently `12.2.0`), shared by client and server builds.
+- Root `VERSION` is the human-facing `MAJOR.MINOR.PATCH` label (currently `12.3.0`), shared by client and server builds.
 - Bump `VERSION` for capability merges, contract changes, important observable fixes, and PROD cuts — not for docs-only, formatting-only, or one-line mechanical edits.
 - Feature/fix/salvage branches are temporary. Delete them after useful work is on `DEV` or explicitly rejected.
 - Cargo package `version` fields remain technical SemVer and stay independent of the human-facing label. Wire `PROTOCOL_VERSION` is independent of both.
