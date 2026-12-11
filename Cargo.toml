@@ -10,6 +10,7 @@ members = [
     "crates/protocol",
     "crates/content",
     "crates/persistence",
+    "crates/auth_token",
     "crates/skeleton",
     "crates/animation",
     "crates/character_presentation",
@@ -39,6 +40,10 @@ getrandom = "0.3"
 # keyed by trusted, server-allocated ids (Phase 1, ADR-0077). Already in
 # Cargo.lock through quinn.
 rustc-hash = "2.1"
+# Phase 2 (ADR-0079). ring and base64 are already in Cargo.lock through
+# rustls and rcgen; the token crate uses them directly.
+ring = "0.17"
+base64 = "0.22"
 tiled = { version = "0.16.0", default-features = false }
 clap = { version = "4", features = ["derive"] }
 tracing = "0.1"

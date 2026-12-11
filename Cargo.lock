@@ -2743,6 +2743,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "purgatory-auth-token"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "purgatory-common",
+ "ring",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "purgatory-bot-client"
 version = "0.1.0"
 dependencies = [
