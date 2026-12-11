@@ -20,14 +20,20 @@ struct GateStep {
     state: StepState,
 }
 
-const STEPS: [(&str, &str); 8] = [
+/// Same ids and order as `scripts/check.ps1`; an id missing here never shows.
+const STEPS: [(&str, &str); 13] = [
     ("fmt", "Format"),
     ("check", "Cargo Check"),
     ("clippy", "Clippy"),
     ("tests", "Workspace Tests"),
+    ("client-shipping", "Shipping Client"),
+    ("server-shipping", "Shipping Server"),
     ("mob-lab", "Mob Lab Tests"),
     ("item-lab", "Item Lab Tests"),
+    ("npc-lab", "NPC Lab Tests"),
+    ("load-analyzer", "Load Analyzer Test"),
     ("authoring-chart", "Shared drop chart"),
+    ("asset-slicer", "Asset Slicer Test"),
     ("content", "Content Validation"),
 ];
 
