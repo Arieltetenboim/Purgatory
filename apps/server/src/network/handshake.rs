@@ -571,20 +571,30 @@ async fn activate_owned_character(
     let (owned, authority, deadline) = match admission {
         SessionAdmission::NotOwned => return Err(R::NotOwned),
         SessionAdmission::Held => {
-            let stopped = tx
-                .stop_for_reconnect(character_id)
+            // Phase 0, F5: save while the old session is still in `World`
+            // (frozen), and only then remove it. A failed save thaws it.
+            let frozen = tx
+                .freeze_for_reconnect(character_id)
                 .await
                 .map_err(|_| R::GameplayEnterFailure)?;
-            let (old, snapshot) = match stopped {
-                Ok(pair) => pair,
+            let (old_connection, old, snapshot) = match frozen {
+                Ok(handoff) => handoff,
                 Err(EnterError::Pending | EnterError::Occupied) => return Err(R::Occupied),
                 Err(_) => return Err(R::GameplayEnterFailure),
             };
-            if let Err(err) = worker.save_leased(snapshot, Some(old.clone())).await {
+            let saved = worker.save_leased(snapshot, Some(old.clone())).await;
+            let stopped = tx
+                .complete_reconnect_stop(old_connection, saved.is_ok())
+                .await
+                .map_err(|_| R::GameplayEnterFailure)?;
+            if let Err(err) = saved {
                 eprintln!(
-                    "PURGATORY persist reconnect save failed; new generation was not taken: {err}"
+                    "PURGATORY persist reconnect save failed; the old session kept the character: {err}"
                 );
                 return Err(R::StorageFailure);
+            }
+            if stopped.is_err() {
+                return Err(R::Occupied);
             }
             let supersede_sent = tokio::time::Instant::now();
             match worker.supersede(old).await {
@@ -742,12 +752,39 @@ fn spawn_lease_renewal(
     stop_tx
 }
 
+/// How long a logout waits for a pending durable command to settle before it
+/// falls back to a deferred detach. Well inside one lease expiry window.
+const LOGOUT_PENDING_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+const LOGOUT_PENDING_POLL: std::time::Duration = std::time::Duration::from_millis(25);
+
 async fn finish_logout(
     worker: &super::persist::PersistenceHandle,
     tx: &GameplayTx,
     connection_id: purgatory_protocol::ConnectionId,
 ) -> bool {
-    match tx.prepare_logout(connection_id).await {
+    finish_logout_within(worker, tx, connection_id, LOGOUT_PENDING_WAIT).await
+}
+
+/// Phase 0, F4: a logout that meets a pending durable command waits for it to
+/// settle, then saves and releases the lease itself. Before this, the deferred
+/// detach saved but never released, so the character stayed held until the
+/// lease expired.
+async fn finish_logout_within(
+    worker: &super::persist::PersistenceHandle,
+    tx: &GameplayTx,
+    connection_id: purgatory_protocol::ConnectionId,
+    pending_wait: std::time::Duration,
+) -> bool {
+    let give_up = tokio::time::Instant::now() + pending_wait;
+    let prepared = loop {
+        match tx.prepare_logout(connection_id).await {
+            Ok(Err(EnterError::Pending)) if tokio::time::Instant::now() < give_up => {
+                tokio::time::sleep(LOGOUT_PENDING_POLL).await;
+            }
+            other => break other,
+        }
+    };
+    match prepared {
         Ok(Ok(Some((authority, snapshot)))) => {
             match worker.save_leased(snapshot, Some(authority.clone())).await {
                 Ok(()) => {
@@ -766,9 +803,9 @@ async fn finish_logout(
         Ok(Ok(None)) => true,
         Ok(Err(EnterError::Pending)) => {
             eprintln!(
-                "PURGATORY persist logout blocked: durable command still pending connection={connection_id}"
+                "PURGATORY persist logout gave up waiting for a pending durable command; detach is deferred and the lease will expire connection={connection_id}"
             );
-            false
+            tx.send_detach(connection_id).await
         }
         _ => tx.send_detach(connection_id).await,
     }
@@ -1693,7 +1730,17 @@ async fn serve_connection(live: LiveSession) {
             } => {
                 match maybe_interact {
                     Some(event) => {
+                        let superseded = matches!(event, ServerControl::Disconnect(_));
                         if write_server_control(&mut send, &event).await.is_err() {
+                            break;
+                        }
+                        if superseded {
+                            // A same-process reconnect took this character.
+                            let _ = send.finish();
+                            connection.close(
+                                DisconnectReasonCode::AlreadyConnected.as_u8().into(),
+                                DisconnectReasonCode::AlreadyConnected.as_str().as_bytes(),
+                            );
                             break;
                         }
                     }

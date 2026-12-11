@@ -1694,6 +1694,86 @@
     }
 
     #[test]
+    fn one_reserved_deferred_item_does_not_starve_other_ground_expiry() {
+        // Phase 0, F3: a reserved item on the deferred queue used to be popped
+        // and re-deferred for the whole batch, so nothing else ever expired.
+        let mut owner = GameplayOwner::new();
+        fund_ids(&mut owner, 82_500, 4);
+        let killer = CharacterId::from_raw(210);
+        let address = purgatory_common::WorldAddress::DEV;
+        let held = owner
+            .manifest_monster_loot(killer, address, [0.0, 1.0], sword(), 1)
+            .unwrap();
+        owner.reserved_items.insert(held);
+        owner.advance_ground_clock(Duration::from_secs(200));
+        let _ = owner.take_durable_commits();
+        assert!(
+            owner.ground_deferred_member.contains(&held),
+            "setup: the reserved due item waits on the deferred queue"
+        );
+        let other = owner
+            .manifest_monster_loot(killer, address, [0.0, 1.0], sword(), 1)
+            .unwrap();
+        owner.advance_ground_clock(Duration::from_secs(200));
+        settle_ground_retires(&mut owner);
+        assert!(
+            owner.world().world_drop_entity_for_item(other).is_none(),
+            "an unreserved due item expires while another stays reserved"
+        );
+        assert!(
+            owner.world().world_drop_entity_for_item(held).is_some(),
+            "the reserved item still waits"
+        );
+        assert!(owner.ground_wake_ops as usize <= GROUND_RETIRE_BATCH);
+    }
+
+    #[test]
+    fn a_failed_loot_drop_returns_its_id_and_does_not_block_the_queue() {
+        // Phase 0, F6: a non-`SpawnFailed` error used to drop the reserved id
+        // and leave the plan at the head of the queue for ever.
+        let mut owner = GameplayOwner::new();
+        fund_ids(&mut owner, 82_700, 1);
+        let killer = CharacterId::from_raw(211);
+        let address = purgatory_common::WorldAddress::DEV;
+        let bad = purgatory_content::RolledMonsterDrop {
+            item: sword(),
+            quantity: 0,
+        };
+        let good = purgatory_content::RolledMonsterDrop {
+            item: sword(),
+            quantity: 1,
+        };
+        assert!(
+            owner
+                .manifest_monster_loot(killer, address, [0.0, 1.0], bad.item, bad.quantity)
+                .is_err()
+        );
+        assert_eq!(owner.id_pool.len(), 1, "an unused reserved id goes back");
+
+        owner.enqueue_monster_loot(PendingMonsterLoot {
+            killer,
+            address,
+            position: [0.0, 1.0],
+            remaining: vec![bad],
+        });
+        owner.enqueue_monster_loot(PendingMonsterLoot {
+            killer,
+            address,
+            position: [0.0, 1.0],
+            remaining: vec![good],
+        });
+        assert!(owner.pending_loot.is_empty(), "the bad plan must not block the next one");
+        assert_eq!(owner.loot_abandoned_count(), 1);
+        assert!(owner.id_pool.is_empty(), "the good drop used the one id");
+        assert!(
+            owner
+                .world()
+                .world_drop_entity_for_item(purgatory_common::ItemInstanceId::from_raw(82_700))
+                .is_some()
+        );
+    }
+
+    #[test]
     fn removing_one_ground_item_does_not_scan_its_deadline_bucket() {
         let mut owner = GameplayOwner::new();
         fund_ids(&mut owner, 83_000, 64);
@@ -2304,6 +2384,49 @@
         item: ItemInstanceId,
     ) -> purgatory_simulation::ItemLocation {
         owner.world().item_record(item).unwrap().location
+    }
+
+    #[test]
+    #[ignore]
+    fn postgres_12c_logout_after_a_pending_drop_releases_the_lease() {
+        // Phase 0, F4: logout during a pending command saves and releases once
+        // the command settles, so the next login is granted at once.
+        with_db(|pg| {
+            let a = pg.enter("Lior");
+            let item = pg.seed_item(&a, sword(), 0);
+            pg.owner.apply_input(InputUpdate::Drop {
+                connection_id: a.connection,
+                request: DropRequest {
+                    seq: 1,
+                    item_instance_id: item,
+                },
+            });
+            assert_eq!(
+                pg.owner.prepare_logout(a.connection).unwrap_err(),
+                EnterError::Pending
+            );
+            pg.settle_next();
+            let (authority, snapshot) = pg
+                .owner
+                .prepare_logout(a.connection)
+                .unwrap()
+                .expect("leased handoff after the command settled");
+            pg.service
+                .save_snapshot_leased(snapshot, Some(&authority))
+                .unwrap();
+            pg.service.release_lease(&authority).unwrap();
+            let admission = pg.service.admit(&pg.login, a.character).unwrap();
+            assert!(
+                matches!(
+                    admission,
+                    SessionAdmission::Granted {
+                        authority: Some(_),
+                        ..
+                    }
+                ),
+                "the released character must admit without waiting for expiry"
+            );
+        });
     }
 
     #[test]

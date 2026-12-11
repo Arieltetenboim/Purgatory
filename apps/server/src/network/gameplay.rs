@@ -67,6 +67,9 @@ const DEV_JUMP_MIN_HUNDREDTHS: u16 = 100;
 const DEV_JUMP_MAX_HUNDREDTHS: u16 = 3_000;
 const DEV_SPAWNED_NPC_CAP: usize = 64;
 const DEV_SPAWNED_MONSTER_CAP: usize = 64;
+/// Share of each DEV spawn cap one connection may hold (review #11), so one
+/// client cannot use up the whole cap for everyone.
+const DEV_SPAWNED_PER_CONNECTION_CAP: usize = 16;
 /// Prevent rapid close/reopen churn without making one player's dialogue lock
 /// the NPC for other players. The authoritative server runs at 30 Hz.
 const DIALOGUE_REOPEN_COOLDOWN_TICKS: u64 = TICK_RATE_HZ as u64 / 2;
@@ -457,6 +460,10 @@ pub struct PlayerBinding {
     commit_uncertain: bool,
     pending_durable: u32,
     detach_when_idle: bool,
+    /// A same-process reconnect took this character's handoff snapshot and is
+    /// saving it (Phase 0, F5). Player control and new durable commands stop
+    /// until the save settles; a failed save thaws the binding.
+    reconnect_frozen: bool,
 }
 
 /// One character's snapshot handoffs that the worker has not reported yet.
@@ -610,6 +617,8 @@ pub struct GameplayOwner {
     /// `World` owns the entities; this list only enforces the tool cap.
     dev_spawned_npcs: Vec<EntityId>,
     dev_spawned_monsters: Vec<EntityId>,
+    /// Which connection asked for each DEV spawn, for the per-connection cap.
+    dev_spawn_requester: HashMap<EntityId, ConnectionId>,
     load_pressure: super::load_pressure::LoadPressure,
     /// Shared entity → Known-observer reverse index (6G.7B).
     interest_fanout: InterestFanoutIndex,
@@ -777,17 +786,23 @@ pub enum LifecycleCmd {
     LoseAuthority {
         connection_id: ConnectionId,
     },
-    StopForReconnect {
+    FreezeForReconnect {
         character_id: CharacterId,
         reply: tokio::sync::oneshot::Sender<
             Result<
                 (
+                    ConnectionId,
                     purgatory_persistence::LeaseAuthority,
                     PersistentCharacterSnapshot,
                 ),
                 EnterError,
             >,
         >,
+    },
+    CompleteReconnectStop {
+        connection_id: ConnectionId,
+        saved: bool,
+        reply: tokio::sync::oneshot::Sender<Result<(), EnterError>>,
     },
     PrepareLogout {
         connection_id: ConnectionId,
@@ -1084,12 +1099,13 @@ impl GameplayTx {
         rx.await.map_err(|_| ())
     }
 
-    pub async fn stop_for_reconnect(
+    pub async fn freeze_for_reconnect(
         &self,
         character_id: CharacterId,
     ) -> Result<
         Result<
             (
+                ConnectionId,
                 purgatory_persistence::LeaseAuthority,
                 PersistentCharacterSnapshot,
             ),
@@ -1099,8 +1115,25 @@ impl GameplayTx {
     > {
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.lifecycle
-            .send(LifecycleCmd::StopForReconnect {
+            .send(LifecycleCmd::FreezeForReconnect {
                 character_id,
+                reply,
+            })
+            .await
+            .map_err(|_| ())?;
+        rx.await.map_err(|_| ())
+    }
+
+    pub async fn complete_reconnect_stop(
+        &self,
+        connection_id: ConnectionId,
+        saved: bool,
+    ) -> Result<Result<(), EnterError>, ()> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.lifecycle
+            .send(LifecycleCmd::CompleteReconnectStop {
+                connection_id,
+                saved,
                 reply,
             })
             .await
@@ -1576,6 +1609,7 @@ impl GameplayOwner {
             runtime_probe: RuntimeProbe::from_env(),
             dev_spawned_npcs: Vec::new(),
             dev_spawned_monsters: Vec::new(),
+            dev_spawn_requester: HashMap::new(),
             load_pressure: super::load_pressure::LoadPressure::from_process_env(),
             interest_fanout: InterestFanoutIndex::new(),
             replication_fanout_accounting: ReplicationFanoutAccounting::default(),
@@ -1964,6 +1998,7 @@ impl GameplayOwner {
                 commit_uncertain: false,
                 pending_durable: 0,
                 detach_when_idle: false,
+                reconnect_frozen: false,
             },
         );
         self.player_entity_spawned = self.player_entity_spawned.saturating_add(1);
@@ -2087,6 +2122,7 @@ impl GameplayOwner {
             binding.authority_lost
                 || binding.reconcile_required
                 || binding.commit_uncertain
+                || binding.reconnect_frozen
                 || Self::deadline_expired(binding.lease_deadline)
         })
     }
@@ -2096,6 +2132,7 @@ impl GameplayOwner {
             || binding.authority_lost
             || binding.reconcile_required
             || binding.commit_uncertain
+            || binding.reconnect_frozen
             || Self::deadline_expired(binding.lease_deadline)
     }
 
@@ -2158,6 +2195,7 @@ impl GameplayOwner {
             return false;
         };
         if binding.authority_lost
+            || binding.reconnect_frozen
             || binding.pending_durable > 0
             || Self::deadline_expired(binding.lease_deadline)
         {
@@ -2186,9 +2224,96 @@ impl GameplayOwner {
         }
     }
 
-    /// Remove a leased character from `World` before a same-process reconnect
-    /// may take a new generation. Does not write a save. The caller awaits the
-    /// returned snapshot, then supersedes. A different process cannot call this.
+    /// First half of a same-process reconnect (Phase 0, F5). Takes the old
+    /// session's handoff snapshot and freezes that binding, but leaves the
+    /// character in `World`. The caller saves the snapshot under the old lease
+    /// and then calls [`Self::complete_reconnect_stop`]. Saving before the
+    /// character leaves `World` means a failed save loses nothing: the old
+    /// session thaws and keeps playing.
+    pub fn freeze_for_reconnect(
+        &mut self,
+        character_id: CharacterId,
+    ) -> Result<
+        (
+            ConnectionId,
+            purgatory_persistence::LeaseAuthority,
+            PersistentCharacterSnapshot,
+        ),
+        EnterError,
+    > {
+        let Some(connection_id) = self.occupancy.get(&character_id).copied() else {
+            return Err(EnterError::Occupied);
+        };
+        {
+            let Some(binding) = self.bindings.get(&connection_id) else {
+                return Err(EnterError::Occupied);
+            };
+            if binding.pending_durable > 0 {
+                return Err(EnterError::Pending);
+            }
+            if binding.authority_lost || binding.reconnect_frozen {
+                return Err(EnterError::Occupied);
+            }
+        }
+        self.sync_live_health(connection_id);
+        let Some(binding) = self.bindings.get_mut(&connection_id) else {
+            return Err(EnterError::Occupied);
+        };
+        let Some(authority) = binding.authority.clone() else {
+            return Err(EnterError::Occupied);
+        };
+        let Some(snapshot) = logout_snapshot(binding) else {
+            return Err(EnterError::Occupied);
+        };
+        binding.reconnect_frozen = true;
+        Ok((connection_id, authority, snapshot))
+    }
+
+    /// Second half of a same-process reconnect. After a committed handoff save
+    /// the old session is told it was superseded and leaves `World` without a
+    /// second save. After a failed save the old session thaws instead.
+    pub fn complete_reconnect_stop(
+        &mut self,
+        connection_id: ConnectionId,
+        saved: bool,
+    ) -> Result<(), EnterError> {
+        let Some(binding) = self.bindings.get_mut(&connection_id) else {
+            return Err(EnterError::Occupied);
+        };
+        if !binding.reconnect_frozen {
+            return Err(EnterError::Occupied);
+        }
+        if !saved {
+            binding.reconnect_frozen = false;
+            if binding.detach_when_idle {
+                // The old connection already ended while frozen. Queue its
+                // save as a plain detach would; the lease then expires.
+                self.unlink(connection_id, true);
+            }
+            return Ok(());
+        }
+        let character_id = binding.character_id;
+        if let Some(tx) = &binding.interact {
+            // The old connection task closes itself on this message.
+            let _ = tx.try_send(ServerControl::Disconnect(
+                purgatory_protocol::DisconnectReason::new(
+                    purgatory_protocol::DisconnectReasonCode::AlreadyConnected,
+                    "superseded",
+                ),
+            ));
+        }
+        // A frozen binding cannot start a durable command, so this unlink is
+        // not deferred.
+        self.unlink(connection_id, false);
+        if character_id.is_some_and(|id| self.occupancy.contains_key(&id)) {
+            return Err(EnterError::Occupied);
+        }
+        Ok(())
+    }
+
+    /// Remove a leased character from `World` without a save. Test helper for
+    /// the two-step reconnect above.
+    #[cfg(test)]
     pub fn stop_for_reconnect(
         &mut self,
         character_id: CharacterId,
@@ -2199,37 +2324,15 @@ impl GameplayOwner {
         ),
         EnterError,
     > {
-        let Some(connection_id) = self.occupancy.get(&character_id).copied() else {
-            return Err(EnterError::Occupied);
-        };
-        let handoff = {
-            let Some(binding) = self.bindings.get(&connection_id) else {
-                return Err(EnterError::Occupied);
-            };
-            if binding.pending_durable > 0 {
-                return Err(EnterError::Pending);
-            }
-            if binding.authority_lost {
-                return Err(EnterError::Occupied);
-            }
-            let Some(authority) = binding.authority.clone() else {
-                return Err(EnterError::Occupied);
-            };
-            let Some(snapshot) = logout_snapshot(binding) else {
-                return Err(EnterError::Occupied);
-            };
-            (authority, snapshot)
-        };
-        self.unlink(connection_id, false);
-        if self.occupancy.contains_key(&character_id) {
-            return Err(EnterError::Occupied);
-        }
-        Ok(handoff)
+        let (connection_id, authority, snapshot) = self.freeze_for_reconnect(character_id)?;
+        self.complete_reconnect_stop(connection_id, true)?;
+        Ok((authority, snapshot))
     }
 
     /// Stop the session in `World`. A leased character returns its snapshot so
     /// the connection task can await the save and then release. File mode
-    /// keeps the queued save. Pending durable work stays in `World`.
+    /// keeps the queued save. Pending durable work stays in `World` and returns
+    /// `EnterError::Pending` without scheduling a detach.
     pub fn prepare_logout(
         &mut self,
         connection_id: ConnectionId,
@@ -2248,6 +2351,14 @@ impl GameplayOwner {
                 PersistentCharacterSnapshot,
             ),
         }
+        if let Some(binding) = self.bindings.get_mut(&connection_id)
+            && binding.reconnect_frozen
+        {
+            // A same-process reconnect owns this character's handoff. If its
+            // save fails the binding thaws, and then this flag detaches it.
+            binding.detach_when_idle = true;
+            return Ok(None);
+        }
         self.sync_live_health(connection_id);
         let kind = {
             let Some(binding) = self.bindings.get(&connection_id) else {
@@ -2264,10 +2375,10 @@ impl GameplayOwner {
                 Some(LogoutKind::File)
             }
         };
+        // Pending: the connection task retries until the command settles, so
+        // it can save and then release the lease itself (Phase 0, F4). If it
+        // gives up it sends a plain detach, which defers as before.
         let Some(kind) = kind else {
-            if let Some(binding) = self.bindings.get_mut(&connection_id) {
-                binding.detach_when_idle = true;
-            }
             return Err(EnterError::Pending);
         };
         match kind {
@@ -2996,11 +3107,18 @@ impl GameplayOwner {
                     authority,
                 } => self.set_authority(connection_id, authority),
                 LifecycleCmd::LoseAuthority { connection_id } => self.lose_authority(connection_id),
-                LifecycleCmd::StopForReconnect {
+                LifecycleCmd::FreezeForReconnect {
                     character_id,
                     reply,
                 } => {
-                    let _ = reply.send(self.stop_for_reconnect(character_id));
+                    let _ = reply.send(self.freeze_for_reconnect(character_id));
+                }
+                LifecycleCmd::CompleteReconnectStop {
+                    connection_id,
+                    saved,
+                    reply,
+                } => {
+                    let _ = reply.send(self.complete_reconnect_stop(connection_id, saved));
                 }
                 LifecycleCmd::PrepareLogout {
                     connection_id,
@@ -4791,9 +4909,18 @@ impl GameplayOwner {
             );
             return;
         }
+        self.prune_dev_spawns();
         if self.dev_spawned_npcs.len() >= DEV_SPAWNED_NPC_CAP {
             println!(
                 "DEV_NPC_SPAWN reject connection={connection_id} npc={npc_content_id} reason=cap cap={DEV_SPAWNED_NPC_CAP}"
+            );
+            return;
+        }
+        if self.dev_spawns_by(connection_id, &self.dev_spawned_npcs)
+            >= DEV_SPAWNED_PER_CONNECTION_CAP
+        {
+            println!(
+                "DEV_NPC_SPAWN reject connection={connection_id} npc={npc_content_id} reason=connection_cap cap={DEV_SPAWNED_PER_CONNECTION_CAP}"
             );
             return;
         }
@@ -4811,12 +4938,32 @@ impl GameplayOwner {
             return;
         };
         self.dev_spawned_npcs.push(entity);
+        self.dev_spawn_requester.insert(entity, connection_id);
         println!(
             "DEV_NPC_SPAWN spawned connection={connection_id} actor={actor} entity={entity} npc={npc_content_id} address={address} position=({:.3},{:.3}) count={}",
             position[0],
             position[1],
             self.dev_spawned_npcs.len()
         );
+    }
+
+    /// Forget DEV spawns that are no longer in `World` (review #11). Before
+    /// this, the cap counted every spawn since the server started.
+    fn prune_dev_spawns(&mut self) {
+        let world = &self.world;
+        self.dev_spawned_npcs
+            .retain(|entity| world.contains(*entity));
+        self.dev_spawned_monsters
+            .retain(|entity| world.contains(*entity));
+        self.dev_spawn_requester
+            .retain(|entity, _| world.contains(*entity));
+    }
+
+    fn dev_spawns_by(&self, connection_id: ConnectionId, spawned: &[EntityId]) -> usize {
+        spawned
+            .iter()
+            .filter(|entity| self.dev_spawn_requester.get(entity) == Some(&connection_id))
+            .count()
     }
 
     fn handle_dev_spawn_monster(
@@ -4846,9 +4993,18 @@ impl GameplayOwner {
             );
             return;
         }
+        self.prune_dev_spawns();
         if self.dev_spawned_monsters.len() >= DEV_SPAWNED_MONSTER_CAP {
             println!(
                 "DEV_MONSTER_SPAWN reject connection={connection_id} monster={monster_content_id} reason=cap cap={DEV_SPAWNED_MONSTER_CAP}"
+            );
+            return;
+        }
+        if self.dev_spawns_by(connection_id, &self.dev_spawned_monsters)
+            >= DEV_SPAWNED_PER_CONNECTION_CAP
+        {
+            println!(
+                "DEV_MONSTER_SPAWN reject connection={connection_id} monster={monster_content_id} reason=connection_cap cap={DEV_SPAWNED_PER_CONNECTION_CAP}"
             );
             return;
         }
@@ -4878,6 +5034,7 @@ impl GameplayOwner {
             return;
         };
         self.dev_spawned_monsters.push(entity);
+        self.dev_spawn_requester.insert(entity, connection_id);
         println!(
             "DEV_MONSTER_SPAWN spawned connection={connection_id} actor={actor} entity={entity} monster={monster_content_id} address={address} position=({:.3},{:.3}) count={}",
             spawn_position[0],
@@ -6317,6 +6474,117 @@ mod tests {
         assert!(owner.entity_of(connection).is_some());
         owner.finish_durable(connection, 4);
         assert!(owner.entity_of(connection).is_none());
+    }
+
+    #[test]
+    fn logout_with_pending_durable_hands_back_the_snapshot_after_settle() {
+        // Phase 0, F4: a pending logout no longer schedules a detach that
+        // saves without releasing. The caller retries and gets the handoff.
+        let mut owner = GameplayOwner::new();
+        let character = PersistentCharacter::new_default(CharacterId::from_raw(7));
+        let connection = ConnectionId::from_raw(1);
+        owner
+            .enter(connection, character.clone(), None, None)
+            .unwrap();
+        owner.set_authority(connection, test_lease(character.character_id, 2));
+        assert!(owner.begin_durable(connection));
+        assert_eq!(
+            owner.prepare_logout(connection).unwrap_err(),
+            EnterError::Pending
+        );
+        owner.finish_durable(connection, 4);
+        assert!(
+            owner.entity_of(connection).is_some(),
+            "a pending logout must not turn into a detach that skips the release"
+        );
+        let (authority, snapshot) = owner
+            .prepare_logout(connection)
+            .unwrap()
+            .expect("leased handoff");
+        assert_eq!(authority.generation, 2);
+        assert_eq!(snapshot.persistence_revision, 5);
+        assert!(owner.entity_of(connection).is_none());
+        assert!(!owner.occupancy.contains_key(&character.character_id));
+    }
+
+    #[test]
+    fn reconnect_freeze_keeps_the_character_until_the_save_settles() {
+        // Phase 0, F5: the handoff save happens before the old session leaves
+        // `World`, so a failed save loses nothing.
+        let mut owner = GameplayOwner::new();
+        let character = PersistentCharacter::new_default(CharacterId::from_raw(7));
+        let connection = ConnectionId::from_raw(1);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        owner
+            .enter(connection, character.clone(), None, Some(tx))
+            .unwrap();
+        owner.set_authority(connection, test_lease(character.character_id, 3));
+        let entity = owner.entity_of(connection).unwrap();
+
+        let (frozen, authority, snapshot) =
+            owner.freeze_for_reconnect(character.character_id).unwrap();
+        assert_eq!(frozen, connection);
+        assert_eq!(authority.generation, 3);
+        assert_eq!(
+            snapshot.persistence_revision,
+            character.persistence_revision.saturating_add(1)
+        );
+        assert!(owner.contains_entity(entity), "still in World while saving");
+        assert!(
+            !owner.begin_durable(connection),
+            "frozen stops new commands"
+        );
+        assert_eq!(
+            owner
+                .freeze_for_reconnect(character.character_id)
+                .unwrap_err(),
+            EnterError::Occupied,
+            "a second reconnect cannot take the same handoff"
+        );
+
+        owner.complete_reconnect_stop(connection, false).unwrap();
+        assert!(
+            owner.contains_entity(entity),
+            "a failed save thaws the session"
+        );
+        assert!(owner.begin_durable(connection));
+        owner.finish_durable(connection, 1);
+        while let Ok(message) = rx.try_recv() {
+            assert!(
+                !matches!(message, ServerControl::Disconnect(_)),
+                "a thawed session is not told to leave"
+            );
+        }
+
+        owner.freeze_for_reconnect(character.character_id).unwrap();
+        owner.complete_reconnect_stop(connection, true).unwrap();
+        assert!(!owner.contains_entity(entity));
+        assert!(!owner.occupancy.contains_key(&character.character_id));
+        let mut superseded = false;
+        while let Ok(message) = rx.try_recv() {
+            superseded |= matches!(message, ServerControl::Disconnect(_));
+        }
+        assert!(superseded, "the old connection is told to close");
+    }
+
+    #[test]
+    fn logout_during_a_failed_reconnect_save_still_detaches() {
+        let mut owner = GameplayOwner::new();
+        let character = PersistentCharacter::new_default(CharacterId::from_raw(7));
+        let connection = ConnectionId::from_raw(1);
+        owner
+            .enter(connection, character.clone(), None, None)
+            .unwrap();
+        owner.set_authority(connection, test_lease(character.character_id, 3));
+        owner.freeze_for_reconnect(character.character_id).unwrap();
+        assert_eq!(owner.prepare_logout(connection), Ok(None));
+        assert!(
+            owner.entity_of(connection).is_some(),
+            "the reconnect owns it"
+        );
+        owner.complete_reconnect_stop(connection, false).unwrap();
+        assert!(owner.entity_of(connection).is_none());
+        assert!(!owner.occupancy.contains_key(&character.character_id));
     }
 
     #[test]
@@ -9204,6 +9472,46 @@ mod tests {
             owner.world().contains(spawned),
             "DEV NPC lifetime is server memory, not the requesting connection"
         );
+    }
+
+    #[test]
+    fn dev_spawn_cap_is_per_connection_and_prunes_departed_entities() {
+        // Review #11: one client could fill the global cap for everyone, and
+        // entities that left `World` still counted.
+        let mut owner = GameplayOwner::new();
+        let first = ConnectionId::from_raw(1);
+        let second = ConnectionId::from_raw(2);
+        owner.attach(first);
+        owner.attach(second);
+        let spawn = |owner: &mut GameplayOwner, connection_id| {
+            owner.apply_input(InputUpdate::DevSpawnMonster {
+                connection_id,
+                monster_content_id: MONSTER_MOSS_CRAB,
+            });
+        };
+        for _ in 0..DEV_SPAWNED_PER_CONNECTION_CAP + 4 {
+            spawn(&mut owner, first);
+        }
+        assert_eq!(
+            owner.dev_spawned_monsters.len(),
+            DEV_SPAWNED_PER_CONNECTION_CAP,
+            "one connection stops at its share"
+        );
+        spawn(&mut owner, second);
+        assert_eq!(
+            owner.dev_spawned_monsters.len(),
+            DEV_SPAWNED_PER_CONNECTION_CAP + 1,
+            "another connection can still spawn"
+        );
+        let gone = owner.dev_spawned_monsters[0];
+        assert!(owner.world_mut().despawn(gone));
+        spawn(&mut owner, first);
+        assert_eq!(
+            owner.dev_spawned_monsters.len(),
+            DEV_SPAWNED_PER_CONNECTION_CAP + 1,
+            "a despawned entity frees its slot"
+        );
+        assert!(!owner.dev_spawned_monsters.contains(&gone));
     }
 
     #[test]

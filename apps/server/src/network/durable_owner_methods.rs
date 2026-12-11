@@ -1544,11 +1544,13 @@ impl GameplayOwner {
                 self.track_ground(item, origin);
                 Ok(item)
             }
-            Err(ItemRuntimeError::SpawnFailed) => {
+            // Phase 0, F6: only an id that `World` already holds is spent.
+            // Every other failure leaves the id unused, so it goes back.
+            Err(err @ ItemRuntimeError::DuplicateInstance(_)) => Err(err),
+            Err(err) => {
                 self.id_pool.push_front(item);
-                Err(ItemRuntimeError::SpawnFailed)
+                Err(err)
             }
-            Err(err) => Err(err),
         }
     }
 
@@ -1731,14 +1733,14 @@ impl GameplayOwner {
                         break;
                     }
                     Err(error) => {
-                        self.loot_allocation_deferred =
-                            self.loot_allocation_deferred.saturating_add(1);
+                        // Phase 0, F6: this drop cannot succeed on a retry, so
+                        // it is abandoned and the rest of the queue moves on.
+                        self.pending_loot[index].remaining.remove(0);
+                        self.loot_abandoned = self.loot_abandoned.saturating_add(1);
                         println!(
-                            "MONSTER_LOOT deferred killer={killer} remaining={} reason={error:?}",
-                            self.pending_loot[index].remaining.len()
+                            "MONSTER_LOOT abandoned killer={killer} definition={} quantity={} reason={error:?}",
+                            drop.item, drop.quantity
                         );
-                        blocked = true;
-                        break;
                     }
                 }
             }
@@ -1821,25 +1823,44 @@ impl GameplayOwner {
             return;
         }
         self.ground_wake_ops = 0;
+        // Phase 0, F3: each deferred item is looked at once per wake, and the
+        // deferred queue gets at most half the batch before due items. A
+        // reserved item re-deferred to the back used to be popped again and
+        // again, so one pending pickup starved every other ground expiry.
+        let mut deferred_left = self.ground_deferred.len();
+        let mut deferred_first = deferred_left.min(GROUND_RETIRE_BATCH / 2);
         while (self.ground_wake_ops as usize) < GROUND_RETIRE_BATCH {
-            let item = if let Some(item) = self.ground_deferred.pop_front() {
-                self.ground_wake_ops = self.ground_wake_ops.saturating_add(1);
-                if !self.ground_deferred_member.remove(&item) {
-                    continue;
-                }
-                item
+            let from_deferred = if deferred_first > 0 {
+                deferred_first -= 1;
+                true
             } else if let Some(item) = self.pop_due_ground() {
                 self.ground_wake_ops = self.ground_wake_ops.saturating_add(1);
-                item
+                self.retire_or_defer(item);
+                continue;
             } else {
+                deferred_left > 0
+            };
+            if !from_deferred {
+                break;
+            }
+            let Some(item) = self.ground_deferred.pop_front() else {
                 break;
             };
-            if self.reserved_items.contains(&item) {
-                self.defer_ground(item);
+            deferred_left = deferred_left.saturating_sub(1);
+            self.ground_wake_ops = self.ground_wake_ops.saturating_add(1);
+            if !self.ground_deferred_member.remove(&item) {
                 continue;
             }
-            let _ = self.expire_one(item);
+            self.retire_or_defer(item);
         }
+    }
+
+    fn retire_or_defer(&mut self, item: purgatory_common::ItemInstanceId) {
+        if self.reserved_items.contains(&item) {
+            self.defer_ground(item);
+            return;
+        }
+        let _ = self.expire_one(item);
     }
 
     fn defer_ground(&mut self, item: purgatory_common::ItemInstanceId) {
