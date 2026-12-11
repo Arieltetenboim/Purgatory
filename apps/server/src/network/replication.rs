@@ -2,7 +2,7 @@
 //!
 //! Simulation never stores ConnectionId. This module lives on GameplayOwner.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -13,17 +13,19 @@ use purgatory_protocol::{
     encode_replication_frame, replication_record_encoded_len,
 };
 use purgatory_simulation::{
-    EntityId, EquipmentDirtyMask, EquipmentSlot, EquipmentState, ReplicationDirtyMask,
-    UpdateFrequencyTier, World, aoi_policy_rects, point_in_aabb, staggered_interval_due,
+    Aabb, EntityId, EntityKind, EquipmentDirtyMask, EquipmentSlot, EquipmentState,
+    ReplicationDirtyMask, UpdateFrequencyTier, World, aoi_policy_rects, aoi_view_envelope,
+    point_in_aabb, staggered_interval_due,
 };
+use rustc_hash::{FxHashMap, FxHashSet};
 use tokio::sync::watch;
 
 use super::replication_policy::{
     DomainEligibility, PolicyContext, PolicyMode, PopulationClass, RelationOverrides,
-    ReplicationPriority, classify_relation, decide_update_policy, observer_frame_budget_bytes,
+    ReplicationPriority, classify_relation_in, decide_update_policy, observer_frame_budget_bytes,
 };
 #[cfg(test)]
-use super::replication_policy::{ObserverRelationKind, PressureLevel};
+use super::replication_policy::{ObserverRelationKind, PressureLevel, classify_relation};
 use super::snapshot::{from_wire_id, to_wire_id};
 
 /// Encoded-frame queue cap. If full, sim does not encode-and-drop.
@@ -52,6 +54,70 @@ const LOW_INTERVAL: u64 = 4;
 const CHURN_WINDOW_TICKS: u64 = 30;
 /// Staggered full Known rev-reconcile interval (≈2s at 30 Hz). Safety net only.
 const RECOVERY_SCAN_INTERVAL: u64 = 60;
+
+/// Default per-observer known-set cap: the most entities, besides the
+/// observer itself, that one observer is sent (Phase 1, ADR-0077).
+///
+/// Without a cap, every observer on a map no larger than the AOI box knows
+/// every other entity there, so replication grows with the square of the map
+/// population (review B3). With the cap it grows with population × cap.
+pub const AOI_KNOWN_CAP_DEFAULT: usize = 64;
+/// Env override for [`AOI_KNOWN_CAP_DEFAULT`], clamped to
+/// [`AOI_KNOWN_CAP_MIN`, `AOI_KNOWN_CAP_MAX`]. Read once per process.
+pub const AOI_KNOWN_CAP_ENV: &str = "PURGATORY_AOI_KNOWN_CAP";
+pub const AOI_KNOWN_CAP_MIN: usize = 8;
+/// Leaves room under the codec's record cap for Leaves in the same frame.
+pub const AOI_KNOWN_CAP_MAX: usize = 192;
+/// A saturated observer re-ranks its known set this often (ticks), staggered
+/// by observer, because on a map its rects cover, motion dirties no one.
+const KNOWN_SET_RERANK_INTERVAL: u64 = 15;
+/// Distance credit (world units) a Known entity gets over a new candidate
+/// of the same tier, so two entities at almost equal distance do not swap
+/// places on every re-rank.
+const KNOWN_SET_STICKY_WU: f32 = 2.0;
+
+/// Known-set cap for this process (env override or default).
+#[must_use]
+pub fn aoi_known_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var(AOI_KNOWN_CAP_ENV)
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(AOI_KNOWN_CAP_DEFAULT)
+            .clamp(AOI_KNOWN_CAP_MIN, AOI_KNOWN_CAP_MAX)
+    })
+}
+
+/// Known-set priority tier (lower is kept first). Party and target come
+/// first; then, inside the visible view, hostile NPCs and interactables,
+/// then players, then world-drop items; then the same order for entities in
+/// the prefetch band outside the view.
+#[must_use]
+fn known_set_tier(
+    world: &World,
+    observer: EntityId,
+    id: EntityId,
+    position: [f32; 2],
+    view: Aabb,
+    overrides: &RelationOverrides,
+) -> u8 {
+    if overrides.party.contains(observer, id) || overrides.target.get(observer) == Some(id) {
+        return 0;
+    }
+    let base = if world.kind(id) == Some(EntityKind::Player) {
+        2
+    } else if world.item_instance_at_world_drop(id).is_some() {
+        3
+    } else {
+        1
+    };
+    if point_in_aabb(position, view) {
+        base
+    } else {
+        base + 3
+    }
+}
 
 /// Inputs for 6G.7C policy during one observer publish.
 #[derive(Clone, Copy, Debug)]
@@ -97,7 +163,7 @@ pub fn domain_eligibility_for(
 /// Entity → observers that currently have the subject in `Life::Known`.
 #[derive(Debug, Default)]
 pub struct InterestFanoutIndex {
-    observers_of: HashMap<EntityId, HashSet<EntityId>>,
+    observers_of: FxHashMap<EntityId, FxHashSet<EntityId>>,
 }
 
 impl InterestFanoutIndex {
@@ -222,18 +288,50 @@ enum Life {
 #[derive(Debug, Default)]
 pub struct ObserverReplicationState {
     pub epoch: u32,
-    entities: HashMap<EntityId, Life>,
+    entities: FxHashMap<EntityId, Life>,
     /// Health lifecycle state last delivered to this observer. This is
     /// distinct from committed revisions so selective ordinary health
     /// coalescing remains unchanged.
-    known_dead: HashSet<EntityId>,
+    known_dead: FxHashSet<EntityId>,
     enter_cursor: usize,
-    last_leave_tick: HashMap<EntityId, u64>,
+    last_leave_tick: FxHashMap<EntityId, u64>,
     /// True after at least one successful classify since bind/epoch (6G.5).
     interest_classified: bool,
     /// Subjects with pending domain work (dirty fan-out or recovery) (6G.7B).
-    pending_update_ids: HashSet<EntityId>,
+    pending_update_ids: FxHashSet<EntityId>,
     last_recovery_tick: u64,
+    /// Known-set cap override (tests); `None` uses [`aoi_known_cap`].
+    known_cap: Option<usize>,
+    /// The last classify had more eligible entities than the cap.
+    saturated: bool,
+    /// Reused classify buffers (Phase 1, review M1): no Vec or HashSet is
+    /// allocated per classify once these have grown.
+    candidate_scratch: Vec<EntityId>,
+    tracked_scratch: Vec<EntityId>,
+    rank_scratch: Vec<RankEntry>,
+}
+
+/// One entity competing for a place in an observer's known set.
+#[derive(Clone, Copy, Debug)]
+struct RankEntry {
+    tier: u8,
+    /// Distance (minus the Known credit), as `f32` bits: non-negative floats
+    /// order the same as their bit patterns.
+    distance_bits: u32,
+    id: EntityId,
+    /// Current life, or `None` for a new candidate.
+    life: Option<Life>,
+}
+
+impl RankEntry {
+    fn key(&self) -> (u8, u32, u32, u32) {
+        (
+            self.tier,
+            self.distance_bits,
+            self.id.index(),
+            self.id.generation(),
+        )
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -380,6 +478,48 @@ impl ObserverReplicationState {
         Self::default()
     }
 
+    /// State with an explicit known-set cap (tests and harnesses).
+    #[must_use]
+    #[cfg(test)]
+    pub fn with_known_cap(cap: usize) -> Self {
+        Self {
+            known_cap: Some(cap.max(1)),
+            ..Self::default()
+        }
+    }
+
+    #[must_use]
+    fn known_cap(&self) -> usize {
+        self.known_cap.unwrap_or_else(aoi_known_cap)
+    }
+
+    /// True when the last classify had to drop eligible entities for the cap.
+    #[must_use]
+    #[cfg(test)]
+    pub fn known_set_saturated(&self) -> bool {
+        self.saturated
+    }
+
+    /// Known plus WantEnter entities other than the observer: the count the
+    /// cap bounds.
+    #[must_use]
+    #[cfg(test)]
+    pub fn capped_member_count(&self, observer: EntityId) -> usize {
+        self.entities
+            .iter()
+            .filter(|(id, life)| {
+                **id != observer && matches!(life, Life::Known { .. } | Life::WantEnter { .. })
+            })
+            .count()
+    }
+
+    /// A saturated observer re-ranks on a stagger even when nothing dirtied
+    /// it, so the nearest entities win their places back over time.
+    #[must_use]
+    pub fn needs_rerank(&self, tick: u64, observer: EntityId) -> bool {
+        self.saturated && staggered_interval_due(tick, KNOWN_SET_RERANK_INTERVAL, observer.index())
+    }
+
     /// Map/address transition: void prior commits, including queue-committed revs.
     pub fn bump_epoch(&mut self) {
         self.epoch = self.epoch.saturating_add(1);
@@ -390,6 +530,7 @@ impl ObserverReplicationState {
         self.interest_classified = false;
         self.pending_update_ids.clear();
         self.last_recovery_tick = 0;
+        self.saturated = false;
     }
 
     pub fn queue_pending_update(&mut self, subject: EntityId) {
@@ -466,6 +607,40 @@ impl ObserverReplicationState {
         !self.interest_classified || world.interest_observer_dirty(observer)
     }
 
+    fn clear_interest(
+        &mut self,
+        world: &mut World,
+        observer: EntityId,
+        fanout: &mut InterestFanoutIndex,
+    ) {
+        fanout.clear_observer(observer);
+        self.entities.clear();
+        self.pending_update_ids.clear();
+        self.interest_classified = false;
+        self.saturated = false;
+        world.clear_interest_observer_dirty(observer);
+    }
+
+    /// Classify with a fresh spatial query into the reused candidate buffer.
+    pub fn classify(
+        &mut self,
+        world: &mut World,
+        observer: EntityId,
+        now_tick: u64,
+        fanout: &mut InterestFanoutIndex,
+        overrides: &RelationOverrides,
+    ) -> (u32, u32) {
+        let mut candidates = std::mem::take(&mut self.candidate_scratch);
+        world.spatial_candidates_into(observer, &mut candidates);
+        let n = candidates.len() as u32;
+        let transitions =
+            self.classify_capped(world, observer, now_tick, &candidates, fanout, overrides);
+        candidates.clear();
+        self.candidate_scratch = candidates;
+        (n, transitions)
+    }
+
+    #[cfg(test)]
     pub fn classify_with_candidates(
         &mut self,
         world: &mut World,
@@ -474,40 +649,75 @@ impl ObserverReplicationState {
         candidates: &[EntityId],
         fanout: &mut InterestFanoutIndex,
     ) -> u32 {
+        self.classify_capped(
+            world,
+            observer,
+            now_tick,
+            candidates,
+            fanout,
+            &RelationOverrides::default(),
+        )
+    }
+
+    /// Enter/leave hysteresis plus the known-set cap (Phase 1, ADR-0077).
+    ///
+    /// Eligible entities are Known ones still inside the leave rect, plus
+    /// WantEnter and new candidates inside the enter rect. When there are
+    /// more than the cap, they are ranked by [`known_set_tier`], then by
+    /// distance (Known ones get [`KNOWN_SET_STICKY_WU`] of credit), then by
+    /// id. Losers leave: a Known one becomes WantLeave, a WantEnter one is
+    /// dropped, a new candidate is not added. WantLeave entries are on their
+    /// way out and do not count toward the cap.
+    fn classify_capped(
+        &mut self,
+        world: &mut World,
+        observer: EntityId,
+        now_tick: u64,
+        candidates: &[EntityId],
+        fanout: &mut InterestFanoutIndex,
+        overrides: &RelationOverrides,
+    ) -> u32 {
         let mut membership_transitions = 0u32;
         let Some(obs_addr) = world.address_of(observer) else {
-            fanout.clear_observer(observer);
-            self.entities.clear();
-            self.pending_update_ids.clear();
-            self.interest_classified = false;
-            world.clear_interest_observer_dirty(observer);
+            self.clear_interest(world, observer, fanout);
             return 0;
         };
         let Some(obs_pos) = world.transform_of(observer).map(|t| t.position) else {
-            fanout.clear_observer(observer);
-            self.entities.clear();
-            self.pending_update_ids.clear();
-            self.interest_classified = false;
-            world.clear_interest_observer_dirty(observer);
+            self.clear_interest(world, observer, fanout);
             return 0;
         };
-        let rects = aoi_policy_rects(obs_pos, world.bounds_for(obs_addr));
-        let candidate_set: HashSet<EntityId> = candidates.iter().copied().collect();
+        let bounds = world.bounds_for(obs_addr);
+        let rects = aoi_policy_rects(obs_pos, bounds);
+        let view = aoi_view_envelope(obs_pos, bounds);
+        let cap = self.known_cap();
 
-        let tracked: Vec<EntityId> = self.entities.keys().copied().collect();
-        for id in tracked {
+        let mut ranked = std::mem::take(&mut self.rank_scratch);
+        ranked.clear();
+        let rank = |world: &World, id: EntityId, pos: [f32; 2], life: Option<Life>| {
+            let dx = pos[0] - obs_pos[0];
+            let dy = pos[1] - obs_pos[1];
+            let mut distance = (dx * dx + dy * dy).sqrt();
+            if matches!(life, Some(Life::Known { .. })) {
+                distance -= KNOWN_SET_STICKY_WU;
+            }
+            RankEntry {
+                tier: known_set_tier(world, observer, id, pos, view, overrides),
+                distance_bits: distance.max(0.0).to_bits(),
+                id,
+                life,
+            }
+        };
+
+        let mut tracked = std::mem::take(&mut self.tracked_scratch);
+        tracked.clear();
+        tracked.extend(self.entities.keys().copied());
+        for &id in &tracked {
             if id == observer {
                 continue;
             }
-            let in_leave = world
-                .transform_of(id)
-                .is_some_and(|t| point_in_aabb(t.position, rects.leave))
-                && world.address_of(id) == Some(obs_addr)
-                && candidate_set.contains(&id);
-            let in_enter = world
-                .transform_of(id)
-                .is_some_and(|t| point_in_aabb(t.position, rects.enter))
-                && in_leave;
+            let pos = world.transform_of(id).map(|t| t.position);
+            let in_leave = world.is_spatial_candidate_in(observer, id, obs_addr, rects.leave);
+            let in_enter = in_leave && pos.is_some_and(|p| point_in_aabb(p, rects.enter));
             match self.entities.get(&id).copied() {
                 Some(Life::WantEnter { .. }) if !in_enter => {
                     self.entities.remove(&id);
@@ -525,34 +735,67 @@ impl ObserverReplicationState {
                     );
                     membership_transitions = membership_transitions.saturating_add(1);
                 }
-                Some(Life::WantLeave { revs, since_tick }) if in_enter => {
-                    // Leave must go first; stay WantLeave until committed.
-                    let _ = (revs, since_tick);
+                // Leave must go first; stay WantLeave until committed.
+                Some(Life::WantLeave { .. }) | None => {}
+                Some(life @ (Life::Known { .. } | Life::WantEnter { .. })) => {
+                    if let Some(p) = pos {
+                        ranked.push(rank(world, id, p, Some(life)));
+                    }
                 }
-                _ => {}
             }
         }
+        tracked.clear();
+        self.tracked_scratch = tracked;
 
-        for id in candidates {
-            if *id == observer {
+        for &id in candidates {
+            if id == observer || self.entities.contains_key(&id) {
                 continue;
             }
-            if self.entities.contains_key(id) {
-                continue;
-            }
-            let Some(pos) = world.transform_of(*id).map(|t| t.position) else {
+            let Some(pos) = world.transform_of(id).map(|t| t.position) else {
                 continue;
             };
             if point_in_aabb(pos, rects.enter) {
-                self.entities.insert(
-                    *id,
-                    Life::WantEnter {
-                        since_tick: now_tick,
-                    },
-                );
-                membership_transitions = membership_transitions.saturating_add(1);
+                ranked.push(rank(world, id, pos, None));
             }
         }
+
+        self.saturated = ranked.len() > cap;
+        if self.saturated {
+            ranked.select_nth_unstable_by_key(cap, RankEntry::key);
+        }
+        for (place, entry) in ranked.iter().enumerate() {
+            let keep = place < cap;
+            match (keep, entry.life) {
+                (true, None) => {
+                    self.entities.insert(
+                        entry.id,
+                        Life::WantEnter {
+                            since_tick: now_tick,
+                        },
+                    );
+                    membership_transitions = membership_transitions.saturating_add(1);
+                }
+                (true, Some(_)) | (false, None) => {}
+                (false, Some(Life::Known { revs, .. })) => {
+                    fanout.remove_known(observer, entry.id);
+                    self.pending_update_ids.remove(&entry.id);
+                    self.entities.insert(
+                        entry.id,
+                        Life::WantLeave {
+                            revs,
+                            since_tick: now_tick,
+                        },
+                    );
+                    membership_transitions = membership_transitions.saturating_add(1);
+                }
+                (false, Some(_)) => {
+                    self.entities.remove(&entry.id);
+                    membership_transitions = membership_transitions.saturating_add(1);
+                }
+            }
+        }
+        ranked.clear();
+        self.rank_scratch = ranked;
 
         if !self.entities.contains_key(&observer) {
             self.entities.insert(
@@ -562,18 +805,16 @@ impl ObserverReplicationState {
                 },
             );
             membership_transitions = membership_transitions.saturating_add(1);
-        } else if matches!(self.entities.get(&observer), Some(Life::WantLeave { .. })) {
+        } else if let Some(Life::WantLeave { revs, .. }) = self.entities.get(&observer).copied() {
             // Local player is never left for the controlling observer.
-            if let Some(Life::WantLeave { revs, .. }) = self.entities.get(&observer).copied() {
-                self.entities.insert(
-                    observer,
-                    Life::Known {
-                        revs,
-                        since_tick: now_tick,
-                    },
-                );
-                fanout.insert_known(observer, observer);
-            }
+            self.entities.insert(
+                observer,
+                Life::Known {
+                    revs,
+                    since_tick: now_tick,
+                },
+            );
+            fanout.insert_known(observer, observer);
         }
         self.interest_classified = true;
         world.clear_interest_observer_dirty(observer);
@@ -916,11 +1157,10 @@ pub fn publish_observer_frame_with_budget(
         return stats;
     }
 
-    if state.needs_classify(world, observer) {
-        let candidates = world.spatial_candidates_unsorted(observer);
-        stats.candidates = candidates.len() as u32;
-        let transitions =
-            state.classify_with_candidates(world, observer, tick, &candidates, fanout);
+    if state.needs_classify(world, observer) || state.needs_rerank(tick, observer) {
+        let (candidates, transitions) =
+            state.classify(world, observer, tick, fanout, policy.overrides);
+        stats.candidates = candidates;
         stats.classified = 1;
         stats.membership_transitions = transitions;
         if transitions == 0 {
@@ -1068,6 +1308,10 @@ pub fn publish_observer_frame_with_budget(
     let pending_ids: Vec<EntityId> = state.pending_update_ids.iter().copied().collect();
     let mut ranked: Vec<(ReplicationPriority, EntityId, DomainEligibility)> = Vec::new();
     let known_n = state.known_count() as u32;
+    // Phase 1 (B3): the observer's address and enter rect are read once per
+    // publish; each pending subject then costs one position test.
+    let observer_addr = world.address_of(observer);
+    let observer_enter = world.aoi_rects_for(observer).map(|r| r.enter);
     for id in pending_ids {
         stats.known_relationships_scanned = stats.known_relationships_scanned.saturating_add(1);
         let Some(Life::Known { revs: last, .. }) = state.entities.get(&id).copied() else {
@@ -1087,7 +1331,14 @@ pub fn publish_observer_frame_with_budget(
             continue;
         }
         stats.pending_updates = stats.pending_updates.saturating_add(1);
-        let relation = classify_relation(world, observer, id, policy.overrides);
+        let relation = classify_relation_in(
+            world,
+            observer,
+            observer_addr,
+            observer_enter,
+            id,
+            policy.overrides,
+        );
         let interested = fanout.observer_count(id) as u32;
         let pressure = PolicyContext::classify_pressure(
             policy.population,
@@ -1351,6 +1602,7 @@ mod tests {
         ContentId, EquipmentSlot, EquipmentState, Health, Interactable, InteractableKind,
         PlayerState, RuntimeSpawnRequest, SimulationTick, Transform, World,
     };
+    use std::collections::{HashMap, HashSet};
 
     fn two_players() -> (World, EntityId, EntityId) {
         let mut world = World::footnote_test_stage();
@@ -2583,12 +2835,19 @@ mod tests {
         }
         assert_eq!(world.interest_dirty_observer_count(), 0);
 
+        let old_rects = world.aoi_rects_for(mover).unwrap();
         let mut t = world.transform_of(mover).unwrap();
         t.position[0] -= 0.25;
         world.set_transform(mover, t);
 
         let dirty = world.interest_dirty_observers_sorted();
-        assert!(dirty.contains(&mover), "mover must be dirty as an observer");
+        // Phase 1: the mover reclassifies as an observer only when its own
+        // rects moved. Near the map edge the camera clamp keeps them still.
+        assert_eq!(
+            dirty.contains(&mover),
+            world.aoi_rects_for(mover).unwrap() != old_rects,
+            "mover is dirty exactly when its rects changed"
+        );
         // Nearby observer is dirtied only when enter/leave XOR is non-empty (6G.7A).
         for id in &left_observers {
             assert!(
@@ -3129,5 +3388,390 @@ mod tests {
             panic!("re-enter must carry current equipment, got {rec:?}");
         };
         assert_eq!(eq.get(EquipmentSlot::Weapon as u8), Some(sword));
+    }
+
+    // ---- Phase 1: known-set cap and priority (ADR-0077) ----
+
+    /// Observer alone at x = 0 on the FOOTNOTE floor (a map wider than the
+    /// AOI rects, so motion dirties observers by enter/leave XOR).
+    fn lone_observer() -> (World, EntityId) {
+        let mut world = empty_footnote_stage();
+        let observer = player_at(&mut world, 0.0);
+        (world, observer)
+    }
+
+    /// FOOTNOTE stage with only its platforms: no player, no stage NPCs.
+    fn empty_footnote_stage() -> World {
+        let mut world = World::footnote_test_stage();
+        let others: Vec<EntityId> = world
+            .iter()
+            .filter(|&id| world.kind(id) != Some(purgatory_simulation::EntityKind::Platform))
+            .collect();
+        for id in others {
+            world.despawn(id);
+        }
+        world
+    }
+
+    fn player_at(world: &mut World, x: f32) -> EntityId {
+        let floor = world.iter_platforms().next().expect("floor");
+        let (t, s) = PlayerState::standing_on_at(floor.id, floor.top_surface(), x);
+        world.spawn_player(t, s)
+    }
+
+    fn npc_at(world: &mut World, near: EntityId, dx: f32) -> EntityId {
+        let address = world.address_of(near).unwrap();
+        let mut position = world.transform_of(near).unwrap().position;
+        position[0] += dx;
+        world
+            .spawn(
+                RuntimeSpawnRequest::transient_at(address)
+                    .with_transform(Transform::from_position(position))
+                    .visible()
+                    .with_interactable(Interactable::new(InteractableKind::Npc)),
+            )
+            .expect("npc")
+    }
+
+    fn publish_with(
+        state: &mut ObserverReplicationState,
+        pipe: &ReplicationPipe,
+        world: &mut World,
+        fanout: &mut InterestFanoutIndex,
+        observer: EntityId,
+        tick: u64,
+        overrides: &RelationOverrides,
+    ) -> (ReplicationTickStats, Vec<ReplicationRecord>) {
+        let _ = distribute_replication_dirty(world, fanout, |obs, subject, _mask| {
+            if obs == observer {
+                state.queue_pending_update(subject);
+            }
+        });
+        world.clear_replication_dirty();
+        let stats = publish_observer_frame(
+            state,
+            pipe,
+            world,
+            fanout,
+            observer,
+            tick as u32,
+            tick,
+            0,
+            0,
+            0,
+            PublishPolicyInput::baseline(overrides),
+        );
+        let records = pipe
+            .pop()
+            .map(|f| decode_replication_frame(&f.payload).unwrap().records)
+            .unwrap_or_default();
+        (stats, records)
+    }
+
+    fn entered(records: &[ReplicationRecord]) -> Vec<EntityId> {
+        let mut ids: Vec<EntityId> = records
+            .iter()
+            .filter_map(|r| match r {
+                ReplicationRecord::Enter { entity, .. } => Some(from_wire_id(entity.entity_id)),
+                _ => None,
+            })
+            .collect();
+        ids.sort_by_key(|id| (id.index(), id.generation()));
+        ids
+    }
+
+    fn left(records: &[ReplicationRecord]) -> Vec<EntityId> {
+        records
+            .iter()
+            .filter_map(|r| match r {
+                ReplicationRecord::Leave { entity_id } => Some(from_wire_id(*entity_id)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn known_set_cap_keeps_the_nearest_entities() {
+        let (mut world, observer) = lone_observer();
+        let others: Vec<EntityId> = (1..=12).map(|i| player_at(&mut world, i as f32)).collect();
+        let (pipe, _rx) = ReplicationPipe::new();
+        let mut state = ObserverReplicationState::with_known_cap(4);
+        let mut fanout = InterestFanoutIndex::new();
+        let none = RelationOverrides::default();
+        let (_, records) = publish_with(
+            &mut state,
+            &pipe,
+            &mut world,
+            &mut fanout,
+            observer,
+            1,
+            &none,
+        );
+
+        let mut expected = vec![observer];
+        expected.extend_from_slice(&others[..4]);
+        expected.sort_by_key(|id| (id.index(), id.generation()));
+        assert_eq!(entered(&records), expected, "self plus the 4 nearest");
+        assert!(state.known_set_saturated());
+        assert_eq!(state.capped_member_count(observer), 4);
+        for far in &others[4..] {
+            assert_eq!(
+                fanout.observer_count(*far),
+                0,
+                "far subject has no observer"
+            );
+        }
+    }
+
+    #[test]
+    fn known_set_below_the_cap_is_not_saturated() {
+        let (mut world, observer) = lone_observer();
+        for i in 1..=3 {
+            player_at(&mut world, i as f32);
+        }
+        let (pipe, _rx) = ReplicationPipe::new();
+        let mut state = ObserverReplicationState::with_known_cap(4);
+        let mut fanout = InterestFanoutIndex::new();
+        let none = RelationOverrides::default();
+        let (_, records) = publish_with(
+            &mut state,
+            &pipe,
+            &mut world,
+            &mut fanout,
+            observer,
+            1,
+            &none,
+        );
+        assert_eq!(entered(&records).len(), 4);
+        assert!(!state.known_set_saturated());
+        assert!(!state.needs_rerank(15, observer));
+    }
+
+    #[test]
+    fn known_set_priority_is_party_then_npcs_then_players() {
+        let (mut world, observer) = lone_observer();
+        let near_player = player_at(&mut world, 1.0);
+        let mid_player = player_at(&mut world, 2.0);
+        let npc = npc_at(&mut world, observer, 6.0);
+        let party_member = player_at(&mut world, 9.0);
+        let mut overrides = RelationOverrides::default();
+        overrides.party.insert(observer, party_member);
+
+        let (pipe, _rx) = ReplicationPipe::new();
+        let mut state = ObserverReplicationState::with_known_cap(3);
+        let mut fanout = InterestFanoutIndex::new();
+        let (_, records) = publish_with(
+            &mut state,
+            &pipe,
+            &mut world,
+            &mut fanout,
+            observer,
+            1,
+            &overrides,
+        );
+        let got = entered(&records);
+        assert!(
+            got.contains(&party_member),
+            "party first, even when farthest"
+        );
+        assert!(got.contains(&npc), "a hostile NPC in view outranks players");
+        assert!(got.contains(&near_player), "then the nearest player");
+        assert!(!got.contains(&mid_player), "the 4th-ranked entity is cut");
+    }
+
+    #[test]
+    fn players_in_view_outrank_npcs_in_the_prefetch_band() {
+        let (mut world, observer) = lone_observer();
+        let obs_pos = world.transform_of(observer).unwrap().position;
+        let bounds = world.bounds_for(world.address_of(observer).unwrap());
+        let view = aoi_view_envelope(obs_pos, bounds);
+        let enter = aoi_policy_rects(obs_pos, bounds).enter;
+        // Just outside the view, still inside the enter rect.
+        let band_dx = (view.max_x() + enter.max_x()) * 0.5 - obs_pos[0];
+        let band_npc = npc_at(&mut world, observer, band_dx);
+        let player = player_at(&mut world, obs_pos[0] + band_dx - 1.0);
+        let pos = world.transform_of(player).unwrap().position;
+        assert!(point_in_aabb(pos, view), "fixture: player is in view");
+
+        let (pipe, _rx) = ReplicationPipe::new();
+        let mut state = ObserverReplicationState::with_known_cap(1);
+        let mut fanout = InterestFanoutIndex::new();
+        let none = RelationOverrides::default();
+        let (_, records) = publish_with(
+            &mut state,
+            &pipe,
+            &mut world,
+            &mut fanout,
+            observer,
+            1,
+            &none,
+        );
+        let got = entered(&records);
+        assert!(got.contains(&player));
+        assert!(!got.contains(&band_npc));
+    }
+
+    #[test]
+    fn eviction_sends_leave_and_known_entities_are_sticky() {
+        let (mut world, observer) = lone_observer();
+        let a = player_at(&mut world, 3.0);
+        let b = player_at(&mut world, 4.0);
+        let (pipe, _rx) = ReplicationPipe::new();
+        let mut state = ObserverReplicationState::with_known_cap(2);
+        let mut fanout = InterestFanoutIndex::new();
+        let none = RelationOverrides::default();
+        let (_, records) = publish_with(
+            &mut state,
+            &pipe,
+            &mut world,
+            &mut fanout,
+            observer,
+            1,
+            &none,
+        );
+        assert_eq!(entered(&records).len(), 3);
+
+        // Slightly nearer than b, but within the Known credit: no swap.
+        let c = player_at(&mut world, 2.5);
+        let (stats, records) = publish_with(
+            &mut state,
+            &pipe,
+            &mut world,
+            &mut fanout,
+            observer,
+            2,
+            &none,
+        );
+        assert_eq!(stats.classified, 1, "a spawn in range dirties the observer");
+        assert!(entered(&records).is_empty() && left(&records).is_empty());
+        assert!(state.is_known(a) && state.is_known(b) && !state.is_known(c));
+
+        // Much nearer: the farthest Known entity is evicted with a Leave.
+        let d = player_at(&mut world, 0.5);
+        let (_, records) = publish_with(
+            &mut state,
+            &pipe,
+            &mut world,
+            &mut fanout,
+            observer,
+            3,
+            &none,
+        );
+        assert_eq!(left(&records), vec![b]);
+        assert_eq!(entered(&records), vec![d]);
+        assert_eq!(fanout.observer_count(b), 0);
+        assert!(state.is_known(a) && state.is_known(d));
+        assert_eq!(state.capped_member_count(observer), 2);
+    }
+
+    #[test]
+    fn saturated_observer_reranks_when_motion_dirties_nobody() {
+        // A map the AOI rects cover: motion inside it dirties no observer.
+        let mut world = empty_footnote_stage();
+        let small = purgatory_simulation::WorldBounds {
+            min_x: -11.0,
+            max_x: 11.0,
+            min_y: -8.0,
+            max_y: 5.0,
+        };
+        assert!(purgatory_simulation::aoi_rects_cover_bounds(small));
+        world.set_bounds(small);
+        let observer = player_at(&mut world, 0.0);
+        let near = player_at(&mut world, 1.0);
+        let far = player_at(&mut world, 9.0);
+
+        let (pipe, _rx) = ReplicationPipe::new();
+        let mut state = ObserverReplicationState::with_known_cap(1);
+        let mut fanout = InterestFanoutIndex::new();
+        let none = RelationOverrides::default();
+        let _ = publish_with(
+            &mut state,
+            &pipe,
+            &mut world,
+            &mut fanout,
+            observer,
+            1,
+            &none,
+        );
+        assert!(state.is_known(near) && !state.is_known(far));
+
+        // Swap places. Nobody is dirtied, so only the re-rank can fix it.
+        // (The other two players never publish, so clear their spawn dirt.)
+        world.clear_interest_observer_dirty(near);
+        world.clear_interest_observer_dirty(far);
+        let mut t = world.transform_of(near).unwrap();
+        t.position[0] = 9.5;
+        world.set_transform(near, t);
+        let mut t = world.transform_of(far).unwrap();
+        t.position[0] = 0.5;
+        world.set_transform(far, t);
+        assert_eq!(world.interest_dirty_observer_count(), 0);
+
+        let mut reranked_at = None;
+        for tick in 2..=2 + KNOWN_SET_RERANK_INTERVAL {
+            let (stats, _) = publish_with(
+                &mut state,
+                &pipe,
+                &mut world,
+                &mut fanout,
+                observer,
+                tick,
+                &none,
+            );
+            if stats.classified == 1 {
+                reranked_at = Some(tick);
+                break;
+            }
+        }
+        assert!(
+            reranked_at.is_some(),
+            "a saturated observer re-ranks within one interval"
+        );
+        // The Leave for `near` goes out first; `far` enters on the next frame.
+        let next = reranked_at.unwrap() + 1;
+        let _ = publish_with(
+            &mut state,
+            &pipe,
+            &mut world,
+            &mut fanout,
+            observer,
+            next,
+            &none,
+        );
+        assert!(state.is_known(far) && !state.is_known(near));
+    }
+
+    #[test]
+    fn known_set_cap_bounds_fanout_on_a_crowded_covered_map() {
+        let mut world = empty_footnote_stage();
+        world.set_bounds(purgatory_simulation::WorldBounds {
+            min_x: -11.0,
+            max_x: 11.0,
+            min_y: -8.0,
+            max_y: 5.0,
+        });
+        let ids: Vec<EntityId> = (0..30)
+            .map(|i| player_at(&mut world, -10.0 + i as f32 * 0.6))
+            .collect();
+        let (pipe, _rx) = ReplicationPipe::new();
+        let mut fanout = InterestFanoutIndex::new();
+        let none = RelationOverrides::default();
+        for &observer in &ids {
+            let mut state = ObserverReplicationState::with_known_cap(8);
+            let _ = publish_with(
+                &mut state,
+                &pipe,
+                &mut world,
+                &mut fanout,
+                observer,
+                1,
+                &none,
+            );
+            assert_eq!(state.capped_member_count(observer), 8);
+            assert!(state.known_set_saturated());
+        }
+        // Each observer knows itself plus 8 others: 30 * 9 fan-out edges.
+        let edges: usize = ids.iter().map(|id| fanout.observer_count(*id)).sum();
+        assert_eq!(edges, 30 * 9);
     }
 }

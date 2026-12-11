@@ -5429,12 +5429,12 @@ impl GameplayOwner {
 
         // 6G.7B: dirty entity → interested observers before per-observer pack.
         let discover_t0 = std::time::Instant::now();
-        let dirty: Vec<_> = self.world.drain_replication_dirty().into_iter().collect();
+        let dirty = self.world.drain_replication_dirty();
         let mut dirty_entities = 0u32;
         let mut dirty_transform = 0u32;
         let mut dirty_health = 0u32;
         let mut interested = 0u32;
-        let entity_to_cid: HashMap<EntityId, ConnectionId> = self
+        let entity_to_cid: rustc_hash::FxHashMap<EntityId, ConnectionId> = self
             .bindings
             .iter()
             .map(|(cid, b)| (b.entity, *cid))

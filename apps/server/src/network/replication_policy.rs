@@ -2,7 +2,8 @@
 //!
 //! Sits on the 6G.7B dirty fan-out path. Does not change wire protocol semantics.
 
-use purgatory_simulation::{EntityId, ReplicationDirtyMask, World, point_in_aabb};
+use purgatory_common::WorldAddress;
+use purgatory_simulation::{Aabb, EntityId, ReplicationDirtyMask, World, point_in_aabb};
 
 /// Env: `baseline` (6G.7B-equivalent) or `selective` (proof policy).
 pub const REPLICATION_POLICY_ENV: &str = "PURGATORY_REPLICATION_POLICY";
@@ -222,9 +223,33 @@ impl PolicyContext {
 }
 
 #[must_use]
+#[cfg(test)]
 pub fn classify_relation(
     world: &World,
     observer: EntityId,
+    subject: EntityId,
+    overrides: &RelationOverrides,
+) -> ObserverRelationKind {
+    classify_relation_in(
+        world,
+        observer,
+        world.address_of(observer),
+        world.aoi_rects_for(observer).map(|r| r.enter),
+        subject,
+        overrides,
+    )
+}
+
+/// [`classify_relation`] with the observer's address and enter rect already
+/// read (Phase 1, review B3): a publish reads them once per observer, not
+/// once per pending subject. `observer_enter` is `None` when the observer has
+/// no transform or address.
+#[must_use]
+pub fn classify_relation_in(
+    world: &World,
+    observer: EntityId,
+    observer_addr: Option<WorldAddress>,
+    observer_enter: Option<Aabb>,
     subject: EntityId,
     overrides: &RelationOverrides,
 ) -> ObserverRelationKind {
@@ -237,22 +262,20 @@ pub fn classify_relation(
     if overrides.target.get(observer) == Some(subject) {
         return ObserverRelationKind::Target;
     }
+    let Some(enter) = observer_enter else {
+        return ObserverRelationKind::DistantStranger;
+    };
     let Some(subject_tf) = world.transform_of(subject) else {
         return ObserverRelationKind::DistantStranger;
     };
-    if world.transform_of(observer).is_none() {
-        return ObserverRelationKind::DistantStranger;
-    }
-    if world.address_of(observer) != world.address_of(subject) {
+    if observer_addr != world.address_of(subject) {
         return ObserverRelationKind::DistantStranger;
     }
     // Nearby = inside the validated visible envelope + prefetch. A 10 wu
     // player-centered radius is smaller than the FOOTNOTE viewport, so using
     // it here made on-screen edge remotes Distant (cadence 4) while interior
     // remotes stayed Nearby (cadence 2).
-    if let Some(rects) = world.aoi_rects_for(observer)
-        && point_in_aabb(subject_tf.position, rects.enter)
-    {
+    if point_in_aabb(subject_tf.position, enter) {
         return ObserverRelationKind::NearbyStranger;
     }
     ObserverRelationKind::DistantStranger

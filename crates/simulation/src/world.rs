@@ -1971,6 +1971,59 @@ impl World {
         out
     }
 
+    /// [`Self::spatial_candidates_unsorted`] into a caller buffer (Phase 1,
+    /// review M1): the replication classify path reuses one buffer per
+    /// observer instead of allocating a fresh Vec on every classify.
+    pub fn spatial_candidates_into(&self, observer: EntityId, out: &mut Vec<EntityId>) {
+        out.clear();
+        let Some(obs_addr) = self.address_of(observer) else {
+            return;
+        };
+        if self.lifecycle_of(observer) != Some(EntityLifecycle::Active) {
+            return;
+        }
+        let Some(rects) = self.aoi_rects_for(observer) else {
+            if self.class_visible_to(observer, observer) {
+                out.push(observer);
+            }
+            return;
+        };
+        self.spatial.query_aabb_into(obs_addr, rects.leave, out);
+        let mut has_self = false;
+        out.retain(|&id| {
+            let keep = self.lifecycle_of(id) == Some(EntityLifecycle::Active)
+                && self.address_of(id) == Some(obs_addr)
+                && self
+                    .transform_of(id)
+                    .is_some_and(|t| point_in_aabb(t.position, rects.leave))
+                && self.class_visible_to(observer, id);
+            has_self |= keep && id == observer;
+            keep
+        });
+        if !has_self && self.class_visible_to(observer, observer) {
+            out.push(observer);
+        }
+    }
+
+    /// True when `id` would be one of `observer`'s spatial candidates given
+    /// its leave rect: active, same address, inside `leave`, class-visible.
+    /// The per-entity form of [`Self::spatial_candidates_into`].
+    #[must_use]
+    pub fn is_spatial_candidate_in(
+        &self,
+        observer: EntityId,
+        id: EntityId,
+        address: WorldAddress,
+        leave: Aabb,
+    ) -> bool {
+        self.lifecycle_of(id) == Some(EntityLifecycle::Active)
+            && self.address_of(id) == Some(address)
+            && self
+                .transform_of(id)
+                .is_some_and(|t| point_in_aabb(t.position, leave))
+            && self.class_visible_to(observer, id)
+    }
+
     fn owner_only_self(&self, observer: EntityId) -> Vec<EntityId> {
         if self.class_visible_to(observer, observer) {
             vec![observer]
