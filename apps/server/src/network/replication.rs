@@ -80,13 +80,15 @@ const KNOWN_SET_STICKY_WU: f32 = 2.0;
 #[must_use]
 pub fn aoi_known_cap() -> usize {
     static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *CAP.get_or_init(|| {
-        std::env::var(AOI_KNOWN_CAP_ENV)
-            .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .unwrap_or(AOI_KNOWN_CAP_DEFAULT)
-            .clamp(AOI_KNOWN_CAP_MIN, AOI_KNOWN_CAP_MAX)
-    })
+    *CAP.get_or_init(|| known_cap_from(std::env::var(AOI_KNOWN_CAP_ENV).ok().as_deref()))
+}
+
+/// The cap for a raw [`AOI_KNOWN_CAP_ENV`] value: unset or unparsable means
+/// the default; anything else is clamped into range.
+fn known_cap_from(raw: Option<&str>) -> usize {
+    raw.and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(AOI_KNOWN_CAP_DEFAULT)
+        .clamp(AOI_KNOWN_CAP_MIN, AOI_KNOWN_CAP_MAX)
 }
 
 /// Known-set priority tier (lower is kept first). Party and target come
@@ -3781,5 +3783,249 @@ mod tests {
         // Each observer knows itself plus 8 others: 30 * 9 fan-out edges.
         let edges: usize = ids.iter().map(|id| fanout.observer_count(*id)).sum();
         assert_eq!(edges, 30 * 9);
+    }
+
+    // ---- Phase 0/1 review fixes: known-set edge cases ----
+
+    fn lives(state: &ObserverReplicationState) -> Vec<(EntityId, u8)> {
+        let mut out: Vec<(EntityId, u8)> = state
+            .entities
+            .iter()
+            .map(|(id, life)| {
+                let kind = match life {
+                    Life::WantEnter { .. } => 0,
+                    Life::Known { .. } => 1,
+                    Life::WantLeave { .. } => 2,
+                };
+                (*id, kind)
+            })
+            .collect();
+        out.sort_by_key(|(id, kind)| (id.index(), id.generation(), *kind));
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_budget_records(
+        state: &mut ObserverReplicationState,
+        pipe: &ReplicationPipe,
+        world: &mut World,
+        fanout: &mut InterestFanoutIndex,
+        observer: EntityId,
+        tick: u64,
+        budget: usize,
+    ) -> Vec<ReplicationRecord> {
+        let _ = publish_budget(
+            state,
+            pipe,
+            world,
+            fanout,
+            observer,
+            tick as u32,
+            tick,
+            budget,
+        );
+        let mut records = Vec::new();
+        while let Some(frame) = pipe.pop() {
+            records.extend(decode_replication_frame(&frame.payload).unwrap().records);
+        }
+        records
+    }
+
+    #[test]
+    fn known_cap_env_is_clamped_and_falls_back_to_the_default() {
+        assert_eq!(known_cap_from(None), AOI_KNOWN_CAP_DEFAULT);
+        assert_eq!(known_cap_from(Some("")), AOI_KNOWN_CAP_DEFAULT);
+        assert_eq!(known_cap_from(Some("lots")), AOI_KNOWN_CAP_DEFAULT);
+        assert_eq!(known_cap_from(Some("-5")), AOI_KNOWN_CAP_DEFAULT);
+        assert_eq!(known_cap_from(Some("0")), AOI_KNOWN_CAP_MIN);
+        assert_eq!(known_cap_from(Some("3")), AOI_KNOWN_CAP_MIN);
+        assert_eq!(known_cap_from(Some(" 100 ")), 100);
+        assert_eq!(known_cap_from(Some("100000")), AOI_KNOWN_CAP_MAX);
+        assert!((AOI_KNOWN_CAP_MIN..=AOI_KNOWN_CAP_MAX).contains(&aoi_known_cap()));
+    }
+
+    /// An evicted entity whose Leave does not fit the frame stays WantLeave:
+    /// it is out of the fan-out at once, it cannot win its place back before
+    /// the Leave is sent, and the cap still holds meanwhile.
+    #[test]
+    fn eviction_with_the_leave_deferred_by_the_frame_budget() {
+        let (mut world, observer) = lone_observer();
+        let a = player_at(&mut world, 3.0);
+        let b = player_at(&mut world, 4.0);
+        let (pipe, _rx) = ReplicationPipe::new();
+        let mut state = ObserverReplicationState::with_known_cap(2);
+        let mut fanout = InterestFanoutIndex::new();
+        let none = RelationOverrides::default();
+        let _ = publish_with(
+            &mut state,
+            &pipe,
+            &mut world,
+            &mut fanout,
+            observer,
+            1,
+            &none,
+        );
+        assert!(state.is_known(a) && state.is_known(b));
+
+        // A much nearer entity evicts b, but the frame has no room at all.
+        let d = player_at(&mut world, 0.5);
+        let records =
+            publish_budget_records(&mut state, &pipe, &mut world, &mut fanout, observer, 2, 1);
+        assert!(left(&records).is_empty() && entered(&records).is_empty());
+        assert!(matches!(
+            state.entities.get(&b),
+            Some(Life::WantLeave { .. })
+        ));
+        assert_eq!(fanout.observer_count(b), 0, "evicted from the fan-out now");
+        assert!(!fanout.knows(observer, b));
+        assert_eq!(state.capped_member_count(observer), 2);
+
+        // b becomes the nearest entity while its Leave is still pending: it
+        // stays on its way out (Leave goes first), and the cap holds.
+        let mut t = world.transform_of(b).unwrap();
+        t.position[0] = world.transform_of(observer).unwrap().position[0] + 0.1;
+        world.set_transform(b, t);
+        world.mark_interest_observer_dirty(observer);
+        let records =
+            publish_budget_records(&mut state, &pipe, &mut world, &mut fanout, observer, 3, 1);
+        assert!(left(&records).is_empty());
+        assert!(matches!(
+            state.entities.get(&b),
+            Some(Life::WantLeave { .. })
+        ));
+        assert_eq!(state.capped_member_count(observer), 2);
+
+        // Room again: the Leave and d's Enter go out together.
+        let records = publish_budget_records(
+            &mut state,
+            &pipe,
+            &mut world,
+            &mut fanout,
+            observer,
+            4,
+            MAX_GAMEPLAY_SNAPSHOT_BYTES as usize,
+        );
+        assert_eq!(left(&records), vec![b]);
+        assert_eq!(entered(&records), vec![d]);
+        assert!(state.is_known(a) && state.is_known(d));
+        assert!(!state.entities.contains_key(&b));
+    }
+
+    /// A WantEnter that loses its place before its Enter was ever sent is
+    /// dropped silently: no Leave for an entity the client never saw.
+    #[test]
+    fn want_enter_dropped_before_it_is_sent_sends_nothing() {
+        let (mut world, observer) = lone_observer();
+        let n = player_at(&mut world, 2.0);
+        let (pipe, _rx) = ReplicationPipe::new();
+        let mut state = ObserverReplicationState::with_known_cap(1);
+        let mut fanout = InterestFanoutIndex::new();
+        let records =
+            publish_budget_records(&mut state, &pipe, &mut world, &mut fanout, observer, 1, 1);
+        assert!(entered(&records).is_empty());
+        assert!(matches!(
+            state.entities.get(&n),
+            Some(Life::WantEnter { .. })
+        ));
+
+        let m = player_at(&mut world, 0.5);
+        let records =
+            publish_budget_records(&mut state, &pipe, &mut world, &mut fanout, observer, 2, 1);
+        assert!(entered(&records).is_empty());
+        assert!(!state.entities.contains_key(&n), "n lost its place unsent");
+        assert!(matches!(
+            state.entities.get(&m),
+            Some(Life::WantEnter { .. })
+        ));
+
+        let records = publish_budget_records(
+            &mut state,
+            &pipe,
+            &mut world,
+            &mut fanout,
+            observer,
+            3,
+            MAX_GAMEPLAY_SNAPSHOT_BYTES as usize,
+        );
+        let mut expected = vec![observer, m];
+        expected.sort_by_key(|id| (id.index(), id.generation()));
+        assert_eq!(entered(&records), expected);
+        assert!(left(&records).is_empty(), "no Leave for n: {records:?}");
+        assert_eq!(fanout.observer_count(n), 0);
+    }
+
+    /// Below the cap, classifying only when the world marked the observer
+    /// dirty gives the same membership, tick by tick, as classifying on every
+    /// tick, under random motion of the observer and the others.
+    #[test]
+    fn dirty_only_classify_matches_always_classify_on_random_moves() {
+        let (mut world, observer) = lone_observer();
+        let others: Vec<EntityId> = (0..10)
+            .map(|i| player_at(&mut world, -30.0 + i as f32 * 6.0))
+            .collect();
+        let mut movers = others.clone();
+        movers.push(observer);
+        let none = RelationOverrides::default();
+        let (pipe_lazy, _rx_lazy) = ReplicationPipe::new();
+        let (pipe_eager, _rx_eager) = ReplicationPipe::new();
+        let mut lazy = ObserverReplicationState::with_known_cap(32);
+        let mut eager = ObserverReplicationState::with_known_cap(32);
+        let mut fanout_lazy = InterestFanoutIndex::new();
+        let mut fanout_eager = InterestFanoutIndex::new();
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut lazy_classifies = 0;
+        for tick in 1..=400u64 {
+            for &id in &movers {
+                if next() % 3 != 0 {
+                    continue;
+                }
+                let step = (next() % 2001) as f32 / 100.0 - 10.0;
+                let mut t = world.transform_of(id).unwrap();
+                t.position[0] = (t.position[0] + step).clamp(-60.0, 60.0);
+                world.set_transform(id, t);
+            }
+            let (stats, _) = publish_with(
+                &mut lazy,
+                &pipe_lazy,
+                &mut world,
+                &mut fanout_lazy,
+                observer,
+                tick,
+                &none,
+            );
+            lazy_classifies += stats.classified;
+            // The eager state classifies every tick, then publishes.
+            let _ = eager.classify(&mut world, observer, tick, &mut fanout_eager, &none);
+            let _ = publish_with(
+                &mut eager,
+                &pipe_eager,
+                &mut world,
+                &mut fanout_eager,
+                observer,
+                tick,
+                &none,
+            );
+            drain_pipe(&pipe_lazy);
+            drain_pipe(&pipe_eager);
+            assert_eq!(lives(&lazy), lives(&eager), "tick {tick}");
+            assert!(!lazy.known_set_saturated());
+            for &id in &others {
+                assert_eq!(
+                    fanout_lazy.knows(observer, id),
+                    fanout_eager.knows(observer, id),
+                    "tick {tick}"
+                );
+            }
+        }
+        assert!(
+            lazy_classifies < 400,
+            "the lazy path skipped some classifies ({lazy_classifies})"
+        );
     }
 }
