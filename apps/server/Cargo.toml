@@ -11,6 +11,15 @@ description = "Headless PURGATORY dedicated server."
 name = "purgatory-server"
 path = "src/main.rs"
 
+[features]
+default = ["dev-commands"]
+# Development-only server commands: the Dev* control messages (overlay speed,
+# jump, channel, NPC/Monster spawn, presentation one-shot, reset) and the
+# DEV_ADMIN loopback TCP listener used by the Developer Hub. A build with
+# `--no-default-features` rejects Dev* messages as UnexpectedMessage and does
+# not start DEV_ADMIN.
+dev-commands = []
+
 [dependencies]
 purgatory-common = { path = "../../crates/common" }
 purgatory-content = { path = "../../crates/content" }

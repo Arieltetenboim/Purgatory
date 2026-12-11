@@ -21,6 +21,7 @@ mod diagnostics;
 mod failure;
 mod runtime;
 pub mod state;
+mod stream_reader;
 
 pub use config::ClientEndpointConfig;
 #[allow(unused_imports)] // DEV diagnostics / impairment UI; shipping keeps types available
