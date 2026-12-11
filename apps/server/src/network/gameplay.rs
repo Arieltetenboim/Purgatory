@@ -65,8 +65,17 @@ const DEV_SPEED_MIN_HUNDREDTHS: u16 = 50;
 const DEV_SPEED_MAX_HUNDREDTHS: u16 = 2_400;
 const DEV_JUMP_MIN_HUNDREDTHS: u16 = 100;
 const DEV_JUMP_MAX_HUNDREDTHS: u16 = 3_000;
+/// Live DEV-spawned NPCs/Monsters at once. Entries the world no longer holds
+/// (killed and despawned, or unloaded) are pruned before the cap is checked.
 const DEV_SPAWNED_NPC_CAP: usize = 64;
 const DEV_SPAWNED_MONSTER_CAP: usize = 64;
+
+/// Drops DEV-spawn records whose runtime slot is gone. Generation-checked, so
+/// a reused slot never keeps a stale record alive.
+fn prune_despawned(world: &World, spawned: &mut Vec<EntityId>) {
+    spawned.retain(|&entity| world.contains(entity));
+}
+
 /// Prevent rapid close/reopen churn without making one player's dialogue lock
 /// the NPC for other players. The authoritative server runs at 30 Hz.
 const DIALOGUE_REOPEN_COOLDOWN_TICKS: u64 = TICK_RATE_HZ as u64 / 2;
@@ -4791,6 +4800,7 @@ impl GameplayOwner {
             );
             return;
         }
+        prune_despawned(&self.world, &mut self.dev_spawned_npcs);
         if self.dev_spawned_npcs.len() >= DEV_SPAWNED_NPC_CAP {
             println!(
                 "DEV_NPC_SPAWN reject connection={connection_id} npc={npc_content_id} reason=cap cap={DEV_SPAWNED_NPC_CAP}"
@@ -4846,6 +4856,7 @@ impl GameplayOwner {
             );
             return;
         }
+        prune_despawned(&self.world, &mut self.dev_spawned_monsters);
         if self.dev_spawned_monsters.len() >= DEV_SPAWNED_MONSTER_CAP {
             println!(
                 "DEV_MONSTER_SPAWN reject connection={connection_id} monster={monster_content_id} reason=cap cap={DEV_SPAWNED_MONSTER_CAP}"
@@ -9216,6 +9227,63 @@ mod tests {
             npc_content_id: purgatory_common::ITEM_PRACTICE_SWORD,
         });
         assert!(owner.dev_spawned_npcs.is_empty());
+    }
+
+    /// The DEV spawn caps bound live entities. Before pruning, 64 lifetime
+    /// spawns disabled the command until restart even after every spawn died.
+    #[test]
+    fn dev_spawn_caps_count_live_entities_not_lifetime_spawns() {
+        let mut owner = GameplayOwner::new();
+        let connection = ConnectionId::from_raw(1);
+        owner.attach(connection);
+        let spawn_monster = |owner: &mut GameplayOwner| {
+            owner.apply_input(InputUpdate::DevSpawnMonster {
+                connection_id: connection,
+                monster_content_id: MONSTER_MOSS_CRAB,
+            });
+        };
+        let spawn_npc = |owner: &mut GameplayOwner| {
+            owner.apply_input(InputUpdate::DevSpawnNpc {
+                connection_id: connection,
+                npc_content_id: purgatory_common::NPC_WELCOME_TRAVELER_STAYED,
+            });
+        };
+        for _ in 0..DEV_SPAWNED_MONSTER_CAP {
+            spawn_monster(&mut owner);
+        }
+        for _ in 0..DEV_SPAWNED_NPC_CAP {
+            spawn_npc(&mut owner);
+        }
+        assert_eq!(owner.dev_spawned_monsters.len(), DEV_SPAWNED_MONSTER_CAP);
+        assert_eq!(owner.dev_spawned_npcs.len(), DEV_SPAWNED_NPC_CAP);
+
+        // At the cap with every spawn live, further requests are refused.
+        let monsters = owner.dev_spawned_monsters.clone();
+        let npcs = owner.dev_spawned_npcs.clone();
+        spawn_monster(&mut owner);
+        spawn_npc(&mut owner);
+        assert_eq!(owner.dev_spawned_monsters, monsters);
+        assert_eq!(owner.dev_spawned_npcs, npcs);
+
+        // Despawned entries (a killed Monster's corpse is despawned the same
+        // way) free their slots for the next request.
+        for &entity in monsters[..3].iter().chain(&npcs[..3]) {
+            assert!(owner.world_mut().despawn(entity));
+        }
+        spawn_monster(&mut owner);
+        spawn_npc(&mut owner);
+        assert_eq!(
+            owner.dev_spawned_monsters.len(),
+            DEV_SPAWNED_MONSTER_CAP - 2
+        );
+        assert_eq!(owner.dev_spawned_npcs.len(), DEV_SPAWNED_NPC_CAP - 2);
+        for spawned in [&owner.dev_spawned_monsters, &owner.dev_spawned_npcs] {
+            assert!(spawned.iter().all(|&entity| owner.world().contains(entity)));
+        }
+        let newest = *owner.dev_spawned_monsters.last().expect("new Monster");
+        assert!(!monsters.contains(&newest));
+        let newest = *owner.dev_spawned_npcs.last().expect("new NPC");
+        assert!(!npcs.contains(&newest));
     }
 
     #[test]
