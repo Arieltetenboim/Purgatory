@@ -9,7 +9,10 @@ use crate::error::PersistError;
 use crate::identity::CharacterRosterEntry;
 #[cfg(test)]
 use crate::lifecycle::LeaseBarrier;
-use crate::lifecycle::{Admission, ChannelClaim, LeaseAuthority, OwnedRestore};
+use crate::lifecycle::{
+    Admission, ChannelClaim, LeaseAuthority, LeaseHolder, LeaseMove, LeaseMoveOutcome,
+    OwnedRestore, TransferAdmission,
+};
 use crate::memory::MemoryStore;
 use crate::postgres::{PostgresSettings, PostgresStore};
 
@@ -281,6 +284,38 @@ impl PersistenceService {
     ) -> Result<(LeaseAuthority, OwnedRestore), PersistError> {
         match &mut self.backend {
             Backend::Postgres(store) => store.supersede(authority),
+            Backend::Fixture(_) => Err(fixture_has_no_durable_store("character leases")),
+        }
+    }
+
+    /// World Director lease move (ADR-0083). PostgreSQL only.
+    pub fn move_lease(&mut self, request: &LeaseMove) -> Result<LeaseMoveOutcome, PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => store.move_lease(request),
+            Backend::Fixture(_) => Err(fixture_has_no_durable_store("character leases")),
+        }
+    }
+
+    /// Target channel admission of a moved lease (ADR-0083). PostgreSQL only.
+    pub fn admit_transfer(
+        &mut self,
+        login: &DevLogin,
+        character_id: CharacterId,
+        generation: u64,
+        channel: i64,
+    ) -> Result<TransferAdmission, PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => {
+                store.admit_transfer(login, character_id, generation, channel)
+            }
+            Backend::Fixture(_) => Err(fixture_has_no_durable_store("character leases")),
+        }
+    }
+
+    /// Who holds `login`'s lease now. PostgreSQL only.
+    pub fn live_holder(&mut self, login: &DevLogin) -> Result<Option<LeaseHolder>, PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => store.live_holder(login),
             Backend::Fixture(_) => Err(fixture_has_no_durable_store("character leases")),
         }
     }

@@ -35,6 +35,7 @@ const MIGRATIONS: &[(i32, &str)] = &[
     ),
     (4, include_str!("../migrations/0004_current_health.sql")),
     (5, include_str!("../migrations/0005_accounts.sql")),
+    (6, include_str!("../migrations/0006_channel_leases.sql")),
 ];
 const IMPORT_LOCK_KEY: i64 = 0x120A_0001;
 /// Reserved readiness login. It is not inserted into `dev_users` and it is not
@@ -222,6 +223,9 @@ pub(crate) struct PostgresStore {
     reconnect_failures_remaining: u32,
     /// Channel generations this process claimed. Ground writes stamp one of them.
     channels: std::collections::BTreeMap<i64, u64>,
+    /// The channel this process serves (its last claim). Leases it admits
+    /// name it as their holder (ADR-0083).
+    holder_channel: Option<i64>,
     #[cfg(test)]
     lease_barrier: Option<LeaseBarrier>,
 }
@@ -566,7 +570,13 @@ impl PostgresStore {
         for _ in 0..2 {
             let mut barrier = self.take_barrier();
             let mut tx = self.client.transaction().map_err(map_sql)?;
-            match lifecycle::admit(&mut tx, login, character_id, &mut barrier) {
+            match lifecycle::admit(
+                &mut tx,
+                login,
+                character_id,
+                self.holder_channel,
+                &mut barrier,
+            ) {
                 Ok(admission) => {
                     tx.commit().map_err(|err| ambiguous_commit(map_sql(err)))?;
                     return Ok(admission);
@@ -592,7 +602,7 @@ impl PostgresStore {
     ) -> Result<(LeaseAuthority, OwnedRestore), PersistError> {
         let mut barrier = self.take_barrier();
         let mut tx = self.client.transaction().map_err(map_sql)?;
-        match lifecycle::supersede(&mut tx, authority, &mut barrier) {
+        match lifecycle::supersede(&mut tx, authority, self.holder_channel, &mut barrier) {
             Ok(next) => {
                 tx.commit().map_err(map_sql)?;
                 Ok(next)
@@ -602,6 +612,76 @@ impl PostgresStore {
                 Err(err)
             }
         }
+    }
+
+    /// World Director lease move (ADR-0083).
+    pub(crate) fn move_lease(
+        &mut self,
+        request: &lifecycle::LeaseMove,
+    ) -> Result<lifecycle::LeaseMoveOutcome, PersistError> {
+        self.ensure_connection()?;
+        let mut barrier = self.take_barrier();
+        let mut tx = self.client.transaction().map_err(map_sql)?;
+        match lifecycle::move_lease(&mut tx, request, &mut barrier) {
+            Ok(outcome @ lifecycle::LeaseMoveOutcome::Moved { .. }) => {
+                tx.commit().map_err(|err| ambiguous_commit(map_sql(err)))?;
+                Ok(outcome)
+            }
+            Ok(refused) => {
+                let _ = tx.rollback();
+                Ok(refused)
+            }
+            Err(err) => {
+                let _ = tx.rollback();
+                Err(err)
+            }
+        }
+    }
+
+    /// Target channel admission of a moved lease (ADR-0083).
+    pub(crate) fn admit_transfer(
+        &mut self,
+        login: &DevLogin,
+        character_id: CharacterId,
+        generation: u64,
+        channel: i64,
+    ) -> Result<lifecycle::TransferAdmission, PersistError> {
+        self.ensure_connection()?;
+        let mut barrier = self.take_barrier();
+        let mut tx = self.client.transaction().map_err(map_sql)?;
+        match lifecycle::admit_transfer(
+            &mut tx,
+            login,
+            character_id,
+            generation,
+            channel,
+            &mut barrier,
+        ) {
+            Ok(admission @ lifecycle::TransferAdmission::Granted { .. }) => {
+                tx.commit().map_err(|err| ambiguous_commit(map_sql(err)))?;
+                Ok(admission)
+            }
+            Ok(refused) => {
+                let _ = tx.rollback();
+                Ok(refused)
+            }
+            Err(err) => {
+                let _ = tx.rollback();
+                Err(err)
+            }
+        }
+    }
+
+    /// Who holds `login`'s lease now (presence).
+    pub(crate) fn live_holder(
+        &mut self,
+        login: &DevLogin,
+    ) -> Result<Option<lifecycle::LeaseHolder>, PersistError> {
+        self.ensure_connection()?;
+        let mut tx = self.client.transaction().map_err(map_sql)?;
+        let holder = lifecycle::live_holder(&mut tx, login);
+        let _ = tx.rollback();
+        holder
     }
 
     pub(crate) fn renew_lease(&mut self, authority: &LeaseAuthority) -> Result<(), PersistError> {
@@ -640,6 +720,7 @@ impl PostgresStore {
                 tx.commit().map_err(map_sql)?;
                 if let ChannelClaim::Claimed { generation, .. } = claim {
                     self.channels.insert(channel_id, generation);
+                    self.holder_channel = Some(channel_id);
                 }
                 Ok(claim)
             }
@@ -1183,6 +1264,7 @@ fn store_from_client(client: Client, settings: &PostgresSettings) -> PostgresSto
         #[cfg(test)]
         reconnect_failures_remaining: 0,
         channels: std::collections::BTreeMap::new(),
+        holder_channel: None,
         #[cfg(test)]
         lease_barrier: None,
     }

@@ -2813,3 +2813,271 @@ fn older_map_or_equipment_write_does_not_raise_stored_health() {
         assert_eq!(loaded.health_revision, 3);
     });
 }
+
+// ---------------------------------------------------------------- Phase 3
+
+fn claimed(service: &mut PersistenceService, channel: i64) -> u64 {
+    match service.claim_channel(channel, None).unwrap() {
+        ChannelClaim::Claimed { generation, .. } => generation,
+        other => panic!("channel {channel} not claimed: {other:?}"),
+    }
+}
+
+fn lease_move(lease: &LeaseAuthority, from: i64, to: i64) -> crate::LeaseMove {
+    crate::LeaseMove {
+        login: lease.login.clone(),
+        character_id: lease.character_id,
+        generation: lease.generation,
+        from_channel: from,
+        to_channel: to,
+    }
+}
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn a_moved_lease_fences_the_source_and_admits_the_target_once() {
+    use crate::{LeaseMoveOutcome, LeaseMoveRefusal, TransferAdmission, TransferRefusal};
+    with_db(|dir, settings| {
+        let mut source = open(dir, settings);
+        let mut target = open(dir, settings);
+        let mut director = open(dir, settings);
+        claimed(&mut source, 1);
+        claimed(&mut target, 2);
+        let alice = login("alice");
+        let entry = source.create_character(&alice, "Alpha").unwrap();
+        let (lease, restore) = granted(source.admit(&alice, entry.character_id).unwrap());
+        let holder = director.live_holder(&alice).unwrap().unwrap();
+        assert_eq!(holder.holder_channel, Some(1));
+        assert_eq!(holder.character_id, entry.character_id);
+        // The source saves first, then asks for the move.
+        let mut snapshot = PersistentCharacterSnapshot::from_character(&restore.character);
+        snapshot.persistence_revision = restore.character.persistence_revision + 1;
+        snapshot.restore.point_id = "before-move".into();
+        source
+            .save_snapshot_leased(snapshot.clone(), Some(&lease))
+            .unwrap();
+        // Wrong source, same channel and a stale generation are refused and
+        // change nothing.
+        assert_eq!(
+            director.move_lease(&lease_move(&lease, 3, 2)).unwrap(),
+            LeaseMoveOutcome::Refused(LeaseMoveRefusal::WrongHolder)
+        );
+        assert_eq!(
+            director.move_lease(&lease_move(&lease, 1, 1)).unwrap(),
+            LeaseMoveOutcome::Refused(LeaseMoveRefusal::SameChannel)
+        );
+        let mut stale = lease_move(&lease, 1, 2);
+        stale.generation += 1;
+        assert_eq!(
+            director.move_lease(&stale).unwrap(),
+            LeaseMoveOutcome::Refused(LeaseMoveRefusal::LeaseLost)
+        );
+        assert_eq!(
+            director.move_lease(&lease_move(&lease, 1, 9)).unwrap(),
+            LeaseMoveOutcome::Refused(LeaseMoveRefusal::TargetDown)
+        );
+        source.renew_lease(&lease).unwrap();
+        let LeaseMoveOutcome::Moved { generation } =
+            director.move_lease(&lease_move(&lease, 1, 2)).unwrap()
+        else {
+            panic!("move refused");
+        };
+        assert_eq!(generation, lease.generation + 1);
+        assert_eq!(
+            director
+                .live_holder(&alice)
+                .unwrap()
+                .unwrap()
+                .holder_channel,
+            Some(2)
+        );
+        // Every source write is fenced from the move on.
+        assert!(matches!(
+            source.renew_lease(&lease),
+            Err(PersistError::LeaseLost)
+        ));
+        let mut late = snapshot.clone();
+        late.persistence_revision += 1;
+        late.restore.point_id = "after-move".into();
+        assert!(matches!(
+            source.save_snapshot_leased(late, Some(&lease)),
+            Err(PersistError::LeaseLost)
+        ));
+        let err = source
+            .commit_durable_leased(&mint(entry.character_id, 2, "fenced"), Some(&lease))
+            .unwrap_err();
+        assert!(matches!(err, PersistError::LeaseLost), "{err}");
+        assert!(matches!(
+            source.release_lease(&lease),
+            Err(PersistError::LeaseLost)
+        ));
+        // A login on another channel is still refused while the arrival waits.
+        assert!(matches!(
+            source.admit(&alice, entry.character_id).unwrap(),
+            SessionAdmission::Held
+        ));
+        // The wrong channel cannot use the ticket; the target can, once.
+        assert_eq!(
+            source
+                .admit_transfer(&alice, entry.character_id, generation, 1)
+                .unwrap(),
+            TransferAdmission::Refused(TransferRefusal::WrongChannel)
+        );
+        assert_eq!(
+            target
+                .admit_transfer(&login("bob"), entry.character_id, generation, 2)
+                .unwrap(),
+            TransferAdmission::Refused(TransferRefusal::NotOwned)
+        );
+        let TransferAdmission::Granted { authority, restore } = target
+            .admit_transfer(&alice, entry.character_id, generation, 2)
+            .unwrap()
+        else {
+            panic!("arrival refused");
+        };
+        assert_eq!(authority.generation, generation + 1);
+        assert_eq!(restore.character.restore.point_id, "before-move");
+        assert_eq!(
+            target
+                .admit_transfer(&alice, entry.character_id, generation, 2)
+                .unwrap(),
+            TransferAdmission::Refused(TransferRefusal::Spent)
+        );
+        target.renew_lease(&authority).unwrap();
+        let committed = target
+            .commit_durable_leased(&mint(entry.character_id, 2, "arrived"), Some(&authority))
+            .unwrap();
+        assert_eq!(committed.revisions, vec![(entry.character_id, 3)]);
+        // The new holder can move it on again.
+        assert!(matches!(
+            director.move_lease(&lease_move(&authority, 2, 1)).unwrap(),
+            LeaseMoveOutcome::Moved { .. }
+        ));
+    });
+}
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn an_unclaimed_arrival_expires_and_the_character_logs_in_anywhere() {
+    use crate::{LeaseMoveOutcome, TransferAdmission, TransferRefusal};
+    with_db(|dir, settings| {
+        let mut source = open(dir, settings);
+        let mut target = open(dir, settings);
+        let mut director = open(dir, settings);
+        claimed(&mut source, 1);
+        claimed(&mut target, 2);
+        let alice = login("alice");
+        let entry = source.create_character(&alice, "Alpha").unwrap();
+        let (lease, _) = granted(source.admit(&alice, entry.character_id).unwrap());
+        let LeaseMoveOutcome::Moved { generation } =
+            director.move_lease(&lease_move(&lease, 1, 2)).unwrap()
+        else {
+            panic!("move refused");
+        };
+        // The player never arrives: the arrival window passes.
+        director.expire_lease_for_test(&alice).unwrap();
+        assert_eq!(
+            target
+                .admit_transfer(&alice, entry.character_id, generation, 2)
+                .unwrap(),
+            TransferAdmission::Refused(TransferRefusal::Expired)
+        );
+        assert!(director.live_holder(&alice).unwrap().is_none());
+        let (again, _) = granted(source.admit(&alice, entry.character_id).unwrap());
+        assert!(again.generation > generation);
+        assert_eq!(
+            director
+                .live_holder(&alice)
+                .unwrap()
+                .unwrap()
+                .holder_channel,
+            Some(1)
+        );
+        // The late ticket stays dead after the new login.
+        assert_eq!(
+            target
+                .admit_transfer(&alice, entry.character_id, generation, 2)
+                .unwrap(),
+            TransferAdmission::Refused(TransferRefusal::Spent)
+        );
+    });
+}
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn concurrent_moves_of_one_lease_admit_exactly_one() {
+    use crate::LeaseMoveOutcome;
+    with_db(|dir, settings| {
+        let mut source = open(dir, settings);
+        let mut two = open(dir, settings);
+        let mut three = open(dir, settings);
+        claimed(&mut source, 1);
+        claimed(&mut two, 2);
+        claimed(&mut three, 3);
+        let alice = login("alice");
+        let entry = source.create_character(&alice, "Alpha").unwrap();
+        let (lease, _) = granted(source.admit(&alice, entry.character_id).unwrap());
+        let mut handles = Vec::new();
+        for to in [2, 3, 2, 3] {
+            let settings = settings.clone();
+            let request = lease_move(&lease, 1, to);
+            handles.push(std::thread::spawn(move || {
+                let mut director = PersistenceService::open_postgresql(&settings).unwrap();
+                director.move_lease(&request).unwrap()
+            }));
+        }
+        let outcomes: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let moved = outcomes
+            .iter()
+            .filter(|o| matches!(o, LeaseMoveOutcome::Moved { .. }))
+            .count();
+        assert_eq!(moved, 1, "{outcomes:?}");
+    });
+}
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn the_runtime_role_can_move_and_admit_leases() {
+    use crate::{LeaseMoveOutcome, TransferAdmission};
+    with_db(|_dir, settings| {
+        let roles = postgres::provision_ephemeral_roles(settings).expect("distinct test roles");
+        PersistenceService::bootstrap_postgresql(&roles.runtime).expect("migration-role bootstrap");
+        let migration = PostgresSettings {
+            url: roles.runtime.migration_url.clone().expect("migration url"),
+            migration_url: None,
+            schema: roles.runtime.schema.clone(),
+            deployment_id: roles.runtime.deployment_id.clone(),
+        };
+        let alice = login("alice");
+        {
+            let mut admin = PersistenceService::open_postgresql(&migration).expect("migrator");
+            assert!(admin.provision_dev_user(&alice).unwrap());
+        }
+        let mut source = PersistenceService::open_postgresql(&roles.runtime).unwrap();
+        let mut target = PersistenceService::open_postgresql(&roles.runtime).unwrap();
+        let mut director = PersistenceService::open_postgresql(&roles.runtime).unwrap();
+        claimed(&mut source, 1);
+        claimed(&mut target, 2);
+        let entry = source.create_character(&alice, "Alpha").unwrap();
+        let (lease, _) = granted(source.admit(&alice, entry.character_id).unwrap());
+        let LeaseMoveOutcome::Moved { generation } =
+            director.move_lease(&lease_move(&lease, 1, 2)).unwrap()
+        else {
+            panic!("move refused");
+        };
+        assert!(matches!(
+            target
+                .admit_transfer(&alice, entry.character_id, generation, 2)
+                .unwrap(),
+            TransferAdmission::Granted { .. }
+        ));
+        assert_eq!(
+            director
+                .live_holder(&alice)
+                .unwrap()
+                .unwrap()
+                .holder_channel,
+            Some(2)
+        );
+    });
+}
