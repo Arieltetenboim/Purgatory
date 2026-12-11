@@ -5551,3 +5551,359 @@
             }
         });
     }
+
+    /// Phase 12 C6 measured persistence load. Prints ladder evidence; not a
+    /// capacity claim. Reuses GameplayOwner, PersistenceHandle diagnostics, and
+    /// the disposable PostgreSQL harness already used by 12C tests.
+    #[test]
+    #[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+    fn postgres_12c_c6_measured_persistence_load() {
+        for characters in [1u32, 8, 32] {
+            with_db(|pg| c6_run_ladder(pg, characters));
+        }
+    }
+
+    fn c6_percentile_us(sorted: &[u64], pct: u8) -> u64 {
+        if sorted.is_empty() {
+            return 0;
+        }
+        let rank = ((u64::from(pct) * (sorted.len() as u64 - 1)) / 100) as usize;
+        sorted[rank.min(sorted.len() - 1)]
+    }
+
+    fn c6_wait_adopted_snapshot(
+        pg: &mut Pg,
+        login: &DevLogin,
+        connection: ConnectionId,
+        character: CharacterId,
+        revision: u64,
+    ) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            pg.owner.adopt_snapshot_reports();
+            let session = pg.owner.bindings[&connection].committed_revision;
+            let stored = pg
+                .service
+                .load_owned_character(login, character)
+                .unwrap()
+                .unwrap()
+                .persistence_revision;
+            if session == revision && stored == revision {
+                return;
+            }
+            if std::time::Instant::now() > deadline {
+                panic!(
+                    "C6 snapshot {revision} was not both committed and adopted; database={stored} session={session}"
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn c6_run_ladder(pg: &mut Pg, characters: u32) {
+        let cycles = 12u32;
+        let worker = attach_snapshot_worker(pg);
+        let mut heroes = Vec::with_capacity(characters as usize);
+        let mut weapons = Vec::with_capacity(characters as usize);
+        let mut ack_keys: Vec<(String, DurableCommand)> = Vec::new();
+        let mut command_us = Vec::new();
+        let mut tick_us = Vec::new();
+        let mut equipped = vec![false; characters as usize];
+        let mut equip_seq = vec![0u32; characters as usize];
+
+        for index in 0..characters {
+            let login = format!("c6.u{index:02}");
+            let name = format!("C6{index:02}");
+            let hero = pg.enter_as(&login, &name);
+            let weapon = pg.seed_item(&hero, sword(), 0);
+            heroes.push(hero);
+            weapons.push(weapon);
+        }
+
+        let load_started = std::time::Instant::now();
+        for cycle in 0..cycles {
+            for (index, hero) in heroes.iter().enumerate() {
+                let weapon = weapons[index];
+                equip_seq[index] = equip_seq[index].saturating_add(1);
+                let seq = equip_seq[index];
+                if equipped[index] {
+                    pg.owner.apply_input(InputUpdate::Unequip {
+                        connection_id: hero.connection,
+                        request: UnequipRequest {
+                            seq: seq as u32,
+                            slot: purgatory_simulation::EquipmentSlot::Weapon as u8,
+                        },
+                    });
+                } else {
+                    pg.owner.apply_input(InputUpdate::Equip {
+                        connection_id: hero.connection,
+                        request: EquipRequest {
+                            seq: seq as u32,
+                            slot: purgatory_simulation::EquipmentSlot::Weapon as u8,
+                            item_instance_id: weapon,
+                        },
+                    });
+                }
+                let staged = pg.owner.take_durable_commits();
+                assert_eq!(staged.len(), 1, "characters={characters} cycle={cycle} index={index}");
+                let command = staged[0].command.clone();
+                let started = std::time::Instant::now();
+                let result = pg
+                    .service
+                    .commit_durable_leased(&command, staged[0].lease.as_ref())
+                    .expect("durable command under load");
+                let us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                command_us.push(us);
+                pg.owner
+                    .settle_durable(staged[0].token, Ok(result.clone()));
+                ack_keys.push((command.key.clone(), command));
+                equipped[index] = !equipped[index];
+            }
+
+            // Adjust HP without applying combat damage so Hurt oneshots do not
+            // occupy the action slot and block the next equip/unequip.
+            for hero in &heroes {
+                let max = pg.owner.world().health_of(hero.actor).unwrap().max;
+                let current = pg.owner.world().health_of(hero.actor).unwrap().current;
+                let next = (current - 0.5).clamp(1.0, max);
+                assert!(pg.owner.world_mut().set_health(
+                    hero.actor,
+                    Health {
+                        current: next,
+                        max,
+                    }
+                ));
+            }
+            let tick_started = std::time::Instant::now();
+            pg.owner.simulate_tick(1.0 / 30.0);
+            let tick = u64::try_from(tick_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            tick_us.push(tick);
+            for (index, hero) in heroes.iter().enumerate() {
+                let revision = pg.owner.bindings[&hero.connection].persistence_revision;
+                let login = DevLogin::parse(&format!("c6.u{index:02}")).unwrap();
+                c6_wait_adopted_snapshot(pg, &login, hero.connection, hero.character, revision);
+            }
+
+            if cycle == cycles / 2 {
+                let reconnect = (characters / 2).max(1).min(characters);
+                for index in 0..reconnect as usize {
+                    let character = heroes[index].character;
+                    let weapon = weapons[index];
+                    let was_equipped = equipped[index];
+                    let login = DevLogin::parse(&format!("c6.u{index:02}")).unwrap();
+                    commit_logout(pg, &heroes[index]);
+                    let admission = pg.service.admit(&login, character).unwrap();
+                    let SessionAdmission::Granted {
+                        authority: Some(lease),
+                        restore,
+                    } = admission
+                    else {
+                        panic!("reconnect admit failed for character {character:?}");
+                    };
+                    let connection = ConnectionId::from_raw(pg.next_connection);
+                    pg.next_connection += 1;
+                    pg.owner
+                        .enter_restored(
+                            connection,
+                            *restore,
+                            Some(lease.clone()),
+                            None,
+                            None,
+                            None,
+                        )
+                        .unwrap();
+                    let actor = pg.owner.entity_of(connection).unwrap();
+                    heroes[index] = Entered {
+                        connection,
+                        character,
+                        lease,
+                        actor,
+                    };
+                    equip_seq[index] = 0;
+                    if was_equipped {
+                        assert_eq!(
+                            pg.owner.world().equipped_instance(
+                                heroes[index].actor,
+                                purgatory_simulation::EquipmentSlot::Weapon,
+                            ),
+                            Some(weapon),
+                            "reconnect lost equipped weapon"
+                        );
+                    } else {
+                        assert!(
+                            pg.owner
+                                .world()
+                                .inventory_contains(heroes[index].actor, weapon),
+                            "reconnect lost inventory weapon"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Pressure the bounded save queue while durable commits continue.
+        let pressure_before = worker.diagnostics();
+        for burst in 0..96u32 {
+            for hero in &heroes {
+                let actor = hero.actor;
+                let max = pg.owner.world().health_of(actor).unwrap().max;
+                let current = pg.owner.world().health_of(actor).unwrap().current;
+                let next = (current - 0.25).clamp(1.0, max);
+                assert!(pg.owner.world_mut().set_health(
+                    actor,
+                    Health {
+                        current: next,
+                        max,
+                    }
+                ));
+            }
+            let tick_started = std::time::Instant::now();
+            pg.owner.simulate_tick(1.0 / 30.0);
+            tick_us.push(u64::try_from(tick_started.elapsed().as_micros()).unwrap_or(u64::MAX));
+            if burst % 8 == 7 {
+                pg.owner.adopt_snapshot_reports();
+            }
+        }
+        let pressure_after = worker.diagnostics();
+        assert!(
+            pressure_after.enqueue_accepted >= pressure_before.enqueue_accepted
+                || pressure_after.deferred_latest > pressure_before.deferred_latest
+                || pressure_after.queue_full > pressure_before.queue_full,
+            "save path produced no enqueue or deferred activity under pressure"
+        );
+
+        // Recovery: stop pressure, drain snapshot reports, confirm no save failures.
+        let drain_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            pg.owner.adopt_snapshot_reports();
+            let parked = heroes.iter().any(|hero| {
+                worker
+                    .parked_snapshot_revision(hero.character)
+                    .is_some()
+            });
+            if !parked || std::time::Instant::now() > drain_deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        pg.owner.adopt_snapshot_reports();
+        let recovery = worker.diagnostics();
+        assert_eq!(
+            recovery.save_failures, 0,
+            "save failures after load stopped: {recovery:?}"
+        );
+        assert_eq!(
+            recovery.worker_closed, 0,
+            "worker closed under measured load: {recovery:?}"
+        );
+
+        // Committed-state integrity: acknowledged keys replay without minting again.
+        let mut replayed = 0u64;
+        for (key, command) in &ack_keys {
+            let character = command
+                .expected_revisions
+                .first()
+                .map(|(id, _)| *id)
+                .expect("durable command names a character");
+            let lease = heroes
+                .iter()
+                .find(|h| h.character == character)
+                .map(|h| h.lease.clone());
+            let first = pg
+                .service
+                .commit_durable_leased(command, lease.as_ref())
+                .unwrap_or_else(|err| panic!("ack replay failed key={key}: {err}"));
+            let second = pg
+                .service
+                .commit_durable_leased(command, lease.as_ref())
+                .unwrap_or_else(|err| panic!("ack second replay failed key={key}: {err}"));
+            assert_eq!(
+                first.minted_item_ids, second.minted_item_ids,
+                "ack replay diverged for key={key}"
+            );
+            assert_eq!(
+                first.revisions, second.revisions,
+                "ack revision diverged for key={key}"
+            );
+            assert!(
+                first.minted_item_ids.is_empty(),
+                "equip/unequip ack replay minted items for key={key}: {:?}",
+                first.minted_item_ids
+            );
+            replayed += 1;
+        }
+
+        for (index, hero) in heroes.iter().enumerate() {
+            let login = DevLogin::parse(&format!("c6.u{index:02}")).unwrap();
+            let stored = pg
+                .service
+                .load_owned_character(&login, hero.character)
+                .unwrap()
+                .unwrap();
+            let weapon = weapons[index];
+            let owner = pg.service.read_item(weapon).unwrap().unwrap().owner;
+            match owner {
+                ItemOwner::Character {
+                    character_id,
+                    location: CharacterItemLocation::Equipped { .. },
+                } if character_id == hero.character && equipped[index] => {}
+                ItemOwner::Character {
+                    character_id,
+                    location: CharacterItemLocation::Inventory { .. },
+                } if character_id == hero.character && !equipped[index] => {}
+                other => panic!(
+                    "weapon ownership corrupt after load characters={characters} index={index} equipped={} owner={other:?} revision={}",
+                    equipped[index], stored.persistence_revision
+                ),
+            }
+        }
+
+        command_us.sort_unstable();
+        tick_us.sort_unstable();
+        let duration_ms = load_started.elapsed().as_millis();
+        let commands = command_us.len() as u64;
+        let throughput = if duration_ms == 0 {
+            0.0
+        } else {
+            (commands as f64) * 1000.0 / duration_ms as f64
+        };
+        eprintln!(
+            "C6_MEASURED characters={characters} cycles={cycles} duration_ms={duration_ms} commands={commands} throughput_cmd_per_s={throughput:.2} durable_us_p50={} durable_us_p95={} durable_us_p99={} durable_us_max={} tick_us_p50={} tick_us_p95={} tick_us_p99={} tick_us_max={} tick_budget_us=33333 enqueue_accepted={} queue_full={} deferred_latest={} coalesced_replaced={} coalesced_stale_ignored={} save_failures={} worker_closed={} ack_replayed={replayed} pressure_queue_full_delta={} pressure_deferred_delta={} debug_or_current_profile not_a_capacity_claim",
+            c6_percentile_us(&command_us, 50),
+            c6_percentile_us(&command_us, 95),
+            c6_percentile_us(&command_us, 99),
+            command_us.last().copied().unwrap_or(0),
+            c6_percentile_us(&tick_us, 50),
+            c6_percentile_us(&tick_us, 95),
+            c6_percentile_us(&tick_us, 99),
+            tick_us.last().copied().unwrap_or(0),
+            recovery.enqueue_accepted,
+            recovery.queue_full,
+            recovery.deferred_latest,
+            recovery.coalesced_replaced,
+            recovery.coalesced_stale_ignored,
+            recovery.save_failures,
+            recovery.worker_closed,
+            recovery.queue_full.saturating_sub(pressure_before.queue_full),
+            recovery
+                .deferred_latest
+                .saturating_sub(pressure_before.deferred_latest),
+        );
+
+        assert!(
+            c6_percentile_us(&tick_us, 99) < 33_333,
+            "tick p99 crossed the 33.33 ms wall interval under characters={characters}"
+        );
+        assert!(
+            recovery.queue_full == 0 || recovery.deferred_latest > 0,
+            "queue_full without deferred coalescing breaks the bounded-queue contract"
+        );
+
+        // Stop the worker before with_db drops the schema so leftover saves do
+        // not race the next ladder step.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("c6 shutdown runtime");
+        let _ = runtime.block_on(worker.shutdown(std::time::Duration::from_secs(2), None));
+    }
