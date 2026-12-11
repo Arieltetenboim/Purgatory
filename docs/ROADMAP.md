@@ -152,6 +152,15 @@ policy. See
 [`PHASE_12_C7_COOLDOWN_CONTINUITY.md`](PHASE_12_C7_COOLDOWN_CONTINUITY.md).
 This is not a Phase 12 exit and does not add cooldown persistence.
 
+C8 records development-acceptance evidence for the C0–C7 integration
+candidate: restored-database process startup on an alternate bind port,
+live PostgreSQL-backed two-client and reconnect-churn workloads, commit
+disconnect recovery, inventory failure visibility, overflow session stop,
+and measured reconnect timing versus the 2 s Dash cooldown. See
+[`PHASE_12_C8_FINAL_ACCEPTANCE.md`](PHASE_12_C8_FINAL_ACCEPTANCE.md).
+This is not a Phase 12 exit and not production readiness. `PHASE` stays
+`12.12C` until an explicit owner exit review.
+
 The owner-private outcome queue stays capped at 32. Queued outcomes are not
 dropped to make room. The next outcome that cannot be queued is held in one
 recovery slot, player actions stop, and the session is not treated as

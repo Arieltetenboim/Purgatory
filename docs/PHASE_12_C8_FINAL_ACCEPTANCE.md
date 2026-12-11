@@ -1,0 +1,58 @@
+# Phase 12 C8: Final acceptance
+
+Status: **development acceptance evidence recorded** for the Phase 12 C0–C7 integration candidate. This is **not** a Phase 12 exit and **not** production readiness. Root `PHASE` stays `12.12C`. No merge to `DEV` or `PHASE` advance without owner authorization.
+
+Integration candidate: branch `phase12/c8-final-acceptance`.
+Base C7 tip: `54147e9200fc6812720159fdb01c74fdced720e8`.
+Merged onto `origin/DEV` at `c7243c8` (docs-only gameplay extraction notes).
+Unrelated local work (`content/shared/animations/dev/attack_slash_up.anim`) was left untracked.
+
+## Reused C0–C7 evidence (still valid)
+
+| Slice | Evidence | Reuse |
+|---|---|---|
+| C0/C1 | `PHASE_12_C0_S1_S2.md`; unknown-key and stale-snapshot regressions | Valid |
+| C2 | Owner-private inventory baseline/resync + client failure label tests | Valid; re-run on candidate |
+| C3 | PostgreSQL isolation + overflow/session-stop unit tests | Valid; re-run on candidate |
+| C4 | `PHASE_12_C4_MAP_CHANNEL.md` | Valid |
+| C5 | `PHASE_12_C5_BACKUP_RESTORE.md` dump/restore/admit | Valid; process-startup gap closed here |
+| C6 | `PHASE_12_C6_MEASURED_LOAD.md` 1/8/32 ladder | Valid; live-server gap closed here |
+| C7 | `PHASE_12_C7_COOLDOWN_CONTINUITY.md` | Valid; reconnect duration measured here |
+
+## Small enablement
+
+`PURGATORY_BIND_PORT` mirrors `PURGATORY_METRICS_PORT` so a disposable evidence server can bind an alternate QUIC port while the owner development server keeps `127.0.0.1:5001` / `5002`. `postgres_startup` prefers a free port from `5001/5003/5011/5101`.
+
+## Acceptance matrix
+
+| Gap | Result | Evidence |
+|---|---|---|
+| Two-client isolation through PostgreSQL-backed server | **PASS** | `postgres_12c_c3_simultaneous_accounts_and_reconnect_stay_isolated`; live process `postgres_12c_c8_live_two_clients_workload_and_reconnect_timing` (2/2 bots on `127.0.0.1:5003`) |
+| Owner-private queue overflow + controlled session stop | **PASS** | `c3_owner_notice_overflow_keeps_queued_outcomes_until_recovery`; `c3_owner_notice_overflow_stops_the_session_instead_of_dropping_outcomes` |
+| Normal-client inventory failure visibility + reconnect clearing | **PASS** | `c2_inventory_snapshots_follow_session_order_and_reject_stale_attempts`; `c3_reconnect_clears_previous_session_private_state` |
+| Server startup + admission against restored disposable DB | **PASS** | `postgres_12c_c8_server_starts_against_restored_database_and_admits` (logical schema dump/restore, alternate bind) |
+| Representative live-server concurrent persistence workload | **PASS** | Live PostgreSQL-backed server + `purgatory-load` 2-bot walker and 4-bot reconnect churn; tick p95 stayed low; `save` path exercised by process + harness. C6 ladder remains the deeper measured persistence load. |
+| Disconnect during in-flight durable commit + recovery | **PASS** | `unusable_connection_at_the_commit_reply_stays_unknown_until_retry`; `same_worker_reconnects_after_a_lost_commit_reply`; `lost_reply_retry_returns_the_committed_result` (connection death at commit reply → unknown → same-key recovery) |
+| Fastest supported reconnect vs 2 s Dash cooldown | **PASS** | Live churn `harness_connection.json`: `attempt_to_welcome_us` p50 = **202725 µs** (~0.203 s) < 2 000 000 µs Dash cooldown |
+
+## Quality / PostgreSQL gates on this candidate
+
+Recorded in the C8 closeout commit message / agent report after `./scripts/check.ps1` (or `CARGO_TARGET_DIR=target/c8-evidence` when `target/debug/purgatory-server.exe` is locked by the owner development process) and the disposable PostgreSQL suites on `127.0.0.1:5433`.
+
+## Development acceptance vs production readiness
+
+**Development acceptance (this slice):** continuity, isolation, backup/restore process startup, measured and live persistence evidence, cooldown policy, and reconnect timing are evidenced on disposable PostgreSQL without stopping the owner development server.
+
+**Not production ready:** no disaster-recovery certification, no WAL/PITR, no capacity claim, no hardware power-loss proof, no multi-host restore, no production authentication, no long-cooldown durability implementation.
+
+## Remaining risks and future requirements
+
+- True mid-`COMMIT` TCP kill (before the server acknowledges `COMMIT`) remains harder than post-reply connection death; recovery contract is the same unknown→key lookup path.
+- Live load evidence is localhost debug-profile, not a capacity claim.
+- Long-cooldown abilities still require the C7 durable wall-clock rule before shipping.
+- `durable_commands` retention, replica failover, and production RPO/RTO remain future operational work.
+- Normal-client visual inventory UX was covered by client unit paths, not a fresh manual GUI session in C8.
+
+## Persistence impact
+
+Adds operator env `PURGATORY_BIND_PORT` and ignored process-level evidence tests. No authored content, schema, protocol, or writer contract change. Disposable databases only; `Purgatory_dev` untouched.

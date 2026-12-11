@@ -39,6 +39,9 @@ impl ServerEndpointConfig {
     }
 
     /// Build config from defaults, applying `PURGATORY_ADMISSION_CAP` when set.
+    ///
+    /// `PURGATORY_BIND_PORT` optionally overrides the development QUIC listen port
+    /// (default [`NetworkConfig::DEV`]). `PURGATORY_METRICS_PORT` overrides metrics.
     #[must_use]
     pub fn from_env(mut abuse: NetworkAbuseConfig) -> Self {
         if let Some(cap) = parse_admission_cap() {
@@ -48,8 +51,12 @@ impl ServerEndpointConfig {
         let lifecycle_cap = admission.max(64);
         let input_cap = (admission.saturating_mul(2)).max(128);
         let metrics_port = parse_metrics_port().unwrap_or(DEFAULT_METRICS_PORT);
+        let mut bind = NetworkConfig::DEV.socket_addr();
+        if let Some(port) = parse_bind_port() {
+            bind.set_port(port);
+        }
         Self {
-            bind: NetworkConfig::DEV.socket_addr(),
+            bind,
             idle_timeout: IDLE_TIMEOUT,
             abuse,
             lifecycle_cap,
@@ -83,6 +90,15 @@ fn parse_admission_cap() -> Option<usize> {
     Some(cap.clamp(1, 512))
 }
 
+fn parse_bind_port() -> Option<u16> {
+    parse_bind_port_raw(&std::env::var("PURGATORY_BIND_PORT").ok()?)
+}
+
+fn parse_bind_port_raw(raw: &str) -> Option<u16> {
+    let port: u16 = raw.parse().ok()?;
+    (port > 0).then_some(port)
+}
+
 fn parse_metrics_port() -> Option<u16> {
     let raw = std::env::var("PURGATORY_METRICS_PORT").ok()?;
     raw.parse().ok()
@@ -105,6 +121,13 @@ mod tests {
         assert_eq!(abuse.max_inflight_connection_tasks, 32);
         let lifecycle = abuse.max_inflight_connection_tasks.max(64);
         assert_eq!(lifecycle, 64);
+    }
+
+    #[test]
+    fn bind_port_override_rejects_zero() {
+        assert_eq!(parse_bind_port_raw("0"), None);
+        assert_eq!(parse_bind_port_raw("5003"), Some(5003));
+        assert_eq!(parse_bind_port_raw("nope"), None);
     }
 
     #[test]

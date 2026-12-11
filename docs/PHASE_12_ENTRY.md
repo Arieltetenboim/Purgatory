@@ -64,4 +64,7 @@ failure visibility, two-character isolation, database recovery/backup rehearsal,
 and measured-load review against the exit bar. The long-cooldown continuity
 policy is accepted in
 [`PHASE_12_C7_COOLDOWN_CONTINUITY.md`](PHASE_12_C7_COOLDOWN_CONTINUITY.md).
+C8 development-acceptance evidence for the integration candidate is recorded in
+[`PHASE_12_C8_FINAL_ACCEPTANCE.md`](PHASE_12_C8_FINAL_ACCEPTANCE.md) and is not
+a Phase 12 exit.
 Keep `PHASE=12.12C` until an explicit Phase 12 exit review changes the marker.
