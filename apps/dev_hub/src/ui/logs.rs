@@ -51,7 +51,7 @@ pub fn show(ui: &mut egui::Ui, snap: &HubSnapshot) -> (bool, Option<HubCommand>)
     card(ui, "Quality Gate", |ui| {
         ui.colored_label(
             theme::muted(),
-            "scripts/check.ps1 output — structured pipeline markers are hidden here and shown on Dashboard",
+            "Quality gate script output — structured pipeline markers are hidden here and shown on Dashboard",
         );
         ui.add_space(4.0);
         if log_console::show(
@@ -89,7 +89,11 @@ pub fn open_log_dir(dir: &str) {
     {
         let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(dir).spawn();
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
     }
