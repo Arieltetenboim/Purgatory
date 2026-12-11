@@ -11,6 +11,11 @@
 //! audience, and times. Nothing in the claims is read before the signature
 //! has been checked.
 //!
+//! A channel ticket (ADR-0083) uses the same envelope with `typ` =
+//! `channel_ticket`. The World Director signs it with its own key; a channel
+//! server verifies it with the Director's public keys, so neither the account
+//! service nor the Director can mint the other's credential.
+//!
 //! `aud` names the world deployment the token was issued for
 //! (`PURGATORY_DEPLOYMENT_ID`). A verifier is built for one audience and
 //! refuses tokens for any other, so a token from one world (or a test
@@ -39,6 +44,11 @@ pub const MAX_TOKEN_LIFETIME_SECS: u64 = 15 * 60;
 pub const CLOCK_SKEW_SECS: u64 = 30;
 /// `typ` of a session token.
 pub const TYP_SESSION: &str = "session";
+/// `typ` of a channel ticket (ADR-0083), signed by the World Director.
+pub const TYP_CHANNEL_TICKET: &str = "channel_ticket";
+/// Channel ticket lifetime. The lease the ticket names is held for the
+/// arrival for 10 s; the ticket only has to outlive that window.
+pub const CHANNEL_TICKET_TTL_SECS: u64 = 15;
 /// Length of a random id (`sid`, `jti`) in bytes; hex text is twice this.
 pub const RANDOM_ID_BYTES: usize = 16;
 /// Largest key id. Key ids are `[a-z0-9-]`, 1..=32 bytes.
@@ -173,6 +183,101 @@ impl SessionClaims {
     }
 }
 
+/// Claims of a channel ticket (ADR-0083). Unknown fields are refused.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChannelTicketClaims {
+    pub typ: String,
+    /// The deployment (world) this ticket is for.
+    pub aud: String,
+    /// Account id, or 0 for a development login.
+    pub sub: u64,
+    /// The login name, a valid `DevLogin` string.
+    pub login: String,
+    /// Session id (32 lowercase hex chars), or empty for a development login.
+    pub sid: String,
+    /// Character id the lease was moved for. Never zero.
+    pub chr: u64,
+    /// Target channel id. Never zero.
+    pub ch: u32,
+    /// The lease generation the Director wrote when it moved the lease.
+    pub generation: u64,
+    /// Unique ticket id, 32 lowercase hex chars.
+    pub jti: String,
+    pub iat: u64,
+    pub exp: u64,
+}
+
+/// What a ticket is issued for; [`ChannelTicketClaims::new`] adds the
+/// envelope fields.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChannelTicketGrant {
+    /// Account id, or 0 for a development login.
+    pub account_id: u64,
+    pub login: String,
+    /// Session id hex, or empty for a development login.
+    pub session_id: String,
+    pub character_id: u64,
+    pub channel: u32,
+    pub generation: u64,
+}
+
+impl ChannelTicketClaims {
+    /// Claims for a ticket for deployment `audience`, issued at `now`.
+    pub fn new(grant: &ChannelTicketGrant, audience: &str, now: u64) -> Result<Self, KeyError> {
+        if !is_valid_audience(audience) {
+            return Err(KeyError(
+                "audience must be 1-64 ASCII letters, digits, dots, underscores or hyphens".into(),
+            ));
+        }
+        let claims = Self {
+            typ: TYP_CHANNEL_TICKET.into(),
+            aud: audience.into(),
+            sub: grant.account_id,
+            login: grant.login.clone(),
+            sid: grant.session_id.clone(),
+            chr: grant.character_id,
+            ch: grant.channel,
+            generation: grant.generation,
+            jti: random_id_hex()?,
+            iat: now,
+            exp: now.saturating_add(CHANNEL_TICKET_TTL_SECS),
+        };
+        claims
+            .validate_fields()
+            .map_err(|_| KeyError("channel ticket grant has an invalid field".into()))?;
+        Ok(claims)
+    }
+
+    /// True when the ticket was issued for a development login (no account).
+    #[must_use]
+    pub fn is_development(&self) -> bool {
+        self.sub == 0
+    }
+
+    fn validate_fields(&self) -> Result<(), TokenError> {
+        // An account ticket names its session; a development ticket has
+        // neither an account nor a session.
+        let identity = if self.sub == 0 {
+            self.sid.is_empty()
+        } else {
+            is_random_id_hex(&self.sid)
+        };
+        let ok = identity
+            && is_valid_audience(&self.aud)
+            && purgatory_common::DevLogin::parse(&self.login).is_ok()
+            && self.chr != 0
+            && self.ch != 0
+            && self.generation != 0
+            && is_random_id_hex(&self.jti);
+        if ok {
+            Ok(())
+        } else {
+            Err(TokenError::InvalidClaims)
+        }
+    }
+}
+
 /// `[a-z0-9-]`, 1..=32 bytes.
 #[must_use]
 pub fn is_valid_key_id(kid: &str) -> bool {
@@ -278,6 +383,12 @@ impl SigningKey {
 
     /// Sign session claims into token text.
     pub fn sign_session(&self, claims: &SessionClaims) -> Result<String, KeyError> {
+        let json = serde_json::to_vec(claims).map_err(|err| KeyError(err.to_string()))?;
+        Ok(self.sign_raw(&json))
+    }
+
+    /// Sign channel ticket claims into ticket text (World Director only).
+    pub fn sign_ticket(&self, claims: &ChannelTicketClaims) -> Result<String, KeyError> {
         let json = serde_json::to_vec(claims).map_err(|err| KeyError(err.to_string()))?;
         Ok(self.sign_raw(&json))
     }
@@ -392,6 +503,23 @@ impl VerifyingKeys {
         let claims: SessionClaims =
             serde_json::from_slice(&json).map_err(|_| TokenError::InvalidClaims)?;
         if claims.typ != TYP_SESSION {
+            return Err(TokenError::WrongType);
+        }
+        claims.validate_fields()?;
+        if claims.aud != self.audience {
+            return Err(TokenError::WrongAudience);
+        }
+        check_times(claims.iat, claims.exp, now)?;
+        Ok(claims)
+    }
+
+    /// Verify a channel ticket at `now` (Unix seconds). The caller still
+    /// checks `ch` against its own channel id.
+    pub fn verify_ticket(&self, token: &[u8], now: u64) -> Result<ChannelTicketClaims, TokenError> {
+        let json = self.verify_signature(token)?;
+        let claims: ChannelTicketClaims =
+            serde_json::from_slice(&json).map_err(|_| TokenError::InvalidClaims)?;
+        if claims.typ != TYP_CHANNEL_TICKET {
             return Err(TokenError::WrongType);
         }
         claims.validate_fields()?;
@@ -834,5 +962,116 @@ mod tests {
         assert!(is_random_id_hex(&a) && is_random_id_hex(&b));
         assert_ne!(a, b);
         assert_eq!(hex(&[0x00, 0xab, 0xff]), "00abff");
+    }
+
+    fn ticket_grant(account_id: u64) -> ChannelTicketGrant {
+        ChannelTicketGrant {
+            account_id,
+            login: "alice".into(),
+            session_id: if account_id == 0 {
+                String::new()
+            } else {
+                random_id_hex().unwrap()
+            },
+            character_id: 7,
+            channel: 2,
+            generation: 11,
+        }
+    }
+
+    #[test]
+    fn a_channel_ticket_round_trips_and_is_not_a_session_token() {
+        let key = key("d1");
+        let keys = keys_for(&key);
+        for account in [0, 42] {
+            let claims = ChannelTicketClaims::new(&ticket_grant(account), AUD, NOW).unwrap();
+            assert_eq!(claims.exp - claims.iat, CHANNEL_TICKET_TTL_SECS);
+            assert_eq!(claims.is_development(), account == 0);
+            let ticket = key.sign_ticket(&claims).unwrap();
+            assert!(ticket.len() < MAX_TOKEN_BYTES);
+            assert_eq!(keys.verify_ticket(ticket.as_bytes(), NOW).unwrap(), claims);
+            assert_eq!(
+                keys.verify_session(ticket.as_bytes(), NOW),
+                Err(TokenError::InvalidClaims),
+                "a ticket's claims do not parse as session claims"
+            );
+        }
+        let session = key.sign_session(&claims(NOW)).unwrap();
+        assert_eq!(
+            keys.verify_ticket(session.as_bytes(), NOW),
+            Err(TokenError::InvalidClaims)
+        );
+    }
+
+    #[test]
+    fn a_ticket_is_refused_when_expired_foreign_or_from_another_key() {
+        let key = key("d1");
+        let claims = ChannelTicketClaims::new(&ticket_grant(42), AUD, NOW).unwrap();
+        let ticket = key.sign_ticket(&claims).unwrap();
+        let keys = keys_for(&key);
+        let late = NOW + CHANNEL_TICKET_TTL_SECS + CLOCK_SKEW_SECS + 1;
+        assert_eq!(
+            keys.verify_ticket(ticket.as_bytes(), late),
+            Err(TokenError::Expired)
+        );
+        let other_world = VerifyingKeys::parse_list(&key.public_entry(), "world-2").unwrap();
+        assert_eq!(
+            other_world.verify_ticket(ticket.as_bytes(), NOW),
+            Err(TokenError::WrongAudience)
+        );
+        let auth_key = key_with_same_kid("d1");
+        assert_eq!(
+            keys_for(&auth_key).verify_ticket(ticket.as_bytes(), NOW),
+            Err(TokenError::BadSignature)
+        );
+    }
+
+    fn key_with_same_kid(kid: &str) -> SigningKey {
+        key(kid)
+    }
+
+    #[test]
+    fn ticket_fields_are_validated_after_the_signature() {
+        let key = key("d1");
+        let keys = keys_for(&key);
+        let good = ChannelTicketClaims::new(&ticket_grant(42), AUD, NOW).unwrap();
+        let mut cases = Vec::new();
+        let mut no_session = good.clone();
+        no_session.sid = String::new();
+        cases.push(no_session);
+        let mut dev_with_session = good.clone();
+        dev_with_session.sub = 0;
+        cases.push(dev_with_session);
+        for (field, value) in [("chr", 0u64), ("ch", 0), ("generation", 0)] {
+            let mut bad = good.clone();
+            match field {
+                "chr" => bad.chr = value,
+                "ch" => bad.ch = u32::try_from(value).unwrap(),
+                _ => bad.generation = value,
+            }
+            cases.push(bad);
+        }
+        let mut bad_login = good.clone();
+        bad_login.login = "no spaces allowed".into();
+        cases.push(bad_login);
+        for bad in cases {
+            let ticket = key.sign_raw(&serde_json::to_vec(&bad).unwrap());
+            assert_eq!(
+                keys.verify_ticket(ticket.as_bytes(), NOW),
+                Err(TokenError::InvalidClaims),
+                "{bad:?}"
+            );
+        }
+        assert!(
+            ChannelTicketClaims::new(
+                &ChannelTicketGrant {
+                    channel: 0,
+                    ..ticket_grant(42)
+                },
+                AUD,
+                NOW
+            )
+            .is_err()
+        );
     }
 }
