@@ -111,3 +111,102 @@ Review of commits `9d97763..06f0adf` found nine items; all are fixed in the comm
 - The client drip test writes the first 8 bytes of each frame singly and the rest in two halves, with one sleep per step, so it no longer needs about 1500 sleeps (a Windows timer rounds 2 ms up to about 15 ms).
 
 Still open: the Hub-launched token smoke test by hand, the Windows and CI runs, and the full F5 reconnect path against PostgreSQL.
+
+## Phase 1: Make one zone scale
+
+Status: implemented locally on `feat/mmo-overhaul`, not pushed, not merged.
+Version `12.2.0` (MINOR: a capability bundle). Protocol stays **v35**; no
+wire change, so no golden update. Under the channel model (each channel
+server hosts a full copy of the world), "one zone instance" means one map
+inside a channel, so the per-map cost is what this phase bounds.
+
+### Done
+
+| Item | Change | Where |
+| --- | --- | --- |
+| B3 known-set cap | Each observer knows at most `PURGATORY_AOI_KNOWN_CAP` others (default 64, clamped 8..=192). Ranking: party/target; then, inside the view, NPCs and interactables, then players, then world drops; then the same in the prefetch band. Nearer first, a 2 wu credit for Known entities, then id. A displaced Known entity gets a Leave. Saturated observers re-rank every 15 ticks, staggered. ADR-0077. | `apps/server/src/network/replication.rs` (`classify`, `known_set_tier`) |
+| B3 per-subject classification | Publish reads the observer's address and enter rect once and classifies each pending subject with one position test (`classify_relation_in`). | `apps/server/src/network/replication_policy.rs` |
+| B3 influence box | The AOI rects are clamped to map bounds (already true) and, when a map fits inside every view (`aoi_rects_cover_bounds`), a move inside it runs no influence query. A mover is dirtied as an observer only when its own rects change. | `crates/simulation/src/{aoi,world}.rs` |
+| M1 allocations | Influence queries fill a reused buffer (`query_aabb_into`, clamped to the occupied cell extent, no duplicates); spatial and dirty maps use FxHash (`rustc-hash` 2.1). | `crates/simulation/src/{spatial,world}.rs`, `Cargo.toml` |
+| M2 / #12 platforms | A per-address platform list (sorted by slot), kept on spawn, despawn and address change. Player FOOTNOTE and NPC physics read only their address's platforms through a reused buffer. No slot scan, no cap of 64. | `crates/simulation/src/{world,runtime}.rs`, `footnote/controller.rs` |
+| M6 input mailboxes | Each connection binds its own input mailbox (64) with `LifecycleCmd::BindInput`; the owner drains them every tick and forgets closed ones. The connection hands input over with `try_send`; on a full mailbox it keeps the update, pauses its control reader and waits for a slot in its own `select!` arm, so datagrams and replication writes keep flowing. Counted in `input_mailbox_stalls`, reported as `input_stall=` at the end of the `PURGATORY server stats` line. | `apps/server/src/network/{gameplay,handshake,stats}.rs` |
+| M5 / B10 measurement | Capacity artifacts are built on the tick thread and written by the `purgatory-artifacts` thread (queue 4; a full queue drops the batch and counts it; shutdown waits up to 5 s). One OS resource sample per write instead of several. A whole-run tick histogram (log-linear, 1/64 precision) goes to `tick_histogram.json` / `.ndjson` and to a `PURGATORY tick histogram run` line at shutdown; `tools/tick_histogram_window.py` gives percentiles for any time span. | `apps/server/src/network/{tick_domains,tick_histogram,mod}.rs`, `tools/tick_histogram_window.py` |
+| B10 client budget | First client frame-time budget: 16.7 ms p99 at 60 Hz with 100 remote players in view. Documented, **not measured**. | `docs/PERFORMANCE_BUDGETS.md` |
+| Decisions | ADR-0077 (capped, ranked known set). | `docs/DECISIONS.md` |
+
+### Tests added
+
+- Known set (server): `known_set_cap_keeps_the_nearest_entities`, `known_set_below_the_cap_is_not_saturated`, `known_set_priority_is_party_then_npcs_then_players`, `players_in_view_outrank_npcs_in_the_prefetch_band`, `eviction_sends_leave_and_known_entities_are_sticky`, `saturated_observer_reranks_when_motion_dirties_nobody`, `known_set_cap_bounds_fanout_on_a_crowded_covered_map`.
+- Platform list (simulation): `a_player_stands_on_a_platform_beyond_the_old_cap_of_64` (101 platforms), `platform_list_follows_spawn_address_change_and_despawn`, `platform_list_matches_the_slot_scan_order_per_address`, `a_mover_only_reads_platforms_at_its_own_address`.
+- AOI: `cover_predicate_matches_brute_force_rects`, `a_move_on_a_map_inside_every_view_dirties_nobody`, two `spatial` tests for `query_aabb_into`.
+- Input: `connection_input_mailbox_is_drained_and_released`; `handshake::input_handoff` (stash on full, reserve after a drain, closed on owner exit).
+- Measurement: five `tick_histogram` tests; `run_histogram_sees_every_tick_beyond_the_window`, `artifacts_are_written_by_the_writer_thread`.
+- Changed contract: four AOI tests and `local_motion_does_not_reclassify_unrelated_observers` asserted that a mover is always dirtied as an observer. They now assert that it is dirtied when its own rects change.
+
+### Gate result
+
+Run on one machine (Apple M5, 10 cores, 32 GB, macOS 27, cargo 1.100.1, release builds, default features) on 2026-12-11. The server and all 300 bots ran on the same machine over loopback. PostgreSQL 18 (Homebrew) ran as a disposable local cluster; the database settings came from `PURGATORY_DATABASE_URL`, `PURGATORY_DATABASE_MIGRATION_URL`, `PURGATORY_DATABASE_ADMIN_URL`, `PURGATORY_DATABASE_SCHEMA` and `PURGATORY_DEPLOYMENT_ID=purgatory-dev`. Bot logins `rp1g.0000` to `rp1g.0319` were registered with `purgatory-server --database-add-user`.
+
+Each run:
+
+```sh
+# Before every run: wait 75 s so leases from the previous server expire, then give every bot character full health.
+psql ... -c "update purgatory_game.characters set current_health = NULL"
+PURGATORY_ADMISSION_CAP=320 PURGATORY_CAPACITY_ARTIFACT_DIR=<run>/artifacts PURGATORY_SHUTDOWN_FILE=<run>/stop \
+  target/release/purgatory-server &
+sleep 3
+target/release/purgatory-load --count 300 --profile mixed --duration 2m --seed 1234 --run-id p1g \
+  --max-bots 400 --allow-high-count --ramp-ms 50
+touch <run>/stop
+python3 tools/tick_histogram_window.py <run>/artifacts --from 20 --to 120   # Phase 1 build only
+```
+
+The baseline is `9ef16bb`, the commit before Phase 1. The Phase 1 build is `5a91266` plus the `input_stall=` stats field and `VERSION` 12.2.0 from the docs commit. All 300 bots connected in every run below. All bots were on `map1`, 23.2 × 13 wu, which is smaller than one view, so before Phase 1 every player knew every other player.
+
+| Run | Tick p99 (histogram, 20–120 s) | Tick p99 / p95, 4 s windows, median (max) over 20–120 s | Overruns > 33 ms | Replication / AOI / movement, mean ms per tick | Starvation: `publish_attempt − encoded` | Moves | Bytes sent |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Baseline A | not available (no histogram before Phase 1) | 37.5 (215.2) / 35.3 | 467 | 17.9 / 7.4 / 3.8 | 1,009,798 − 1,009,798 = **0** | 634,993 | 1.00 GB |
+| Baseline B | not available | 36.0 (47.2) / 33.5 | 292 | 17.8 / 7.4 / 3.7 | 1,012,896 − 1,012,896 = **0** | 644,550 | 1.04 GB |
+| Phase 1 A | **12.5 ms** (whole run: p50 5.0, p95 7.7, p99 12.5, p99.9 16.0, max 44.6) | 11.3 (15.9) / 7.2 | 1 | 3.6 / 0.53 / 0.07 | 1,007,250 − 1,007,250 = **0** | 652,444 | 405 MB |
+| Phase 1 B | **9.1 ms** (whole run: p50 4.8, p95 7.2, p99 9.2, p99.9 20.7, max 38.0) | 8.6 (28.5) / 7.1 | 1 | 3.4 / 0.49 / 0.06 | 1,006,600 − 1,006,600 = **0** | 638,517 | 398 MB |
+
+`writer_queue_push_fail_total` was 0 and `input_stall` was 0 in every run.
+
+Result: on one machine over loopback, tick p99 met the plan's ≤ 25 ms target with 300 moving bots on one map (12.5 and 9.1 ms), and no observer was starved. Before Phase 1 the same load ran at about 36 ms windowed p99, with 292–467 overruns. **This is not the plan's gate.** The plan asks for bots on two remote machines over a real network, and that has not been run.
+
+Notes on these runs:
+
+- **Characters persist between runs.** Bots reuse the same characters, and NPC contact damage kills most of them during a 2-minute run. The next run restores them dead, and dead players do not move. Four earlier runs, two on each build, were made this way: 300 players who never moved. They gave Phase 1 p99 of about 5–8 ms and are **discarded**. The table above uses only runs with health reset first. Even in those runs, moves fall off after about 80 s as bots die, so the last 40 s are lighter than the first.
+- **Leases.** A run started within about a minute of the previous server's exit loses bots whose characters are still leased (one Phase 1 run got 202 of 300) and is discarded. The table uses only runs that waited 75 s first.
+- **Unexpected disconnects.** Bots lost connections at about 75–95 s with `write: connection lost`. The server counted these as `transport_loss`: 3 and 0 in the two baseline runs, 7 and 6 in the two Phase 1 runs. The cause is not found. The counts happen around the time bots die in bulk and NPC "Hurt" one-shots flood the control stream; 4,000–5,800 `A5_ONESHOT fanout dropped` lines appear in every run on both builds. One unconfirmed idea is that a server task writing a control message and a bot writing input on the same control stream both stop reading, both stream windows fill, and the connection goes idle until it times out. Two runs per side cannot show whether Phase 1 changes the rate. **Open: investigate before accepting Phase 1.**
+- **Shutdown.** In 4 of about 37 runs (3 on Phase 1 builds, 1 on the baseline), the server ignored the shutdown file and kept ticking until it was killed. In the baseline case it also ignored SIGINT. A killed server leaves its channel lease live, so the next start fails for about a minute. The likely cause is a race in `run` (`apps/server/src/network/mod.rs`). The shutdown arm has the guard `if !*shutdown_file_rx.borrow()`. If the watcher sets the flag while the loop body is running, every later `select!` disables that arm. This bug predates Phase 1 and is not fixed here.
+- Run artifacts (`tick_histogram.json`, `network_pressure.json`, `tick_domains.ndjson` and the rest) stayed in the session's scratch directory and are not committed.
+
+Quality gate: `./scripts/check.sh` on the final Phase 1 tree, before the docs commit, on macOS: exit 0, "PURGATORY quality gate OK". It includes fmt, workspace clippy `--all-features -D warnings`, `cargo test --locked --workspace`, and the shipping server tests. Cargo results summed over all test binaries in the log: 3139 passed, 0 failed, 109 ignored. The Python, Node and content-validator steps all passed. The PostgreSQL `--ignored` suites were not rerun in this phase, and Phase 1 does not touch persistence.
+
+### Unverified
+
+- **Remote machines.** The plan's gate is 300 bots from two remote machines over a real network. Every run here had the server and all bots on one machine over loopback. Not run.
+- The plan's target of tick p99 ≤ 25 ms is met locally (see the table); whether it holds with bots on remote machines, real latency and loss is unknown.
+- Windows and Linux, GitHub Actions, `scripts/check.ps1`: not run.
+- The client frame-time budget is a number on paper; nothing measures it yet.
+- The input-mailbox stash path is tested at the function level (`input_handoff`) and the owner level, not through a QUIC connection that actually fills its mailbox. `input_stall` was 0 in every gate run, so the gate did not exercise that path either.
+- Party and target tier 0 exist only through `RelationOverrides` test overlays; there is no party system yet.
+
+### Deviations
+
+- "Hostile first" is approximated: there is no hostility or faction data, so every non-player, non-drop entity (NPCs, monsters, interactables) ranks above players.
+- The tick histogram is in house (about 100 lines) instead of the `hdrhistogram` crate; ADR-0077 records why.
+- The second half of review M2 (NPC contact damage checks every player in the world) is not changed.
+- `tools/tick_histogram_window.py` is not in `scripts/check.sh`; the check scripts were left alone in this phase.
+- Contract change: a moving player is dirtied as an observer only when its own AOI rects change (see Tests).
+
+### For later phases
+
+- Environment: `PURGATORY_AOI_KNOWN_CAP` (8..=192, default 64).
+- New artifacts: `tick_histogram.json`, `tick_histogram.ndjson` (schema 1). New stat: `input_mailbox_stalls`.
+- `GameplayTx::send_input` and `send_held_cancel` are gone; connections call `with_connection_mailbox` once and hand input over with `try_send`.
+- `World::platforms_at`, `platform_count_at`, `take_platform_scratch` / `return_platform_scratch` are the way to read platforms; `iter_platforms` still scans every slot and is for tools and tests.
+- Open costs: `InterestFanoutIndex::clear_observer` is O(subjects); the 120-sample ring still uses `remove(0)`; NPC contact damage is still world-wide; the cap is one budget shared by NPCs and players (a crowd of NPCs can hide players).
+- Load harness: before trusting a run, read the gate notes on dead characters, leases, unexpected disconnects and the shutdown race.
+- Before Phase 2: find the cause of the mid-run `transport_loss` disconnects (see the gate notes).

@@ -12,13 +12,14 @@ The 30 Hz / ~33.33 ms figures below are **tick spacing**, not permission for sim
 | Process CPU utilization | TBD | 6G.2 / 7.1 `process_resources.json` + `capacity_live.json` | `cpu_utilization_pct` is raw (**100 = one logical core busy**). `cpu_normalized_per_logical_pct` is machine-relative (**100 = all logical cores busy**). Observation: ladder cells often 0–80% of one core on a 20-logical machine. |
 | Max catch-up elapsed time per outer update | 1 s | 1 s | Surplus elapsed time is discarded. See ADR-0011. |
 | Client FPS | TBD | independent of 30 Hz sim | Observed on this machine: render frames >> simulation ticks |
+| Client frame time | ≤ 16.7 ms p99 (60 Hz), with 100 remote players in view | **unmeasured** | First client budget (MMO overhaul Phase 1, B10). Covers CPU work per rendered frame on the reference desktop: input, prediction, interpolation, presentation, UI, draw submission. Not yet instrumented, and no phase of the overhaul plan schedules the measurement yet; revise it once measured. 100 matches the default known-set cap (64) plus NPCs and headroom. |
 | Horizontal max ground / air speed | 6 world units / s | `FootnoteConfig::max_ground_speed` / `max_air_speed` | Integrated as accel toward target, not snap-to-speed |
 | Ground acceleration | 40 world units / s² | `ground_acceleration` | Several ticks to reach max from rest |
 | Ground deceleration | 50 world units / s² | `ground_deceleration` | Idle friction on ground only |
 | Air acceleration | 20 world units / s² | `air_acceleration` | Air idle does not kill horizontal velocity |
 | Gravity | 36 world units / s² | `FootnoteConfig::gravity` | `+Y` up; gravity decreases `velocity.y` |
 | Jump velocity | 11 world units / s | `FootnoteConfig::jump_velocity` | Instantaneous; grounded only; preserves `vx` |
-| Player FOOTNOTE tick allocations | 0 heap | stack `PlatformScratch` (cap 64) | No `Vec` in ordinary player movement path; cap raised for Phase 4.6 arena |
+| Player FOOTNOTE tick allocations | 0 heap after warm-up | per-address platform list + reused `World::platform_scratch` | Phase 1 (M2, #12): no per-tick slot scan and no platform cap; the reused buffer only grows. Replaces the stack `PlatformScratch` (cap 64), which silently dropped extra platforms. NPC physics uses the same list. |
 | Contact epsilon | 0.001 wu | `CONTACT_EPSILON` | Touch ≠ penetrate; ceiling snap separates by epsilon |
 | Max Solid recovery translation | 0.5 wu | `MAX_RECOVERY_TRANSLATION` | Exceptional path only |
 | Collision history (client debug) | 16 events | ring buffer | Presentation-only; detector OFF by default |
@@ -31,6 +32,9 @@ The 30 Hz / ~33.33 ms figures below are **tick spacing**, not permission for sim
 | Spatial grid cell size | 4.0 wu | `SPATIAL_CELL_SIZE_WU` | Initial tunable, not an architectural invariant (ADR-0038) |
 | AOI enter | view envelope + 2 wu prefetch | `AOI_PREFETCH_MARGIN` | Server-derived from observer pose, FOOTNOTE viewport, Dead Zone, camera clamp. Not client-authored camera. |
 | AOI leave margin | +2 wu beyond enter | `AOI_LEAVE_MARGIN` | Hysteresis band; ObserverReplicationState still owns Known/WantLeave |
+| AOI known-set cap | 64 entities per observer (excluding itself) | `AOI_KNOWN_CAP_DEFAULT`, env `PURGATORY_AOI_KNOWN_CAP` (8..=192) | Phase 1, ADR-0077. Ranked: party/target, then in view NPCs/interactables, players, items, then the prefetch band. 2 wu credit for Known entities. Bounds per-subject fan-out, so replication grows with population × cap, not population². |
+| Known-set re-rank interval | 15 ticks (0.5 s), saturated observers only | `KNOWN_SET_RERANK_INTERVAL` | Staggered by observer index. Needed because motion on a map that the AOI rects cover dirties no observer. |
+| Per-connection input mailbox | 64 updates | `CONNECTION_INPUT_MAILBOX_CAP` | Phase 1 (M6). Drained every tick. Full mailbox: the update waits in the connection task and its control reader pauses; replication writes continue. Counted in `input_mailbox_stalls`. |
 | Snapshot build cost | local interest | 6D A/B N=50: tick mean ~0.95 ms, p99 ~6 ms; C N=50 mean 0.62 ms | `publish_observer_frame` peak ~4 ms. Localhost mixed 45 s. Not capacity. [`PHASE_6D_PERFORMANCE.md`](PHASE_6D_PERFORMANCE.md) |
 | Remote interp delay | 3 ticks (~100 ms) | `INTERPOLATION_DELAY_TICKS` | Client presentation only; uses `TICK_DURATION` |
 | Remote interp history | 16 samples | `INTERPOLATION_HISTORY_CAP` | Bounded; ~0.5 s at 30 Hz |
@@ -40,6 +44,7 @@ The 30 Hz / ~33.33 ms figures below are **tick spacing**, not permission for sim
 | Prediction catch-up | ≤ `MAX_CATCH_UP_TICKS` | shared `SimulationClock` | Same bound as sim clock; no unlimited loop |
 | Connected players | TBD | ≥2 network sessions; load harness up to admission | Remotes interpolated; local predicted; load mode admission ≤256 |
 | Tick work overrun | server work > 33.333 ms | recorded; not auto-WARN | Phase 5.7: one overrun ≠ classification WARN; sustained server pressure may WARN |
+| Tick time percentiles | whole-run histogram | `tick_histogram.json` / `.ndjson` | Phase 1 (B10, M5). Log-linear buckets, at most 1/64 above the true value. Replaces the window "p99", which over 120 samples is the second-largest tick of about 4 s. `tools/tick_histogram_window.py` gives any span. Artifact files are written by the `purgatory-artifacts` thread, not the tick thread. |
 | Bot scheduler cadence | harness wall clock | `bot_scheduler_*_ms` in metrics.csv | Not server sim cost; not a WARN by itself |
 | Load metrics export | localhost UDP | `127.0.0.1:5002` | Off-protocol `LoadMetricsV1` **schema 3** (`PURGSTAT`); missed poll ≠ zeros; rates from counter deltas. Domain timings stay run artifacts, not datagram fields. Do not bump the metrics schema from this document. |
 | Soak duration | configurable | Mixed preset default 30 min | Evidence run length, not a permanent quality threshold or the only soak definition |
