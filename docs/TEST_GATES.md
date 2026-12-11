@@ -2,7 +2,7 @@
 
 ## Choosing a gate
 
-For a local edit, select the profile covering the changed owner. Combine profiles when a change crosses owners. Use `full` before integrating changes to shared interfaces, workspace dependencies, or gate infrastructure. A bare command retains the full integration run. Pull requests to DEV or master and pushes to master run the full gate and the separate database integration job.
+For a local edit, select the profile covering the changed owner. Combine profiles when a change crosses owners. Use `full` before integrating changes to shared interfaces, workspace dependencies, or gate infrastructure. A bare command retains the full integration run. Pull requests to DEV select profiles for recognized character-client or standalone tool paths. A mixed change includes all matching profiles. Any unclassified path selects full integration plus PostgreSQL. Pull requests to master and pushes to master always run both integration jobs.
 
 ```powershell
 ./scripts/check.ps1 --list

@@ -1,13 +1,13 @@
 {
   "profiles": [
-    {"name": "full", "description": "Complete workspace and authoring checks", "steps": ["fmt", "check", "clippy", "tests", "character-lab", "assets", "items", "mobs", "chart", "npcs", "load", "validate"]},
-    {"name": "character", "description": "Character rig, animation, client presentation and Character Lab", "steps": ["character-lab", "rig", "character-client", "character-contract"]},
+    {"name": "full", "description": "Complete workspace and authoring checks", "steps": ["routing", "fmt", "check", "clippy", "tests", "character-lab", "assets", "items", "mobs", "chart", "npcs", "load", "validate"]},
+    {"name": "character", "description": "Character rig, animation, client presentation and Character Lab", "steps": ["character-lab", "rig", "character-client", "character-contract"], "paths": ["apps/client/src/character_presentation/", "apps/client/src/character_assets.rs", "apps/client/src/skeleton_debug.rs"]},
     {"name": "character-visual", "description": "Export arm density PNG pairs for visual review", "steps": ["density-export"]},
-    {"name": "character-lab", "description": "Character Lab export and runtime parity", "steps": ["character-lab"]},
-    {"name": "assets", "description": "Asset Slicer geometry and export", "steps": ["assets"]},
-    {"name": "items", "description": "Item Lab and shared drop chart", "steps": ["items", "chart"]},
-    {"name": "mobs", "description": "Mob Lab and shared drop chart", "steps": ["mobs", "chart"]},
-    {"name": "npcs", "description": "NPC Lab authoring", "steps": ["npcs"]},
+    {"name": "character-lab", "description": "Character Lab export and runtime parity", "steps": ["character-lab"], "paths": ["tools/Character part lab/"]},
+    {"name": "assets", "description": "Asset Slicer geometry and export", "steps": ["assets"], "paths": ["tools/asset_slicer/"]},
+    {"name": "items", "description": "Item Lab and shared drop chart", "steps": ["items", "chart"], "paths": ["tools/item_lab/", "tools/test_authoring_chart.mjs"]},
+    {"name": "mobs", "description": "Mob Lab and shared drop chart", "steps": ["mobs", "chart"], "paths": ["tools/mob_lab/", "tools/test_authoring_chart.mjs"]},
+    {"name": "npcs", "description": "NPC Lab authoring", "steps": ["npcs"], "paths": ["tools/npc_lab/"]},
     {"name": "maps", "description": "Map Lab compiler and editor", "steps": ["maps"]},
     {"name": "gameplay", "description": "Authoritative simulation and server", "steps": ["gameplay"]},
     {"name": "network", "description": "Protocol, server and bot client", "steps": ["network"]},
@@ -15,7 +15,7 @@
     {"name": "content", "description": "Content schemas and authored data", "steps": ["content", "validate"]},
     {"name": "client", "description": "Client presentation and UI", "steps": ["client"]},
     {"name": "hub", "description": "Developer Hub and orchestration", "steps": ["hub"]},
-    {"name": "load", "description": "Load report analysis", "steps": ["load"]},
+    {"name": "load", "description": "Load report analysis", "steps": ["load"], "paths": ["tools/test_analyze_load_run.py", "tools/analyze_load_run.py"]},
     {"name": "network-soak", "description": "Extended localhost connection churn", "steps": ["soak-server", "soak-client"]},
     {"name": "postgres", "description": "Integration with a disposable PostgreSQL database", "steps": ["db-storage", "db-commands", "db-startup"]}
   ],
@@ -47,6 +47,7 @@
     "soak-client": ["Client handshake shutdown soak", "cargo-filter", "-p", "purgatory-client", "--bin", "purgatory-client", "--", "live_quic_shutdown_during_handshaking_soak", "--ignored", "--test-threads=1"],
     "db-storage": ["PostgreSQL storage", "cargo-filter", "-p", "purgatory-persistence", "--lib", "postgres_tests", "--", "--ignored", "--nocapture", "--test-threads=1"],
     "db-commands": ["PostgreSQL commands", "cargo-filter", "-p", "purgatory-server", "--bin", "purgatory-server", "postgres_12c", "--", "--ignored", "--nocapture", "--test-threads=1"],
-    "db-startup": ["PostgreSQL startup", "cargo-filter", "-p", "purgatory-server", "--test", "postgres_startup", "--", "--ignored", "--nocapture", "--test-threads=1"]
+    "db-startup": ["PostgreSQL startup", "cargo-filter", "-p", "purgatory-server", "--test", "postgres_startup", "--", "--ignored", "--nocapture", "--test-threads=1"],
+    "routing": ["Gate selection regression checks", "node", "scripts/ci-gates.test.mjs"]
   }
 }

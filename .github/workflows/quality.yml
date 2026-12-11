@@ -7,7 +7,28 @@ on:
     branches: [ "DEV", "master" ]
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      profiles: ${{ steps.pick.outputs.profiles }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - id: pick
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          TARGET: ${{ github.base_ref }}
+        run: |
+          profiles=full
+          if [[ "$TARGET" == DEV ]]; then
+            profiles=$(node scripts/ci-gates.mjs "$BASE_SHA") || profiles=full
+          fi
+          echo "profiles=$profiles" >> "$GITHUB_OUTPUT"
+          echo "Selected gates: $profiles"
+
   quality:
+    needs: plan
     name: PURGATORY quality gate
     runs-on: ubuntu-latest
     steps:
@@ -34,10 +55,16 @@ jobs:
       - name: Make scripts executable
         run: chmod +x ./scripts/check.sh
 
-      - name: Run PURGATORY canonical quality gate
-        run: ./scripts/check.sh
+      - name: Run selected quality gates
+        env:
+          PROFILES: ${{ needs.plan.outputs.profiles }}
+        run: |
+          read -ra selected <<< "$PROFILES"
+          ./scripts/check.sh "${selected[@]}"
 
   postgres_12a:
+    needs: plan
+    if: needs.plan.outputs.profiles == 'full'
     name: PostgreSQL 12A, 12B, and 12C tests
     runs-on: ubuntu-latest
     services:
