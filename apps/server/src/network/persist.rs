@@ -110,6 +110,15 @@ enum PersistCmd {
             Result<purgatory_persistence::SessionAdmission, PersistError>,
         >,
     },
+    AdmitTransfer {
+        login: DevLogin,
+        character_id: purgatory_common::CharacterId,
+        generation: u64,
+        channel: i64,
+        reply: tokio::sync::oneshot::Sender<
+            Result<purgatory_persistence::TransferAdmission, PersistError>,
+        >,
+    },
     Supersede {
         authority: purgatory_persistence::LeaseAuthority,
         reply: tokio::sync::oneshot::Sender<
@@ -675,6 +684,16 @@ fn run_worker(
                 #[cfg(not(test))]
                 let result = service.admit(&login, character_id);
                 let _ = reply.send(result);
+            }
+            PersistCmd::AdmitTransfer {
+                login,
+                character_id,
+                generation,
+                channel,
+                reply,
+            } => {
+                let _ =
+                    reply.send(service.admit_transfer(&login, character_id, generation, channel));
             }
             PersistCmd::Supersede { authority, reply } => {
                 let _ = reply.send(service.supersede(&authority));
@@ -1277,6 +1296,28 @@ impl PersistenceHandle {
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.tx
             .send(PersistCmd::Supersede { authority, reply })
+            .await
+            .map_err(|_| worker_closed())?;
+        rx.await.map_err(|_| worker_closed())?
+    }
+
+    /// Take over a lease the World Director moved to this channel (ADR-0083).
+    pub async fn admit_transfer(
+        &self,
+        login: DevLogin,
+        character_id: purgatory_common::CharacterId,
+        generation: u64,
+        channel: i64,
+    ) -> Result<purgatory_persistence::TransferAdmission, PersistError> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(PersistCmd::AdmitTransfer {
+                login,
+                character_id,
+                generation,
+                channel,
+                reply,
+            })
             .await
             .map_err(|_| worker_closed())?;
         rx.await.map_err(|_| worker_closed())?

@@ -12,6 +12,7 @@
 mod abuse;
 mod auth;
 mod cert;
+mod channel;
 mod config;
 mod connection_lifecycle;
 mod dev_admin;
@@ -66,6 +67,10 @@ pub(crate) struct IncomingDispatch {
     pub channel_live: Arc<AtomicBool>,
     /// Account service public keys. `None` refuses every session token.
     pub auth_keys: Option<Arc<purgatory_auth_token::VerifyingKeys>>,
+    /// World Director ticket keys. `None` refuses every channel ticket.
+    pub ticket_keys: Option<Arc<purgatory_auth_token::VerifyingKeys>>,
+    /// This process's channel identity and Director link (ADR-0081).
+    pub channel: Arc<channel::ChannelRuntime>,
 }
 
 pub(crate) fn dispatch_incoming(incoming: quinn::Incoming, ctx: IncomingDispatch) {
@@ -209,6 +214,24 @@ async fn run(config: ServerEndpointConfig) -> Result<(), String> {
             println!("PURGATORY auth PURGATORY_AUTH_PUBLIC_KEYS unset; session tokens are refused")
         }
     }
+    let ticket_keys = auth::ticket_keys_from_env()?;
+    let channel = Arc::new(channel::ChannelRuntime::from_env(config.bind)?);
+    println!(
+        "PURGATORY channel id={} name={:?} public_addr={} director={} tickets={}",
+        channel.id,
+        channel.name,
+        channel.public_addr,
+        if channel.director.is_some() {
+            "configured"
+        } else {
+            "none"
+        },
+        if ticket_keys.is_some() {
+            "accepted"
+        } else {
+            "refused"
+        }
+    );
     announce_dev_login(&config);
     if auth_keys.is_none() && !config.abuse.allow_dev_login {
         return Err(
@@ -239,8 +262,17 @@ async fn run(config: ServerEndpointConfig) -> Result<(), String> {
         println!("DEV_ADMIN not built (feature dev-admin is off)");
     }
     let channel_live = Arc::new(AtomicBool::new(true));
-    let held_channel = claim_startup_channel(&persist, &channel_live).await?;
+    let held_channel =
+        claim_startup_channel(&persist, &channel_live, i64::from(channel.id)).await?;
     let (stop_channel_tx, stop_channel_rx) = tokio::sync::watch::channel(false);
+    if let Some((_, generation, _)) = &held_channel {
+        channel.set_generation(*generation);
+        channel::spawn_heartbeat(
+            channel.clone(),
+            bound.sessions.clone(),
+            stop_channel_rx.clone(),
+        );
+    }
     let mut owner = gameplay::GameplayOwner::new();
     if let Some((channel_id, generation, deadline)) = held_channel {
         owner.set_channel_deadline(Some(deadline));
@@ -327,6 +359,8 @@ async fn run(config: ServerEndpointConfig) -> Result<(), String> {
                         pressure: pressure.clone(),
                         channel_live: channel_live.clone(),
                         auth_keys: auth_keys.clone(),
+                        ticket_keys: ticket_keys.clone(),
+                        channel: channel.clone(),
                     },
                 );
             }
@@ -396,6 +430,7 @@ async fn run(config: ServerEndpointConfig) -> Result<(), String> {
             }
             cause = &mut shutdown => {
                 println!("PURGATORY server shutting down cause={}", cause.as_str());
+                println!("PURGATORY channel stats id={} {}", channel.id, channel.summary());
                 finish_shutdown(
                     &bound,
                     &mut owner,
@@ -520,6 +555,7 @@ async fn finish_shutdown(
 async fn claim_startup_channel(
     persist: &persist::PersistenceHandle,
     channel_live: &AtomicBool,
+    channel_id: i64,
 ) -> Result<Option<(i64, u64, lease_clock::LocalLeaseDeadline)>, String> {
     if purgatory_persistence::PostgresSettings::from_env()
         .map_err(|err| format!("postgresql settings: {err}"))?
@@ -529,7 +565,7 @@ async fn claim_startup_channel(
     }
     let sent = tokio::time::Instant::now();
     match persist
-        .claim_channel(0)
+        .claim_channel(channel_id)
         .await
         .map_err(|err| format!("channel claim: {err}"))?
     {

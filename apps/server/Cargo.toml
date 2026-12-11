@@ -37,6 +37,7 @@ purgatory-persistence = { path = "../../crates/persistence" }
 purgatory-protocol = { path = "../../crates/protocol" }
 purgatory-simulation = { path = "../../crates/simulation" }
 purgatory-auth-token = { path = "../../crates/auth_token" }
+purgatory-world-link = { path = "../../crates/world_link" }
 quinn = { workspace = true }
 rcgen = { workspace = true, optional = true }
 rustc-hash = { workspace = true }

@@ -317,6 +317,8 @@ async fn accept_loop_auth(
                 pressure: pressure.clone(),
                 channel_live: Arc::new(AtomicBool::new(true)),
                 auth_keys: auth_keys.clone(),
+                ticket_keys: None,
+                channel: Arc::new(super::channel::ChannelRuntime::standalone()),
             },
         );
     }

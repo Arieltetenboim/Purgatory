@@ -3157,6 +3157,7 @@ dependencies = [
  "purgatory-persistence",
  "purgatory-protocol",
  "purgatory-simulation",
+ "purgatory-world-link",
  "quinn",
  "rcgen",
  "rustc-hash 2.1.3",

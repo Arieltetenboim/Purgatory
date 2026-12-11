@@ -848,6 +848,23 @@ pub enum LifecycleCmd {
         saved: bool,
         reply: tokio::sync::oneshot::Sender<Result<UndeliveredSupersede, EnterError>>,
     },
+    FreezeForTransfer {
+        connection_id: ConnectionId,
+        reply: tokio::sync::oneshot::Sender<
+            Result<
+                (
+                    purgatory_persistence::LeaseAuthority,
+                    PersistentCharacterSnapshot,
+                ),
+                EnterError,
+            >,
+        >,
+    },
+    CompleteTransferStop {
+        connection_id: ConnectionId,
+        moved: bool,
+        reply: tokio::sync::oneshot::Sender<Result<(), EnterError>>,
+    },
     PrepareLogout {
         connection_id: ConnectionId,
         reply: tokio::sync::oneshot::Sender<
@@ -1201,6 +1218,51 @@ impl GameplayTx {
             .send(LifecycleCmd::CompleteReconnectStop {
                 connection_id,
                 saved,
+                reply,
+            })
+            .await
+            .map_err(|_| ())?;
+        rx.await.map_err(|_| ())
+    }
+
+    /// Channel change, first half (ADR-0081): freeze this connection's
+    /// character and take its handoff snapshot.
+    pub async fn freeze_for_transfer(
+        &self,
+        connection_id: ConnectionId,
+    ) -> Result<
+        Result<
+            (
+                purgatory_persistence::LeaseAuthority,
+                PersistentCharacterSnapshot,
+            ),
+            EnterError,
+        >,
+        (),
+    > {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.lifecycle
+            .send(LifecycleCmd::FreezeForTransfer {
+                connection_id,
+                reply,
+            })
+            .await
+            .map_err(|_| ())?;
+        rx.await.map_err(|_| ())
+    }
+
+    /// Channel change, second half: remove the character without a save
+    /// (`moved`) or thaw it.
+    pub async fn complete_transfer_stop(
+        &self,
+        connection_id: ConnectionId,
+        moved: bool,
+    ) -> Result<Result<(), EnterError>, ()> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.lifecycle
+            .send(LifecycleCmd::CompleteTransferStop {
+                connection_id,
+                moved,
                 reply,
             })
             .await
@@ -2212,6 +2274,86 @@ impl GameplayOwner {
         Ok(undelivered)
     }
 
+    /// First half of a channel change (ADR-0081). Like
+    /// [`Self::freeze_for_reconnect`], but for this connection's own
+    /// character: the caller saves the snapshot under the lease, asks the
+    /// World Director to move the lease, then calls
+    /// [`Self::complete_transfer_stop`]. A frozen character takes no player
+    /// actions and starts no durable command.
+    pub fn freeze_for_transfer(
+        &mut self,
+        connection_id: ConnectionId,
+    ) -> Result<
+        (
+            purgatory_persistence::LeaseAuthority,
+            PersistentCharacterSnapshot,
+        ),
+        EnterError,
+    > {
+        {
+            let Some(binding) = self.bindings.get(&connection_id) else {
+                return Err(EnterError::Occupied);
+            };
+            if binding.pending_durable > 0 {
+                return Err(EnterError::Pending);
+            }
+            if binding.authority_lost
+                || binding.reconnect_frozen
+                || binding.reconcile_required
+                || binding.commit_uncertain
+                || binding.detach_when_idle
+            {
+                return Err(EnterError::Occupied);
+            }
+        }
+        if Self::deadline_expired(self.channel_deadline) {
+            return Err(EnterError::AuthorityLost);
+        }
+        self.sync_live_health(connection_id);
+        let Some(binding) = self.bindings.get_mut(&connection_id) else {
+            return Err(EnterError::Occupied);
+        };
+        if Self::deadline_expired(binding.lease_deadline) {
+            return Err(EnterError::AuthorityLost);
+        }
+        let Some(authority) = binding.authority.clone() else {
+            return Err(EnterError::Occupied);
+        };
+        let Some(snapshot) = logout_snapshot(binding) else {
+            return Err(EnterError::Occupied);
+        };
+        binding.reconnect_frozen = true;
+        Ok((authority, snapshot))
+    }
+
+    /// Second half of a channel change. `moved`: the lease now belongs to
+    /// the target channel, so the character leaves `World` without a second
+    /// save (any write would fail with `LeaseLost` anyway). Otherwise the
+    /// character thaws and keeps playing here.
+    pub fn complete_transfer_stop(
+        &mut self,
+        connection_id: ConnectionId,
+        moved: bool,
+    ) -> Result<(), EnterError> {
+        let Some(binding) = self.bindings.get_mut(&connection_id) else {
+            return Err(EnterError::Occupied);
+        };
+        if !binding.reconnect_frozen {
+            return Err(EnterError::Occupied);
+        }
+        if moved {
+            // A frozen binding cannot start a durable command, so this unlink
+            // is not deferred.
+            self.unlink(connection_id, false);
+            return Ok(());
+        }
+        binding.reconnect_frozen = false;
+        if binding.detach_when_idle {
+            self.unlink(connection_id, true);
+        }
+        Ok(())
+    }
+
     /// Remove a leased character from `World` without a save. Test helper for
     /// the two-step reconnect above.
     #[cfg(test)]
@@ -3029,6 +3171,19 @@ impl GameplayOwner {
                     reply,
                 } => {
                     let _ = reply.send(self.complete_reconnect_stop(connection_id, saved));
+                }
+                LifecycleCmd::FreezeForTransfer {
+                    connection_id,
+                    reply,
+                } => {
+                    let _ = reply.send(self.freeze_for_transfer(connection_id));
+                }
+                LifecycleCmd::CompleteTransferStop {
+                    connection_id,
+                    moved,
+                    reply,
+                } => {
+                    let _ = reply.send(self.complete_transfer_stop(connection_id, moved));
                 }
                 LifecycleCmd::PrepareLogout {
                     connection_id,
@@ -6776,6 +6931,106 @@ mod tests {
             superseded |= matches!(message, ServerControl::Disconnect(_));
         }
         assert!(superseded, "the old connection is told to close");
+    }
+
+    #[test]
+    fn transfer_freeze_saves_then_leaves_without_a_second_save_or_thaws() {
+        // Phase 3 (ADR-0081): a channel change freezes the character, the
+        // caller saves and asks the Director, then the character either
+        // leaves World (moved) or thaws (refused).
+        let mut owner = GameplayOwner::new();
+        let character = PersistentCharacter::new_default(CharacterId::from_raw(7));
+        let connection = ConnectionId::from_raw(1);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        owner
+            .enter(connection, character.clone(), None, Some(tx))
+            .unwrap();
+        owner.set_authority(connection, test_lease(character.character_id, 3));
+        let entity = owner.entity_of(connection).unwrap();
+
+        assert!(owner.begin_durable(connection));
+        assert_eq!(
+            owner.freeze_for_transfer(connection).unwrap_err(),
+            EnterError::Pending,
+            "a pending durable command settles first"
+        );
+        owner.finish_durable(connection, 2);
+        let (authority, snapshot) = owner.freeze_for_transfer(connection).unwrap();
+        assert_eq!(authority.generation, 3);
+        assert_eq!(snapshot.persistence_revision, 3);
+        assert!(owner.contains_entity(entity), "still in World while saving");
+        assert!(
+            !owner.begin_durable(connection),
+            "frozen stops new commands"
+        );
+        assert_eq!(
+            owner.freeze_for_transfer(connection).unwrap_err(),
+            EnterError::Occupied,
+            "one change at a time"
+        );
+        assert_eq!(
+            owner
+                .freeze_for_reconnect(character.character_id)
+                .unwrap_err(),
+            EnterError::Occupied,
+            "a reconnect cannot take a character that is changing channel"
+        );
+
+        owner.complete_transfer_stop(connection, false).unwrap();
+        assert!(owner.contains_entity(entity), "a refused change thaws");
+        assert!(owner.begin_durable(connection));
+        owner.finish_durable(connection, 3);
+
+        owner.freeze_for_transfer(connection).unwrap();
+        owner.complete_transfer_stop(connection, true).unwrap();
+        assert!(!owner.contains_entity(entity));
+        assert!(!owner.occupancy.contains_key(&character.character_id));
+        assert!(
+            owner.prepare_logout(connection).unwrap().is_none(),
+            "a moved character has nothing left to save or release"
+        );
+        while let Ok(message) = rx.try_recv() {
+            assert!(
+                !matches!(message, ServerControl::Disconnect(_)),
+                "the moving connection closes itself; it is not superseded"
+            );
+        }
+        assert_eq!(
+            owner.complete_transfer_stop(connection, true).unwrap_err(),
+            EnterError::Occupied
+        );
+    }
+
+    #[test]
+    fn a_lost_lease_or_an_unfrozen_binding_cannot_transfer() {
+        let mut owner = GameplayOwner::new();
+        let character = PersistentCharacter::new_default(CharacterId::from_raw(8));
+        let connection = ConnectionId::from_raw(2);
+        owner
+            .enter(connection, character.clone(), None, None)
+            .unwrap();
+        assert_eq!(
+            owner.freeze_for_transfer(connection).unwrap_err(),
+            EnterError::Occupied,
+            "no lease, nothing to move"
+        );
+        owner.set_authority(connection, test_lease(character.character_id, 1));
+        assert_eq!(
+            owner.complete_transfer_stop(connection, true).unwrap_err(),
+            EnterError::Occupied,
+            "only a frozen binding can be moved"
+        );
+        owner.lose_authority(connection);
+        assert_eq!(
+            owner.freeze_for_transfer(connection).unwrap_err(),
+            EnterError::Occupied
+        );
+        assert_eq!(
+            owner
+                .freeze_for_transfer(ConnectionId::from_raw(99))
+                .unwrap_err(),
+            EnterError::Occupied
+        );
     }
 
     #[test]
