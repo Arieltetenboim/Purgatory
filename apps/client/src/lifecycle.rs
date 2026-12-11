@@ -1113,4 +1113,71 @@ mod tests {
         life.apply(disconnected(id.get(), NetworkFailureKind::TransportLost));
         assert!(life.view().ability_grants.is_empty());
     }
+
+    fn inventory_entry(slot: u16, raw_id: u64) -> purgatory_protocol::InventoryEntry {
+        purgatory_protocol::InventoryEntry {
+            slot,
+            item_instance_id: purgatory_common::ItemInstanceId::from_raw(raw_id),
+            definition: purgatory_common::ContentId::from_raw(1),
+            quantity: 1,
+        }
+    }
+
+    #[test]
+    fn c2_inventory_snapshots_follow_session_order_and_reject_stale_attempts() {
+        let mut life = ClientLifecycle::new(SERVER);
+        let first = start_handshaking(&mut life);
+        life.apply(welcome(first.get(), 3));
+        let older = inventory_entry(0, 1);
+        let newer = inventory_entry(1, 2);
+        assert!(life.apply(NetworkEvent::Inventory {
+            attempt_id: first,
+            event: purgatory_protocol::ServerInventory {
+                entries: vec![older.clone()],
+            },
+        }));
+        assert_eq!(life.view().inventory, vec![older.clone()]);
+        assert!(life.apply(NetworkEvent::Inventory {
+            attempt_id: first,
+            event: purgatory_protocol::ServerInventory {
+                entries: vec![newer.clone()],
+            },
+        }));
+        assert_eq!(life.view().inventory, vec![newer.clone()]);
+        assert_eq!(life.view().inventory_generation, 2);
+        assert!(life.apply(NetworkEvent::Item {
+            attempt_id: first,
+            event: purgatory_protocol::ServerItem::DropRejected {
+                seq: 1,
+                reason: purgatory_protocol::DropRejectReason::StateBlocked,
+            },
+        }));
+        assert_eq!(
+            life.view().last_item_result,
+            Some(purgatory_protocol::ServerItem::DropRejected {
+                seq: 1,
+                reason: purgatory_protocol::DropRejectReason::StateBlocked,
+            })
+        );
+        life.apply(disconnected(first.get(), NetworkFailureKind::TransportLost));
+        assert!(life.view().inventory.is_empty());
+        assert!(life.view().last_item_result.is_none());
+        let second = start_handshaking(&mut life);
+        life.apply(welcome(second.get(), 4));
+        assert!(life.view().inventory.is_empty());
+        assert!(!life.apply(NetworkEvent::Inventory {
+            attempt_id: first,
+            event: purgatory_protocol::ServerInventory {
+                entries: vec![older],
+            },
+        }));
+        assert!(life.view().inventory.is_empty());
+        assert!(life.apply(NetworkEvent::Inventory {
+            attempt_id: second,
+            event: purgatory_protocol::ServerInventory {
+                entries: vec![newer.clone()],
+            },
+        }));
+        assert_eq!(life.view().inventory, vec![newer]);
+    }
 }

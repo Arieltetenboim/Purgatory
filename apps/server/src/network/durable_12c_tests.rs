@@ -2308,6 +2308,83 @@
 
     #[test]
     #[ignore]
+    fn postgres_12c_c2_entry_and_reconnect_deliver_owner_inventory_baseline() {
+        with_db(|pg| {
+            let a = pg.enter("Mira");
+            let bag = pg.place_item(&a, headwear(), 0, 1);
+            pg.owner.prepare_logout(a.connection).unwrap();
+            pg.service.release_lease(&a.lease).unwrap();
+
+            let admission = pg.service.admit(&pg.login, a.character).unwrap();
+            let SessionAdmission::Granted {
+                authority: Some(lease),
+                restore,
+            } = admission
+            else {
+                panic!("expected the released character to admit");
+            };
+            let connection = ConnectionId::from_raw(pg.next_connection);
+            pg.next_connection += 1;
+            let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+            pg.owner
+                .enter_restored(connection, *restore, Some(lease), None, Some(tx), None)
+                .unwrap();
+            let mut baseline = None;
+            while let Ok(message) = rx.try_recv() {
+                if let ServerControl::Inventory(snapshot) = message {
+                    baseline = Some(snapshot);
+                }
+            }
+            let baseline = baseline.expect("entry baseline");
+            assert!(
+                baseline
+                    .entries
+                    .iter()
+                    .any(|entry| entry.item_instance_id == bag)
+            );
+
+            let (authority, _) = pg.owner.stop_for_reconnect(a.character).unwrap();
+            let (next, again) = pg.service.supersede(&authority).unwrap();
+            let reconnected = ConnectionId::from_raw(pg.next_connection);
+            pg.next_connection += 1;
+            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+            tx.try_send(ServerControl::AbilityGrants(
+                purgatory_protocol::ServerAbilityGrants {
+                    abilities: Vec::new(),
+                },
+            ))
+            .unwrap();
+            pg.owner
+                .enter_restored(reconnected, again, Some(next), None, Some(tx), None)
+                .unwrap();
+            assert!(
+                pg.owner
+                    .bindings
+                    .get(&reconnected)
+                    .unwrap()
+                    .inventory_sync_pending
+            );
+            let _ = rx.try_recv();
+            pg.owner.simulate_tick(tick_dt());
+            let mut recovered = None;
+            while let Ok(message) = rx.try_recv() {
+                if let ServerControl::Inventory(snapshot) = message {
+                    recovered = Some(snapshot);
+                }
+            }
+            let recovered = recovered.expect("reconnect baseline after saturation");
+            assert!(
+                recovered
+                    .entries
+                    .iter()
+                    .any(|entry| entry.item_instance_id == bag)
+            );
+            assert!(rx.try_recv().is_err());
+        });
+    }
+
+    #[test]
+    #[ignore]
     fn postgres_12c_reconnect_keeps_committed_items() {
         with_db(|pg| {
             let a = pg.enter("Mira");

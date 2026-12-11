@@ -50,15 +50,11 @@ impl GameplayOwner {
 
     fn reject_drop(&mut self, connection_id: ConnectionId, seq: u32, reason: DropRejectReason) {
         let event = ServerItem::DropRejected { seq, reason };
-        let tx = self
-            .bindings
-            .get(&connection_id)
-            .and_then(|binding| binding.interact.clone());
         if let Some(binding) = self.bindings.get_mut(&connection_id) {
             binding.last_drop_seq = Some(seq);
             binding.last_drop_result = Some(event);
         }
-        Self::send_pickup_result(tx.as_ref(), event);
+        self.send_item_result(connection_id, event);
     }
 
     fn reject_pickup(
@@ -68,15 +64,11 @@ impl GameplayOwner {
         reason: PickupRejectReason,
     ) {
         let event = ServerItem::PickupRejected { seq, reason };
-        let tx = self
-            .bindings
-            .get(&connection_id)
-            .and_then(|binding| binding.interact.clone());
         if let Some(binding) = self.bindings.get_mut(&connection_id) {
             binding.last_pickup_seq = Some(seq);
             binding.last_pickup_result = Some(event);
         }
-        Self::send_pickup_result(tx.as_ref(), event);
+        self.send_item_result(connection_id, event);
     }
 
     fn reject_equipment(
@@ -86,15 +78,11 @@ impl GameplayOwner {
         reason: EquipmentRejectReason,
     ) {
         let event = ServerEquipment::Rejected { seq, reason };
-        let tx = self
-            .bindings
-            .get(&connection_id)
-            .and_then(|binding| binding.interact.clone());
         if let Some(binding) = self.bindings.get_mut(&connection_id) {
             binding.last_equipment_seq = Some(seq);
             binding.last_equipment_result = Some(event);
         }
-        Self::send_equipment_result(tx.as_ref(), event);
+        self.send_equipment_notice(connection_id, event);
     }
 
     fn note_inflight_seq(&mut self, connection_id: ConnectionId, kind: InFlight, seq: u32) {
@@ -339,9 +327,28 @@ impl GameplayOwner {
                 | super::durable_play::DurableEffect::Unequip { seq, .. } => {
                     self.reject_equipment(connection_id, *seq, EquipmentRejectReason::StateBlocked);
                 }
-                super::durable_play::DurableEffect::Dialogue { .. }
-                | super::durable_play::DurableEffect::Heard { .. }
-                | super::durable_play::DurableEffect::RetireGround { .. } => {}
+                super::durable_play::DurableEffect::Dialogue {
+                    connection_id,
+                    plan,
+                    ..
+                } => {
+                    self.note_dialogue_failure(
+                        *connection_id,
+                        plan.accepted.session_id,
+                        plan.accepted.actor,
+                    );
+                }
+                super::durable_play::DurableEffect::Heard {
+                    connection_id,
+                    session_id,
+                    ..
+                } => {
+                    if let Some(actor) = self.bindings.get(connection_id).map(|binding| binding.entity)
+                    {
+                        self.note_dialogue_failure(*connection_id, *session_id, actor);
+                    }
+                }
+                super::durable_play::DurableEffect::RetireGround { .. } => {}
             }
             self.abandon_staged(connection_id);
             return;
@@ -788,14 +795,10 @@ impl GameplayOwner {
                 connection_id, seq, ..
             } => {
                 let event = ServerItem::DropAccepted { seq: *seq };
-                let tx = self
-                    .bindings
-                    .get(connection_id)
-                    .and_then(|binding| binding.interact.clone());
                 if let Some(binding) = self.bindings.get_mut(connection_id) {
                     binding.last_drop_result = Some(event);
                 }
-                Self::send_pickup_result(tx.as_ref(), event);
+                self.send_item_result(*connection_id, event);
                 self.send_inventory_snapshot(*connection_id);
             }
             super::durable_play::DurableEffect::Pickup {
@@ -825,14 +828,10 @@ impl GameplayOwner {
                     item_instance_id: shown,
                     slot: *slot,
                 };
-                let tx = self
-                    .bindings
-                    .get(connection_id)
-                    .and_then(|binding| binding.interact.clone());
                 if let Some(binding) = self.bindings.get_mut(connection_id) {
                     binding.last_pickup_result = Some(event);
                 }
-                Self::send_pickup_result(tx.as_ref(), event);
+                self.send_item_result(*connection_id, event);
                 self.send_inventory_snapshot(*connection_id);
             }
             super::durable_play::DurableEffect::Equip {
@@ -842,14 +841,10 @@ impl GameplayOwner {
                 connection_id, seq, ..
             } => {
                 let event = ServerEquipment::Accepted { seq: *seq };
-                let tx = self
-                    .bindings
-                    .get(connection_id)
-                    .and_then(|binding| binding.interact.clone());
                 if let Some(binding) = self.bindings.get_mut(connection_id) {
                     binding.last_equipment_result = Some(event);
                 }
-                Self::send_equipment_result(tx.as_ref(), event);
+                self.send_equipment_notice(*connection_id, event);
                 self.send_inventory_snapshot(*connection_id);
                 self.send_ability_grants(*connection_id);
             }

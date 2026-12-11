@@ -223,6 +223,12 @@ pub struct NetworkView {
     pub history: NetworkHistory,
     /// Owner-private inventory baseline received over the reliable control path.
     pub inventory: Vec<purgatory_protocol::InventoryEntry>,
+    /// Session-local apply count. Later snapshots replace earlier ones for this attempt.
+    pub inventory_generation: u64,
+    /// Latest owner-visible item outcome for this session.
+    pub last_item_result: Option<purgatory_protocol::ServerItem>,
+    /// Latest owner-visible equipment outcome for this session.
+    pub last_equipment_result: Option<purgatory_protocol::ServerEquipment>,
     /// Owner-private authoritative ability grants. Empty until the baseline arrives.
     pub ability_grants: Vec<purgatory_common::ContentId>,
     next_attempt: u64,
@@ -248,6 +254,9 @@ impl NetworkView {
             counters: NetworkCounters::default(),
             history: NetworkHistory::new(),
             inventory: Vec::new(),
+            inventory_generation: 0,
+            last_item_result: None,
+            last_equipment_result: None,
             ability_grants: Vec::new(),
             next_attempt: 0,
         }
@@ -347,6 +356,9 @@ impl NetworkView {
         self.rtt_stats.reset();
         self.connected_since = None;
         self.inventory.clear();
+        self.inventory_generation = 0;
+        self.last_item_result = None;
+        self.last_equipment_result = None;
         self.ability_grants.clear();
     }
 
@@ -443,10 +455,24 @@ impl NetworkView {
             }
             NetworkEvent::Interact { .. } => {}
             NetworkEvent::DialogueLine { .. } | NetworkEvent::DialogueChoiceAccepted { .. } => {}
-            NetworkEvent::Equipment { .. } => {}
-            NetworkEvent::Item { .. } => {}
+            NetworkEvent::Equipment { event, .. } => {
+                if self.state == ConnectionState::Connected {
+                    self.last_equipment_result = Some(event);
+                    self.messages_rx = self.messages_rx.saturating_add(1);
+                }
+            }
+            NetworkEvent::Item { event, .. } => {
+                if self.state == ConnectionState::Connected {
+                    self.last_item_result = Some(event);
+                    self.messages_rx = self.messages_rx.saturating_add(1);
+                }
+            }
             NetworkEvent::Inventory { event, .. } => {
+                if self.state != ConnectionState::Connected {
+                    return;
+                }
                 self.inventory = event.entries;
+                self.inventory_generation = self.inventory_generation.saturating_add(1);
                 self.messages_rx = self.messages_rx.saturating_add(1);
             }
             NetworkEvent::PresentationOneShot { .. } => {}
