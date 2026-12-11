@@ -1,8 +1,8 @@
     use purgatory_common::{CharacterId, DevLogin, ItemInstanceId};
     use purgatory_persistence::{
         ChannelClaim, CharacterItemLocation, DurableCommand, ItemContentRule,
-        ItemOwner, PersistError, PersistenceService, PlaceNewItem, PostgresSettings,
-        SessionAdmission, drop_test_schema,
+        ItemOwner, LiveDestination, MoveItem, PersistError, PersistenceService, PlaceNewItem,
+        PostgresSettings, SessionAdmission, drop_test_schema,
     };
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -4092,4 +4092,388 @@
             .unwrap();
         assert_eq!(loaded.current_health_milli, Some(half_milli));
         assert_eq!(loaded.health_revision, 3);
+    }
+
+    fn stored_character(
+        pg: &mut Pg,
+        character: CharacterId,
+    ) -> purgatory_persistence::PersistentCharacter {
+        pg.service
+            .load_owned_character(&pg.login, character)
+            .unwrap()
+            .unwrap()
+    }
+
+    fn owned_item_ids(pg: &mut Pg, character: CharacterId) -> Vec<ItemInstanceId> {
+        pg.service
+            .read_owned_restore(character)
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|item| item.item_instance_id)
+            .collect()
+    }
+
+    fn wait_saved_count(
+        worker: &super::super::persist::PersistenceHandle,
+        minimum: usize,
+        label: &str,
+    ) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            if worker.saved_ids_for_test().len() >= minimum {
+                return;
+            }
+            if std::time::Instant::now() > deadline {
+                panic!(
+                    "{label}: snapshot worker did not report {minimum} successful save(s); saved={:?}",
+                    worker.saved_ids_for_test()
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn spawn_place_new_drop(
+        pg: &mut Pg,
+        entered: &Entered,
+    ) -> purgatory_simulation::EntityId {
+        let address = pg.owner.world().address_of(entered.actor).unwrap();
+        let position = pg.owner.world().transform_of(entered.actor).unwrap().position;
+        let (_item, entity) = pg
+            .owner
+            .world_mut()
+            .spawn_world_drop_item(address, position, sword(), 1, 1)
+            .unwrap();
+        entity
+    }
+
+    /// Control: an unknown place_new commit retried under the original key
+    /// returns the stored result and keeps one item instance.
+    #[test]
+    #[ignore]
+    fn postgres_12c_c0_unknown_place_new_retry_keeps_the_original_key() {
+        with_db(|pg| {
+            let hero = pg.enter("Mira");
+            let drop = spawn_place_new_drop(pg, &hero);
+            pg.owner.apply_input(InputUpdate::Pickup {
+                connection_id: hero.connection,
+                request: PickupRequest {
+                    seq: 1,
+                    target: wire_id(drop),
+                },
+            });
+            let staged = pg.owner.take_durable_commits();
+            assert_eq!(staged.len(), 1);
+            assert_eq!(staged[0].command.place_new.len(), 1);
+            let original_key = staged[0].command.key.clone();
+            let token = staged[0].token;
+            let committed = pg
+                .service
+                .commit_durable_leased(&staged[0].command, staged[0].lease.as_ref())
+                .expect("place_new commit");
+            assert_eq!(committed.minted_item_ids.len(), 1);
+            let unknown = PersistError::storage(
+                "commit outcome unknown: reply was not observed",
+            );
+            let after_commit = owned_item_ids(pg, hero.character);
+            let revision_after_commit = stored_character(pg, hero.character).persistence_revision;
+            pg.owner.settle_durable(token, Err(unknown));
+            let retry = pg.owner.take_durable_commits();
+            assert_eq!(retry.len(), 1, "unknown outcome must retry the pending command");
+            eprintln!(
+                "C0_S1_CONTROL original_key={original_key} retry_key={} items_after_commit={after_commit:?} revision_after_commit={revision_after_commit}",
+                retry[0].command.key
+            );
+            assert_eq!(retry[0].token, token);
+            assert_eq!(
+                retry[0].command.key, original_key,
+                "retry without a snapshot must keep the original command key"
+            );
+            let stored = pg
+                .service
+                .commit_durable_leased(&retry[0].command, retry[0].lease.as_ref())
+                .expect("same-key retry must return the stored place_new result");
+            let after_retry = owned_item_ids(pg, hero.character);
+            eprintln!(
+                "C0_S1_CONTROL retry_minted={:?} items_after_retry={after_retry:?} revision_after_retry={}",
+                stored.minted_item_ids,
+                stored_character(pg, hero.character).persistence_revision
+            );
+            assert_eq!(after_retry, after_commit);
+            assert_eq!(after_retry.len(), 1);
+            pg.owner.settle_durable(token, Ok(stored));
+            assert_eq!(owned_item_ids(pg, hero.character).len(), 1);
+        });
+    }
+
+    /// S1 diagnostic: withhold a committed place_new result, let a health
+    /// snapshot adopt a newer session revision, then retry the unresolved command.
+    #[test]
+    #[ignore]
+    fn postgres_12c_c0_unknown_place_new_retry_after_health_snapshot() {
+        with_db(|pg| {
+            let hero = pg.enter("Mira");
+            let worker = attach_snapshot_worker(pg);
+            let drop = spawn_place_new_drop(pg, &hero);
+            pg.owner.apply_input(InputUpdate::Pickup {
+                connection_id: hero.connection,
+                request: PickupRequest {
+                    seq: 1,
+                    target: wire_id(drop),
+                },
+            });
+            let staged = pg.owner.take_durable_commits();
+            assert_eq!(staged.len(), 1, "place_new pickup must stage");
+            assert_eq!(
+                staged[0].command.place_new.len(),
+                1,
+                "world pickup must create the item through place_new"
+            );
+            let original_key = staged[0].command.key.clone();
+            let original_expected = staged[0].command.expected_revisions.clone();
+            let token = staged[0].token;
+            let session_before = pg.owner.bindings[&hero.connection].committed_revision;
+            let committed = pg
+                .service
+                .commit_durable_leased(&staged[0].command, staged[0].lease.as_ref())
+                .expect("place_new commit");
+            assert_eq!(committed.minted_item_ids.len(), 1);
+            let unknown = PersistError::storage(
+                "commit outcome unknown: reply was not observed",
+            );
+            let items_after_commit = owned_item_ids(pg, hero.character);
+            let revision_after_commit = stored_character(pg, hero.character).persistence_revision;
+            assert_eq!(
+                items_after_commit.len(),
+                1,
+                "the withheld place_new commit must already own one item"
+            );
+            pg.owner.settle_durable(token, Err(unknown));
+            assert!(pg.owner.world_mut().apply_damage(hero.actor, 5.0));
+            pg.owner.simulate_tick(1.0 / 30.0);
+            wait_saved_count(&worker, 1, "S1 health snapshot");
+            pg.owner.adopt_snapshot_reports();
+            let session_after_snapshot = pg.owner.bindings[&hero.connection].committed_revision;
+            let stored_after_snapshot = stored_character(pg, hero.character);
+            let retry = pg.owner.take_durable_commits();
+            assert_eq!(retry.len(), 1, "the unresolved command must be retried");
+            let retry_key = retry[0].command.key.clone();
+            let retry_expected = retry[0].command.expected_revisions.clone();
+            let retry_result = pg
+                .service
+                .commit_durable_leased(&retry[0].command, retry[0].lease.as_ref());
+            let items_after_retry = owned_item_ids(pg, hero.character);
+            let revision_after_retry = stored_character(pg, hero.character).persistence_revision;
+            let mut duplicate_probe = String::from("not-run");
+            if retry_key != original_key && items_after_retry.len() == 1 {
+                let item = items_after_retry[0];
+                let revision = revision_after_retry;
+                let moved = pg.service.commit_durable_leased(
+                    &DurableCommand {
+                        key: format!("c0-s1-free-slot-{}", item.raw()),
+                        expected_revisions: vec![(hero.character, revision)],
+                        place_new: Vec::new(),
+                        moves: vec![MoveItem {
+                            item_instance_id: item,
+                            to: LiveDestination::Character {
+                                character_id: hero.character,
+                                location: CharacterItemLocation::Inventory { slot: 1 },
+                            },
+                        }],
+                        retire: Vec::new(),
+                        narrative: Vec::new(),
+                        learned: Vec::new(),
+                        reserved_uses: Vec::new(),
+                    },
+                    Some(&hero.lease),
+                );
+                match moved {
+                    Ok(moved) => {
+                        let next = moved
+                            .revisions
+                            .iter()
+                            .find(|(id, _)| *id == hero.character)
+                            .unwrap()
+                            .1;
+                        let mut probe = retry[0].command.clone();
+                        probe.expected_revisions = vec![(hero.character, next)];
+                        let probed = pg
+                            .service
+                            .commit_durable_leased(&probe, retry[0].lease.as_ref());
+                        duplicate_probe = format!(
+                            "moved_to_slot_1 revision_before_probe={next} probe={probed:?} items={:?}",
+                            owned_item_ids(pg, hero.character)
+                        );
+                    }
+                    Err(err) => duplicate_probe = format!("move failed: {err}"),
+                }
+            }
+            let retry_summary = match &retry_result {
+                Ok(result) => format!(
+                    "ok minted={:?} revisions={:?}",
+                    result.minted_item_ids, result.revisions
+                ),
+                Err(err) => format!("err {err}"),
+            };
+            eprintln!(
+                "C0_S1 original_key={original_key} original_expected={original_expected:?} session_before={session_before} items_after_commit={items_after_commit:?} revision_after_commit={revision_after_commit} session_after_snapshot={session_after_snapshot} db_revision_after_snapshot={} db_health_revision={} saved={:?} retry_key={retry_key} retry_expected={retry_expected:?} retry={retry_summary} items_after_retry={items_after_retry:?} revision_after_retry={revision_after_retry}",
+                stored_after_snapshot.persistence_revision,
+                stored_after_snapshot.health_revision,
+                worker.saved_ids_for_test()
+            );
+            eprintln!("C0_S1 duplicate_probe={duplicate_probe}");
+            match retry_result {
+                Ok(result) => pg.owner.settle_durable(token, Ok(result)),
+                Err(err) => pg.owner.settle_durable(token, Err(err)),
+            }
+            let items_after_settle = owned_item_ids(pg, hero.character);
+            let world_items = pg.owner.world().inventory_snapshot(hero.actor);
+            eprintln!(
+                "C0_S1 items_after_settle={items_after_settle:?} world_inventory={world_items:?} last_pickup={:?} session_after_settle={}",
+                pg.owner.bindings[&hero.connection].last_pickup_result,
+                pg.owner.bindings[&hero.connection].committed_revision
+            );
+            assert_eq!(
+                retry_key, original_key,
+                "unknown place_new retry changed command key from {original_key} to {retry_key}; items after commit {items_after_commit:?}, items after retry {items_after_retry:?}"
+            );
+            assert_eq!(
+                items_after_retry, items_after_commit,
+                "unknown place_new retry changed owned items from {items_after_commit:?} to {items_after_retry:?}"
+            );
+            assert_eq!(items_after_retry.len(), 1);
+            assert_eq!(items_after_settle.len(), 1);
+        });
+    }
+
+    /// Session-side observation of retry alignment after a successful snapshot report.
+    #[test]
+    #[ignore]
+    fn c0_unknown_retry_key_after_successful_snapshot_report() {
+        let (mut owner, id, character, item) = revision_owner();
+        let persist = super::super::persist::PersistenceHandle::queue_only_for_test(8);
+        owner.set_persist(persist.clone());
+        stage_one_drop(&mut owner, id, 1, item);
+        let staged = owner.take_durable_commits();
+        assert_eq!(staged.len(), 1);
+        let original_key = staged[0].command.key.clone();
+        let token = staged[0].token;
+        owner.settle_durable(
+            token,
+            Err(PersistError::storage(
+                "commit outcome unknown: reply was not observed",
+            )),
+        );
+        persist.push_save_report_for_test(report(character, 2, true));
+        let retry = owner.take_durable_commits();
+        assert_eq!(retry.len(), 1);
+        eprintln!(
+            "C0_S1_UNIT original_key={original_key} retry_key={} retry_expected={:?} session={}",
+            retry[0].command.key,
+            retry[0].command.expected_revisions,
+            owner.bindings[&id].committed_revision
+        );
+        assert_eq!(
+            retry[0].command.key, original_key,
+            "unknown retry key changed from {original_key} to {} after a successful snapshot report",
+            retry[0].command.key
+        );
+        assert_eq!(retry[0].command.expected_revisions, vec![(character, 1)]);
+    }
+
+    /// S2 diagnostic: a queued snapshot that the database later ignores as stale
+    /// still reports success. Compare the session revision with the committed row.
+    #[test]
+    #[ignore]
+    fn postgres_12c_c0_stale_snapshot_success_and_session_revision() {
+        with_db(|pg| {
+            let hero = pg.enter("Mira");
+            let worker = attach_snapshot_worker(pg);
+            let session_before = pg.owner.bindings[&hero.connection].committed_revision;
+            let db_before = stored_character(pg, hero.character);
+            let stall = worker.stall_next_command_save();
+            assert!(pg.owner.world_mut().apply_damage(hero.actor, 5.0));
+            pg.owner.simulate_tick(1.0 / 30.0);
+            let snapshot_revision = pg.owner.bindings[&hero.connection].persistence_revision;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !stall.entered() {
+                if std::time::Instant::now() > deadline {
+                    panic!("snapshot save stall was not entered");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let queued = pg.owner.bindings[&hero.connection]
+                .snapshots
+                .queued
+                .iter()
+                .copied()
+                .collect::<Vec<_>>();
+            let mut revision = stored_character(pg, hero.character).persistence_revision;
+            for slot in 0..2u16 {
+                let command = DurableCommand {
+                    key: format!("c0-s2-advance-{}-{slot}", hero.character.raw()),
+                    expected_revisions: vec![(hero.character, revision)],
+                    place_new: vec![PlaceNewItem {
+                        owner: hero.character,
+                        definition_content_id: sword(),
+                        quantity: 1,
+                        location: CharacterItemLocation::Inventory { slot },
+                    }],
+                    moves: Vec::new(),
+                    retire: Vec::new(),
+                    narrative: Vec::new(),
+                    learned: Vec::new(),
+                    reserved_uses: Vec::new(),
+                };
+                let committed = pg
+                    .service
+                    .commit_durable_leased(&command, Some(&hero.lease))
+                    .unwrap_or_else(|err| panic!("advance commit at revision {revision}: {err}"));
+                revision = committed
+                    .revisions
+                    .iter()
+                    .find(|(id, _)| *id == hero.character)
+                    .unwrap()
+                    .1;
+            }
+            let db_advanced = stored_character(pg, hero.character);
+            let session_while_stalled = pg.owner.bindings[&hero.connection].committed_revision;
+            stall.release();
+            wait_saved_count(&worker, 1, "S2 stale snapshot");
+            let db_after_stale = stored_character(pg, hero.character);
+            pg.owner.adopt_snapshot_reports();
+            let session_after = pg.owner.bindings[&hero.connection].committed_revision;
+            let items = owned_item_ids(pg, hero.character);
+            eprintln!(
+                "C0_S2 session_before={session_before} db_before={} health_before={:?} snapshot_revision={snapshot_revision} queued={queued:?} session_while_stalled={session_while_stalled} db_advanced={} restore_advanced={}/{} health_advanced={:?} health_revision_advanced={} saved={:?} db_after_stale={} restore_after={}/{} health_after={:?} health_revision_after={} session_after={session_after} items={items:?}",
+                db_before.persistence_revision,
+                db_before.current_health_milli,
+                db_advanced.persistence_revision,
+                db_advanced.restore.map_authored,
+                db_advanced.restore.point_id,
+                db_advanced.current_health_milli,
+                db_advanced.health_revision,
+                worker.saved_ids_for_test(),
+                db_after_stale.persistence_revision,
+                db_after_stale.restore.map_authored,
+                db_after_stale.restore.point_id,
+                db_after_stale.current_health_milli,
+                db_after_stale.health_revision,
+            );
+            assert_eq!(
+                db_after_stale.persistence_revision, db_advanced.persistence_revision,
+                "stale snapshot changed the committed database revision"
+            );
+            assert!(
+                snapshot_revision < db_advanced.persistence_revision,
+                "diagnostic did not make snapshot {snapshot_revision} older than database revision {}",
+                db_advanced.persistence_revision
+            );
+            assert_eq!(
+                session_after, session_while_stalled,
+                "ignored stale snapshot advanced session committed_revision from {session_while_stalled} to {session_after}; database revision is {}",
+                db_after_stale.persistence_revision
+            );
+        });
     }

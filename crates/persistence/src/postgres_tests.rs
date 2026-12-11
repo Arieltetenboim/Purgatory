@@ -2548,3 +2548,79 @@ fn older_map_or_equipment_write_does_not_raise_stored_health() {
         assert_eq!(loaded.health_revision, 3);
     });
 }
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn c0_stale_snapshot_returns_success_without_changing_committed_revision() {
+    with_db(|dir, settings| {
+        let mut service = open(dir, settings);
+        let alice = login("alice");
+        let entry = service.create_character(&alice, "Alice").unwrap();
+        service
+            .commit_durable(&DurableCommand {
+                key: "c0-stale-advance".into(),
+                expected_revisions: vec![(entry.character_id, 1)],
+                place_new: vec![place(entry.character_id, 0)],
+                moves: Vec::new(),
+                retire: Vec::new(),
+                narrative: Vec::new(),
+                learned: Vec::new(),
+                reserved_uses: Vec::new(),
+            })
+            .unwrap();
+        service
+            .save_snapshot(PersistentCharacterSnapshot {
+                character_id: entry.character_id,
+                persistence_revision: 3,
+                restore: RestoreIntent {
+                    map_authored: "map.map2".into(),
+                    point_id: "kept".into(),
+                    checkpoint_id: None,
+                },
+                instance_exit: None,
+                current_health_milli: Some(8_000),
+                health_revision: 1,
+            })
+            .unwrap();
+        let before = service
+            .load_owned_character(&alice, entry.character_id)
+            .unwrap()
+            .unwrap();
+        let stale = service.save_snapshot(PersistentCharacterSnapshot {
+            character_id: entry.character_id,
+            persistence_revision: 2,
+            restore: RestoreIntent {
+                map_authored: "map.map1".into(),
+                point_id: "stale".into(),
+                checkpoint_id: None,
+            },
+            instance_exit: None,
+            current_health_milli: Some(4_000),
+            health_revision: 2,
+        });
+        let after = service
+            .load_owned_character(&alice, entry.character_id)
+            .unwrap()
+            .unwrap();
+        eprintln!(
+            "C0_S2_STORE stale_result={stale:?} revision_before={} revision_after={} restore_before={}/{} restore_after={}/{} health_before={:?} health_after={:?} health_revision_before={} health_revision_after={}",
+            before.persistence_revision,
+            after.persistence_revision,
+            before.restore.map_authored,
+            before.restore.point_id,
+            after.restore.map_authored,
+            after.restore.point_id,
+            before.current_health_milli,
+            after.current_health_milli,
+            before.health_revision,
+            after.health_revision
+        );
+        assert!(
+            stale.is_ok(),
+            "stale snapshot did not return success: {stale:?}"
+        );
+        assert_eq!(after.persistence_revision, before.persistence_revision);
+        assert_eq!(after.restore.point_id, "kept");
+        assert_eq!(after.restore.map_authored, "map.map2");
+    });
+}
