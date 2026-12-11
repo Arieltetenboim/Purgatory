@@ -4,6 +4,7 @@ members = [
     "apps/client",
     "apps/server",
     "apps/dev_hub",
+    "apps/auth",
     "crates/common",
     "crates/dev_runtime",
     "crates/simulation",

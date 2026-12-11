@@ -191,20 +191,32 @@ fn session_id_from(bytes: &[u8]) -> Result<SessionId, PersistError> {
 // ---------------------------------------------------------------- PostgreSQL
 
 /// The auth service's own connection. Opens only an initialized deployment
-/// whose migration history matches this binary, like the game server.
+/// whose migration history matches this binary, like the game server. A
+/// connection that closed is replaced before the next operation.
 pub struct PostgresAccounts {
     client: Client,
+    settings: PostgresSettings,
 }
 
 impl PostgresAccounts {
     pub fn open(settings: &PostgresSettings) -> Result<Self, PersistError> {
         Ok(Self {
             client: crate::postgres::open_runtime_client(settings)?,
+            settings: settings.clone(),
         })
     }
 
     pub(crate) fn from_client(client: &mut Client) -> PostgresAccountsRef<'_> {
         PostgresAccountsRef { client }
+    }
+
+    fn live(&mut self) -> Result<PostgresAccountsRef<'_>, PersistError> {
+        if self.client.is_closed() {
+            self.client = crate::postgres::open_runtime_client(&self.settings)?;
+        }
+        Ok(PostgresAccountsRef {
+            client: &mut self.client,
+        })
     }
 }
 
@@ -221,20 +233,14 @@ impl AccountStore for PostgresAccounts {
         password_hash: &str,
         now: u64,
     ) -> Result<RegisterOutcome, PersistError> {
-        PostgresAccountsRef {
-            client: &mut self.client,
-        }
-        .register(login, password_hash, now)
+        self.live()?.register(login, password_hash, now)
     }
 
     fn credentials(
         &mut self,
         login: &DevLogin,
     ) -> Result<Option<AccountCredentials>, PersistError> {
-        PostgresAccountsRef {
-            client: &mut self.client,
-        }
-        .credentials(login)
+        self.live()?.credentials(login)
     }
 
     fn record_failed_login(
@@ -242,10 +248,7 @@ impl AccountStore for PostgresAccounts {
         account_id: u64,
         now: u64,
     ) -> Result<FailedLogin, PersistError> {
-        PostgresAccountsRef {
-            client: &mut self.client,
-        }
-        .record_failed_login(account_id, now)
+        self.live()?.record_failed_login(account_id, now)
     }
 
     fn open_session(
@@ -255,10 +258,8 @@ impl AccountStore for PostgresAccounts {
         refresh: RefreshHash,
         now: u64,
     ) -> Result<(), PersistError> {
-        PostgresAccountsRef {
-            client: &mut self.client,
-        }
-        .open_session(account_id, session_id, refresh, now)
+        self.live()?
+            .open_session(account_id, session_id, refresh, now)
     }
 
     fn rotate_refresh(
@@ -267,17 +268,11 @@ impl AccountStore for PostgresAccounts {
         new: RefreshHash,
         now: u64,
     ) -> Result<RefreshOutcome, PersistError> {
-        PostgresAccountsRef {
-            client: &mut self.client,
-        }
-        .rotate_refresh(old, new, now)
+        self.live()?.rotate_refresh(old, new, now)
     }
 
     fn revoke_by_refresh(&mut self, refresh: RefreshHash, now: u64) -> Result<bool, PersistError> {
-        PostgresAccountsRef {
-            client: &mut self.client,
-        }
-        .revoke_by_refresh(refresh, now)
+        self.live()?.revoke_by_refresh(refresh, now)
     }
 
     fn admit_session_token(
@@ -285,10 +280,7 @@ impl AccountStore for PostgresAccounts {
         request: &SessionTokenAdmission,
         now: u64,
     ) -> Result<TokenAdmission, PersistError> {
-        PostgresAccountsRef {
-            client: &mut self.client,
-        }
-        .admit_session_token(request, now)
+        self.live()?.admit_session_token(request, now)
     }
 }
 
