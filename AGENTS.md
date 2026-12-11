@@ -39,7 +39,7 @@ Scoped workflows: [`.cursor/skills/`](.cursor/skills/) (`purgatory-implement`, `
 
 - Work from current `DEV` unless a task explicitly requires a temporary branch.
 - `DEV` is the newest development line; feature/fix branches start from `DEV` and merge back into `DEV`.
-- `master` is PROD: stable cuts merged from `DEV` only. Until a distinct stable cut exists, `master` matches `DEV`.
+- `master` is PROD: stable cuts merged from `DEV` only. It trails `DEV` between cuts, so do not assume the two tips match.
 - Root `VERSION` is human-facing `MAJOR.MINOR.PATCH` (see `docs/VERSIONING.md`). Bump it for meaningful code capability or observable fixes, not for trivial one-line or docs-only edits.
 - Delete temporary feature/fix/salvage branches after their useful work is on `DEV` or intentionally rejected/superseded.
 - Before deleting a divergent branch, prove its unique semantic changes are either present on `DEV` or intentionally rejected/superseded.

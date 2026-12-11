@@ -8,8 +8,8 @@ This README is intentionally small. It is the project entry point, not the proje
 
 ## Current
 
-- **Version:** `12.1.15` (root [`VERSION`](VERSION); see [`docs/VERSIONING.md`](docs/VERSIONING.md))
-- **Branches:** `DEV` = newest development; `master` = PROD stable cut (currently same tip as `DEV`)
+- **Version:** `12.1.16` (root [`VERSION`](VERSION); see [`docs/VERSIONING.md`](docs/VERSIONING.md))
+- **Branches:** `DEV` = newest development; `master` = PROD stable cut. `master` trails `DEV`; `git log master..DEV` shows what is not yet promoted.
 - **Phase:** `12.12C` — 12A, 12B, and 12C are accepted; the separate Phase 12 exit remains open
 - **FORGE M:** M4 implementation is merged; GitHub Issue #75 remains open for the recorded manual two-Monster visual smoke and final M4/M5 closeout evidence
 - **FORGE N:** NPC authoring/runtime N10a-N10f complete and merged
@@ -19,7 +19,7 @@ This README is intentionally small. It is the project entry point, not the proje
 - **Main gameplay:** Phase 12 — Character Continuity; accepted [lifecycle](docs/PHASE_12B_LIFECYCLE.md) and [gameplay commands](docs/PHASE_12C_GAMEPLAY.md), under the [PostgreSQL contract](docs/PHASE_12_POSTGRESQL_CONTINUITY_CONTRACT.md). Continuity, isolation, recovery, and measured-load exit gates remain open.
 - **Item Lab V1:** merged with Mob Lab drop authoring and runtime loot. The owner's practice-sword smoke works after icon import. PR #127 isolated the editable-content test fixtures; both the canonical Quality and PostgreSQL CI jobs passed on the repair. Full Item Lab acceptance remains open only for the remaining recorded manual smoke/chooser evidence. See [the current audit](docs/ITEM_LAB_CLOSEOUT_2026-10-03.md).
 - **Dash / learned ability:** authoritative Dash + NPC `GrantAbility` integration restored; Shift activates Dash after it has been granted
-- **Protocol:** v34
+- **Protocol:** v35 (the docs state it once, in [`docs/PROTOCOL.md`](docs/PROTOCOL.md))
 - **Simulation:** server authoritative
 - **Client:** native `winit` + `wgpu`
 - **Networking:** QUIC via Quinn
@@ -139,8 +139,8 @@ Authoritative detail: [`docs/VERSIONING.md`](docs/VERSIONING.md) and ADR-0074.
 
 - `DEV` is the active development branch. Start feature/fix work from `DEV` and merge back into `DEV`.
 - `master` is PROD: the latest stable cut, advanced only by merging from `DEV` when accepted.
-- Until the first distinct stable cut, `master` matches `DEV`.
-- Root `VERSION` is the human-facing `MAJOR.MINOR.PATCH` label (currently `12.1.15`), shared by client and server builds.
+- `master` trails `DEV` between stable cuts; it is not assumed to match `DEV`.
+- Root `VERSION` is the human-facing `MAJOR.MINOR.PATCH` label (currently `12.1.16`), shared by client and server builds.
 - Bump `VERSION` for capability merges, contract changes, important observable fixes, and PROD cuts — not for docs-only, formatting-only, or one-line mechanical edits.
 - Feature/fix/salvage branches are temporary. Delete them after useful work is on `DEV` or explicitly rejected.
 - Cargo package `version` fields remain technical SemVer and stay independent of the human-facing label. Wire `PROTOCOL_VERSION` is independent of both.

@@ -47,7 +47,7 @@ Core direction:
 
 - Version: `0.12.A`
 - Phase marker: `12.12C`
-- Protocol: v34
+- Protocol: v35 (stated once in [PROTOCOL.md](PROTOCOL.md))
 - 12A PostgreSQL foundation: accepted
 - 12B save/load lifecycle: accepted
 - 12C durable gameplay commands: accepted

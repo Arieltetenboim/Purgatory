@@ -9,7 +9,7 @@ The root [`PHASE`](../PHASE) file is the exact gameplay-phase marker. Parallel t
 - **ERA II — Combat & First Playable Loop**
 - **Phase 12 — Character Continuity: 12A–12C accepted; Phase 12 exit open**
 - **Root `PHASE`: `12.12C`**
-- **Version:** `12.1.15` on `DEV` (root [`VERSION`](../VERSION)); `master` is the separate PROD checkpoint — see [`VERSIONING.md`](VERSIONING.md).
+- **Version:** `12.1.16` on `DEV` (root [`VERSION`](../VERSION)); `master` is the separate PROD checkpoint — see [`VERSIONING.md`](VERSIONING.md).
 - **FORGE M:** M4 implementation merged; #75 remains open for manual two-Monster visual/runtime acceptance evidence before final M4/M5 closeout
 - **Character Lab:** current Hub-launched Template V1 / visual-pack authoring path is integrated
 - **Character presentation:** smooth arm + full-body V1 owner-art path on `DEV`
@@ -17,7 +17,7 @@ The root [`PHASE`](../PHASE) file is the exact gameplay-phase marker. Parallel t
 - **Item Lab / loot:** Item Lab V1, Mob Lab drop authoring, and runtime monster loot are integrated; PR #127 isolates two CI fixtures that had coupled runtime tests to editable sword/drop content. The dated Item Lab closeout audit owns the remaining acceptance evidence.
 - **Main gameplay:** 12A–12C are accepted; PR #121 merged at `19f19c2`; Phase 12 exit remains open; the superseded file-writer PR #116 is archived and unmerged
 - **Dash / learned abilities:** authoritative Dash + NPC `GrantAbility` restored; presentation polish continues on `DEV`
-- **Protocol: v34**
+- **Protocol: v35** (stated once in [`PROTOCOL.md`](PROTOCOL.md))
 
 ---
 
@@ -185,7 +185,7 @@ Purpose: turn the proven single-creature PvE fixture into a validated, content-b
 | M4 | Multi-monster runtime identity + presentation + test-arena proof | implementation merged; automated GREEN; manual visual smoke pending; #75 |
 | M5 | Hub integration + v0.1 closeout | Hub integration landed; final closeout waits on #75 acceptance evidence |
 
-The old `forge/mob-lab`, recovered `forge/mob-lab-v01`, M3, and M4 branches are historical reference only. M4's per-entity Monster identity, presentation selection, de-specialization, and per-Monster approach geometry are now on `master`. Issue #75 stays open only because the required manual two-Monster visual/runtime smoke has not been recorded. Continue new FORGE M work from current `master`; do not add unused ability, loot, placement, AI-tree or presentation fields before a real runtime consumer requires them.
+The old `forge/mob-lab`, recovered `forge/mob-lab-v01`, M3, and M4 branches are historical reference only. M4's per-entity Monster identity, presentation selection, de-specialization, and per-Monster approach geometry are now on `master`. Issue #75 stays open only because the required manual two-Monster visual/runtime smoke has not been recorded. Continue new FORGE M work from current `DEV`; do not add unused ability, loot, placement, AI-tree or presentation fields before a real runtime consumer requires them.
 
 ## ART-R — Character ART Integration v1
 
@@ -221,7 +221,7 @@ Current proven path:
 - The current visual pack exposes 14 authored visual parts; runtime skeleton/presentation remains the motion/draw owner. Character Lab does not move gameplay authority into authored art.
 - Authored project/calibration/atlas/visual-pack files are production assets. Do not overwrite current authored art as an incidental tool refactor.
 
-Open work must be scoped from current `master` evidence. Recolor authoring remains a separate tracked direction; broader generic equipment/clothing authoring should reuse the visual-pack/asset-runtime path rather than create a parallel character renderer.
+Open work must be scoped from current `DEV` evidence. Recolor authoring remains a separate tracked direction; broader generic equipment/clothing authoring should reuse the visual-pack/asset-runtime path rather than create a parallel character renderer.
 
 
 ---

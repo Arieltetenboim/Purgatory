@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Character identity and durable character state. PostgreSQL is the durable writer when configured; files remain the pre-cutover source."
+description = "Character identity and durable character state. PostgreSQL is the only durable writer (ADR-0073)."
 
 [dependencies]
 purgatory-common = { path = "../common" }
