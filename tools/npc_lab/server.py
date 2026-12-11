@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 import threading
 import urllib.parse
 import webbrowser
@@ -13,6 +14,9 @@ from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import lab_http_guard
 
 HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
@@ -309,8 +313,17 @@ class NpcLabHandler(SimpleHTTPRequestHandler):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, directory=str(self.web_root), **kwargs)
 
+    # Set by main() only when the operator passes --allow-remote.
+    allow_remote = False
+
     def log_message(self, fmt: str, *args: Any) -> None:
         print(f"[npc-lab] {self.address_string()} - {fmt % args}")
+
+    def parse_request(self) -> bool:
+        # Host / Origin / Content-Type guard for every request and subclass.
+        if not super().parse_request():
+            return False
+        return not lab_http_guard.guard_request(self)
 
     def end_headers(self) -> None:
         self.send_header("Cache-Control", "no-store")
@@ -325,12 +338,7 @@ class NpcLabHandler(SimpleHTTPRequestHandler):
         self.wfile.write(body)
 
     def _read_json_body(self) -> Any:
-        try:
-            length = int(self.headers.get("Content-Length", "0"))
-        except ValueError as exc:
-            raise ValueError("Invalid Content-Length.") from exc
-        if length <= 0 or length > 4 * 1024 * 1024:
-            raise ValueError("Request body is empty or too large.")
+        length = lab_http_guard.parse_content_length(self.headers)
         raw = self.rfile.read(length)
         try:
             return json.loads(raw.decode("utf-8"))
@@ -481,7 +489,16 @@ def main() -> int:
     parser.add_argument("--host", default=HOST)
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--open", action="store_true", help="Open NPC Lab in the default browser")
+    parser.add_argument(
+        "--allow-remote",
+        action="store_true",
+        help="Allow binding a non-loopback --host (unauthenticated; writes repository content)",
+    )
     args = parser.parse_args()
+    try:
+        lab_http_guard.check_bind_host(args.host, args.allow_remote)
+    except ValueError as exc:
+        raise SystemExit(str(exc))
 
     repo_root = args.root.resolve()
     web_root = repo_root / "tools" / "npc_lab" / "web"
@@ -494,6 +511,7 @@ def main() -> int:
     NpcLabHandler.repo_root = repo_root
     NpcLabHandler.web_root = web_root
     NpcLabHandler.authoring_root = authoring_root
+    NpcLabHandler.allow_remote = args.allow_remote
 
     server = ThreadingHTTPServer((args.host, args.port), NpcLabHandler)
     url = f"http://{args.host}:{args.port}/"
