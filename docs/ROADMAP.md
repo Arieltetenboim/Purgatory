@@ -17,7 +17,7 @@ The root [`PHASE`](../PHASE) file is the exact gameplay-phase marker. Parallel t
 - **Item Lab / loot:** Item Lab V1, Mob Lab drop authoring, and runtime monster loot are integrated; PR #127 isolates two CI fixtures that had coupled runtime tests to editable sword/drop content. The dated Item Lab closeout audit owns the remaining acceptance evidence.
 - **Main gameplay:** 12A–12C are accepted; PR #121 merged at `19f19c2`; Phase 12 exit remains open; the superseded file-writer PR #116 is archived and unmerged
 - **Dash / learned abilities:** authoritative Dash + NPC `GrantAbility` restored; presentation polish continues on `DEV`
-- **Protocol: v34**
+- **Protocol: v35** (authoritative: [`PROTOCOL.md`](PROTOCOL.md#version))
 
 ---
 
@@ -139,7 +139,7 @@ These tracks can progress beside the gameplay roadmap. They are deliberately sep
 The N track now has two proven layers:
 
 - **NPC Lab N0-N6b:** authoring, typed conditions/actions, pools, synthetic Test Bench, player-facing preview and compact selection diagnostics are implemented and locally verified.
-- **Runtime N10a-N10f:** the authored model is integrated into the normal server-authoritative game runtime. N10 is complete and merged to `master`.
+- **Runtime N10a-N10f:** the authored model is integrated into the normal server-authoritative game runtime. N10 is complete and merged (originally to `master`; the active line is now `DEV`).
 
 The current runtime contract is [`NPC_DIALOGUE_RUNTIME.md`](NPC_DIALOGUE_RUNTIME.md). Earlier design and slice handoff documents remain historical implementation evidence and should not be used as current-status sources.
 
@@ -185,13 +185,13 @@ Purpose: turn the proven single-creature PvE fixture into a validated, content-b
 | M4 | Multi-monster runtime identity + presentation + test-arena proof | implementation merged; automated GREEN; manual visual smoke pending; #75 |
 | M5 | Hub integration + v0.1 closeout | Hub integration landed; final closeout waits on #75 acceptance evidence |
 
-The old `forge/mob-lab`, recovered `forge/mob-lab-v01`, M3, and M4 branches are historical reference only. M4's per-entity Monster identity, presentation selection, de-specialization, and per-Monster approach geometry are now on `master`. Issue #75 stays open only because the required manual two-Monster visual/runtime smoke has not been recorded. Continue new FORGE M work from current `master`; do not add unused ability, loot, placement, AI-tree or presentation fields before a real runtime consumer requires them.
+The old `forge/mob-lab`, recovered `forge/mob-lab-v01`, M3, and M4 branches are historical reference only. M4's per-entity Monster identity, presentation selection, de-specialization, and per-Monster approach geometry landed on the integration line. Issue #75 stays open only because the required manual two-Monster visual/runtime smoke has not been recorded. Continue new FORGE M work from current `DEV` (see [`VERSIONING.md`](VERSIONING.md)); do not add unused ability, loot, placement, AI-tree or presentation fields before a real runtime consumer requires them.
 
 ## ART-R — Character ART Integration v1
 
 Purpose: integrate authored base-character art through the existing skeleton / Character Presentation / Paper Doll architecture.
 
-The original R1–R5 plan has been **partially overtaken by implementation already on `master`**. Do not execute the old table as if all slices were untouched.
+The original R1–R5 plan has been **partially overtaken by implementation already on the integration line (`DEV`)**. Do not execute the old table as if all slices were untouched.
 
 | Slice | Name | Current evidence |
 |---|---|---|
@@ -210,7 +210,7 @@ The original R1–R5 plan has been **partially overtaken by implementation alrea
 
 Purpose: maintain a near-automatic authoring path from Humanoid v0 artwork to the current client-consumable Character Visual Pack without inventing a second runtime model.
 
-**Current status: integrated on `master`.** The older C1–C8 planning list is superseded by the implemented tool and should not be used as execution status.
+**Current status: integrated (on `DEV`).** The older C1–C8 planning list is superseded by the implemented tool and should not be used as execution status.
 
 Current proven path:
 
@@ -221,7 +221,7 @@ Current proven path:
 - The current visual pack exposes 14 authored visual parts; runtime skeleton/presentation remains the motion/draw owner. Character Lab does not move gameplay authority into authored art.
 - Authored project/calibration/atlas/visual-pack files are production assets. Do not overwrite current authored art as an incidental tool refactor.
 
-Open work must be scoped from current `master` evidence. Recolor authoring remains a separate tracked direction; broader generic equipment/clothing authoring should reuse the visual-pack/asset-runtime path rather than create a parallel character renderer.
+Open work must be scoped from current `DEV` evidence. Recolor authoring remains a separate tracked direction; broader generic equipment/clothing authoring should reuse the visual-pack/asset-runtime path rather than create a parallel character renderer.
 
 
 ---
