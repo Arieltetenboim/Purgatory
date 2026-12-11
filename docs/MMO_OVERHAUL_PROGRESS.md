@@ -313,7 +313,7 @@ None of these ran against the code before its change, except that the existing s
 
 macOS (Darwin 27), cargo 1.100.1, PostgreSQL 18 (Homebrew), 2026-12-11.
 
-- `./scripts/check.sh` on the code of commit `38ad4d2`: exit 0, "PURGATORY quality gate OK". 3253 passed, 0 failed, 112 ignored summed over all cargo test binaries; the shipping-marker step printed "development markers present, shipping build clean" for server and client. Docs and `VERSION` were edited while it ran; see "Final gate" below for the rerun.
+- `./scripts/check.sh` on the code of commit `38ad4d2`: exit 0, "PURGATORY quality gate OK". 3253 passed, 0 failed, 112 ignored summed over all cargo test binaries; the shipping-marker step printed "development markers present, shipping build clean" for server and client. Docs and `VERSION` were edited while it ran, so it was run again on the final tree (commit `339d37a`, docs and `VERSION` included): exit 0, "PURGATORY quality gate OK", 3253 passed, 0 failed, 112 ignored, shipping markers clean.
 - PostgreSQL, database `purgatory_p2_test` on a scratch cluster (not `Purgatory_dev`), `-- --ignored --test-threads=1`:
   - `cargo test --locked -p purgatory-persistence --lib postgres_tests`: 41 passed.
   - `cargo test --locked -p purgatory-server postgres_12c`: 21 passed (plus 1 in the startup binary).
