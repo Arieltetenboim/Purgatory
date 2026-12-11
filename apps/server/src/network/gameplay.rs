@@ -466,10 +466,10 @@ pub struct PlayerBinding {
 /// Accepted and deferred handoffs do not advance it. A failed report does
 /// not advance it. A drop, pickup, equip, or dialogue command is held while
 /// a queued or deferred revision is still above `committed_revision`, then
-/// rewritten to the adopted revision before it is submitted. A command that
-/// was already submitted keeps the revision it carried. A later snapshot at
-/// or below that command result is overtaken and does not move
-/// `committed_revision` again.
+/// rewritten to the adopted revision before it is submitted. Once submitted,
+/// the command keeps its identity, expected revisions, and payload, including
+/// across an unknown-outcome retry. A later snapshot at or below that command
+/// result is overtaken and does not move `committed_revision` again.
 struct SnapshotAdmission {
     queued: VecDeque<u64>,
     deferred: Option<u64>,
@@ -507,6 +507,9 @@ struct DurablePending {
     lease: Option<purgatory_persistence::LeaseAuthority>,
     effect: super::durable_play::DurableEffect,
     reserved: Vec<purgatory_common::ItemInstanceId>,
+    /// Set when the command is handed to the persistence worker. A submitted
+    /// command keeps the identity, expected revisions, and payload it carried.
+    submitted: bool,
 }
 
 struct ReconcileJob {

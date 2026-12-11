@@ -165,7 +165,8 @@ impl GameplayOwner {
             .into_iter()
             .filter_map(|token| {
                 self.align_stored_command(token);
-                let pending = self.durable_pending.get(&token)?;
+                let pending = self.durable_pending.get_mut(&token)?;
+                pending.submitted = true;
                 Some(super::durable_play::DurableSubmit {
                     token,
                     command: pending.command.clone(),
@@ -210,6 +211,9 @@ impl GameplayOwner {
         let Some(pending) = self.durable_pending.get(&token) else {
             return;
         };
+        if pending.submitted {
+            return;
+        }
         let updates: Vec<(CharacterId, u64, u64)> = pending
             .command
             .expected_revisions
@@ -1003,6 +1007,7 @@ impl GameplayOwner {
         self.enqueue_durable(DurablePending {
             command,
             lease: Some(lease),
+            submitted: false,
             effect: super::durable_play::DurableEffect::Drop {
                 connection_id,
                 seq: request.seq,
@@ -1109,6 +1114,7 @@ impl GameplayOwner {
         self.enqueue_durable(DurablePending {
             command,
             lease: Some(lease),
+            submitted: false,
             effect: super::durable_play::DurableEffect::Pickup {
                 connection_id,
                 seq: request.seq,
@@ -1234,6 +1240,7 @@ impl GameplayOwner {
         self.enqueue_durable(DurablePending {
             command,
             lease: Some(lease),
+            submitted: false,
             effect,
             reserved,
         });
@@ -1359,6 +1366,7 @@ impl GameplayOwner {
         self.enqueue_durable(DurablePending {
             command,
             lease: Some(lease),
+            submitted: false,
             effect: super::durable_play::DurableEffect::Dialogue {
                 connection_id,
                 plan,
@@ -1395,6 +1403,7 @@ impl GameplayOwner {
         self.enqueue_durable(DurablePending {
             command,
             lease: Some(lease),
+            submitted: false,
             effect: super::durable_play::DurableEffect::Heard {
                 connection_id,
                 npc_content_id: active.npc_content_id,
@@ -1887,6 +1896,7 @@ impl GameplayOwner {
         self.enqueue_durable(DurablePending {
             command,
             lease: None,
+            submitted: false,
             effect: super::durable_play::DurableEffect::RetireGround { item },
             reserved: vec![item],
         });

@@ -1,7 +1,7 @@
     use purgatory_common::{CharacterId, DevLogin, ItemInstanceId};
     use purgatory_persistence::{
         ChannelClaim, CharacterItemLocation, DurableCommand, ItemContentRule,
-        ItemOwner, LiveDestination, MoveItem, PersistError, PersistenceService, PlaceNewItem,
+        ItemOwner, PersistError, PersistenceService, PlaceNewItem,
         PostgresSettings, SessionAdmission, drop_test_schema,
     };
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -4232,6 +4232,7 @@
             );
             let original_key = staged[0].command.key.clone();
             let original_expected = staged[0].command.expected_revisions.clone();
+            let original_command = staged[0].command.clone();
             let token = staged[0].token;
             let session_before = pg.owner.bindings[&hero.connection].committed_revision;
             let committed = pg
@@ -4265,50 +4266,6 @@
                 .commit_durable_leased(&retry[0].command, retry[0].lease.as_ref());
             let items_after_retry = owned_item_ids(pg, hero.character);
             let revision_after_retry = stored_character(pg, hero.character).persistence_revision;
-            let mut duplicate_probe = String::from("not-run");
-            if retry_key != original_key && items_after_retry.len() == 1 {
-                let item = items_after_retry[0];
-                let revision = revision_after_retry;
-                let moved = pg.service.commit_durable_leased(
-                    &DurableCommand {
-                        key: format!("c0-s1-free-slot-{}", item.raw()),
-                        expected_revisions: vec![(hero.character, revision)],
-                        place_new: Vec::new(),
-                        moves: vec![MoveItem {
-                            item_instance_id: item,
-                            to: LiveDestination::Character {
-                                character_id: hero.character,
-                                location: CharacterItemLocation::Inventory { slot: 1 },
-                            },
-                        }],
-                        retire: Vec::new(),
-                        narrative: Vec::new(),
-                        learned: Vec::new(),
-                        reserved_uses: Vec::new(),
-                    },
-                    Some(&hero.lease),
-                );
-                match moved {
-                    Ok(moved) => {
-                        let next = moved
-                            .revisions
-                            .iter()
-                            .find(|(id, _)| *id == hero.character)
-                            .unwrap()
-                            .1;
-                        let mut probe = retry[0].command.clone();
-                        probe.expected_revisions = vec![(hero.character, next)];
-                        let probed = pg
-                            .service
-                            .commit_durable_leased(&probe, retry[0].lease.as_ref());
-                        duplicate_probe = format!(
-                            "moved_to_slot_1 revision_before_probe={next} probe={probed:?} items={:?}",
-                            owned_item_ids(pg, hero.character)
-                        );
-                    }
-                    Err(err) => duplicate_probe = format!("move failed: {err}"),
-                }
-            }
             let retry_summary = match &retry_result {
                 Ok(result) => format!(
                     "ok minted={:?} revisions={:?}",
@@ -4322,7 +4279,6 @@
                 stored_after_snapshot.health_revision,
                 worker.saved_ids_for_test()
             );
-            eprintln!("C0_S1 duplicate_probe={duplicate_probe}");
             match retry_result {
                 Ok(result) => pg.owner.settle_durable(token, Ok(result)),
                 Err(err) => pg.owner.settle_durable(token, Err(err)),
@@ -4338,18 +4294,46 @@
                 retry_key, original_key,
                 "unknown place_new retry changed command key from {original_key} to {retry_key}; items after commit {items_after_commit:?}, items after retry {items_after_retry:?}"
             );
+            assert_eq!(retry_expected, original_expected);
+            assert_eq!(retry[0].command.place_new, original_command.place_new);
+            assert_eq!(retry[0].command.moves, original_command.moves);
+            assert_eq!(retry[0].command.retire, original_command.retire);
+            assert_eq!(retry[0].command.reserved_uses, original_command.reserved_uses);
             assert_eq!(
                 items_after_retry, items_after_commit,
                 "unknown place_new retry changed owned items from {items_after_commit:?} to {items_after_retry:?}"
             );
             assert_eq!(items_after_retry.len(), 1);
+            assert_eq!(items_after_settle, items_after_commit);
             assert_eq!(items_after_settle.len(), 1);
+            let minted = items_after_commit[0];
+            assert!(
+                pg.owner.world().inventory_contains(hero.actor, minted),
+                "resolved pickup must place the committed item in World"
+            );
+            assert!(
+                pg.owner
+                    .world()
+                    .world_drop_entity_for_item(minted)
+                    .is_none()
+            );
+            assert!(matches!(
+                pg.owner.bindings[&hero.connection].last_pickup_result,
+                Some(ServerItem::PickupAccepted { seq: 1, .. })
+            ));
+            assert_eq!(
+                pg.service.read_item(minted).unwrap().unwrap().owner,
+                ItemOwner::Character {
+                    character_id: hero.character,
+                    location: CharacterItemLocation::Inventory { slot: 0 },
+                }
+            );
+            let _ = revision_after_retry;
         });
     }
 
     /// Session-side observation of retry alignment after a successful snapshot report.
     #[test]
-    #[ignore]
     fn c0_unknown_retry_key_after_successful_snapshot_report() {
         let (mut owner, id, character, item) = revision_owner();
         let persist = super::super::persist::PersistenceHandle::queue_only_for_test(8);
