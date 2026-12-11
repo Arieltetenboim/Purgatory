@@ -713,7 +713,7 @@ pub struct OverlayPass<'a> {
 struct WorldTarget {
     _msaa_texture: Option<wgpu::Texture>,
     /// Kept for test readback of the resolved world image.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(any(not(test), target_os = "macos"), allow(dead_code))]
     color_texture: wgpu::Texture,
     msaa_view: Option<wgpu::TextureView>,
     view: wgpu::TextureView,
@@ -1240,7 +1240,8 @@ impl Renderer {
     }
 
     /// RGBA8 bytes of the resolved world target, top-left origin.
-    #[cfg(test)]
+    /// Only the window-capture test uses it, which cannot run on macOS.
+    #[cfg(all(test, not(target_os = "macos")))]
     pub fn read_world_color(&self) -> Option<(u32, u32, Vec<u8>)> {
         let target = self.world_target.as_ref()?;
         let width = target.size.0;

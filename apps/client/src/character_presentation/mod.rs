@@ -29,7 +29,10 @@ mod preview;
 mod resolve;
 mod skeleton_input;
 mod smooth_arm;
-#[cfg(test)]
+// macOS requires the winit event loop on the main thread and has no
+// `with_any_thread`; libtest runs tests on worker threads, so this window
+// capture cannot run there at all.
+#[cfg(all(test, not(target_os = "macos")))]
 mod smooth_capture;
 mod smooth_chain;
 mod state;
