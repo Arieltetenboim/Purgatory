@@ -1610,8 +1610,10 @@ mod tests {
         let dense = super::arm(SmoothSurface::Skin);
         let selected =
             super::resample_arm(dense, super::PRESENTATION_COLS, super::PRESENTATION_ROWS);
-        let dir = "/opt/cursor/artifacts/character-density";
-        std::fs::create_dir_all(dir).unwrap();
+        // Host-neutral output: the system temp dir, not a machine-specific path.
+        let dir = std::env::temp_dir().join("purgatory-character-density");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.display();
         for (name, degrees, preview, px_per_wu) in [
             ("gameplay_bind", 0.0_f32, 1.15_f32, 720.0 / 13.0),
             ("gameplay_elbow90", 90.0, 1.15, 720.0 / 13.0),
