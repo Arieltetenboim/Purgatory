@@ -5016,3 +5016,538 @@
             let _ = drain_interact(&mut rx);
         });
     }
+
+    fn activate_current_portal(
+        owner: &mut GameplayOwner,
+        connection: ConnectionId,
+        map_authored: &str,
+    ) {
+        let actor = owner.entity_of(connection).expect("actor");
+        let address = owner.world().address_of(actor).expect("address");
+        let portal = find_portal_at(owner, map_authored, "portal.001", address);
+        let x = owner
+            .world()
+            .transform_of(portal)
+            .expect("portal transform")
+            .position[0];
+        assert!(owner.set_player_x(connection, x));
+        owner.apply_input(InputUpdate::PortalActivate {
+            connection_id: connection,
+            target: wire_id(portal),
+        });
+    }
+
+    fn release_portal_reentry(owner: &mut GameplayOwner, connection: ConnectionId) {
+        let epoch = owner.bindings[&connection].input.input_epoch;
+        owner.apply_input(command_update(
+            connection,
+            latch_cmd(epoch, 1, false),
+        ));
+        expire_input_gate(owner);
+    }
+
+    struct C4Owned<'a> {
+        bag: ItemInstanceId,
+        weapon: ItemInstanceId,
+        reward: ItemInstanceId,
+        beat_id: &'a str,
+        damaged: f32,
+    }
+
+    fn assert_owned_character_state(
+        pg: &mut Pg,
+        actor: purgatory_simulation::EntityId,
+        character: CharacterId,
+        owned: C4Owned<'_>,
+        weapon_equipped: bool,
+    ) {
+        let C4Owned {
+            bag,
+            weapon,
+            reward,
+            beat_id,
+            damaged,
+        } = owned;
+        assert!(
+            pg.owner.world().inventory_contains(actor, bag),
+            "inventory item identity must stay on the character"
+        );
+        assert!(
+            pg.owner.world().inventory_contains(actor, reward),
+            "dialogue reward identity must stay on the character"
+        );
+        if weapon_equipped {
+            assert_eq!(
+                pg.owner
+                    .world()
+                    .equipped_instance(actor, purgatory_simulation::EquipmentSlot::Weapon),
+                Some(weapon),
+                "equipped weapon must stay equipped"
+            );
+            assert!(!pg.owner.world().inventory_contains(actor, weapon));
+        } else {
+            assert!(pg.owner.world().inventory_contains(actor, weapon));
+        }
+        assert_eq!(
+            pg.service.read_item(bag).unwrap().unwrap().owner,
+            ItemOwner::Character {
+                character_id: character,
+                location: CharacterItemLocation::Inventory { slot: 1 },
+            }
+        );
+        match pg.service.read_item(reward).unwrap().unwrap().owner {
+            ItemOwner::Character {
+                character_id,
+                location: CharacterItemLocation::Inventory { .. },
+            } if character_id == character => {}
+            other => panic!("reward ownership changed: {other:?}"),
+        }
+        if weapon_equipped {
+            assert_eq!(
+                pg.service.read_item(weapon).unwrap().unwrap().owner,
+                ItemOwner::Character {
+                    character_id: character,
+                    location: CharacterItemLocation::Equipped {
+                        slot: purgatory_persistence::DurableEquipmentSlot::Weapon,
+                    },
+                }
+            );
+        }
+        assert!(
+            pg.owner
+                .narrative
+                .fact(actor, "welcome.workshop.package_at_inn")
+        );
+        assert!(
+            pg.owner
+                .narrative
+                .npc_met(actor, "npc.welcome.traveler_stayed")
+        );
+        let dash = pg
+            .owner
+            .registry
+            .ability("skill.movement.dash")
+            .expect("dash")
+            .id;
+        assert!(pg.owner.world().ability_granted(actor, dash));
+        if weapon_equipped {
+            assert!(pg.owner.world().ability_granted(
+                actor,
+                purgatory_common::ABILITY_PRACTICE_SWORD_STRIKE
+            ));
+        }
+        assert!((live_hp(&pg.owner, actor) - damaged).abs() < 1e-3);
+        let stored = pg.service.read_owned_restore(character).unwrap();
+        assert_eq!(
+            stored.narrative.facts.get("welcome.workshop.package_at_inn"),
+            Some(&true)
+        );
+        assert!(
+            stored
+                .narrative
+                .npcs_met
+                .contains("npc.welcome.traveler_stayed")
+        );
+        assert!(
+            stored
+                .narrative
+                .learned_abilities
+                .contains(&dash.raw().expect("dash id"))
+        );
+        assert!(
+            stored
+                .narrative
+                .dialogue_heard
+                .iter()
+                .any(|(_, beat)| beat == beat_id)
+        );
+        let mut ids: Vec<_> = stored
+            .items
+            .iter()
+            .map(|item| item.item_instance_id)
+            .collect();
+        ids.sort_by_key(|id| id.raw());
+        let mut expected = vec![bag, weapon, reward];
+        expected.sort_by_key(|id| id.raw());
+        assert_eq!(ids, expected, "durable item identities must stay owned");
+    }
+
+    /// Actual portal travel and the existing DEV channel change must keep
+    /// character-owned durable state, a valid restore location, and later
+    /// durable commands in the same session.
+    #[test]
+    #[ignore]
+    fn postgres_12c_c4_portal_and_channel_preserve_character_owned_state() {
+        with_db(|pg| {
+            let mut hero = pg.enter("Mira");
+            let weapon = pg.place_item(&hero, sword(), 0, 1);
+            let bag = pg.place_item(&hero, headwear(), 1, 2);
+            pg.owner.apply_input(InputUpdate::Equip {
+                connection_id: hero.connection,
+                request: EquipRequest {
+                    seq: 1,
+                    slot: purgatory_simulation::EquipmentSlot::Weapon as u8,
+                    item_instance_id: weapon,
+                },
+            });
+            pg.settle_next();
+
+            move_player_to_content(
+                &mut pg.owner,
+                hero.connection,
+                "npc.welcome.traveler_stayed",
+            );
+            let traveler = find_content(&pg.owner, "npc.welcome.traveler_stayed");
+            pg.owner.apply_input(InputUpdate::InteractOpen {
+                connection_id: hero.connection,
+                target: wire_id(traveler),
+            });
+            let active = pg
+                .owner
+                .dialogues
+                .active(hero.actor)
+                .expect("dialogue opened");
+            let session_id = active.session_id;
+            let beat_id = pg
+                .owner
+                .registry
+                .npc_dialogue_by_id(active.npc_content_id)
+                .and_then(|dialogue| dialogue.beat(active.beat_index))
+                .expect("authored beat")
+                .id
+                .clone();
+            let plan = super::super::dialogue::ChoicePlan {
+                accepted: active,
+                choice_index: 0,
+                next: None,
+                actions: vec![
+                    purgatory_content::DialogueAction::GiveItem {
+                        item_authored: "item.package".into(),
+                        quantity: 1,
+                    },
+                    purgatory_content::DialogueAction::SetFact {
+                        fact: "welcome.workshop.package_at_inn".into(),
+                        value: true,
+                    },
+                    purgatory_content::DialogueAction::MarkNpcMet {
+                        npc_authored: "npc.welcome.traveler_stayed".into(),
+                    },
+                    purgatory_content::DialogueAction::GrantAbility {
+                        ability_authored: "skill.movement.dash".into(),
+                    },
+                ],
+            };
+            pg.owner
+                .stage_dialogue(hero.connection, plan, Some(beat_id.clone()));
+            let committed = pg.settle_next();
+            assert_eq!(committed.minted_item_ids.len(), 1);
+            let reward = committed.minted_item_ids[0];
+            pg.owner.apply_input(InputUpdate::InteractClose {
+                connection_id: hero.connection,
+                session_id,
+            });
+            expire_dialogue_reopen_cooldown(&mut pg.owner);
+
+            let _worker = attach_snapshot_worker(pg);
+            assert!(pg.owner.world_mut().apply_damage(hero.actor, 5.0));
+            let damaged = live_hp(&pg.owner, hero.actor);
+            pg.owner.simulate_tick(1.0 / 30.0);
+            let hp_revision = pg.owner.bindings[&hero.connection].persistence_revision;
+            wait_adopted_snapshot(pg, hero.connection, hero.character, hp_revision);
+
+            activate_current_portal(&mut pg.owner, hero.connection, MAP1_AUTHORED);
+            assert_eq!(
+                pg.owner.world().address_of(hero.actor).unwrap().map,
+                purgatory_simulation::MapId::from_raw(2),
+                "portal must arrive on map.map2"
+            );
+            assert_eq!(
+                pg.owner.bindings[&hero.connection].restore.map_authored,
+                MAP2_AUTHORED
+            );
+            assert_eq!(
+                pg.owner.bindings[&hero.connection].restore.point_id,
+                "default"
+            );
+            let portal_revision = pg.owner.bindings[&hero.connection].persistence_revision;
+            wait_adopted_snapshot(pg, hero.connection, hero.character, portal_revision);
+            let row = pg
+                .service
+                .load_owned_character(&pg.login, hero.character)
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.restore.map_authored, MAP2_AUTHORED);
+            assert_eq!(row.restore.point_id, "default");
+            let max = pg.owner.world().health_of(hero.actor).unwrap().max;
+            assert_eq!(
+                row.current_health_milli,
+                Some(purgatory_persistence::health_milli(damaged, max))
+            );
+            assert_owned_character_state(
+                pg,
+                hero.actor,
+                hero.character,
+                C4Owned {
+                    bag,
+                    weapon,
+                    reward,
+                    beat_id: &beat_id,
+                    damaged,
+                },
+                true,
+            );
+
+            expire_input_gate(&mut pg.owner);
+            pg.owner.apply_input(InputUpdate::Unequip {
+                connection_id: hero.connection,
+                request: UnequipRequest {
+                    seq: 2,
+                    slot: purgatory_simulation::EquipmentSlot::Weapon as u8,
+                },
+            });
+            pg.settle_next();
+            assert!(pg.owner.world().inventory_contains(hero.actor, weapon));
+            pg.owner.apply_input(InputUpdate::Equip {
+                connection_id: hero.connection,
+                request: EquipRequest {
+                    seq: 3,
+                    slot: purgatory_simulation::EquipmentSlot::Weapon as u8,
+                    item_instance_id: weapon,
+                },
+            });
+            pg.settle_next();
+            assert_eq!(
+                pg.owner
+                    .world()
+                    .equipped_instance(hero.actor, purgatory_simulation::EquipmentSlot::Weapon),
+                Some(weapon)
+            );
+
+            let character = hero.character;
+            commit_logout(pg, &hero);
+            hero = restart(pg, character);
+            assert_eq!(
+                pg.owner.bindings[&hero.connection].restore.map_authored,
+                MAP2_AUTHORED
+            );
+            assert_eq!(
+                pg.owner.bindings[&hero.connection].restore.point_id,
+                "default"
+            );
+            assert_eq!(
+                pg.owner.world().address_of(hero.actor).unwrap().map,
+                purgatory_simulation::MapId::from_raw(2)
+            );
+            assert_eq!(
+                pg.owner
+                    .world()
+                    .transform_of(hero.actor)
+                    .unwrap()
+                    .position,
+                authored_default(&pg.owner, MAP2_AUTHORED),
+                "portal restore must land on the map.map2 default point"
+            );
+            assert_owned_character_state(
+                pg,
+                hero.actor,
+                hero.character,
+                C4Owned {
+                    bag,
+                    weapon,
+                    reward,
+                    beat_id: &beat_id,
+                    damaged,
+                },
+                true,
+            );
+            let _worker = attach_snapshot_worker(pg);
+            pg.owner.apply_input(InputUpdate::Unequip {
+                connection_id: hero.connection,
+                request: UnequipRequest {
+                    seq: 1,
+                    slot: purgatory_simulation::EquipmentSlot::Weapon as u8,
+                },
+            });
+            pg.settle_next();
+            pg.owner.apply_input(InputUpdate::Equip {
+                connection_id: hero.connection,
+                request: EquipRequest {
+                    seq: 2,
+                    slot: purgatory_simulation::EquipmentSlot::Weapon as u8,
+                    item_instance_id: weapon,
+                },
+            });
+            pg.settle_next();
+
+            let map_before_channel = pg.owner.world().address_of(hero.actor).unwrap().map;
+            pg.owner.apply_input(InputUpdate::DevSetChannel {
+                connection_id: hero.connection,
+                channel: 1,
+            });
+            let after_channel = pg.owner.world().address_of(hero.actor).unwrap();
+            assert_eq!(after_channel.map, map_before_channel);
+            assert_eq!(
+                after_channel.channel,
+                purgatory_simulation::ChannelId::from_raw(1)
+            );
+            assert_eq!(
+                pg.owner.bindings[&hero.connection].restore.map_authored,
+                MAP2_AUTHORED
+            );
+            assert_owned_character_state(
+                pg,
+                hero.actor,
+                hero.character,
+                C4Owned {
+                    bag,
+                    weapon,
+                    reward,
+                    beat_id: &beat_id,
+                    damaged,
+                },
+                true,
+            );
+
+            expire_input_gate(&mut pg.owner);
+            pg.owner.apply_input(InputUpdate::Drop {
+                connection_id: hero.connection,
+                request: DropRequest {
+                    seq: 1,
+                    item_instance_id: bag,
+                },
+            });
+            pg.settle_next();
+            assert!(!pg.owner.world().inventory_contains(hero.actor, bag));
+            assert!(pg.owner.world().world_drop_entity_for_item(bag).is_some());
+            pg.owner.apply_input(InputUpdate::Unequip {
+                connection_id: hero.connection,
+                request: UnequipRequest {
+                    seq: 3,
+                    slot: purgatory_simulation::EquipmentSlot::Weapon as u8,
+                },
+            });
+            pg.settle_next();
+            pg.owner.apply_input(InputUpdate::Equip {
+                connection_id: hero.connection,
+                request: EquipRequest {
+                    seq: 4,
+                    slot: purgatory_simulation::EquipmentSlot::Weapon as u8,
+                    item_instance_id: weapon,
+                },
+            });
+            pg.settle_next();
+
+            release_portal_reentry(&mut pg.owner, hero.connection);
+            activate_current_portal(&mut pg.owner, hero.connection, MAP2_AUTHORED);
+            let returned = pg.owner.world().address_of(hero.actor).unwrap();
+            assert_eq!(returned.map, purgatory_simulation::MapId::from_raw(1));
+            assert_eq!(
+                returned.channel,
+                purgatory_simulation::ChannelId::from_raw(1),
+                "portal travel must keep the current channel"
+            );
+            let return_revision = pg.owner.bindings[&hero.connection].persistence_revision;
+            wait_adopted_snapshot(pg, hero.connection, hero.character, return_revision);
+            assert_eq!(
+                pg.owner.bindings[&hero.connection].restore.map_authored,
+                MAP1_AUTHORED
+            );
+            let row = pg
+                .service
+                .load_owned_character(&pg.login, hero.character)
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.restore.map_authored, MAP1_AUTHORED);
+            assert_eq!(row.restore.point_id, "default");
+            assert_eq!(
+                row.current_health_milli,
+                Some(purgatory_persistence::health_milli(damaged, max))
+            );
+            assert_eq!(
+                pg.owner
+                    .world()
+                    .equipped_instance(hero.actor, purgatory_simulation::EquipmentSlot::Weapon),
+                Some(weapon)
+            );
+            assert!(pg.owner.world().inventory_contains(hero.actor, reward));
+            assert!(!pg.owner.world().inventory_contains(hero.actor, bag));
+            assert!(
+                pg.owner
+                    .narrative
+                    .fact(hero.actor, "welcome.workshop.package_at_inn")
+            );
+            assert!((live_hp(&pg.owner, hero.actor) - damaged).abs() < 1e-3);
+
+            let character = hero.character;
+            commit_logout(pg, &hero);
+            let restored = restart(pg, character);
+            assert_eq!(
+                pg.owner.bindings[&restored.connection].restore.map_authored,
+                MAP1_AUTHORED
+            );
+            assert_eq!(
+                pg.owner.bindings[&restored.connection].restore.point_id,
+                "default"
+            );
+            assert_eq!(
+                pg.owner.world().address_of(restored.actor).unwrap().map,
+                purgatory_simulation::MapId::from_raw(1)
+            );
+            assert_eq!(
+                pg.owner.world().address_of(restored.actor).unwrap().channel,
+                purgatory_simulation::ChannelId::DEFAULT,
+                "restore placement uses the default channel"
+            );
+            let expected = authored_default(&pg.owner, MAP1_AUTHORED);
+            let position = pg
+                .owner
+                .world()
+                .transform_of(restored.actor)
+                .unwrap()
+                .position;
+            assert_eq!(position, expected, "restore must land on the authored default point");
+            assert_eq!(
+                pg.owner
+                    .world()
+                    .equipped_instance(restored.actor, purgatory_simulation::EquipmentSlot::Weapon),
+                Some(weapon)
+            );
+            assert!(pg.owner.world().inventory_contains(restored.actor, reward));
+            assert!(!pg.owner.world().inventory_contains(restored.actor, bag));
+            assert!(
+                pg.owner
+                    .narrative
+                    .fact(restored.actor, "welcome.workshop.package_at_inn")
+            );
+            assert!(
+                pg.owner
+                    .narrative
+                    .npc_met(restored.actor, "npc.welcome.traveler_stayed")
+            );
+            let dash = pg
+                .owner
+                .registry
+                .ability("skill.movement.dash")
+                .expect("dash")
+                .id;
+            assert!(pg.owner.world().ability_granted(restored.actor, dash));
+            assert!((live_hp(&pg.owner, restored.actor) - damaged).abs() < 1e-3);
+            match pg.service.read_item(weapon).unwrap().unwrap().owner {
+                ItemOwner::Character {
+                    character_id,
+                    location:
+                        CharacterItemLocation::Equipped {
+                            slot: purgatory_persistence::DurableEquipmentSlot::Weapon,
+                        },
+                } if character_id == character => {}
+                other => panic!("equipped weapon was not restored: {other:?}"),
+            }
+            match pg.service.read_item(reward).unwrap().unwrap().owner {
+                ItemOwner::Character {
+                    character_id,
+                    location: CharacterItemLocation::Inventory { .. },
+                } if character_id == character => {}
+                other => panic!("reward identity was not restored: {other:?}"),
+            }
+        });
+    }

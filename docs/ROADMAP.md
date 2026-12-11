@@ -121,6 +121,12 @@ C3 keeps owner-private ability grants on the same bounded retry used for
 inventory baselines. A grant baseline that cannot enter a full interact
 channel is retried with the current authoritative grant set.
 
+C4 records that existing portal travel and the current channel change keep
+character-owned items, equipment, learned abilities, NPC facts, persisted
+HP, and a valid restore location. See
+[`PHASE_12_C4_MAP_CHANNEL.md`](PHASE_12_C4_MAP_CHANNEL.md). This is not a
+Phase 12 exit.
+
 The owner-private outcome queue stays capped at 32. Queued outcomes are not
 dropped to make room. The next outcome that cannot be queued is held in one
 recovery slot, player actions stop, and the session is not treated as
