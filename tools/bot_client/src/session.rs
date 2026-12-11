@@ -603,7 +603,10 @@ fn us(d: Duration) -> u64 {
     u64::try_from(d.as_micros()).unwrap_or(u64::MAX)
 }
 
-async fn write_client_control(send: &mut SendStream, msg: &ClientControl) -> Result<(), String> {
+pub(crate) async fn write_client_control(
+    send: &mut SendStream,
+    msg: &ClientControl,
+) -> Result<(), String> {
     let payload = encode_client_control(msg).map_err(|e| format!("encode: {e}"))?;
     let frame = encode_frame(&payload).map_err(|e| format!("frame: {e}"))?;
     send.write_all(&frame).await.map_err(|e| match e {
@@ -613,7 +616,7 @@ async fn write_client_control(send: &mut SendStream, msg: &ClientControl) -> Res
     })
 }
 
-async fn read_server_control(recv: &mut RecvStream) -> Result<ServerControl, String> {
+pub(crate) async fn read_server_control(recv: &mut RecvStream) -> Result<ServerControl, String> {
     let mut prefix = [0u8; 4];
     recv.read_exact(&mut prefix)
         .await

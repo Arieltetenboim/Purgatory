@@ -6,6 +6,7 @@
 pub mod aggregate;
 pub mod behavior;
 pub mod cert;
+pub mod channel_soak;
 pub mod classify;
 pub mod cli;
 pub mod controller;
