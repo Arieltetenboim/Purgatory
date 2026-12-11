@@ -791,6 +791,35 @@ pub enum EnterError {
     AuthorityLost,
 }
 
+/// Undoes a reconnect hold whose handoff never reached the reconnecting task
+/// because that task was dropped while waiting for the owner's reply.
+struct PendingReconnectReply {
+    tx: GameplayTx,
+    rx: Option<tokio::sync::oneshot::Receiver<Result<ReconnectHandoff, EnterError>>>,
+}
+
+impl Drop for PendingReconnectReply {
+    fn drop(&mut self) {
+        let Some(mut rx) = self.rx.take() else {
+            return;
+        };
+        // Closing first makes this race-free: either the owner already sent
+        // the handoff and it is read below, or its send now fails and the
+        // owner aborts the hold itself.
+        rx.close();
+        if let Ok(Ok((connection_id, _, _))) = rx.try_recv()
+            && !self.tx.try_abort_reconnect(connection_id)
+        {
+            let tx = self.tx.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = tx.abort_reconnect(connection_id, None).await;
+                });
+            }
+        }
+    }
+}
+
 /// The held session's connection, its lease, and the final snapshot that the
 /// reconnecting task saves under that lease before it supersedes.
 pub type ReconnectHandoff = (
@@ -1133,7 +1162,16 @@ impl GameplayTx {
             })
             .await
             .map_err(|_| ())?;
-        rx.await.map_err(|_| ())
+        let mut pending = PendingReconnectReply {
+            tx: self.clone(),
+            rx: Some(rx),
+        };
+        let rx = pending.rx.as_mut().expect("reply receiver present");
+        let reply = rx.await.map_err(|_| ());
+        // The handoff reached the caller, which arms its own ReconnectHold
+        // before its next await.
+        pending.rx = None;
+        reply
     }
 
     /// Remove the held binding after its lease was superseded. `false` means
@@ -3170,9 +3208,10 @@ impl GameplayOwner {
                     character_id,
                     reply,
                 } => {
-                    // If the reconnecting task was dropped before it got the
-                    // handoff, no ReconnectHold guard exists to undo the
-                    // hold; release it here so the old session resumes.
+                    // If the reconnecting task is already gone, nobody will
+                    // undo the hold; release it so the old session resumes.
+                    // (A task dropped after this send is covered by
+                    // PendingReconnectReply.)
                     if let Err(Ok((connection_id, _, _))) =
                         reply.send(self.stop_for_reconnect(character_id))
                     {
@@ -6612,6 +6651,35 @@ mod tests {
                 reply,
             })
             .unwrap();
+        owner.drain(&mut lifecycle_rx, &mut input_rx);
+        assert_eq!(owner.entity_of(connection), Some(entity));
+        assert!(!owner.player_actions_blocked(connection));
+        assert!(owner.begin_durable(connection));
+    }
+
+    #[test]
+    fn a_reconnect_dropped_after_the_reply_was_sent_releases_the_hold() {
+        let mut owner = GameplayOwner::new();
+        let character = PersistentCharacter::new_default(CharacterId::from_raw(7));
+        let connection = ConnectionId::from_raw(1);
+        owner
+            .enter(connection, character.clone(), None, None)
+            .unwrap();
+        owner.set_authority(connection, test_lease(character.character_id, 1));
+        let entity = owner.entity_of(connection).unwrap();
+        let (lifecycle, mut lifecycle_rx) = tokio::sync::mpsc::channel(4);
+        let (input, mut input_rx) = tokio::sync::mpsc::channel(4);
+        let tx = GameplayTx { lifecycle, input };
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        {
+            let mut task = std::pin::pin!(tx.stop_for_reconnect(character.character_id));
+            // The command is queued and the task waits for the reply.
+            assert!(task.as_mut().poll(&mut cx).is_pending());
+            // The owner holds the binding and sends the handoff successfully.
+            owner.drain(&mut lifecycle_rx, &mut input_rx);
+            assert!(owner.player_actions_blocked(connection));
+            // The task is dropped before it reads the reply.
+        }
         owner.drain(&mut lifecycle_rx, &mut input_rx);
         assert_eq!(owner.entity_of(connection), Some(entity));
         assert!(!owner.player_actions_blocked(connection));
