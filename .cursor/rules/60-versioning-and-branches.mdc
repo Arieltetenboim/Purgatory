@@ -11,7 +11,7 @@ Authoritative detail: `docs/VERSIONING.md`, ADR-0074. Do not copy volatile versi
 
 - `DEV` — active development. Newest integrated work. Feature/fix branches start from `DEV` and merge back into `DEV`.
 - `master` — PROD stable checkpoint. Advance only by merging from `DEV` when the owner accepts a stable cut.
-- Until a distinct stable cut exists, `master` may match `DEV`.
+- `master` moves only on an accepted stable cut, so it normally lags `DEV`. Do not assume the tips are equal.
 - Temporary feature/fix/salvage branches are deleted after their useful work is on `DEV` or explicitly rejected.
 - Do not treat the retired `DEVELOPMENT` checkpoint name as a live development line.
 
