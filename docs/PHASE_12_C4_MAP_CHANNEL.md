@@ -52,7 +52,8 @@ No production defect was confirmed on the portal or existing channel paths. Char
 - Debug `DevTransition` moves the live character to another map and leaves the previous restore intent unchanged. A later logout therefore restores the earlier map. That debug path is not the player portal transition.
 - Channel identity is runtime placement. Login restores the default channel.
 - This slice does not claim normal-client visual proof, multi-process channel topology, or a Phase 12 exit.
-- Long ability cooldowns across logout remain an open Phase 12 policy.
+- Ability cooldown continuity across logout/restart is accepted in
+  [`PHASE_12_C7_COOLDOWN_CONTINUITY.md`](PHASE_12_C7_COOLDOWN_CONTINUITY.md).
 
 ## Persistence impact
 

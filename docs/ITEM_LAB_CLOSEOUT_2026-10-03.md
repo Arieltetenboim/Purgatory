@@ -85,7 +85,8 @@ protocol-31 statements are corrected by this consolidation.
    historical checklist again.
 2. Finish the Phase 12 exit: owner-private baseline/resync and failure
    visibility, two-character isolation, a database backup/restore rehearsal,
-   representative measured load, and an explicit long-cooldown policy.
+   representative measured load, and an explicit long-cooldown policy
+   (later accepted in `PHASE_12_C7_COOLDOWN_CONTINUITY.md`).
 3. Then scope a small Quest V1 using the existing NPC dialogue, Item Lab,
    monster drops, and the same acknowledged PostgreSQL transaction boundary.
    A starter collect-and-turn-in quest is a useful first vertical slice.
