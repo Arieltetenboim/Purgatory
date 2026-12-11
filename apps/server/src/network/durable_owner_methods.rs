@@ -1544,11 +1544,20 @@ impl GameplayOwner {
                 self.track_ground(item, origin);
                 Ok(item)
             }
-            Err(ItemRuntimeError::SpawnFailed) => {
-                self.id_pool.push_front(item);
-                Err(ItemRuntimeError::SpawnFailed)
+            Err(ItemRuntimeError::DuplicateInstance(duplicate)) => {
+                // The id is already live in World, so it cannot be spent here.
+                // It is not returned to the pool; an unspent reserved id is a
+                // valid gap and is never reused.
+                eprintln!(
+                    "PURGATORY reserved item id discarded: already live in World item={duplicate}"
+                );
+                Err(ItemRuntimeError::DuplicateInstance(duplicate))
             }
-            Err(err) => Err(err),
+            Err(err) => {
+                // Nothing was manifested, so the reserved id is still unspent.
+                self.id_pool.push_front(item);
+                Err(err)
+            }
         }
     }
 
@@ -1730,15 +1739,24 @@ impl GameplayOwner {
                         blocked = true;
                         break;
                     }
+                    Err(ItemRuntimeError::DuplicateInstance(_)) => {
+                        // That id was discarded; the same row retries with the
+                        // next pooled id. An empty pool ends in SpawnFailed.
+                        continue;
+                    }
                     Err(error) => {
-                        self.loot_allocation_deferred =
-                            self.loot_allocation_deferred.saturating_add(1);
+                        // The row itself cannot be manifested (for example an
+                        // invalid quantity). Retrying it would block every later
+                        // plan, so only this row is abandoned. Its id went back
+                        // to the pool.
+                        self.pending_loot[index].remaining.remove(0);
+                        self.loot_abandoned = self.loot_abandoned.saturating_add(1);
                         println!(
-                            "MONSTER_LOOT deferred killer={killer} remaining={} reason={error:?}",
+                            "MONSTER_LOOT abandoned killer={killer} definition={} quantity={} remaining={} reason={error:?}",
+                            drop.item,
+                            drop.quantity,
                             self.pending_loot[index].remaining.len()
                         );
-                        blocked = true;
-                        break;
                     }
                 }
             }
@@ -1821,25 +1839,49 @@ impl GameplayOwner {
             return;
         }
         self.ground_wake_ops = 0;
+        // Each deferred entry is visited at most once per wake: an item that is
+        // still reserved goes back to the tail and must not be popped again in
+        // this wake. Newly due ground keeps at least half of the budget, so a
+        // pickup that stays pending (for example during a database outage with
+        // an unknown outcome) cannot starve every other expiry.
+        let mut unvisited = self.ground_deferred.len();
+        let first = unvisited.min(GROUND_RETIRE_BATCH / 2);
+        self.promote_deferred_ground(first, &mut unvisited);
         while (self.ground_wake_ops as usize) < GROUND_RETIRE_BATCH {
-            let item = if let Some(item) = self.ground_deferred.pop_front() {
-                self.ground_wake_ops = self.ground_wake_ops.saturating_add(1);
-                if !self.ground_deferred_member.remove(&item) {
-                    continue;
-                }
-                item
-            } else if let Some(item) = self.pop_due_ground() {
-                self.ground_wake_ops = self.ground_wake_ops.saturating_add(1);
-                item
-            } else {
+            let Some(item) = self.pop_due_ground() else {
                 break;
             };
-            if self.reserved_items.contains(&item) {
-                self.defer_ground(item);
+            self.ground_wake_ops = self.ground_wake_ops.saturating_add(1);
+            self.promote_ground_item(item);
+        }
+        let rest = GROUND_RETIRE_BATCH.saturating_sub(self.ground_wake_ops as usize);
+        self.promote_deferred_ground(rest.min(unvisited), &mut unvisited);
+    }
+
+    /// Visit up to `limit` entries from the head of the deferred queue.
+    /// `unvisited` counts entries that were queued before this wake and have
+    /// not been visited yet.
+    fn promote_deferred_ground(&mut self, limit: usize, unvisited: &mut usize) {
+        for _ in 0..limit {
+            let Some(item) = self.ground_deferred.pop_front() else {
+                *unvisited = 0;
+                return;
+            };
+            *unvisited = unvisited.saturating_sub(1);
+            self.ground_wake_ops = self.ground_wake_ops.saturating_add(1);
+            if !self.ground_deferred_member.remove(&item) {
                 continue;
             }
-            let _ = self.expire_one(item);
+            self.promote_ground_item(item);
         }
+    }
+
+    fn promote_ground_item(&mut self, item: purgatory_common::ItemInstanceId) {
+        if self.reserved_items.contains(&item) {
+            self.defer_ground(item);
+            return;
+        }
+        let _ = self.expire_one(item);
     }
 
     fn defer_ground(&mut self, item: purgatory_common::ItemInstanceId) {

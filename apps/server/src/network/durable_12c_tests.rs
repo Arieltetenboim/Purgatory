@@ -1694,6 +1694,118 @@
     }
 
     #[test]
+    fn a_reserved_deferred_item_does_not_stall_other_ground_expiry() {
+        let mut owner = GameplayOwner::new();
+        fund_ids(&mut owner, 82_500, 2);
+        let killer = CharacterId::from_raw(210);
+        let address = purgatory_common::WorldAddress::DEV;
+        let held = owner
+            .manifest_monster_loot(killer, address, [0.0, 1.0], sword(), 1)
+            .unwrap();
+        owner.advance_ground_clock(Duration::from_secs(10));
+        let free = owner
+            .manifest_monster_loot(killer, address, [0.0, 1.0], sword(), 1)
+            .unwrap();
+        owner.reserved_items.insert(held);
+        owner.advance_ground_clock(Duration::from_secs(195));
+        let _ = owner.take_durable_commits();
+        assert!(
+            owner.ground_deferred_member.contains(&held),
+            "setup: the reserved item is waiting on the deferred queue"
+        );
+        owner.advance_ground_clock(Duration::from_secs(10));
+        settle_ground_retires(&mut owner);
+        assert!(
+            owner.world().world_drop_entity_for_item(held).is_some(),
+            "a pending pickup keeps its ground item"
+        );
+        assert!(
+            owner.world().world_drop_entity_for_item(free).is_none(),
+            "a reserved deferred item must not starve another due item"
+        );
+        assert!(owner.ground_wake_ops as usize <= GROUND_RETIRE_BATCH);
+    }
+
+    #[test]
+    fn a_loot_row_that_cannot_manifest_returns_its_id_and_does_not_block_the_queue() {
+        let mut owner = GameplayOwner::new();
+        fund_ids(&mut owner, 82_700, 2);
+        let killer = CharacterId::from_raw(211);
+        let address = purgatory_common::WorldAddress::DEV;
+        owner.pending_loot.push_back(PendingMonsterLoot {
+            killer,
+            address,
+            position: [0.0, 1.0],
+            remaining: vec![
+                purgatory_content::RolledMonsterDrop {
+                    item: sword(),
+                    quantity: 0,
+                },
+                purgatory_content::RolledMonsterDrop {
+                    item: sword(),
+                    quantity: 1,
+                },
+            ],
+        });
+        owner.pending_loot.push_back(PendingMonsterLoot {
+            killer,
+            address,
+            position: [0.0, 1.0],
+            remaining: vec![purgatory_content::RolledMonsterDrop {
+                item: sword(),
+                quantity: 1,
+            }],
+        });
+        owner.flush_pending_monster_loot();
+        assert_eq!(
+            owner.pending_loot_len(),
+            0,
+            "an unmanifestable row is abandoned instead of blocking every later plan"
+        );
+        assert_eq!(owner.loot_abandoned_count(), 1);
+        assert!(
+            owner.id_pool.is_empty(),
+            "the id taken for the bad row went back to the pool and was spent by a valid row"
+        );
+        assert_eq!(owner.reserved_visible.len(), 2);
+    }
+
+    #[test]
+    fn a_duplicate_reserved_id_is_discarded_and_the_drop_uses_the_next_id() {
+        let mut owner = GameplayOwner::new();
+        let connection = ConnectionId::from_raw(212);
+        owner.attach(connection);
+        let actor = owner.entity_of(connection).unwrap();
+        let killer = CharacterId::from_raw(212);
+        let address = owner.world().address_of(actor).unwrap();
+        let taken = purgatory_common::ItemInstanceId::from_raw(82_800);
+        owner
+            .world_mut()
+            .restore_inventory_item(actor, taken, sword(), 1, 1, 0)
+            .unwrap();
+        let next = purgatory_common::ItemInstanceId::from_raw(82_801);
+        owner.id_pool.push_back(taken);
+        owner.id_pool.push_back(next);
+        owner.pending_loot.push_back(PendingMonsterLoot {
+            killer,
+            address,
+            position: [0.0, 1.0],
+            remaining: vec![purgatory_content::RolledMonsterDrop {
+                item: sword(),
+                quantity: 1,
+            }],
+        });
+        owner.flush_pending_monster_loot();
+        assert_eq!(owner.pending_loot_len(), 0);
+        assert!(owner.world().world_drop_entity_for_item(next).is_some());
+        assert!(
+            !owner.id_pool.contains(&taken),
+            "an id that is already live in World is not put back in the pool"
+        );
+        assert!(owner.world().inventory_contains(actor, taken));
+    }
+
+    #[test]
     fn removing_one_ground_item_does_not_scan_its_deadline_bucket() {
         let mut owner = GameplayOwner::new();
         fund_ids(&mut owner, 83_000, 64);
