@@ -9,7 +9,7 @@ The root [`PHASE`](../PHASE) file is the exact gameplay-phase marker. Parallel t
 - **ERA II — Combat & First Playable Loop**
 - **Phase 12 — Character Continuity: 12A–12C accepted; Phase 12 exit open**
 - **Root `PHASE`: `12.12C`**
-- **Version:** `12.1.15` on `DEV` (root [`VERSION`](../VERSION)); `master` is the separate PROD checkpoint — see [`VERSIONING.md`](VERSIONING.md).
+- **Version:** `12.1.19` on `DEV` (root [`VERSION`](../VERSION)); `master` is the separate PROD checkpoint — see [`VERSIONING.md`](VERSIONING.md).
 - **FORGE M:** M4 implementation merged; #75 remains open for manual two-Monster visual/runtime acceptance evidence before final M4/M5 closeout
 - **Character Lab:** current Hub-launched Template V1 / visual-pack authoring path is integrated
 - **Character presentation:** smooth arm + full-body V1 owner-art path on `DEV`
@@ -114,9 +114,50 @@ and 12C the accepted existing-gameplay integration. Normal-client reconnect,
 clean restart, committed-state crash recovery, and same-session HP/portal then
 item actions were observed. Phase 12 exit still requires owner-private
 baseline/resync and failure visibility, two-character isolation, database
-recovery/backup rehearsal, measured load, and a long-cooldown policy. Live
-Quests, progression, currency, Trade and production authentication remain
-separately scoped. Do not call Phase 12 GREEN yet.
+recovery/backup rehearsal, and measured-load review against the exit bar.
+Measured load evidence for the existing persistence path is recorded in C6
+and is not a capacity claim. The long-cooldown continuity policy is accepted
+in C7. Live Quests, progression, currency, Trade and production authentication
+remain separately scoped. Do not call Phase 12 GREEN yet.
+C3 keeps owner-private ability grants on the same bounded retry used for
+inventory baselines. A grant baseline that cannot enter a full interact
+channel is retried with the current authoritative grant set.
+
+C4 records that existing portal travel and the current channel change keep
+character-owned items, equipment, learned abilities, NPC facts, persisted
+HP, and a valid restore location. See
+[`PHASE_12_C4_MAP_CHANNEL.md`](PHASE_12_C4_MAP_CHANNEL.md). This is not a
+Phase 12 exit.
+
+C5 records a disposable `pg_dump` backup and verified restore of committed
+character state, including recognition of a backup that lacks a later
+acknowledged command. See
+[`PHASE_12_C5_BACKUP_RESTORE.md`](PHASE_12_C5_BACKUP_RESTORE.md). This is
+not a Phase 12 exit and not production disaster-recovery certification.
+
+C6 records a bounded measured persistence load at 1, 8, and 32 active
+characters against disposable PostgreSQL, including durable command latency,
+`simulate_tick` timing versus the 33.33 ms wall interval, save-queue
+pressure/recovery, and acknowledged-command integrity. See
+[`PHASE_12_C6_MEASURED_LOAD.md`](PHASE_12_C6_MEASURED_LOAD.md). This is not a
+Phase 12 exit and not a production capacity claim.
+
+C7 accepts the cooldown continuity policy: logout must not create an
+unintended cooldown-reset advantage; ordinary respawn and map/channel
+transitions keep ability cooldowns; long cooldowns that must survive
+restart require durable wall-clock expiry before those abilities ship;
+short combat cooldowns stay runtime-only unless gameplay or an exploit
+requires otherwise. Current authored abilities (≤2 s) do not violate the
+policy. See
+[`PHASE_12_C7_COOLDOWN_CONTINUITY.md`](PHASE_12_C7_COOLDOWN_CONTINUITY.md).
+This is not a Phase 12 exit and does not add cooldown persistence.
+
+The owner-private outcome queue stays capped at 32. Queued outcomes are not
+dropped to make room. The next outcome that cannot be queued is held in one
+recovery slot, player actions stop, and the session is not treated as
+synchronized until the retained outcomes and current inventory and ability
+baselines are delivered. A further outcome while that slot is occupied stops
+the session instead of discarding a retained outcome.
 
 ---
 

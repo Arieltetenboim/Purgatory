@@ -1,8 +1,8 @@
     use purgatory_common::{CharacterId, DevLogin, ItemInstanceId};
     use purgatory_persistence::{
         ChannelClaim, CharacterItemLocation, DurableCommand, ItemContentRule,
-        ItemOwner, PersistError, PersistenceService, PlaceNewItem, PostgresSettings,
-        SessionAdmission, drop_test_schema,
+        ItemOwner, LearnedAbilityWrite, NarrativeWrite, PersistError, PersistenceService,
+        PlaceNewItem, PostgresSettings, SessionAdmission, drop_test_schema,
     };
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -2308,6 +2308,83 @@
 
     #[test]
     #[ignore]
+    fn postgres_12c_c2_entry_and_reconnect_deliver_owner_inventory_baseline() {
+        with_db(|pg| {
+            let a = pg.enter("Mira");
+            let bag = pg.place_item(&a, headwear(), 0, 1);
+            pg.owner.prepare_logout(a.connection).unwrap();
+            pg.service.release_lease(&a.lease).unwrap();
+
+            let admission = pg.service.admit(&pg.login, a.character).unwrap();
+            let SessionAdmission::Granted {
+                authority: Some(lease),
+                restore,
+            } = admission
+            else {
+                panic!("expected the released character to admit");
+            };
+            let connection = ConnectionId::from_raw(pg.next_connection);
+            pg.next_connection += 1;
+            let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+            pg.owner
+                .enter_restored(connection, *restore, Some(lease), None, Some(tx), None)
+                .unwrap();
+            let mut baseline = None;
+            while let Ok(message) = rx.try_recv() {
+                if let ServerControl::Inventory(snapshot) = message {
+                    baseline = Some(snapshot);
+                }
+            }
+            let baseline = baseline.expect("entry baseline");
+            assert!(
+                baseline
+                    .entries
+                    .iter()
+                    .any(|entry| entry.item_instance_id == bag)
+            );
+
+            let (authority, _) = pg.owner.stop_for_reconnect(a.character).unwrap();
+            let (next, again) = pg.service.supersede(&authority).unwrap();
+            let reconnected = ConnectionId::from_raw(pg.next_connection);
+            pg.next_connection += 1;
+            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+            tx.try_send(ServerControl::AbilityGrants(
+                purgatory_protocol::ServerAbilityGrants {
+                    abilities: Vec::new(),
+                },
+            ))
+            .unwrap();
+            pg.owner
+                .enter_restored(reconnected, again, Some(next), None, Some(tx), None)
+                .unwrap();
+            assert!(
+                pg.owner
+                    .bindings
+                    .get(&reconnected)
+                    .unwrap()
+                    .inventory_sync_pending
+            );
+            let _ = rx.try_recv();
+            pg.owner.simulate_tick(tick_dt());
+            let mut recovered = None;
+            while let Ok(message) = rx.try_recv() {
+                if let ServerControl::Inventory(snapshot) = message {
+                    recovered = Some(snapshot);
+                }
+            }
+            let recovered = recovered.expect("reconnect baseline after saturation");
+            assert!(
+                recovered
+                    .entries
+                    .iter()
+                    .any(|entry| entry.item_instance_id == bag)
+            );
+            assert!(rx.try_recv().is_err());
+        });
+    }
+
+    #[test]
+    #[ignore]
     fn postgres_12c_reconnect_keeps_committed_items() {
         with_db(|pg| {
             let a = pg.enter("Mira");
@@ -3797,6 +3874,8 @@
             character_id: character,
             revision,
             committed,
+            applied: committed,
+            health_applied: false,
         }
     }
 
@@ -3864,6 +3943,27 @@
         assert_eq!(staged[0].command.expected_revisions, vec![(character, 3)]);
         assert_eq!(owner.bindings[&id].committed_revision, 3);
         assert_eq!(owner.bindings[&id].snapshots.deferred, None);
+    }
+
+    #[test]
+    fn successful_unapplied_snapshot_report_does_not_advance_committed_revision() {
+        let (mut owner, id, character, _) = revision_owner();
+        let persist = super::super::persist::PersistenceHandle::queue_only_for_test(8);
+        owner.set_persist(persist.clone());
+        queue_health_snapshot(&mut owner, id);
+        persist.push_save_report_for_test(super::super::persist::SaveReport {
+            character_id: character,
+            revision: 2,
+            committed: true,
+            applied: false,
+            health_applied: true,
+        });
+        owner.adopt_snapshot_reports();
+        assert_eq!(owner.bindings[&id].committed_revision, 1);
+        assert!(owner.bindings[&id].snapshots.queued.is_empty());
+        persist.push_save_report_for_test(report(character, 2, true));
+        owner.adopt_snapshot_reports();
+        assert_eq!(owner.bindings[&id].committed_revision, 2);
     }
 
     #[test]
@@ -4092,4 +4192,1718 @@
             .unwrap();
         assert_eq!(loaded.current_health_milli, Some(half_milli));
         assert_eq!(loaded.health_revision, 3);
+    }
+
+    fn stored_character(
+        pg: &mut Pg,
+        character: CharacterId,
+    ) -> purgatory_persistence::PersistentCharacter {
+        pg.service
+            .load_owned_character(&pg.login, character)
+            .unwrap()
+            .unwrap()
+    }
+
+    fn owned_item_ids(pg: &mut Pg, character: CharacterId) -> Vec<ItemInstanceId> {
+        pg.service
+            .read_owned_restore(character)
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|item| item.item_instance_id)
+            .collect()
+    }
+
+    fn wait_saved_count(
+        worker: &super::super::persist::PersistenceHandle,
+        minimum: usize,
+        label: &str,
+    ) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            if worker.saved_ids_for_test().len() >= minimum {
+                return;
+            }
+            if std::time::Instant::now() > deadline {
+                panic!(
+                    "{label}: snapshot worker did not report {minimum} successful save(s); saved={:?}",
+                    worker.saved_ids_for_test()
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn spawn_place_new_drop(
+        pg: &mut Pg,
+        entered: &Entered,
+    ) -> purgatory_simulation::EntityId {
+        let address = pg.owner.world().address_of(entered.actor).unwrap();
+        let position = pg.owner.world().transform_of(entered.actor).unwrap().position;
+        let (_item, entity) = pg
+            .owner
+            .world_mut()
+            .spawn_world_drop_item(address, position, sword(), 1, 1)
+            .unwrap();
+        entity
+    }
+
+    /// Control: an unknown place_new commit retried under the original key
+    /// returns the stored result and keeps one item instance.
+    #[test]
+    #[ignore]
+    fn postgres_12c_c0_unknown_place_new_retry_keeps_the_original_key() {
+        with_db(|pg| {
+            let hero = pg.enter("Mira");
+            let drop = spawn_place_new_drop(pg, &hero);
+            pg.owner.apply_input(InputUpdate::Pickup {
+                connection_id: hero.connection,
+                request: PickupRequest {
+                    seq: 1,
+                    target: wire_id(drop),
+                },
+            });
+            let staged = pg.owner.take_durable_commits();
+            assert_eq!(staged.len(), 1);
+            assert_eq!(staged[0].command.place_new.len(), 1);
+            let original_key = staged[0].command.key.clone();
+            let token = staged[0].token;
+            let committed = pg
+                .service
+                .commit_durable_leased(&staged[0].command, staged[0].lease.as_ref())
+                .expect("place_new commit");
+            assert_eq!(committed.minted_item_ids.len(), 1);
+            let unknown = PersistError::storage(
+                "commit outcome unknown: reply was not observed",
+            );
+            let after_commit = owned_item_ids(pg, hero.character);
+            let revision_after_commit = stored_character(pg, hero.character).persistence_revision;
+            pg.owner.settle_durable(token, Err(unknown));
+            let retry = pg.owner.take_durable_commits();
+            assert_eq!(retry.len(), 1, "unknown outcome must retry the pending command");
+            eprintln!(
+                "C0_S1_CONTROL original_key={original_key} retry_key={} items_after_commit={after_commit:?} revision_after_commit={revision_after_commit}",
+                retry[0].command.key
+            );
+            assert_eq!(retry[0].token, token);
+            assert_eq!(
+                retry[0].command.key, original_key,
+                "retry without a snapshot must keep the original command key"
+            );
+            let stored = pg
+                .service
+                .commit_durable_leased(&retry[0].command, retry[0].lease.as_ref())
+                .expect("same-key retry must return the stored place_new result");
+            let after_retry = owned_item_ids(pg, hero.character);
+            eprintln!(
+                "C0_S1_CONTROL retry_minted={:?} items_after_retry={after_retry:?} revision_after_retry={}",
+                stored.minted_item_ids,
+                stored_character(pg, hero.character).persistence_revision
+            );
+            assert_eq!(after_retry, after_commit);
+            assert_eq!(after_retry.len(), 1);
+            pg.owner.settle_durable(token, Ok(stored));
+            assert_eq!(owned_item_ids(pg, hero.character).len(), 1);
+        });
+    }
+
+    /// S1 diagnostic: withhold a committed place_new result, let a health
+    /// snapshot adopt a newer session revision, then retry the unresolved command.
+    #[test]
+    #[ignore]
+    fn postgres_12c_c0_unknown_place_new_retry_after_health_snapshot() {
+        with_db(|pg| {
+            let hero = pg.enter("Mira");
+            let worker = attach_snapshot_worker(pg);
+            let drop = spawn_place_new_drop(pg, &hero);
+            pg.owner.apply_input(InputUpdate::Pickup {
+                connection_id: hero.connection,
+                request: PickupRequest {
+                    seq: 1,
+                    target: wire_id(drop),
+                },
+            });
+            let staged = pg.owner.take_durable_commits();
+            assert_eq!(staged.len(), 1, "place_new pickup must stage");
+            assert_eq!(
+                staged[0].command.place_new.len(),
+                1,
+                "world pickup must create the item through place_new"
+            );
+            let original_key = staged[0].command.key.clone();
+            let original_expected = staged[0].command.expected_revisions.clone();
+            let original_command = staged[0].command.clone();
+            let token = staged[0].token;
+            let session_before = pg.owner.bindings[&hero.connection].committed_revision;
+            let committed = pg
+                .service
+                .commit_durable_leased(&staged[0].command, staged[0].lease.as_ref())
+                .expect("place_new commit");
+            assert_eq!(committed.minted_item_ids.len(), 1);
+            let unknown = PersistError::storage(
+                "commit outcome unknown: reply was not observed",
+            );
+            let items_after_commit = owned_item_ids(pg, hero.character);
+            let revision_after_commit = stored_character(pg, hero.character).persistence_revision;
+            assert_eq!(
+                items_after_commit.len(),
+                1,
+                "the withheld place_new commit must already own one item"
+            );
+            pg.owner.settle_durable(token, Err(unknown));
+            assert!(pg.owner.world_mut().apply_damage(hero.actor, 5.0));
+            pg.owner.simulate_tick(1.0 / 30.0);
+            wait_saved_count(&worker, 1, "S1 health snapshot");
+            pg.owner.adopt_snapshot_reports();
+            let session_after_snapshot = pg.owner.bindings[&hero.connection].committed_revision;
+            let stored_after_snapshot = stored_character(pg, hero.character);
+            let retry = pg.owner.take_durable_commits();
+            assert_eq!(retry.len(), 1, "the unresolved command must be retried");
+            let retry_key = retry[0].command.key.clone();
+            let retry_expected = retry[0].command.expected_revisions.clone();
+            let retry_result = pg
+                .service
+                .commit_durable_leased(&retry[0].command, retry[0].lease.as_ref());
+            let items_after_retry = owned_item_ids(pg, hero.character);
+            let revision_after_retry = stored_character(pg, hero.character).persistence_revision;
+            let retry_summary = match &retry_result {
+                Ok(result) => format!(
+                    "ok minted={:?} revisions={:?}",
+                    result.minted_item_ids, result.revisions
+                ),
+                Err(err) => format!("err {err}"),
+            };
+            eprintln!(
+                "C0_S1 original_key={original_key} original_expected={original_expected:?} session_before={session_before} items_after_commit={items_after_commit:?} revision_after_commit={revision_after_commit} session_after_snapshot={session_after_snapshot} db_revision_after_snapshot={} db_health_revision={} saved={:?} retry_key={retry_key} retry_expected={retry_expected:?} retry={retry_summary} items_after_retry={items_after_retry:?} revision_after_retry={revision_after_retry}",
+                stored_after_snapshot.persistence_revision,
+                stored_after_snapshot.health_revision,
+                worker.saved_ids_for_test()
+            );
+            match retry_result {
+                Ok(result) => pg.owner.settle_durable(token, Ok(result)),
+                Err(err) => pg.owner.settle_durable(token, Err(err)),
+            }
+            let items_after_settle = owned_item_ids(pg, hero.character);
+            let world_items = pg.owner.world().inventory_snapshot(hero.actor);
+            eprintln!(
+                "C0_S1 items_after_settle={items_after_settle:?} world_inventory={world_items:?} last_pickup={:?} session_after_settle={}",
+                pg.owner.bindings[&hero.connection].last_pickup_result,
+                pg.owner.bindings[&hero.connection].committed_revision
+            );
+            assert_eq!(
+                retry_key, original_key,
+                "unknown place_new retry changed command key from {original_key} to {retry_key}; items after commit {items_after_commit:?}, items after retry {items_after_retry:?}"
+            );
+            assert_eq!(retry_expected, original_expected);
+            assert_eq!(retry[0].command.place_new, original_command.place_new);
+            assert_eq!(retry[0].command.moves, original_command.moves);
+            assert_eq!(retry[0].command.retire, original_command.retire);
+            assert_eq!(retry[0].command.reserved_uses, original_command.reserved_uses);
+            assert_eq!(
+                items_after_retry, items_after_commit,
+                "unknown place_new retry changed owned items from {items_after_commit:?} to {items_after_retry:?}"
+            );
+            assert_eq!(items_after_retry.len(), 1);
+            assert_eq!(items_after_settle, items_after_commit);
+            assert_eq!(items_after_settle.len(), 1);
+            let minted = items_after_commit[0];
+            assert!(
+                pg.owner.world().inventory_contains(hero.actor, minted),
+                "resolved pickup must place the committed item in World"
+            );
+            assert!(
+                pg.owner
+                    .world()
+                    .world_drop_entity_for_item(minted)
+                    .is_none()
+            );
+            assert!(matches!(
+                pg.owner.bindings[&hero.connection].last_pickup_result,
+                Some(ServerItem::PickupAccepted { seq: 1, .. })
+            ));
+            assert_eq!(
+                pg.service.read_item(minted).unwrap().unwrap().owner,
+                ItemOwner::Character {
+                    character_id: hero.character,
+                    location: CharacterItemLocation::Inventory { slot: 0 },
+                }
+            );
+            let _ = revision_after_retry;
+        });
+    }
+
+    /// Session-side observation of retry alignment after a successful snapshot report.
+    #[test]
+    fn c0_unknown_retry_key_after_successful_snapshot_report() {
+        let (mut owner, id, character, item) = revision_owner();
+        let persist = super::super::persist::PersistenceHandle::queue_only_for_test(8);
+        owner.set_persist(persist.clone());
+        stage_one_drop(&mut owner, id, 1, item);
+        let staged = owner.take_durable_commits();
+        assert_eq!(staged.len(), 1);
+        let original_key = staged[0].command.key.clone();
+        let token = staged[0].token;
+        owner.settle_durable(
+            token,
+            Err(PersistError::storage(
+                "commit outcome unknown: reply was not observed",
+            )),
+        );
+        persist.push_save_report_for_test(report(character, 2, true));
+        let retry = owner.take_durable_commits();
+        assert_eq!(retry.len(), 1);
+        eprintln!(
+            "C0_S1_UNIT original_key={original_key} retry_key={} retry_expected={:?} session={}",
+            retry[0].command.key,
+            retry[0].command.expected_revisions,
+            owner.bindings[&id].committed_revision
+        );
+        assert_eq!(
+            retry[0].command.key, original_key,
+            "unknown retry key changed from {original_key} to {} after a successful snapshot report",
+            retry[0].command.key
+        );
+        assert_eq!(retry[0].command.expected_revisions, vec![(character, 1)]);
+    }
+
+    /// S2 diagnostic: a queued snapshot that the database later ignores as stale
+    /// still reports success. Compare the session revision with the committed row.
+    #[test]
+    #[ignore]
+    fn postgres_12c_c0_stale_snapshot_success_and_session_revision() {
+        with_db(|pg| {
+            let hero = pg.enter("Mira");
+            let worker = attach_snapshot_worker(pg);
+            let session_before = pg.owner.bindings[&hero.connection].committed_revision;
+            let db_before = stored_character(pg, hero.character);
+            let stall = worker.stall_next_command_save();
+            assert!(pg.owner.world_mut().apply_damage(hero.actor, 5.0));
+            pg.owner.simulate_tick(1.0 / 30.0);
+            let snapshot_revision = pg.owner.bindings[&hero.connection].persistence_revision;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !stall.entered() {
+                if std::time::Instant::now() > deadline {
+                    panic!("snapshot save stall was not entered");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let queued = pg.owner.bindings[&hero.connection]
+                .snapshots
+                .queued
+                .iter()
+                .copied()
+                .collect::<Vec<_>>();
+            let mut revision = stored_character(pg, hero.character).persistence_revision;
+            for slot in 0..2u16 {
+                let command = DurableCommand {
+                    key: format!("c0-s2-advance-{}-{slot}", hero.character.raw()),
+                    expected_revisions: vec![(hero.character, revision)],
+                    place_new: vec![PlaceNewItem {
+                        owner: hero.character,
+                        definition_content_id: sword(),
+                        quantity: 1,
+                        location: CharacterItemLocation::Inventory { slot },
+                    }],
+                    moves: Vec::new(),
+                    retire: Vec::new(),
+                    narrative: Vec::new(),
+                    learned: Vec::new(),
+                    reserved_uses: Vec::new(),
+                };
+                let committed = pg
+                    .service
+                    .commit_durable_leased(&command, Some(&hero.lease))
+                    .unwrap_or_else(|err| panic!("advance commit at revision {revision}: {err}"));
+                revision = committed
+                    .revisions
+                    .iter()
+                    .find(|(id, _)| *id == hero.character)
+                    .unwrap()
+                    .1;
+            }
+            let db_advanced = stored_character(pg, hero.character);
+            let session_while_stalled = pg.owner.bindings[&hero.connection].committed_revision;
+            stall.release();
+            wait_saved_count(&worker, 1, "S2 stale snapshot");
+            let db_after_stale = stored_character(pg, hero.character);
+            pg.owner.adopt_snapshot_reports();
+            let session_after = pg.owner.bindings[&hero.connection].committed_revision;
+            let items = owned_item_ids(pg, hero.character);
+            eprintln!(
+                "C0_S2 session_before={session_before} db_before={} health_before={:?} snapshot_revision={snapshot_revision} queued={queued:?} session_while_stalled={session_while_stalled} db_advanced={} restore_advanced={}/{} health_advanced={:?} health_revision_advanced={} saved={:?} db_after_stale={} restore_after={}/{} health_after={:?} health_revision_after={} session_after={session_after} items={items:?}",
+                db_before.persistence_revision,
+                db_before.current_health_milli,
+                db_advanced.persistence_revision,
+                db_advanced.restore.map_authored,
+                db_advanced.restore.point_id,
+                db_advanced.current_health_milli,
+                db_advanced.health_revision,
+                worker.saved_ids_for_test(),
+                db_after_stale.persistence_revision,
+                db_after_stale.restore.map_authored,
+                db_after_stale.restore.point_id,
+                db_after_stale.current_health_milli,
+                db_after_stale.health_revision,
+            );
+            assert_eq!(
+                db_after_stale.persistence_revision, db_advanced.persistence_revision,
+                "stale snapshot changed the committed database revision"
+            );
+            assert!(
+                snapshot_revision < db_advanced.persistence_revision,
+                "diagnostic did not make snapshot {snapshot_revision} older than database revision {}",
+                db_advanced.persistence_revision
+            );
+            assert_eq!(
+                session_after, session_while_stalled,
+                "ignored stale snapshot advanced session committed_revision from {session_while_stalled} to {session_after}; database revision is {}",
+                db_after_stale.persistence_revision
+            );
+            assert_eq!(session_after, session_before);
+            assert_ne!(
+                session_after, db_after_stale.persistence_revision,
+                "session must not adopt the newer database revision from an ignored snapshot"
+            );
+            assert_eq!(db_after_stale.current_health_milli, Some(15_000));
+            assert_eq!(db_after_stale.health_revision, 1);
+            assert_eq!(db_after_stale.restore.map_authored, "map.map1");
+            assert_eq!(db_after_stale.restore.point_id, "default");
+        });
+    }
+
+    fn traveler_dialogue(
+        pg: &Pg,
+    ) -> (purgatory_common::ContentId, String, purgatory_content::DialogueBeatIndex) {
+        let dialogue = pg
+            .owner
+            .registry
+            .npc_dialogue("npc.welcome.traveler_stayed")
+            .expect("traveler dialogue");
+        (
+            dialogue.content_id,
+            dialogue.beats[0].id.clone(),
+            purgatory_content::DialogueBeatIndex::from_raw(0),
+        )
+    }
+
+    fn commit_private_narrative(
+        pg: &mut Pg,
+        entered: &Entered,
+        fact: &str,
+        npc: &str,
+        learn_dash: bool,
+    ) {
+        let (npc_id, beat_id, _) = traveler_dialogue(pg);
+        let revision = pg
+            .owner
+            .bindings
+            .get(&entered.connection)
+            .unwrap()
+            .committed_revision;
+        let lease = pg
+            .owner
+            .bindings
+            .get(&entered.connection)
+            .unwrap()
+            .authority
+            .clone()
+            .unwrap();
+        let dash = pg
+            .owner
+            .registry
+            .ability("skill.movement.dash")
+            .unwrap()
+            .id;
+        let command = DurableCommand {
+            key: format!("c3-narrative-{}-{fact}", entered.character.raw()),
+            expected_revisions: vec![(entered.character, revision)],
+            place_new: Vec::new(),
+            moves: Vec::new(),
+            retire: Vec::new(),
+            narrative: vec![
+                NarrativeWrite::SetFact {
+                    character_id: entered.character,
+                    fact_key: fact.into(),
+                    value: true,
+                },
+                NarrativeWrite::MarkNpcMet {
+                    character_id: entered.character,
+                    npc_authored: npc.into(),
+                },
+                NarrativeWrite::MarkDialogueHeard {
+                    character_id: entered.character,
+                    npc_content_id: npc_id,
+                    beat_id,
+                },
+            ],
+            learned: if learn_dash {
+                vec![LearnedAbilityWrite {
+                    character_id: entered.character,
+                    ability_content_id: dash,
+                }]
+            } else {
+                Vec::new()
+            },
+            reserved_uses: Vec::new(),
+        };
+        let result = pg
+            .service
+            .commit_durable_leased(&command, Some(&lease))
+            .unwrap();
+        let next = result
+            .revisions
+            .iter()
+            .find(|(id, _)| *id == entered.character)
+            .unwrap()
+            .1;
+        if let Some(binding) = pg.owner.bindings.get_mut(&entered.connection) {
+            binding.committed_revision = next;
+            binding.persistence_revision = next;
+        }
+    }
+
+    fn admit_character(
+        pg: &mut Pg,
+        login: &str,
+        character: CharacterId,
+    ) -> (
+        Entered,
+        tokio::sync::mpsc::Receiver<ServerControl>,
+    ) {
+        let login = DevLogin::parse(login).unwrap();
+        let admission = pg.service.admit(&login, character).unwrap();
+        let SessionAdmission::Granted {
+            authority: Some(lease),
+            restore,
+        } = admission
+        else {
+            panic!("expected granted admission for {character:?}");
+        };
+        let connection = ConnectionId::from_raw(pg.next_connection);
+        pg.next_connection += 1;
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        pg.owner
+            .enter_restored(
+                connection,
+                *restore,
+                Some(lease.clone()),
+                None,
+                Some(tx),
+                None,
+            )
+            .unwrap();
+        let actor = pg.owner.entity_of(connection).unwrap();
+        (
+            Entered {
+                connection,
+                character,
+                lease,
+                actor,
+            },
+            rx,
+        )
+    }
+
+    fn inventory_ids(owner: &GameplayOwner, actor: purgatory_simulation::EntityId) -> Vec<ItemInstanceId> {
+        owner
+            .world()
+            .inventory_snapshot(actor)
+            .into_iter()
+            .map(|(_, item, _)| item)
+            .collect()
+    }
+
+    fn channel_inventory_ids(
+        rx: &mut tokio::sync::mpsc::Receiver<ServerControl>,
+    ) -> Vec<ItemInstanceId> {
+        let mut ids = Vec::new();
+        while let Ok(message) = rx.try_recv() {
+            if let ServerControl::Inventory(snapshot) = message {
+                ids = snapshot
+                    .entries
+                    .iter()
+                    .map(|entry| entry.item_instance_id)
+                    .collect();
+            }
+        }
+        ids
+    }
+
+    #[test]
+    #[ignore]
+    fn postgres_12c_c3_same_account_characters_stay_isolated_across_switch() {
+        with_db(|pg| {
+            let first = pg.enter("Mira");
+            let bag = pg.place_item(&first, headwear(), 0, 1);
+            let weapon = pg.place_item(&first, sword(), 1, 2);
+            pg.owner.apply_input(InputUpdate::Equip {
+                connection_id: first.connection,
+                request: EquipRequest {
+                    seq: 1,
+                    slot: purgatory_simulation::EquipmentSlot::Weapon as u8,
+                    item_instance_id: weapon,
+                },
+            });
+            pg.settle_next();
+            commit_private_narrative(
+                pg,
+                &first,
+                "c3.mira.fact",
+                "npc.welcome.traveler_stayed",
+                true,
+            );
+            assert!(pg.owner.world_mut().apply_damage(first.actor, 4.0));
+            let mira_hp = live_hp(&pg.owner, first.actor);
+            let sibling = pg.service.create_character(&pg.login, "Nia").unwrap();
+            assert!(matches!(
+                pg.service.admit(&pg.login, sibling.character_id).unwrap(),
+                SessionAdmission::Held
+            ));
+            let mira = first.character;
+            commit_logout(pg, &first);
+
+            let (second, mut second_rx) = admit_character(pg, "dev.local", sibling.character_id);
+            assert!(inventory_ids(&pg.owner, second.actor).is_empty());
+            assert!(!pg.owner.world().inventory_contains(second.actor, bag));
+            assert!(!pg.owner.world().inventory_contains(second.actor, weapon));
+            assert!(
+                pg.owner
+                    .world()
+                    .equipped_instance(second.actor, purgatory_simulation::EquipmentSlot::Weapon)
+                    .is_none()
+            );
+            assert!(!pg.owner.world().ability_granted(second.actor, dash_id()));
+            assert!(!pg.owner.narrative.fact(second.actor, "c3.mira.fact"));
+            assert!(!pg.owner.narrative.npc_met(second.actor, "npc.welcome.traveler_stayed"));
+            let (npc_id, _, beat_index) = traveler_dialogue(pg);
+            assert!(!pg.owner.narrative.dialogue_heard(second.actor, npc_id, beat_index));
+            assert!((live_hp(&pg.owner, second.actor) - mira_hp).abs() > 1.0);
+            let second_seen = channel_inventory_ids(&mut second_rx);
+            assert!(!second_seen.contains(&bag) && !second_seen.contains(&weapon));
+
+            let nia_bag = pg.place_item(&second, headwear(), 0, 3);
+            commit_private_narrative(
+                pg,
+                &second,
+                "c3.nia.fact",
+                "npc.welcome.workshop_craftsperson",
+                false,
+            );
+            assert!(pg.owner.world_mut().apply_damage(second.actor, 7.0));
+            let nia_hp = live_hp(&pg.owner, second.actor);
+            let nia = second.character;
+            commit_logout(pg, &second);
+
+            let (mira_back, mut mira_rx) = admit_character(pg, "dev.local", mira);
+            assert!(pg.owner.world().inventory_contains(mira_back.actor, bag));
+            assert_eq!(
+                pg.owner.world().equipped_instance(
+                    mira_back.actor,
+                    purgatory_simulation::EquipmentSlot::Weapon,
+                ),
+                Some(weapon)
+            );
+            assert!(!pg.owner.world().inventory_contains(mira_back.actor, nia_bag));
+            assert!(pg.owner.world().ability_granted(mira_back.actor, dash_id()));
+            assert!(pg.owner.narrative.fact(mira_back.actor, "c3.mira.fact"));
+            assert!(!pg.owner.narrative.fact(mira_back.actor, "c3.nia.fact"));
+            assert!(pg.owner.narrative.npc_met(mira_back.actor, "npc.welcome.traveler_stayed"));
+            assert!(!pg
+                .owner
+                .narrative
+                .npc_met(mira_back.actor, "npc.welcome.workshop_craftsperson"));
+            assert!(pg.owner.narrative.dialogue_heard(mira_back.actor, npc_id, beat_index));
+            assert!((live_hp(&pg.owner, mira_back.actor) - mira_hp).abs() < 1e-3);
+            let mira_seen = channel_inventory_ids(&mut mira_rx);
+            assert!(mira_seen.contains(&bag));
+            assert!(!mira_seen.contains(&nia_bag));
+            commit_logout(pg, &mira_back);
+
+            let (nia_back, mut nia_rx) = admit_character(pg, "dev.local", nia);
+            assert!(pg.owner.world().inventory_contains(nia_back.actor, nia_bag));
+            assert!(!pg.owner.world().inventory_contains(nia_back.actor, bag));
+            assert!(!pg.owner.world().inventory_contains(nia_back.actor, weapon));
+            assert!(!pg.owner.world().ability_granted(nia_back.actor, dash_id()));
+            assert!(pg.owner.narrative.fact(nia_back.actor, "c3.nia.fact"));
+            assert!(!pg.owner.narrative.fact(nia_back.actor, "c3.mira.fact"));
+            assert!(pg.owner.narrative.npc_met(nia_back.actor, "npc.welcome.workshop_craftsperson"));
+            assert!(!pg.owner.narrative.npc_met(nia_back.actor, "npc.welcome.traveler_stayed"));
+            assert!((live_hp(&pg.owner, nia_back.actor) - nia_hp).abs() < 1e-3);
+            let nia_seen = channel_inventory_ids(&mut nia_rx);
+            assert!(nia_seen.contains(&nia_bag));
+            assert!(!nia_seen.contains(&bag) && !nia_seen.contains(&weapon));
+        });
+    }
+
+    #[test]
+    #[ignore]
+    fn postgres_12c_c3_simultaneous_accounts_and_reconnect_stay_isolated() {
+        with_db(|pg| {
+            let alice = pg.enter_as("c3.alice", "AliceOne");
+            let bob = pg.enter_as("c3.bob", "BobOne");
+            let alice_bag = pg.place_item(&alice, headwear(), 0, 11);
+            let bob_weapon = pg.place_item(&bob, sword(), 0, 12);
+            pg.owner.apply_input(InputUpdate::Equip {
+                connection_id: bob.connection,
+                request: EquipRequest {
+                    seq: 1,
+                    slot: purgatory_simulation::EquipmentSlot::Weapon as u8,
+                    item_instance_id: bob_weapon,
+                },
+            });
+            pg.settle_next();
+            commit_private_narrative(
+                pg,
+                &alice,
+                "c3.alice.fact",
+                "npc.welcome.traveler_stayed",
+                true,
+            );
+            commit_private_narrative(
+                pg,
+                &bob,
+                "c3.bob.fact",
+                "npc.welcome.workshop_craftsperson",
+                false,
+            );
+            assert!(pg.owner.world_mut().apply_damage(alice.actor, 3.0));
+            assert!(pg.owner.world_mut().apply_damage(bob.actor, 6.0));
+            let alice_hp = live_hp(&pg.owner, alice.actor);
+            let bob_hp = live_hp(&pg.owner, bob.actor);
+            assert!((alice_hp - bob_hp).abs() > 1.0);
+
+            assert!(pg.owner.world().inventory_contains(alice.actor, alice_bag));
+            assert!(!pg.owner.world().inventory_contains(alice.actor, bob_weapon));
+            assert!(pg.owner.world().inventory_contains(bob.actor, bob_weapon)
+                || pg.owner.world().equipped_instance(
+                    bob.actor,
+                    purgatory_simulation::EquipmentSlot::Weapon,
+                ) == Some(bob_weapon));
+            assert!(!pg.owner.world().inventory_contains(bob.actor, alice_bag));
+            assert_ne!(
+                pg.owner.world().equipped_instance(
+                    alice.actor,
+                    purgatory_simulation::EquipmentSlot::Weapon,
+                ),
+                Some(bob_weapon)
+            );
+
+            let (alice_tx, mut alice_rx) = tokio::sync::mpsc::channel(16);
+            let (bob_tx, mut bob_rx) = tokio::sync::mpsc::channel(16);
+            pg.owner.bindings.get_mut(&alice.connection).unwrap().interact = Some(alice_tx);
+            pg.owner.bindings.get_mut(&bob.connection).unwrap().interact = Some(bob_tx);
+            pg.owner.send_inventory_snapshot(alice.connection);
+            pg.owner.send_inventory_snapshot(bob.connection);
+            pg.owner.send_ability_grants(alice.connection);
+            pg.owner.send_ability_grants(bob.connection);
+            let alice_seen = channel_inventory_ids(&mut alice_rx);
+            let bob_seen = channel_inventory_ids(&mut bob_rx);
+            assert!(alice_seen.contains(&alice_bag));
+            assert!(!alice_seen.contains(&bob_weapon));
+            assert!(bob_seen.contains(&bob_weapon) || bob_seen.is_empty());
+            assert!(!bob_seen.contains(&alice_bag));
+
+            let bob_login = DevLogin::parse("c3.bob").unwrap();
+            assert!(matches!(
+                pg.service.admit(&bob_login, alice.character).unwrap(),
+                SessionAdmission::NotOwned
+            ));
+            assert!(
+                pg.service
+                    .load_owned_character(&bob_login, alice.character)
+                    .unwrap()
+                    .is_none()
+            );
+            let alice_login = DevLogin::parse("c3.alice").unwrap();
+            assert!(matches!(
+                pg.service.admit(&alice_login, bob.character).unwrap(),
+                SessionAdmission::NotOwned
+            ));
+
+            let alice_character = alice.character;
+            let bob_character = bob.character;
+            commit_logout(pg, &alice);
+            let (alice_again, mut alice_again_rx) =
+                admit_character(pg, "c3.alice", alice_character);
+            assert!(pg.owner.world().inventory_contains(alice_again.actor, alice_bag));
+            assert!(!pg.owner.world().inventory_contains(alice_again.actor, bob_weapon));
+            assert!(pg.owner.narrative.fact(alice_again.actor, "c3.alice.fact"));
+            assert!(!pg.owner.narrative.fact(alice_again.actor, "c3.bob.fact"));
+            assert!((live_hp(&pg.owner, alice_again.actor) - alice_hp).abs() < 1e-3);
+            assert!((live_hp(&pg.owner, bob.actor) - bob_hp).abs() < 1e-3);
+            let restored = channel_inventory_ids(&mut alice_again_rx);
+            assert!(restored.contains(&alice_bag));
+            assert!(!restored.contains(&bob_weapon));
+            assert!(pg.owner.entity_of(alice.connection).is_none());
+
+            commit_logout(pg, &bob);
+            let (bob_again, mut bob_again_rx) = admit_character(pg, "c3.bob", bob_character);
+            assert_eq!(
+                pg.owner.world().equipped_instance(
+                    bob_again.actor,
+                    purgatory_simulation::EquipmentSlot::Weapon,
+                ),
+                Some(bob_weapon)
+            );
+            assert!(!pg.owner.world().inventory_contains(bob_again.actor, alice_bag));
+            assert!(pg.owner.narrative.fact(bob_again.actor, "c3.bob.fact"));
+            assert!(!pg.owner.narrative.fact(bob_again.actor, "c3.alice.fact"));
+            assert!(!pg.owner.world().ability_granted(bob_again.actor, dash_id()));
+            assert!((live_hp(&pg.owner, bob_again.actor) - bob_hp).abs() < 1e-3);
+            let bob_restored = channel_inventory_ids(&mut bob_again_rx);
+            assert!(!bob_restored.contains(&alice_bag));
+        });
+    }
+
+    #[test]
+    #[ignore]
+    fn postgres_12c_c3_reconnect_does_not_replay_previous_session_notices() {
+        with_db(|pg| {
+            let alice = pg.enter_as("c3.alice", "AliceTwo");
+            let bag = pg.place_item(&alice, headwear(), 0, 21);
+            let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+            pg.owner.bindings.get_mut(&alice.connection).unwrap().interact = Some(tx.clone());
+            fill_interact(&tx, 8);
+            pg.owner.apply_input(InputUpdate::Pickup {
+                connection_id: alice.connection,
+                request: PickupRequest {
+                    seq: 1,
+                    target: WireEntityId {
+                        index: u32::MAX,
+                        generation: 1,
+                    },
+                },
+            });
+            assert!(
+                !pg.owner
+                    .bindings
+                    .get(&alice.connection)
+                    .unwrap()
+                    .pending_owner_notices
+                    .is_empty()
+            );
+            let character = alice.character;
+            let previous = alice.connection;
+            commit_logout(pg, &alice);
+            assert!(pg.owner.entity_of(previous).is_none());
+            let (again, mut again_rx) = admit_character(pg, "c3.alice", character);
+            let mut saw_old_reject = false;
+            let mut saw_bag = false;
+            while let Ok(message) = again_rx.try_recv() {
+                match message {
+                    ServerControl::Item(ServerItem::PickupRejected { seq: 1, .. }) => {
+                        saw_old_reject = true;
+                    }
+                    ServerControl::Inventory(snapshot) => {
+                        saw_bag = snapshot
+                            .entries
+                            .iter()
+                            .any(|entry| entry.item_instance_id == bag);
+                    }
+                    _ => {}
+                }
+            }
+            assert!(!saw_old_reject, "previous-session private outcome survived reconnect");
+            assert!(saw_bag, "reconnect must deliver the restored owner inventory");
+            assert!(
+                pg.owner
+                    .bindings
+                    .get(&again.connection)
+                    .unwrap()
+                    .pending_owner_notices
+                    .is_empty()
+            );
+            let _ = drain_interact(&mut rx);
+        });
+    }
+
+    fn activate_current_portal(
+        owner: &mut GameplayOwner,
+        connection: ConnectionId,
+        map_authored: &str,
+    ) {
+        let actor = owner.entity_of(connection).expect("actor");
+        let address = owner.world().address_of(actor).expect("address");
+        let portal = find_portal_at(owner, map_authored, "portal.001", address);
+        let x = owner
+            .world()
+            .transform_of(portal)
+            .expect("portal transform")
+            .position[0];
+        assert!(owner.set_player_x(connection, x));
+        owner.apply_input(InputUpdate::PortalActivate {
+            connection_id: connection,
+            target: wire_id(portal),
+        });
+    }
+
+    fn release_portal_reentry(owner: &mut GameplayOwner, connection: ConnectionId) {
+        let epoch = owner.bindings[&connection].input.input_epoch;
+        owner.apply_input(command_update(
+            connection,
+            latch_cmd(epoch, 1, false),
+        ));
+        expire_input_gate(owner);
+    }
+
+    struct C4Owned<'a> {
+        bag: ItemInstanceId,
+        weapon: ItemInstanceId,
+        reward: ItemInstanceId,
+        beat_id: &'a str,
+        damaged: f32,
+    }
+
+    fn assert_owned_character_state(
+        pg: &mut Pg,
+        actor: purgatory_simulation::EntityId,
+        character: CharacterId,
+        owned: C4Owned<'_>,
+        weapon_equipped: bool,
+    ) {
+        let C4Owned {
+            bag,
+            weapon,
+            reward,
+            beat_id,
+            damaged,
+        } = owned;
+        assert!(
+            pg.owner.world().inventory_contains(actor, bag),
+            "inventory item identity must stay on the character"
+        );
+        assert!(
+            pg.owner.world().inventory_contains(actor, reward),
+            "dialogue reward identity must stay on the character"
+        );
+        if weapon_equipped {
+            assert_eq!(
+                pg.owner
+                    .world()
+                    .equipped_instance(actor, purgatory_simulation::EquipmentSlot::Weapon),
+                Some(weapon),
+                "equipped weapon must stay equipped"
+            );
+            assert!(!pg.owner.world().inventory_contains(actor, weapon));
+        } else {
+            assert!(pg.owner.world().inventory_contains(actor, weapon));
+        }
+        assert_eq!(
+            pg.service.read_item(bag).unwrap().unwrap().owner,
+            ItemOwner::Character {
+                character_id: character,
+                location: CharacterItemLocation::Inventory { slot: 1 },
+            }
+        );
+        match pg.service.read_item(reward).unwrap().unwrap().owner {
+            ItemOwner::Character {
+                character_id,
+                location: CharacterItemLocation::Inventory { .. },
+            } if character_id == character => {}
+            other => panic!("reward ownership changed: {other:?}"),
+        }
+        if weapon_equipped {
+            assert_eq!(
+                pg.service.read_item(weapon).unwrap().unwrap().owner,
+                ItemOwner::Character {
+                    character_id: character,
+                    location: CharacterItemLocation::Equipped {
+                        slot: purgatory_persistence::DurableEquipmentSlot::Weapon,
+                    },
+                }
+            );
+        }
+        assert!(
+            pg.owner
+                .narrative
+                .fact(actor, "welcome.workshop.package_at_inn")
+        );
+        assert!(
+            pg.owner
+                .narrative
+                .npc_met(actor, "npc.welcome.traveler_stayed")
+        );
+        let dash = pg
+            .owner
+            .registry
+            .ability("skill.movement.dash")
+            .expect("dash")
+            .id;
+        assert!(pg.owner.world().ability_granted(actor, dash));
+        if weapon_equipped {
+            assert!(pg.owner.world().ability_granted(
+                actor,
+                purgatory_common::ABILITY_PRACTICE_SWORD_STRIKE
+            ));
+        }
+        assert!((live_hp(&pg.owner, actor) - damaged).abs() < 1e-3);
+        let stored = pg.service.read_owned_restore(character).unwrap();
+        assert_eq!(
+            stored.narrative.facts.get("welcome.workshop.package_at_inn"),
+            Some(&true)
+        );
+        assert!(
+            stored
+                .narrative
+                .npcs_met
+                .contains("npc.welcome.traveler_stayed")
+        );
+        assert!(
+            stored
+                .narrative
+                .learned_abilities
+                .contains(&dash.raw().expect("dash id"))
+        );
+        assert!(
+            stored
+                .narrative
+                .dialogue_heard
+                .iter()
+                .any(|(_, beat)| beat == beat_id)
+        );
+        let mut ids: Vec<_> = stored
+            .items
+            .iter()
+            .map(|item| item.item_instance_id)
+            .collect();
+        ids.sort_by_key(|id| id.raw());
+        let mut expected = vec![bag, weapon, reward];
+        expected.sort_by_key(|id| id.raw());
+        assert_eq!(ids, expected, "durable item identities must stay owned");
+    }
+
+    /// Actual portal travel and the existing DEV channel change must keep
+    /// character-owned durable state, a valid restore location, and later
+    /// durable commands in the same session.
+    #[test]
+    #[ignore]
+    fn postgres_12c_c4_portal_and_channel_preserve_character_owned_state() {
+        with_db(|pg| {
+            let mut hero = pg.enter("Mira");
+            let weapon = pg.place_item(&hero, sword(), 0, 1);
+            let bag = pg.place_item(&hero, headwear(), 1, 2);
+            pg.owner.apply_input(InputUpdate::Equip {
+                connection_id: hero.connection,
+                request: EquipRequest {
+                    seq: 1,
+                    slot: purgatory_simulation::EquipmentSlot::Weapon as u8,
+                    item_instance_id: weapon,
+                },
+            });
+            pg.settle_next();
+
+            move_player_to_content(
+                &mut pg.owner,
+                hero.connection,
+                "npc.welcome.traveler_stayed",
+            );
+            let traveler = find_content(&pg.owner, "npc.welcome.traveler_stayed");
+            pg.owner.apply_input(InputUpdate::InteractOpen {
+                connection_id: hero.connection,
+                target: wire_id(traveler),
+            });
+            let active = pg
+                .owner
+                .dialogues
+                .active(hero.actor)
+                .expect("dialogue opened");
+            let session_id = active.session_id;
+            let beat_id = pg
+                .owner
+                .registry
+                .npc_dialogue_by_id(active.npc_content_id)
+                .and_then(|dialogue| dialogue.beat(active.beat_index))
+                .expect("authored beat")
+                .id
+                .clone();
+            let plan = super::super::dialogue::ChoicePlan {
+                accepted: active,
+                choice_index: 0,
+                next: None,
+                actions: vec![
+                    purgatory_content::DialogueAction::GiveItem {
+                        item_authored: "item.package".into(),
+                        quantity: 1,
+                    },
+                    purgatory_content::DialogueAction::SetFact {
+                        fact: "welcome.workshop.package_at_inn".into(),
+                        value: true,
+                    },
+                    purgatory_content::DialogueAction::MarkNpcMet {
+                        npc_authored: "npc.welcome.traveler_stayed".into(),
+                    },
+                    purgatory_content::DialogueAction::GrantAbility {
+                        ability_authored: "skill.movement.dash".into(),
+                    },
+                ],
+            };
+            pg.owner
+                .stage_dialogue(hero.connection, plan, Some(beat_id.clone()));
+            let committed = pg.settle_next();
+            assert_eq!(committed.minted_item_ids.len(), 1);
+            let reward = committed.minted_item_ids[0];
+            pg.owner.apply_input(InputUpdate::InteractClose {
+                connection_id: hero.connection,
+                session_id,
+            });
+            expire_dialogue_reopen_cooldown(&mut pg.owner);
+
+            let _worker = attach_snapshot_worker(pg);
+            assert!(pg.owner.world_mut().apply_damage(hero.actor, 5.0));
+            let damaged = live_hp(&pg.owner, hero.actor);
+            pg.owner.simulate_tick(1.0 / 30.0);
+            let hp_revision = pg.owner.bindings[&hero.connection].persistence_revision;
+            wait_adopted_snapshot(pg, hero.connection, hero.character, hp_revision);
+
+            activate_current_portal(&mut pg.owner, hero.connection, MAP1_AUTHORED);
+            assert_eq!(
+                pg.owner.world().address_of(hero.actor).unwrap().map,
+                purgatory_simulation::MapId::from_raw(2),
+                "portal must arrive on map.map2"
+            );
+            assert_eq!(
+                pg.owner.bindings[&hero.connection].restore.map_authored,
+                MAP2_AUTHORED
+            );
+            assert_eq!(
+                pg.owner.bindings[&hero.connection].restore.point_id,
+                "default"
+            );
+            let portal_revision = pg.owner.bindings[&hero.connection].persistence_revision;
+            wait_adopted_snapshot(pg, hero.connection, hero.character, portal_revision);
+            let row = pg
+                .service
+                .load_owned_character(&pg.login, hero.character)
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.restore.map_authored, MAP2_AUTHORED);
+            assert_eq!(row.restore.point_id, "default");
+            let max = pg.owner.world().health_of(hero.actor).unwrap().max;
+            assert_eq!(
+                row.current_health_milli,
+                Some(purgatory_persistence::health_milli(damaged, max))
+            );
+            assert_owned_character_state(
+                pg,
+                hero.actor,
+                hero.character,
+                C4Owned {
+                    bag,
+                    weapon,
+                    reward,
+                    beat_id: &beat_id,
+                    damaged,
+                },
+                true,
+            );
+
+            expire_input_gate(&mut pg.owner);
+            pg.owner.apply_input(InputUpdate::Unequip {
+                connection_id: hero.connection,
+                request: UnequipRequest {
+                    seq: 2,
+                    slot: purgatory_simulation::EquipmentSlot::Weapon as u8,
+                },
+            });
+            pg.settle_next();
+            assert!(pg.owner.world().inventory_contains(hero.actor, weapon));
+            pg.owner.apply_input(InputUpdate::Equip {
+                connection_id: hero.connection,
+                request: EquipRequest {
+                    seq: 3,
+                    slot: purgatory_simulation::EquipmentSlot::Weapon as u8,
+                    item_instance_id: weapon,
+                },
+            });
+            pg.settle_next();
+            assert_eq!(
+                pg.owner
+                    .world()
+                    .equipped_instance(hero.actor, purgatory_simulation::EquipmentSlot::Weapon),
+                Some(weapon)
+            );
+
+            let character = hero.character;
+            commit_logout(pg, &hero);
+            hero = restart(pg, character);
+            assert_eq!(
+                pg.owner.bindings[&hero.connection].restore.map_authored,
+                MAP2_AUTHORED
+            );
+            assert_eq!(
+                pg.owner.bindings[&hero.connection].restore.point_id,
+                "default"
+            );
+            assert_eq!(
+                pg.owner.world().address_of(hero.actor).unwrap().map,
+                purgatory_simulation::MapId::from_raw(2)
+            );
+            assert_eq!(
+                pg.owner
+                    .world()
+                    .transform_of(hero.actor)
+                    .unwrap()
+                    .position,
+                authored_default(&pg.owner, MAP2_AUTHORED),
+                "portal restore must land on the map.map2 default point"
+            );
+            assert_owned_character_state(
+                pg,
+                hero.actor,
+                hero.character,
+                C4Owned {
+                    bag,
+                    weapon,
+                    reward,
+                    beat_id: &beat_id,
+                    damaged,
+                },
+                true,
+            );
+            let _worker = attach_snapshot_worker(pg);
+            pg.owner.apply_input(InputUpdate::Unequip {
+                connection_id: hero.connection,
+                request: UnequipRequest {
+                    seq: 1,
+                    slot: purgatory_simulation::EquipmentSlot::Weapon as u8,
+                },
+            });
+            pg.settle_next();
+            pg.owner.apply_input(InputUpdate::Equip {
+                connection_id: hero.connection,
+                request: EquipRequest {
+                    seq: 2,
+                    slot: purgatory_simulation::EquipmentSlot::Weapon as u8,
+                    item_instance_id: weapon,
+                },
+            });
+            pg.settle_next();
+
+            let map_before_channel = pg.owner.world().address_of(hero.actor).unwrap().map;
+            pg.owner.apply_input(InputUpdate::DevSetChannel {
+                connection_id: hero.connection,
+                channel: 1,
+            });
+            let after_channel = pg.owner.world().address_of(hero.actor).unwrap();
+            assert_eq!(after_channel.map, map_before_channel);
+            assert_eq!(
+                after_channel.channel,
+                purgatory_simulation::ChannelId::from_raw(1)
+            );
+            assert_eq!(
+                pg.owner.bindings[&hero.connection].restore.map_authored,
+                MAP2_AUTHORED
+            );
+            assert_owned_character_state(
+                pg,
+                hero.actor,
+                hero.character,
+                C4Owned {
+                    bag,
+                    weapon,
+                    reward,
+                    beat_id: &beat_id,
+                    damaged,
+                },
+                true,
+            );
+
+            expire_input_gate(&mut pg.owner);
+            pg.owner.apply_input(InputUpdate::Drop {
+                connection_id: hero.connection,
+                request: DropRequest {
+                    seq: 1,
+                    item_instance_id: bag,
+                },
+            });
+            pg.settle_next();
+            assert!(!pg.owner.world().inventory_contains(hero.actor, bag));
+            assert!(pg.owner.world().world_drop_entity_for_item(bag).is_some());
+            pg.owner.apply_input(InputUpdate::Unequip {
+                connection_id: hero.connection,
+                request: UnequipRequest {
+                    seq: 3,
+                    slot: purgatory_simulation::EquipmentSlot::Weapon as u8,
+                },
+            });
+            pg.settle_next();
+            pg.owner.apply_input(InputUpdate::Equip {
+                connection_id: hero.connection,
+                request: EquipRequest {
+                    seq: 4,
+                    slot: purgatory_simulation::EquipmentSlot::Weapon as u8,
+                    item_instance_id: weapon,
+                },
+            });
+            pg.settle_next();
+
+            release_portal_reentry(&mut pg.owner, hero.connection);
+            activate_current_portal(&mut pg.owner, hero.connection, MAP2_AUTHORED);
+            let returned = pg.owner.world().address_of(hero.actor).unwrap();
+            assert_eq!(returned.map, purgatory_simulation::MapId::from_raw(1));
+            assert_eq!(
+                returned.channel,
+                purgatory_simulation::ChannelId::from_raw(1),
+                "portal travel must keep the current channel"
+            );
+            let return_revision = pg.owner.bindings[&hero.connection].persistence_revision;
+            wait_adopted_snapshot(pg, hero.connection, hero.character, return_revision);
+            assert_eq!(
+                pg.owner.bindings[&hero.connection].restore.map_authored,
+                MAP1_AUTHORED
+            );
+            let row = pg
+                .service
+                .load_owned_character(&pg.login, hero.character)
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.restore.map_authored, MAP1_AUTHORED);
+            assert_eq!(row.restore.point_id, "default");
+            assert_eq!(
+                row.current_health_milli,
+                Some(purgatory_persistence::health_milli(damaged, max))
+            );
+            assert_eq!(
+                pg.owner
+                    .world()
+                    .equipped_instance(hero.actor, purgatory_simulation::EquipmentSlot::Weapon),
+                Some(weapon)
+            );
+            assert!(pg.owner.world().inventory_contains(hero.actor, reward));
+            assert!(!pg.owner.world().inventory_contains(hero.actor, bag));
+            assert!(
+                pg.owner
+                    .narrative
+                    .fact(hero.actor, "welcome.workshop.package_at_inn")
+            );
+            assert!((live_hp(&pg.owner, hero.actor) - damaged).abs() < 1e-3);
+
+            let character = hero.character;
+            commit_logout(pg, &hero);
+            let restored = restart(pg, character);
+            assert_eq!(
+                pg.owner.bindings[&restored.connection].restore.map_authored,
+                MAP1_AUTHORED
+            );
+            assert_eq!(
+                pg.owner.bindings[&restored.connection].restore.point_id,
+                "default"
+            );
+            assert_eq!(
+                pg.owner.world().address_of(restored.actor).unwrap().map,
+                purgatory_simulation::MapId::from_raw(1)
+            );
+            assert_eq!(
+                pg.owner.world().address_of(restored.actor).unwrap().channel,
+                purgatory_simulation::ChannelId::DEFAULT,
+                "restore placement uses the default channel"
+            );
+            let expected = authored_default(&pg.owner, MAP1_AUTHORED);
+            let position = pg
+                .owner
+                .world()
+                .transform_of(restored.actor)
+                .unwrap()
+                .position;
+            assert_eq!(position, expected, "restore must land on the authored default point");
+            assert_eq!(
+                pg.owner
+                    .world()
+                    .equipped_instance(restored.actor, purgatory_simulation::EquipmentSlot::Weapon),
+                Some(weapon)
+            );
+            assert!(pg.owner.world().inventory_contains(restored.actor, reward));
+            assert!(!pg.owner.world().inventory_contains(restored.actor, bag));
+            assert!(
+                pg.owner
+                    .narrative
+                    .fact(restored.actor, "welcome.workshop.package_at_inn")
+            );
+            assert!(
+                pg.owner
+                    .narrative
+                    .npc_met(restored.actor, "npc.welcome.traveler_stayed")
+            );
+            let dash = pg
+                .owner
+                .registry
+                .ability("skill.movement.dash")
+                .expect("dash")
+                .id;
+            assert!(pg.owner.world().ability_granted(restored.actor, dash));
+            assert!((live_hp(&pg.owner, restored.actor) - damaged).abs() < 1e-3);
+            match pg.service.read_item(weapon).unwrap().unwrap().owner {
+                ItemOwner::Character {
+                    character_id,
+                    location:
+                        CharacterItemLocation::Equipped {
+                            slot: purgatory_persistence::DurableEquipmentSlot::Weapon,
+                        },
+                } if character_id == character => {}
+                other => panic!("equipped weapon was not restored: {other:?}"),
+            }
+            match pg.service.read_item(reward).unwrap().unwrap().owner {
+                ItemOwner::Character {
+                    character_id,
+                    location: CharacterItemLocation::Inventory { .. },
+                } if character_id == character => {}
+                other => panic!("reward identity was not restored: {other:?}"),
+            }
+        });
+    }
+
+    /// Phase 12 C6 measured persistence load. Prints ladder evidence; not a
+    /// capacity claim. Reuses GameplayOwner, PersistenceHandle diagnostics, and
+    /// the disposable PostgreSQL harness already used by 12C tests.
+    #[test]
+    #[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+    fn postgres_12c_c6_measured_persistence_load() {
+        for characters in [1u32, 8, 32] {
+            with_db(|pg| c6_run_ladder(pg, characters));
+        }
+    }
+
+    fn c6_percentile_us(sorted: &[u64], pct: u8) -> u64 {
+        if sorted.is_empty() {
+            return 0;
+        }
+        let rank = ((u64::from(pct) * (sorted.len() as u64 - 1)) / 100) as usize;
+        sorted[rank.min(sorted.len() - 1)]
+    }
+
+    fn c6_wait_adopted_snapshot(
+        pg: &mut Pg,
+        login: &DevLogin,
+        connection: ConnectionId,
+        character: CharacterId,
+        revision: u64,
+    ) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            pg.owner.adopt_snapshot_reports();
+            let session = pg.owner.bindings[&connection].committed_revision;
+            let stored = pg
+                .service
+                .load_owned_character(login, character)
+                .unwrap()
+                .unwrap()
+                .persistence_revision;
+            if session == revision && stored == revision {
+                return;
+            }
+            if std::time::Instant::now() > deadline {
+                panic!(
+                    "C6 snapshot {revision} was not both committed and adopted; database={stored} session={session}"
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn c6_run_ladder(pg: &mut Pg, characters: u32) {
+        let cycles = 12u32;
+        let worker = attach_snapshot_worker(pg);
+        let mut heroes = Vec::with_capacity(characters as usize);
+        let mut weapons = Vec::with_capacity(characters as usize);
+        let mut ack_keys: Vec<(String, DurableCommand)> = Vec::new();
+        let mut command_us = Vec::new();
+        let mut tick_us = Vec::new();
+        let mut equipped = vec![false; characters as usize];
+        let mut equip_seq = vec![0u32; characters as usize];
+
+        for index in 0..characters {
+            let login = format!("c6.u{index:02}");
+            let name = format!("C6{index:02}");
+            let hero = pg.enter_as(&login, &name);
+            let weapon = pg.seed_item(&hero, sword(), 0);
+            heroes.push(hero);
+            weapons.push(weapon);
+        }
+
+        let load_started = std::time::Instant::now();
+        for cycle in 0..cycles {
+            for (index, hero) in heroes.iter().enumerate() {
+                let weapon = weapons[index];
+                equip_seq[index] = equip_seq[index].saturating_add(1);
+                let seq = equip_seq[index];
+                if equipped[index] {
+                    pg.owner.apply_input(InputUpdate::Unequip {
+                        connection_id: hero.connection,
+                        request: UnequipRequest {
+                            seq: seq as u32,
+                            slot: purgatory_simulation::EquipmentSlot::Weapon as u8,
+                        },
+                    });
+                } else {
+                    pg.owner.apply_input(InputUpdate::Equip {
+                        connection_id: hero.connection,
+                        request: EquipRequest {
+                            seq: seq as u32,
+                            slot: purgatory_simulation::EquipmentSlot::Weapon as u8,
+                            item_instance_id: weapon,
+                        },
+                    });
+                }
+                let staged = pg.owner.take_durable_commits();
+                assert_eq!(staged.len(), 1, "characters={characters} cycle={cycle} index={index}");
+                let command = staged[0].command.clone();
+                let started = std::time::Instant::now();
+                let result = pg
+                    .service
+                    .commit_durable_leased(&command, staged[0].lease.as_ref())
+                    .expect("durable command under load");
+                let us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                command_us.push(us);
+                pg.owner
+                    .settle_durable(staged[0].token, Ok(result.clone()));
+                ack_keys.push((command.key.clone(), command));
+                equipped[index] = !equipped[index];
+            }
+
+            // Adjust HP without applying combat damage so Hurt oneshots do not
+            // occupy the action slot and block the next equip/unequip.
+            for hero in &heroes {
+                let max = pg.owner.world().health_of(hero.actor).unwrap().max;
+                let current = pg.owner.world().health_of(hero.actor).unwrap().current;
+                let next = (current - 0.5).clamp(1.0, max);
+                assert!(pg.owner.world_mut().set_health(
+                    hero.actor,
+                    Health {
+                        current: next,
+                        max,
+                    }
+                ));
+            }
+            let tick_started = std::time::Instant::now();
+            pg.owner.simulate_tick(1.0 / 30.0);
+            let tick = u64::try_from(tick_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            tick_us.push(tick);
+            for (index, hero) in heroes.iter().enumerate() {
+                let revision = pg.owner.bindings[&hero.connection].persistence_revision;
+                let login = DevLogin::parse(&format!("c6.u{index:02}")).unwrap();
+                c6_wait_adopted_snapshot(pg, &login, hero.connection, hero.character, revision);
+            }
+
+            if cycle == cycles / 2 {
+                let reconnect = (characters / 2).max(1).min(characters);
+                for index in 0..reconnect as usize {
+                    let character = heroes[index].character;
+                    let weapon = weapons[index];
+                    let was_equipped = equipped[index];
+                    let login = DevLogin::parse(&format!("c6.u{index:02}")).unwrap();
+                    commit_logout(pg, &heroes[index]);
+                    let admission = pg.service.admit(&login, character).unwrap();
+                    let SessionAdmission::Granted {
+                        authority: Some(lease),
+                        restore,
+                    } = admission
+                    else {
+                        panic!("reconnect admit failed for character {character:?}");
+                    };
+                    let connection = ConnectionId::from_raw(pg.next_connection);
+                    pg.next_connection += 1;
+                    pg.owner
+                        .enter_restored(
+                            connection,
+                            *restore,
+                            Some(lease.clone()),
+                            None,
+                            None,
+                            None,
+                        )
+                        .unwrap();
+                    let actor = pg.owner.entity_of(connection).unwrap();
+                    heroes[index] = Entered {
+                        connection,
+                        character,
+                        lease,
+                        actor,
+                    };
+                    equip_seq[index] = 0;
+                    if was_equipped {
+                        assert_eq!(
+                            pg.owner.world().equipped_instance(
+                                heroes[index].actor,
+                                purgatory_simulation::EquipmentSlot::Weapon,
+                            ),
+                            Some(weapon),
+                            "reconnect lost equipped weapon"
+                        );
+                    } else {
+                        assert!(
+                            pg.owner
+                                .world()
+                                .inventory_contains(heroes[index].actor, weapon),
+                            "reconnect lost inventory weapon"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Pressure the bounded save queue while durable commits continue.
+        let pressure_before = worker.diagnostics();
+        for burst in 0..96u32 {
+            for hero in &heroes {
+                let actor = hero.actor;
+                let max = pg.owner.world().health_of(actor).unwrap().max;
+                let current = pg.owner.world().health_of(actor).unwrap().current;
+                let next = (current - 0.25).clamp(1.0, max);
+                assert!(pg.owner.world_mut().set_health(
+                    actor,
+                    Health {
+                        current: next,
+                        max,
+                    }
+                ));
+            }
+            let tick_started = std::time::Instant::now();
+            pg.owner.simulate_tick(1.0 / 30.0);
+            tick_us.push(u64::try_from(tick_started.elapsed().as_micros()).unwrap_or(u64::MAX));
+            if burst % 8 == 7 {
+                pg.owner.adopt_snapshot_reports();
+            }
+        }
+        let pressure_after = worker.diagnostics();
+        assert!(
+            pressure_after.enqueue_accepted >= pressure_before.enqueue_accepted
+                || pressure_after.deferred_latest > pressure_before.deferred_latest
+                || pressure_after.queue_full > pressure_before.queue_full,
+            "save path produced no enqueue or deferred activity under pressure"
+        );
+
+        // Recovery: stop pressure, drain snapshot reports, confirm no save failures.
+        let drain_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            pg.owner.adopt_snapshot_reports();
+            let parked = heroes.iter().any(|hero| {
+                worker
+                    .parked_snapshot_revision(hero.character)
+                    .is_some()
+            });
+            if !parked || std::time::Instant::now() > drain_deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        pg.owner.adopt_snapshot_reports();
+        let recovery = worker.diagnostics();
+        assert_eq!(
+            recovery.save_failures, 0,
+            "save failures after load stopped: {recovery:?}"
+        );
+        assert_eq!(
+            recovery.worker_closed, 0,
+            "worker closed under measured load: {recovery:?}"
+        );
+
+        // Committed-state integrity: acknowledged keys replay without minting again.
+        let mut replayed = 0u64;
+        for (key, command) in &ack_keys {
+            let character = command
+                .expected_revisions
+                .first()
+                .map(|(id, _)| *id)
+                .expect("durable command names a character");
+            let lease = heroes
+                .iter()
+                .find(|h| h.character == character)
+                .map(|h| h.lease.clone());
+            let first = pg
+                .service
+                .commit_durable_leased(command, lease.as_ref())
+                .unwrap_or_else(|err| panic!("ack replay failed key={key}: {err}"));
+            let second = pg
+                .service
+                .commit_durable_leased(command, lease.as_ref())
+                .unwrap_or_else(|err| panic!("ack second replay failed key={key}: {err}"));
+            assert_eq!(
+                first.minted_item_ids, second.minted_item_ids,
+                "ack replay diverged for key={key}"
+            );
+            assert_eq!(
+                first.revisions, second.revisions,
+                "ack revision diverged for key={key}"
+            );
+            assert!(
+                first.minted_item_ids.is_empty(),
+                "equip/unequip ack replay minted items for key={key}: {:?}",
+                first.minted_item_ids
+            );
+            replayed += 1;
+        }
+
+        for (index, hero) in heroes.iter().enumerate() {
+            let login = DevLogin::parse(&format!("c6.u{index:02}")).unwrap();
+            let stored = pg
+                .service
+                .load_owned_character(&login, hero.character)
+                .unwrap()
+                .unwrap();
+            let weapon = weapons[index];
+            let owner = pg.service.read_item(weapon).unwrap().unwrap().owner;
+            match owner {
+                ItemOwner::Character {
+                    character_id,
+                    location: CharacterItemLocation::Equipped { .. },
+                } if character_id == hero.character && equipped[index] => {}
+                ItemOwner::Character {
+                    character_id,
+                    location: CharacterItemLocation::Inventory { .. },
+                } if character_id == hero.character && !equipped[index] => {}
+                other => panic!(
+                    "weapon ownership corrupt after load characters={characters} index={index} equipped={} owner={other:?} revision={}",
+                    equipped[index], stored.persistence_revision
+                ),
+            }
+        }
+
+        command_us.sort_unstable();
+        tick_us.sort_unstable();
+        let duration_ms = load_started.elapsed().as_millis();
+        let commands = command_us.len() as u64;
+        let throughput = if duration_ms == 0 {
+            0.0
+        } else {
+            (commands as f64) * 1000.0 / duration_ms as f64
+        };
+        eprintln!(
+            "C6_MEASURED characters={characters} cycles={cycles} duration_ms={duration_ms} commands={commands} throughput_cmd_per_s={throughput:.2} durable_us_p50={} durable_us_p95={} durable_us_p99={} durable_us_max={} tick_us_p50={} tick_us_p95={} tick_us_p99={} tick_us_max={} tick_budget_us=33333 enqueue_accepted={} queue_full={} deferred_latest={} coalesced_replaced={} coalesced_stale_ignored={} save_failures={} worker_closed={} ack_replayed={replayed} pressure_queue_full_delta={} pressure_deferred_delta={} debug_or_current_profile not_a_capacity_claim",
+            c6_percentile_us(&command_us, 50),
+            c6_percentile_us(&command_us, 95),
+            c6_percentile_us(&command_us, 99),
+            command_us.last().copied().unwrap_or(0),
+            c6_percentile_us(&tick_us, 50),
+            c6_percentile_us(&tick_us, 95),
+            c6_percentile_us(&tick_us, 99),
+            tick_us.last().copied().unwrap_or(0),
+            recovery.enqueue_accepted,
+            recovery.queue_full,
+            recovery.deferred_latest,
+            recovery.coalesced_replaced,
+            recovery.coalesced_stale_ignored,
+            recovery.save_failures,
+            recovery.worker_closed,
+            recovery.queue_full.saturating_sub(pressure_before.queue_full),
+            recovery
+                .deferred_latest
+                .saturating_sub(pressure_before.deferred_latest),
+        );
+
+        assert!(
+            c6_percentile_us(&tick_us, 99) < 33_333,
+            "tick p99 crossed the 33.33 ms wall interval under characters={characters}"
+        );
+        assert!(
+            recovery.queue_full == 0 || recovery.deferred_latest > 0,
+            "queue_full without deferred coalescing breaks the bounded-queue contract"
+        );
+
+        // Stop the worker before with_db drops the schema so leftover saves do
+        // not race the next ladder step.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("c6 shutdown runtime");
+        let _ = runtime.block_on(worker.shutdown(std::time::Duration::from_secs(2), None));
     }

@@ -511,7 +511,7 @@ impl PostgresStore {
         &mut self,
         snapshot: PersistentCharacterSnapshot,
         lease: Option<&LeaseAuthority>,
-    ) -> Result<(), PersistError> {
+    ) -> Result<crate::character::SnapshotSaveOutcome, PersistError> {
         let mut barrier = self.take_barrier();
         save_restore(&mut self.client, snapshot, lease, &mut barrier)
     }
@@ -2222,7 +2222,7 @@ fn save_restore(
     snapshot: PersistentCharacterSnapshot,
     lease: Option<&LeaseAuthority>,
     barrier: &mut Option<LeaseBarrier>,
-) -> Result<(), PersistError> {
+) -> Result<crate::character::SnapshotSaveOutcome, PersistError> {
     let mut tx = client.transaction().map_err(map_sql)?;
     let result = (|| {
         let raw = id_bytes(snapshot.character_id.raw());
@@ -2259,10 +2259,12 @@ fn save_restore(
         let stored_health_revision = u64::try_from(stored_health_revision).map_err(|_| {
             PersistError::integrity(db_path(), "stored health revision is negative")
         })?;
+        let mut health_applied = false;
         if snapshot.health_revision > stored_health_revision
             && let Some(milli) = snapshot.current_health_milli
         {
             write_health(&mut tx, &raw, milli, snapshot.health_revision)?;
+            health_applied = true;
         }
         let owner: String = tx
             .query_one(
@@ -2303,24 +2305,48 @@ fn save_restore(
         // records the restore. A different snapshot at that same revision is
         // stale, including one that arrives later.
         if snapshot.persistence_revision < current {
-            return Ok(());
+            return Ok(crate::character::SnapshotSaveOutcome {
+                applied: false,
+                ignored_stale: true,
+                health_applied,
+            });
         }
         if snapshot.persistence_revision == current {
             if recorded == current && same_restore {
-                return Ok(());
+                return Ok(crate::character::SnapshotSaveOutcome {
+                    applied: true,
+                    ignored_stale: false,
+                    health_applied,
+                });
             }
             if recorded < current {
                 let revision = revision_i64(current)?;
                 write_restore(&mut tx, &raw, None, revision, &snapshot)?;
+                return Ok(crate::character::SnapshotSaveOutcome {
+                    applied: true,
+                    ignored_stale: false,
+                    health_applied,
+                });
             }
-            return Ok(());
+            return Ok(crate::character::SnapshotSaveOutcome {
+                applied: false,
+                ignored_stale: true,
+                health_applied,
+            });
         }
         let revision = revision_i64(snapshot.persistence_revision)?;
         write_restore(&mut tx, &raw, Some(revision), revision, &snapshot)?;
-        Ok(())
+        Ok(crate::character::SnapshotSaveOutcome {
+            applied: true,
+            ignored_stale: false,
+            health_applied,
+        })
     })();
     match result {
-        Ok(()) => tx.commit().map_err(map_sql),
+        Ok(outcome) => {
+            tx.commit().map_err(map_sql)?;
+            Ok(outcome)
+        }
         Err(err) => {
             let _ = tx.rollback();
             Err(err)

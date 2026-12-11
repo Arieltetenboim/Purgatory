@@ -414,6 +414,15 @@ impl SessionInput {
     }
 }
 
+const OWNER_NOTICE_CAP: usize = 32;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OwnerPrivateNotice {
+    Item(ServerItem),
+    Equipment(ServerEquipment),
+    Interact(ServerInteract),
+}
+
 pub struct PlayerBinding {
     pub entity: EntityId,
     pub character_id: Option<CharacterId>,
@@ -442,6 +451,16 @@ pub struct PlayerBinding {
     last_pickup_result: Option<ServerItem>,
     last_drop_seq: Option<u32>,
     last_drop_result: Option<ServerItem>,
+    /// Latest owner-private inventory baseline failed to enter the interact channel.
+    inventory_sync_pending: bool,
+    /// Latest owner-private ability-grant baseline failed to enter the interact channel.
+    ability_grants_sync_pending: bool,
+    /// Undelivered owner-private outcomes, oldest first. Bounded and session-local.
+    pending_owner_notices: VecDeque<OwnerPrivateNotice>,
+    /// One bounded recovery slot for an outcome that arrived while the queue was full.
+    overflow_owner_notice: Option<OwnerPrivateNotice>,
+    /// The session cannot present owner-private delivery as synchronized.
+    owner_delivery_overflowed: bool,
     dialogue_reopen_after_tick: u64,
     authority: Option<purgatory_persistence::LeaseAuthority>,
     /// Local character-lease deadline. `None` is file mode, which has no lease.
@@ -466,10 +485,10 @@ pub struct PlayerBinding {
 /// Accepted and deferred handoffs do not advance it. A failed report does
 /// not advance it. A drop, pickup, equip, or dialogue command is held while
 /// a queued or deferred revision is still above `committed_revision`, then
-/// rewritten to the adopted revision before it is submitted. A command that
-/// was already submitted keeps the revision it carried. A later snapshot at
-/// or below that command result is overtaken and does not move
-/// `committed_revision` again.
+/// rewritten to the adopted revision before it is submitted. Once submitted,
+/// the command keeps its identity, expected revisions, and payload, including
+/// across an unknown-outcome retry. A later snapshot at or below that command
+/// result is overtaken and does not move `committed_revision` again.
 struct SnapshotAdmission {
     queued: VecDeque<u64>,
     deferred: Option<u64>,
@@ -507,6 +526,9 @@ struct DurablePending {
     lease: Option<purgatory_persistence::LeaseAuthority>,
     effect: super::durable_play::DurableEffect,
     reserved: Vec<purgatory_common::ItemInstanceId>,
+    /// Set when the command is handed to the persistence worker. A submitted
+    /// command keeps the identity, expected revisions, and payload it carried.
+    submitted: bool,
 }
 
 struct ReconcileJob {
@@ -1956,6 +1978,11 @@ impl GameplayOwner {
                 last_pickup_result: None,
                 last_drop_seq: None,
                 last_drop_result: None,
+                inventory_sync_pending: false,
+                ability_grants_sync_pending: false,
+                pending_owner_notices: VecDeque::new(),
+                overflow_owner_notice: None,
+                owner_delivery_overflowed: false,
                 dialogue_reopen_after_tick: 0,
                 authority: None,
                 lease_deadline: None,
@@ -1987,28 +2014,283 @@ impl GameplayOwner {
         ServerInventory { entries }
     }
 
-    fn send_inventory_snapshot(&self, connection_id: ConnectionId) {
+    fn send_inventory_snapshot(&mut self, connection_id: ConnectionId) {
+        self.flush_owner_notices(connection_id);
         let Some(binding) = self.bindings.get(&connection_id) else {
             return;
         };
-        let Some(tx) = &binding.interact else {
+        if binding.interact.is_some() && !binding.pending_owner_notices.is_empty() {
+            if let Some(binding) = self.bindings.get_mut(&connection_id) {
+                binding.inventory_sync_pending = true;
+            }
+            return;
+        }
+        let Some(binding) = self.bindings.get(&connection_id) else {
             return;
         };
-        if tx
-            .try_send(ServerControl::Inventory(
-                self.inventory_snapshot(binding.entity),
-            ))
-            .is_err()
-        {
-            println!("11C_INVENTORY response dropped (interact channel full or closed)");
+        let Some(tx) = binding.interact.clone() else {
+            return;
+        };
+        let snapshot = self.inventory_snapshot(binding.entity);
+        match tx.try_send(ServerControl::Inventory(snapshot)) {
+            Ok(()) => {
+                if let Some(binding) = self.bindings.get_mut(&connection_id) {
+                    binding.inventory_sync_pending = false;
+                }
+                self.clear_owner_delivery_overflow(connection_id);
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                let already_pending = self
+                    .bindings
+                    .get(&connection_id)
+                    .is_some_and(|binding| binding.inventory_sync_pending);
+                if !already_pending {
+                    println!("11C_INVENTORY response dropped (interact channel full or closed)");
+                }
+                if let Some(binding) = self.bindings.get_mut(&connection_id) {
+                    binding.inventory_sync_pending = true;
+                }
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                if let Some(binding) = self.bindings.get_mut(&connection_id) {
+                    binding.inventory_sync_pending = false;
+                    binding.ability_grants_sync_pending = false;
+                    binding.pending_owner_notices.clear();
+                    binding.overflow_owner_notice = None;
+                    binding.owner_delivery_overflowed = false;
+                }
+            }
         }
     }
 
-    fn send_ability_grants(&self, connection_id: ConnectionId) {
+    fn owner_notice_message(notice: OwnerPrivateNotice) -> ServerControl {
+        match notice {
+            OwnerPrivateNotice::Item(event) => ServerControl::Item(event),
+            OwnerPrivateNotice::Equipment(event) => ServerControl::Equipment(event),
+            OwnerPrivateNotice::Interact(event) => ServerControl::Interact(event),
+        }
+    }
+
+    fn enqueue_owner_notice(&mut self, connection_id: ConnectionId, notice: OwnerPrivateNotice) {
+        let overflowed = {
+            let Some(binding) = self.bindings.get_mut(&connection_id) else {
+                return;
+            };
+            if binding.pending_owner_notices.len() < OWNER_NOTICE_CAP {
+                binding.pending_owner_notices.push_back(notice);
+                false
+            } else if binding.overflow_owner_notice.is_none() {
+                // Keep the queued outcomes. The extra notice stays in one recovery slot,
+                // and the session is not treated as synchronized until recovery finishes.
+                binding.overflow_owner_notice = Some(notice);
+                binding.owner_delivery_overflowed = true;
+                binding.inventory_sync_pending = true;
+                binding.ability_grants_sync_pending = true;
+                eprintln!(
+                    "owner-private outcome queue reached {OWNER_NOTICE_CAP}; session is not synchronized until bounded recovery delivers the retained outcomes"
+                );
+                false
+            } else {
+                binding.owner_delivery_overflowed = true;
+                binding.inventory_sync_pending = false;
+                eprintln!(
+                    "owner-private outcome queue overflowed past the bounded recovery slot; stopping the session"
+                );
+                true
+            }
+        };
+        if overflowed {
+            self.detach(connection_id);
+        }
+    }
+
+    fn admit_overflow_notice(&mut self, connection_id: ConnectionId) {
+        let Some(binding) = self.bindings.get_mut(&connection_id) else {
+            return;
+        };
+        if binding.pending_owner_notices.len() >= OWNER_NOTICE_CAP {
+            return;
+        }
+        if let Some(notice) = binding.overflow_owner_notice.take() {
+            binding.pending_owner_notices.push_back(notice);
+        }
+    }
+
+    fn clear_owner_delivery_overflow(&mut self, connection_id: ConnectionId) {
+        let Some(binding) = self.bindings.get_mut(&connection_id) else {
+            return;
+        };
+        if binding.owner_delivery_overflowed
+            && binding.pending_owner_notices.is_empty()
+            && binding.overflow_owner_notice.is_none()
+            && !binding.inventory_sync_pending
+            && !binding.ability_grants_sync_pending
+        {
+            binding.owner_delivery_overflowed = false;
+        }
+    }
+
+    fn flush_owner_notices(&mut self, connection_id: ConnectionId) {
+        loop {
+            self.admit_overflow_notice(connection_id);
+            let Some(notice) = self
+                .bindings
+                .get(&connection_id)
+                .and_then(|binding| binding.pending_owner_notices.front().copied())
+            else {
+                return;
+            };
+            let Some(tx) = self
+                .bindings
+                .get(&connection_id)
+                .and_then(|binding| binding.interact.clone())
+            else {
+                return;
+            };
+            match tx.try_send(Self::owner_notice_message(notice)) {
+                Ok(()) => {
+                    if let Some(binding) = self.bindings.get_mut(&connection_id) {
+                        binding.pending_owner_notices.pop_front();
+                    }
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => return,
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                    if let Some(binding) = self.bindings.get_mut(&connection_id) {
+                        binding.pending_owner_notices.clear();
+                        binding.overflow_owner_notice = None;
+                        binding.inventory_sync_pending = false;
+                        binding.ability_grants_sync_pending = false;
+                        binding.owner_delivery_overflowed = false;
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    fn send_owner_notice(&mut self, connection_id: ConnectionId, notice: OwnerPrivateNotice) {
+        self.flush_owner_notices(connection_id);
+        if self
+            .bindings
+            .get(&connection_id)
+            .is_some_and(|binding| !binding.pending_owner_notices.is_empty())
+        {
+            self.enqueue_owner_notice(connection_id, notice);
+            return;
+        }
+        let Some(tx) = self
+            .bindings
+            .get(&connection_id)
+            .and_then(|binding| binding.interact.clone())
+        else {
+            self.enqueue_owner_notice(connection_id, notice);
+            return;
+        };
+        match tx.try_send(Self::owner_notice_message(notice)) {
+            Ok(()) => {}
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                let empty = self
+                    .bindings
+                    .get(&connection_id)
+                    .is_some_and(|binding| binding.pending_owner_notices.is_empty());
+                if empty {
+                    match notice {
+                        OwnerPrivateNotice::Item(_) => {
+                            println!(
+                                "11B2_PICKUP response dropped (interact channel full or closed)"
+                            );
+                        }
+                        OwnerPrivateNotice::Equipment(_) => {
+                            println!("8C_EQUIP response dropped (interact channel full or closed)");
+                        }
+                        OwnerPrivateNotice::Interact(_) => {}
+                    }
+                }
+                self.enqueue_owner_notice(connection_id, notice);
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                if let Some(binding) = self.bindings.get_mut(&connection_id) {
+                    binding.pending_owner_notices.clear();
+                    binding.overflow_owner_notice = None;
+                    binding.inventory_sync_pending = false;
+                    binding.ability_grants_sync_pending = false;
+                    binding.owner_delivery_overflowed = false;
+                }
+            }
+        }
+    }
+
+    /// One bounded retry per connection. Resends queued owner-private outcomes
+    /// in order, then the current authoritative inventory and ability grants.
+    fn retry_owner_private_delivery(&mut self) {
+        let ids: Vec<ConnectionId> = self.bindings.keys().copied().collect();
+        for connection_id in ids {
+            let needs_retry = self.bindings.get(&connection_id).is_some_and(|binding| {
+                !binding.pending_owner_notices.is_empty()
+                    || binding.overflow_owner_notice.is_some()
+                    || binding.inventory_sync_pending
+                    || binding.ability_grants_sync_pending
+                    || binding.owner_delivery_overflowed
+            });
+            if !needs_retry {
+                continue;
+            }
+            self.flush_owner_notices(connection_id);
+            if !self.bindings.contains_key(&connection_id) {
+                continue;
+            }
+            if self
+                .bindings
+                .get(&connection_id)
+                .is_some_and(|binding| binding.inventory_sync_pending)
+            {
+                self.send_inventory_snapshot(connection_id);
+            }
+            if self
+                .bindings
+                .get(&connection_id)
+                .is_some_and(|binding| binding.ability_grants_sync_pending)
+            {
+                self.send_ability_grants(connection_id);
+            }
+            self.clear_owner_delivery_overflow(connection_id);
+        }
+    }
+
+    fn send_item_result(&mut self, connection_id: ConnectionId, event: ServerItem) {
+        self.send_owner_notice(connection_id, OwnerPrivateNotice::Item(event));
+    }
+
+    fn send_equipment_notice(&mut self, connection_id: ConnectionId, event: ServerEquipment) {
+        self.send_owner_notice(connection_id, OwnerPrivateNotice::Equipment(event));
+    }
+
+    fn note_dialogue_failure(
+        &mut self,
+        connection_id: ConnectionId,
+        session_id: u32,
+        actor: EntityId,
+    ) {
+        let _ = self.world.close_interaction(
+            actor,
+            purgatory_simulation::InteractionSessionId(session_id),
+        );
+        self.finish_dialogue(actor);
+        self.send_owner_notice(
+            connection_id,
+            OwnerPrivateNotice::Interact(ServerInteract::Closed {
+                session_id,
+                reason: InteractCloseReason::Requested,
+            }),
+        );
+        self.send_inventory_snapshot(connection_id);
+    }
+
+    fn send_ability_grants(&mut self, connection_id: ConnectionId) {
         let Some(binding) = self.bindings.get(&connection_id) else {
             return;
         };
-        let Some(tx) = &binding.interact else {
+        let Some(tx) = binding.interact.clone() else {
             return;
         };
         let abilities = self.world.granted_abilities(binding.entity);
@@ -2020,13 +2302,36 @@ impl GameplayOwner {
             );
             return;
         }
-        if tx
-            .try_send(ServerControl::AbilityGrants(ServerAbilityGrants {
-                abilities,
-            }))
-            .is_err()
-        {
-            println!("9C_ABILITY grant baseline dropped (interact channel full or closed)");
+        match tx.try_send(ServerControl::AbilityGrants(ServerAbilityGrants {
+            abilities,
+        })) {
+            Ok(()) => {
+                if let Some(binding) = self.bindings.get_mut(&connection_id) {
+                    binding.ability_grants_sync_pending = false;
+                }
+                self.clear_owner_delivery_overflow(connection_id);
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                let already_pending = self
+                    .bindings
+                    .get(&connection_id)
+                    .is_some_and(|binding| binding.ability_grants_sync_pending);
+                if !already_pending {
+                    println!("9C_ABILITY grant baseline dropped (interact channel full or closed)");
+                }
+                if let Some(binding) = self.bindings.get_mut(&connection_id) {
+                    binding.ability_grants_sync_pending = true;
+                }
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                if let Some(binding) = self.bindings.get_mut(&connection_id) {
+                    binding.ability_grants_sync_pending = false;
+                    binding.inventory_sync_pending = false;
+                    binding.pending_owner_notices.clear();
+                    binding.overflow_owner_notice = None;
+                    binding.owner_delivery_overflowed = false;
+                }
+            }
         }
     }
 
@@ -2087,6 +2392,7 @@ impl GameplayOwner {
             binding.authority_lost
                 || binding.reconcile_required
                 || binding.commit_uncertain
+                || binding.owner_delivery_overflowed
                 || Self::deadline_expired(binding.lease_deadline)
         })
     }
@@ -2096,6 +2402,7 @@ impl GameplayOwner {
             || binding.authority_lost
             || binding.reconcile_required
             || binding.commit_uncertain
+            || binding.owner_delivery_overflowed
             || Self::deadline_expired(binding.lease_deadline)
     }
 
@@ -2641,9 +2948,11 @@ impl GameplayOwner {
         }
     }
 
-    /// Apply worker save reports. A successful report raises `committed_revision`
-    /// only when its revision is newer. A failed report clears the handoff and
-    /// leaves the committed revision unchanged.
+    /// Apply worker save reports. An applied snapshot raises `committed_revision`
+    /// only when its revision is newer. A successful ignored snapshot, an
+    /// independent health update, and a failed or unknown save clear the handoff
+    /// and leave the committed revision unchanged. A newer database revision is
+    /// not adopted from an ignored report.
     pub(crate) fn adopt_snapshot_reports(&mut self) {
         let Some(persist) = self.persist.clone() else {
             return;
@@ -2666,7 +2975,8 @@ impl GameplayOwner {
             {
                 binding.snapshots.queued.remove(index);
             }
-            if !report.committed {
+            let _independent_health = report.health_applied;
+            if !report.committed || !report.applied {
                 continue;
             }
             if report.revision > binding.committed_revision {
@@ -3255,6 +3565,7 @@ impl GameplayOwner {
         } else {
             sample.replication += Duration::from_micros(pub_t.replicate_us);
         }
+        self.retry_owner_private_delivery();
         sample.persistence_enqueue += Duration::from_micros(self.persist_enqueue_us);
         sample.total = tick_t0.elapsed();
         sample
@@ -3548,17 +3859,6 @@ impl GameplayOwner {
         )
     }
 
-    fn send_equipment_result(
-        tx: Option<&tokio::sync::mpsc::Sender<ServerControl>>,
-        event: ServerEquipment,
-    ) {
-        if let Some(tx) = tx
-            && tx.try_send(ServerControl::Equipment(event)).is_err()
-        {
-            println!("8C_EQUIP response dropped (interact channel full or closed)");
-        }
-    }
-
     fn handle_equip(&mut self, connection_id: ConnectionId, request: EquipRequest) {
         self.handle_equipment_request(
             connection_id,
@@ -3579,23 +3879,19 @@ impl GameplayOwner {
         slot: u8,
         item_instance_id: Option<purgatory_common::ItemInstanceId>,
     ) {
-        let interact_tx = self
-            .bindings
-            .get(&connection_id)
-            .and_then(|b| b.interact.clone());
         let Some(binding) = self.bindings.get(&connection_id) else {
             return;
         };
         match SessionInput::classify(binding.last_equipment_seq, seq) {
             SeqDecision::Duplicate => {
                 if let Some(event) = binding.last_equipment_result {
-                    Self::send_equipment_result(interact_tx.as_ref(), event);
+                    self.send_equipment_notice(connection_id, event);
                 }
                 return;
             }
             SeqDecision::Stale => {
-                Self::send_equipment_result(
-                    interact_tx.as_ref(),
+                self.send_equipment_notice(
+                    connection_id,
                     ServerEquipment::Rejected {
                         seq,
                         reason: EquipmentRejectReason::StaleRequest,
@@ -3604,8 +3900,8 @@ impl GameplayOwner {
                 return;
             }
             SeqDecision::Gap | SeqDecision::Overflow | SeqDecision::OldEpoch => {
-                Self::send_equipment_result(
-                    interact_tx.as_ref(),
+                self.send_equipment_notice(
+                    connection_id,
                     ServerEquipment::Rejected {
                         seq,
                         reason: EquipmentRejectReason::InvalidRequest,
@@ -3635,7 +3931,7 @@ impl GameplayOwner {
             binding.last_equipment_seq = Some(seq);
             binding.last_equipment_result = Some(event);
         }
-        Self::send_equipment_result(interact_tx.as_ref(), event);
+        self.send_equipment_notice(connection_id, event);
         if matches!(event, ServerEquipment::Accepted { .. }) {
             self.send_inventory_snapshot(connection_id);
             let grants_changed = self.bindings.get(&connection_id).is_some_and(|binding| {
@@ -3817,35 +4113,20 @@ impl GameplayOwner {
         }
     }
 
-    fn send_pickup_result(
-        tx: Option<&tokio::sync::mpsc::Sender<ServerControl>>,
-        event: ServerItem,
-    ) {
-        if let Some(tx) = tx
-            && tx.try_send(ServerControl::Item(event)).is_err()
-        {
-            println!("11B2_PICKUP response dropped (interact channel full or closed)");
-        }
-    }
-
     fn handle_pickup(&mut self, connection_id: ConnectionId, request: PickupRequest) {
-        let interact_tx = self
-            .bindings
-            .get(&connection_id)
-            .and_then(|binding| binding.interact.clone());
         let Some(binding) = self.bindings.get(&connection_id) else {
             return;
         };
         match SessionInput::classify(binding.last_pickup_seq, request.seq) {
             SeqDecision::Duplicate => {
                 if let Some(event) = binding.last_pickup_result {
-                    Self::send_pickup_result(interact_tx.as_ref(), event);
+                    self.send_item_result(connection_id, event);
                 }
                 return;
             }
             SeqDecision::Stale => {
-                Self::send_pickup_result(
-                    interact_tx.as_ref(),
+                self.send_item_result(
+                    connection_id,
                     ServerItem::PickupRejected {
                         seq: request.seq,
                         reason: PickupRejectReason::StaleRequest,
@@ -3854,8 +4135,8 @@ impl GameplayOwner {
                 return;
             }
             SeqDecision::Gap | SeqDecision::Overflow | SeqDecision::OldEpoch => {
-                Self::send_pickup_result(
-                    interact_tx.as_ref(),
+                self.send_item_result(
+                    connection_id,
                     ServerItem::PickupRejected {
                         seq: request.seq,
                         reason: PickupRejectReason::InvalidRequest,
@@ -3887,30 +4168,26 @@ impl GameplayOwner {
             binding.last_pickup_seq = Some(request.seq);
             binding.last_pickup_result = Some(event);
         }
-        Self::send_pickup_result(interact_tx.as_ref(), event);
+        self.send_item_result(connection_id, event);
         if matches!(event, ServerItem::PickupAccepted { .. }) {
             self.send_inventory_snapshot(connection_id);
         }
     }
 
     fn handle_drop(&mut self, connection_id: ConnectionId, request: DropRequest) {
-        let interact_tx = self
-            .bindings
-            .get(&connection_id)
-            .and_then(|binding| binding.interact.clone());
         let Some(binding) = self.bindings.get(&connection_id) else {
             return;
         };
         match SessionInput::classify(binding.last_drop_seq, request.seq) {
             SeqDecision::Duplicate => {
                 if let Some(event) = binding.last_drop_result {
-                    Self::send_pickup_result(interact_tx.as_ref(), event);
+                    self.send_item_result(connection_id, event);
                 }
                 return;
             }
             SeqDecision::Stale => {
-                Self::send_pickup_result(
-                    interact_tx.as_ref(),
+                self.send_item_result(
+                    connection_id,
                     ServerItem::DropRejected {
                         seq: request.seq,
                         reason: DropRejectReason::StaleRequest,
@@ -3919,8 +4196,8 @@ impl GameplayOwner {
                 return;
             }
             SeqDecision::Gap | SeqDecision::Overflow | SeqDecision::OldEpoch => {
-                Self::send_pickup_result(
-                    interact_tx.as_ref(),
+                self.send_item_result(
+                    connection_id,
                     ServerItem::DropRejected {
                         seq: request.seq,
                         reason: DropRejectReason::InvalidRequest,
@@ -3950,7 +4227,7 @@ impl GameplayOwner {
             binding.last_drop_seq = Some(request.seq);
             binding.last_drop_result = Some(event);
         }
-        Self::send_pickup_result(interact_tx.as_ref(), event);
+        self.send_item_result(connection_id, event);
         if matches!(event, ServerItem::DropAccepted { .. }) {
             self.send_inventory_snapshot(connection_id);
         }
@@ -9723,6 +10000,776 @@ mod tests {
             ServerControl::Inventory(snapshot) => snapshot,
             other => panic!("expected Inventory, got {other:?}"),
         }
+    }
+
+    fn fill_interact(tx: &tokio::sync::mpsc::Sender<ServerControl>, slots: usize) {
+        for _ in 0..slots {
+            tx.try_send(ServerControl::AbilityGrants(
+                purgatory_protocol::ServerAbilityGrants {
+                    abilities: Vec::new(),
+                },
+            ))
+            .expect("saturate interact channel");
+        }
+    }
+
+    fn drain_interact(rx: &mut tokio::sync::mpsc::Receiver<ServerControl>) -> Vec<ServerControl> {
+        let mut drained = Vec::new();
+        while let Ok(message) = rx.try_recv() {
+            drained.push(message);
+        }
+        drained
+    }
+
+    fn latest_inventory(messages: &[ServerControl]) -> Option<ServerInventory> {
+        messages.iter().rev().find_map(|message| match message {
+            ServerControl::Inventory(snapshot) => Some(snapshot.clone()),
+            _ => None,
+        })
+    }
+
+    fn attach_interact(
+        owner: &mut GameplayOwner,
+        id: ConnectionId,
+        capacity: usize,
+    ) -> tokio::sync::mpsc::Receiver<ServerControl> {
+        let (tx, rx) = tokio::sync::mpsc::channel(capacity);
+        owner.attach(id);
+        owner.bindings.get_mut(&id).unwrap().interact = Some(tx.clone());
+        owner.send_inventory_snapshot(id);
+        rx
+    }
+
+    #[test]
+    fn c2_initial_baseline_delivers_owner_inventory() {
+        let mut owner = GameplayOwner::new();
+        let id = ConnectionId::from_raw(201);
+        let mut rx = attach_interact(&mut owner, id, 8);
+        let snapshot = recv_inventory(&mut rx);
+        assert!(snapshot.entries.is_empty());
+        assert!(!owner.bindings.get(&id).unwrap().inventory_sync_pending);
+    }
+
+    #[test]
+    fn c2_reconnect_baseline_delivers_current_inventory() {
+        let mut owner = GameplayOwner::new();
+        let first = ConnectionId::from_raw(202);
+        let mut first_rx = attach_interact(&mut owner, first, 8);
+        let _ = recv_inventory(&mut first_rx);
+        let actor = owner.entity_of(first).unwrap();
+        let item = owned_debug_sword(&mut owner, actor);
+        owner.detach(first);
+        let second = ConnectionId::from_raw(203);
+        let mut second_rx = attach_interact(&mut owner, second, 8);
+        let snapshot = recv_inventory(&mut second_rx);
+        assert!(
+            snapshot
+                .entries
+                .iter()
+                .all(|entry| entry.item_instance_id != item)
+        );
+        assert!(drain_interact(&mut second_rx).is_empty());
+        assert!(drain_interact(&mut first_rx).iter().all(|message| {
+            !matches!(message, ServerControl::Inventory(_)) || snapshot.entries.is_empty()
+        }));
+    }
+
+    #[test]
+    fn c2_saturated_channel_recovers_without_another_mutation() {
+        let mut owner = GameplayOwner::new();
+        let id = ConnectionId::from_raw(204);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        owner.attach(id);
+        owner.bindings.get_mut(&id).unwrap().interact = Some(tx.clone());
+        fill_interact(&tx, 8);
+        owner.send_inventory_snapshot(id);
+        assert!(owner.bindings.get(&id).unwrap().inventory_sync_pending);
+        assert!(rx.try_recv().is_ok());
+        let _ = drain_interact(&mut rx);
+        let started = std::time::Instant::now();
+        owner.simulate_tick(tick_dt());
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        let messages = drain_interact(&mut rx);
+        assert!(latest_inventory(&messages).is_some());
+        assert!(!owner.bindings.get(&id).unwrap().inventory_sync_pending);
+    }
+
+    #[test]
+    fn c2_pressure_converges_to_latest_authoritative_inventory() {
+        let mut owner = GameplayOwner::new();
+        let id = ConnectionId::from_raw(205);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        owner.attach(id);
+        owner.bindings.get_mut(&id).unwrap().interact = Some(tx.clone());
+        let actor = owner.entity_of(id).unwrap();
+        let first = owned_debug_sword(&mut owner, actor);
+        let second = owned_debug_sword(&mut owner, actor);
+        fill_interact(&tx, 8);
+        owner.apply_input(InputUpdate::Drop {
+            connection_id: id,
+            request: DropRequest {
+                seq: 1,
+                item_instance_id: first,
+            },
+        });
+        owner.apply_input(InputUpdate::Drop {
+            connection_id: id,
+            request: DropRequest {
+                seq: 2,
+                item_instance_id: second,
+            },
+        });
+        assert!(!owner.world().inventory_contains(actor, first));
+        assert!(!owner.world().inventory_contains(actor, second));
+        assert!(owner.bindings.get(&id).unwrap().inventory_sync_pending);
+        let _ = drain_interact(&mut rx);
+        owner.simulate_tick(tick_dt());
+        let messages = drain_interact(&mut rx);
+        let snapshot = latest_inventory(&messages).expect("resynced inventory");
+        assert!(snapshot.entries.is_empty());
+        assert!(messages.iter().any(|message| matches!(
+            message,
+            ServerControl::Item(ServerItem::DropAccepted { seq: 1 })
+        )));
+        assert!(messages.iter().any(|message| matches!(
+            message,
+            ServerControl::Item(ServerItem::DropAccepted { seq: 2 })
+        )));
+        let first_drop = messages.iter().position(|message| {
+            matches!(
+                message,
+                ServerControl::Item(ServerItem::DropAccepted { seq: 1 })
+            )
+        });
+        let second_drop = messages.iter().position(|message| {
+            matches!(
+                message,
+                ServerControl::Item(ServerItem::DropAccepted { seq: 2 })
+            )
+        });
+        assert!(first_drop < second_drop);
+        assert!(
+            latest_inventory(&messages).is_some(),
+            "pressure recovery must deliver inventory on the receiving channel"
+        );
+    }
+
+    #[test]
+    fn c2_inventory_snapshot_does_not_overtake_pending_notice() {
+        let mut owner = GameplayOwner::new();
+        let id = ConnectionId::from_raw(219);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        owner.attach(id);
+        owner.bindings.get_mut(&id).unwrap().interact = Some(tx.clone());
+        fill_interact(&tx, 8);
+        owner.apply_input(InputUpdate::Pickup {
+            connection_id: id,
+            request: PickupRequest {
+                seq: 1,
+                target: WireEntityId {
+                    index: u32::MAX,
+                    generation: 1,
+                },
+            },
+        });
+        assert!(
+            !owner
+                .bindings
+                .get(&id)
+                .unwrap()
+                .pending_owner_notices
+                .is_empty()
+        );
+        assert!(rx.try_recv().is_ok());
+        owner.send_inventory_snapshot(id);
+        let messages = drain_interact(&mut rx);
+        let notice_at = messages.iter().position(|message| {
+            matches!(
+                message,
+                ServerControl::Item(ServerItem::PickupRejected { seq: 1, .. })
+            )
+        });
+        let inventory_at = messages
+            .iter()
+            .position(|message| matches!(message, ServerControl::Inventory(_)));
+        assert!(
+            notice_at.is_some(),
+            "pending notice must enter the receiving channel: {messages:?}"
+        );
+        assert!(
+            inventory_at.is_none() || notice_at < inventory_at,
+            "inventory snapshot overtook a pending notice: {messages:?}"
+        );
+        owner.simulate_tick(tick_dt());
+        let later = drain_interact(&mut rx);
+        assert!(
+            latest_inventory(&later).is_some() || inventory_at.is_some(),
+            "deferred inventory must still reach the receiving channel"
+        );
+    }
+
+    #[test]
+    fn c2_closed_channel_stops_inventory_retry() {
+        let mut owner = GameplayOwner::new();
+        let id = ConnectionId::from_raw(216);
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        owner.attach(id);
+        owner.bindings.get_mut(&id).unwrap().interact = Some(tx);
+        drop(rx);
+        owner.send_inventory_snapshot(id);
+        assert!(!owner.bindings.get(&id).unwrap().inventory_sync_pending);
+        assert!(
+            owner
+                .bindings
+                .get(&id)
+                .unwrap()
+                .pending_owner_notices
+                .is_empty()
+        );
+        owner.simulate_tick(tick_dt());
+        assert!(!owner.bindings.get(&id).unwrap().inventory_sync_pending);
+
+        let pending_id = ConnectionId::from_raw(220);
+        let (pending_tx, pending_rx) = tokio::sync::mpsc::channel(8);
+        owner.attach(pending_id);
+        owner.bindings.get_mut(&pending_id).unwrap().interact = Some(pending_tx.clone());
+        fill_interact(&pending_tx, 8);
+        owner.apply_input(InputUpdate::Pickup {
+            connection_id: pending_id,
+            request: PickupRequest {
+                seq: 1,
+                target: WireEntityId {
+                    index: u32::MAX,
+                    generation: 1,
+                },
+            },
+        });
+        assert!(
+            !owner
+                .bindings
+                .get(&pending_id)
+                .unwrap()
+                .pending_owner_notices
+                .is_empty()
+        );
+        drop(pending_rx);
+        owner.simulate_tick(tick_dt());
+        assert!(
+            owner
+                .bindings
+                .get(&pending_id)
+                .unwrap()
+                .pending_owner_notices
+                .is_empty()
+        );
+        assert!(
+            !owner
+                .bindings
+                .get(&pending_id)
+                .unwrap()
+                .inventory_sync_pending
+        );
+        owner.simulate_tick(tick_dt());
+        assert!(
+            owner
+                .bindings
+                .get(&pending_id)
+                .unwrap()
+                .pending_owner_notices
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn c2_idle_tick_does_not_resend_inventory() {
+        let mut owner = GameplayOwner::new();
+        let id = ConnectionId::from_raw(217);
+        let mut rx = attach_interact(&mut owner, id, 8);
+        let _ = recv_inventory(&mut rx);
+        owner.simulate_tick(tick_dt());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn c3_ability_grant_baseline_recovers_after_saturation() {
+        let mut owner = GameplayOwner::new();
+        let id = ConnectionId::from_raw(218);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        owner.attach(id);
+        owner.bindings.get_mut(&id).unwrap().interact = Some(tx.clone());
+        fill_interact(&tx, 8);
+        let actor = owner.entity_of(id).unwrap();
+        assert!(!owner.world().ability_granted(actor, dash_id()));
+        assert!(owner.grant_player_ability(id, dash_id()));
+        assert!(owner.world().ability_granted(actor, dash_id()));
+        assert!(owner.bindings.get(&id).unwrap().ability_grants_sync_pending);
+        let _ = drain_interact(&mut rx);
+        owner.simulate_tick(tick_dt());
+        let messages = drain_interact(&mut rx);
+        let recovered = messages.iter().any(|message| {
+            matches!(
+                message,
+                ServerControl::AbilityGrants(ServerAbilityGrants { abilities })
+                    if abilities.contains(&dash_id())
+            )
+        });
+        assert!(
+            recovered,
+            "ability-grant baseline must recover after forced delivery saturation: {messages:?}"
+        );
+        assert!(!owner.bindings.get(&id).unwrap().ability_grants_sync_pending);
+    }
+
+    fn pickup_reject(seq: u32) -> InputUpdate {
+        InputUpdate::Pickup {
+            connection_id: ConnectionId::from_raw(221),
+            request: PickupRequest {
+                seq,
+                target: WireEntityId {
+                    index: u32::MAX,
+                    generation: 1,
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn c3_owner_notice_overflow_keeps_queued_outcomes_until_recovery() {
+        let mut owner = GameplayOwner::new();
+        let id = ConnectionId::from_raw(221);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        owner.attach(id);
+        owner.bindings.get_mut(&id).unwrap().interact = Some(tx.clone());
+        fill_interact(&tx, 8);
+        for seq in 1..=OWNER_NOTICE_CAP as u32 {
+            owner.apply_input(pickup_reject(seq));
+        }
+        {
+            let binding = owner.bindings.get(&id).unwrap();
+            assert_eq!(binding.pending_owner_notices.len(), OWNER_NOTICE_CAP);
+            assert!(matches!(
+                binding.pending_owner_notices.front(),
+                Some(OwnerPrivateNotice::Item(ServerItem::PickupRejected {
+                    seq: 1,
+                    ..
+                }))
+            ));
+            assert!(!binding.owner_delivery_overflowed);
+        }
+        owner.apply_input(pickup_reject(OWNER_NOTICE_CAP as u32 + 1));
+        {
+            let binding = owner.bindings.get(&id).unwrap();
+            assert_eq!(binding.pending_owner_notices.len(), OWNER_NOTICE_CAP);
+            assert!(matches!(
+                binding.pending_owner_notices.front(),
+                Some(OwnerPrivateNotice::Item(ServerItem::PickupRejected {
+                    seq: 1,
+                    ..
+                }))
+            ));
+            assert!(matches!(
+                binding.overflow_owner_notice,
+                Some(OwnerPrivateNotice::Item(ServerItem::PickupRejected {
+                    seq: 33,
+                    ..
+                }))
+            ));
+            assert!(binding.owner_delivery_overflowed);
+            assert!(binding.inventory_sync_pending);
+        }
+        owner.apply_input(pickup_reject(OWNER_NOTICE_CAP as u32 + 2));
+        assert_eq!(
+            owner.bindings.get(&id).unwrap().pending_owner_notices.len(),
+            OWNER_NOTICE_CAP,
+            "blocked actions must not discard retained outcomes"
+        );
+        let _ = drain_interact(&mut rx);
+        let mut messages = Vec::new();
+        for _ in 0..12 {
+            owner.simulate_tick(tick_dt());
+            messages.extend(drain_interact(&mut rx));
+        }
+        let rejected: Vec<u32> = messages
+            .iter()
+            .filter_map(|message| match message {
+                ServerControl::Item(ServerItem::PickupRejected { seq, .. }) => Some(*seq),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rejected.first().copied(), Some(1), "{rejected:?}");
+        assert!(
+            rejected.contains(&1) && rejected.contains(&(OWNER_NOTICE_CAP as u32)),
+            "retained outcomes must still be delivered: {rejected:?}"
+        );
+        assert!(
+            rejected.contains(&(OWNER_NOTICE_CAP as u32 + 1)),
+            "bounded recovery must deliver the overflow outcome: {rejected:?}"
+        );
+        assert!(
+            rejected.windows(2).all(|pair| pair[0] < pair[1]),
+            "recovered outcomes must stay ordered: {rejected:?}"
+        );
+        assert!(
+            latest_inventory(&messages).is_some(),
+            "recovery must publish the current inventory baseline"
+        );
+        let binding = owner
+            .bindings
+            .get(&id)
+            .expect("session remains after recovery");
+        assert!(binding.pending_owner_notices.is_empty());
+        assert!(binding.overflow_owner_notice.is_none());
+        assert!(!binding.owner_delivery_overflowed);
+        assert!(!binding.inventory_sync_pending);
+    }
+
+    #[test]
+    fn c3_owner_notice_overflow_stops_the_session_instead_of_dropping_outcomes() {
+        let mut owner = GameplayOwner::new();
+        let id = ConnectionId::from_raw(222);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        owner.attach(id);
+        owner.bindings.get_mut(&id).unwrap().interact = Some(tx.clone());
+        fill_interact(&tx, 8);
+        for seq in 1..=OWNER_NOTICE_CAP as u32 {
+            owner.apply_input(InputUpdate::Pickup {
+                connection_id: id,
+                request: PickupRequest {
+                    seq,
+                    target: WireEntityId {
+                        index: u32::MAX,
+                        generation: 1,
+                    },
+                },
+            });
+        }
+        owner.apply_input(InputUpdate::Pickup {
+            connection_id: id,
+            request: PickupRequest {
+                seq: OWNER_NOTICE_CAP as u32 + 1,
+                target: WireEntityId {
+                    index: u32::MAX,
+                    generation: 1,
+                },
+            },
+        });
+        assert!(owner.bindings.get(&id).unwrap().owner_delivery_overflowed);
+        owner.send_owner_notice(
+            id,
+            OwnerPrivateNotice::Item(ServerItem::DropAccepted { seq: 9 }),
+        );
+        assert!(
+            owner.entity_of(id).is_none(),
+            "a second overflow must stop the session rather than discard a retained outcome"
+        );
+        assert!(!owner.bindings.contains_key(&id));
+        let _ = drain_interact(&mut rx);
+    }
+
+    #[test]
+    fn c2_pending_pickup_notice_is_not_erased_by_a_later_drop() {
+        let mut owner = GameplayOwner::new();
+        let id = ConnectionId::from_raw(215);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        owner.attach(id);
+        owner.bindings.get_mut(&id).unwrap().interact = Some(tx.clone());
+        let actor = owner.entity_of(id).unwrap();
+        let item = owned_debug_sword(&mut owner, actor);
+        fill_interact(&tx, 8);
+        owner.apply_input(InputUpdate::Pickup {
+            connection_id: id,
+            request: PickupRequest {
+                seq: 1,
+                target: WireEntityId {
+                    index: u32::MAX,
+                    generation: 1,
+                },
+            },
+        });
+        let pending_after_pickup = owner
+            .bindings
+            .get(&id)
+            .unwrap()
+            .pending_owner_notices
+            .iter()
+            .any(|notice| {
+                matches!(
+                    notice,
+                    OwnerPrivateNotice::Item(ServerItem::PickupRejected { seq: 1, .. })
+                )
+            });
+        let _ = drain_interact(&mut rx);
+        owner.apply_input(InputUpdate::Drop {
+            connection_id: id,
+            request: DropRequest {
+                seq: 1,
+                item_instance_id: item,
+            },
+        });
+        owner.simulate_tick(tick_dt());
+        let messages = drain_interact(&mut rx);
+        let saw_pickup_reject = messages.iter().any(|message| {
+            matches!(
+                message,
+                ServerControl::Item(ServerItem::PickupRejected { seq: 1, .. })
+            )
+        });
+        let saw_drop_accept = messages.iter().any(|message| {
+            matches!(
+                message,
+                ServerControl::Item(ServerItem::DropAccepted { seq: 1 })
+            )
+        });
+        assert!(
+            pending_after_pickup,
+            "pickup rejection should be retained while the channel is full"
+        );
+        assert!(
+            saw_pickup_reject,
+            "later drop delivery erased the undelivered pickup outcome: {messages:?}"
+        );
+        assert!(
+            saw_drop_accept,
+            "later drop outcome must still be delivered"
+        );
+        let pickup_at = messages.iter().position(|message| {
+            matches!(
+                message,
+                ServerControl::Item(ServerItem::PickupRejected { seq: 1, .. })
+            )
+        });
+        let drop_at = messages.iter().position(|message| {
+            matches!(
+                message,
+                ServerControl::Item(ServerItem::DropAccepted { seq: 1 })
+            )
+        });
+        assert!(
+            pickup_at < drop_at,
+            "older undelivered outcome must not arrive after a newer outcome"
+        );
+    }
+
+    #[test]
+    fn c2_rejected_drop_does_not_publish_phantom_inventory() {
+        let mut owner = GameplayOwner::new();
+        let id = ConnectionId::from_raw(206);
+        let mut rx = attach_interact(&mut owner, id, 8);
+        let _ = recv_inventory(&mut rx);
+        let actor = owner.entity_of(id).unwrap();
+        let missing = owned_debug_sword(&mut owner, actor);
+        owner.apply_input(InputUpdate::Drop {
+            connection_id: id,
+            request: DropRequest {
+                seq: 1,
+                item_instance_id: missing,
+            },
+        });
+        let _ = recv_item(&mut rx);
+        let _ = recv_inventory(&mut rx);
+        owner.apply_input(InputUpdate::Drop {
+            connection_id: id,
+            request: DropRequest {
+                seq: 2,
+                item_instance_id: missing,
+            },
+        });
+        assert_eq!(
+            recv_item(&mut rx),
+            ServerItem::DropRejected {
+                seq: 2,
+                reason: DropRejectReason::ItemNotInInventory,
+            }
+        );
+        assert!(rx.try_recv().is_err());
+        assert!(!owner.world().inventory_contains(actor, missing));
+    }
+
+    #[test]
+    fn c2_pending_durable_drop_does_not_publish_inventory() {
+        let mut owner = GameplayOwner::new();
+        let id = ConnectionId::from_raw(207);
+        let mut rx = attach_interact(&mut owner, id, 8);
+        let _ = recv_inventory(&mut rx);
+        let actor = owner.entity_of(id).unwrap();
+        let item = owned_debug_sword(&mut owner, actor);
+        let character = CharacterId::from_raw(207);
+        owner.lease_for_test(id, character, 1, "dev.local", 1, &[item]);
+        owner.apply_input(InputUpdate::Drop {
+            connection_id: id,
+            request: DropRequest {
+                seq: 1,
+                item_instance_id: item,
+            },
+        });
+        assert!(rx.try_recv().is_err());
+        assert!(owner.world().inventory_contains(actor, item));
+        let staged = owner.take_durable_commits();
+        assert_eq!(staged.len(), 1);
+        owner.settle_durable(
+            staged[0].token,
+            Ok(purgatory_persistence::DurableCommandResult {
+                revisions: vec![(character, 2)],
+                minted_item_ids: Vec::new(),
+            }),
+        );
+        assert_eq!(recv_item(&mut rx), ServerItem::DropAccepted { seq: 1 });
+        let snapshot = recv_inventory(&mut rx);
+        assert!(
+            snapshot
+                .entries
+                .iter()
+                .all(|entry| entry.item_instance_id != item)
+        );
+        assert!(!owner.world().inventory_contains(actor, item));
+    }
+
+    #[test]
+    fn c2_committed_inventory_survives_resync_after_saturation() {
+        let mut owner = GameplayOwner::new();
+        let id = ConnectionId::from_raw(208);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        owner.attach(id);
+        owner.bindings.get_mut(&id).unwrap().interact = Some(tx.clone());
+        let actor = owner.entity_of(id).unwrap();
+        let item = owned_debug_sword(&mut owner, actor);
+        let character = CharacterId::from_raw(208);
+        owner.lease_for_test(id, character, 1, "dev.local", 1, &[item]);
+        owner.apply_input(InputUpdate::Drop {
+            connection_id: id,
+            request: DropRequest {
+                seq: 1,
+                item_instance_id: item,
+            },
+        });
+        let staged = owner.take_durable_commits();
+        fill_interact(&tx, 8);
+        owner.settle_durable(
+            staged[0].token,
+            Ok(purgatory_persistence::DurableCommandResult {
+                revisions: vec![(character, 2)],
+                minted_item_ids: Vec::new(),
+            }),
+        );
+        assert!(!owner.world().inventory_contains(actor, item));
+        assert!(owner.bindings.get(&id).unwrap().inventory_sync_pending);
+        let _ = drain_interact(&mut rx);
+        owner.simulate_tick(tick_dt());
+        let messages = drain_interact(&mut rx);
+        let snapshot = latest_inventory(&messages).expect("committed resync");
+        assert!(
+            snapshot
+                .entries
+                .iter()
+                .all(|entry| entry.item_instance_id != item)
+        );
+    }
+
+    #[test]
+    fn c2_other_connection_does_not_receive_private_inventory() {
+        let mut owner = GameplayOwner::new();
+        let first = ConnectionId::from_raw(209);
+        let second = ConnectionId::from_raw(210);
+        let mut first_rx = attach_interact(&mut owner, first, 8);
+        let mut second_rx = attach_interact(&mut owner, second, 8);
+        let _ = recv_inventory(&mut first_rx);
+        let _ = recv_inventory(&mut second_rx);
+        let actor = owner.entity_of(first).unwrap();
+        let item = owned_debug_sword(&mut owner, actor);
+        owner.apply_input(InputUpdate::Drop {
+            connection_id: first,
+            request: DropRequest {
+                seq: 1,
+                item_instance_id: item,
+            },
+        });
+        let _ = recv_item(&mut first_rx);
+        let snapshot = recv_inventory(&mut first_rx);
+        assert!(
+            snapshot
+                .entries
+                .iter()
+                .all(|entry| entry.item_instance_id != item)
+        );
+        assert!(second_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn c2_reconnect_does_not_reuse_previous_session_channel() {
+        let mut owner = GameplayOwner::new();
+        let first = ConnectionId::from_raw(211);
+        let mut first_rx = attach_interact(&mut owner, first, 8);
+        let _ = recv_inventory(&mut first_rx);
+        let actor = owner.entity_of(first).unwrap();
+        let item = owned_debug_sword(&mut owner, actor);
+        owner
+            .bindings
+            .get_mut(&first)
+            .unwrap()
+            .inventory_sync_pending = true;
+        owner.detach(first);
+        let second = ConnectionId::from_raw(212);
+        let mut second_rx = attach_interact(&mut owner, second, 8);
+        let snapshot = recv_inventory(&mut second_rx);
+        assert!(
+            snapshot
+                .entries
+                .iter()
+                .all(|entry| entry.item_instance_id != item)
+        );
+        owner.simulate_tick(tick_dt());
+        assert!(first_rx.try_recv().is_err());
+        assert!(drain_interact(&mut second_rx).is_empty());
+        assert!(!owner.bindings.contains_key(&first));
+    }
+
+    #[test]
+    fn c2_retry_stays_bounded_while_channel_remains_full() {
+        let mut owner = GameplayOwner::new();
+        let id = ConnectionId::from_raw(213);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        owner.attach(id);
+        owner.bindings.get_mut(&id).unwrap().interact = Some(tx.clone());
+        fill_interact(&tx, 8);
+        owner.send_inventory_snapshot(id);
+        let started = std::time::Instant::now();
+        for _ in 0..4 {
+            owner.simulate_tick(tick_dt());
+            assert!(owner.bindings.get(&id).unwrap().inventory_sync_pending);
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert_eq!(drain_interact(&mut rx).len(), 8);
+    }
+
+    #[test]
+    fn c2_unknown_durable_outcome_does_not_publish_inventory() {
+        let mut owner = GameplayOwner::new();
+        let id = ConnectionId::from_raw(214);
+        let mut rx = attach_interact(&mut owner, id, 8);
+        let _ = recv_inventory(&mut rx);
+        let actor = owner.entity_of(id).unwrap();
+        let item = owned_debug_sword(&mut owner, actor);
+        let character = CharacterId::from_raw(214);
+        owner.lease_for_test(id, character, 1, "dev.local", 1, &[item]);
+        owner.apply_input(InputUpdate::Drop {
+            connection_id: id,
+            request: DropRequest {
+                seq: 1,
+                item_instance_id: item,
+            },
+        });
+        let staged = owner.take_durable_commits();
+        owner.settle_durable(
+            staged[0].token,
+            Err(purgatory_persistence::PersistError::Storage {
+                reason: "commit outcome unknown".into(),
+            }),
+        );
+        assert!(rx.try_recv().is_err());
+        assert!(owner.world().inventory_contains(actor, item));
+        assert!(owner.bindings.get(&id).unwrap().commit_uncertain);
+        let retry = owner.durable_retry(staged[0].token).expect("frozen retry");
+        assert_eq!(retry.command.key, staged[0].command.key);
     }
 
     #[test]

@@ -52,6 +52,21 @@ impl PersistentCharacter {
     }
 }
 
+/// Outcome of a snapshot write that committed successfully.
+///
+/// `applied` means the restore and persistence revision were written, or the
+/// stored restore already matches this snapshot at the stored revision.
+/// `ignored_stale` means the restore was left unchanged because the snapshot
+/// was older, or because a different restore was already recorded at the same
+/// revision. `health_applied` means a newer health revision was stored
+/// independently of the restore result.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SnapshotSaveOutcome {
+    pub applied: bool,
+    pub ignored_stale: bool,
+    pub health_applied: bool,
+}
+
 /// Owned projection produced on the simulation thread. The persistence worker
 /// performs JSON serialization and filesystem IO.
 #[derive(Clone, Debug, Eq, PartialEq)]

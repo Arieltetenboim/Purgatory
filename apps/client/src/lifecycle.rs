@@ -1113,4 +1113,156 @@ mod tests {
         life.apply(disconnected(id.get(), NetworkFailureKind::TransportLost));
         assert!(life.view().ability_grants.is_empty());
     }
+
+    fn inventory_entry(slot: u16, raw_id: u64) -> purgatory_protocol::InventoryEntry {
+        purgatory_protocol::InventoryEntry {
+            slot,
+            item_instance_id: purgatory_common::ItemInstanceId::from_raw(raw_id),
+            definition: purgatory_common::ContentId::from_raw(1),
+            quantity: 1,
+        }
+    }
+
+    #[test]
+    fn c2_inventory_snapshots_follow_session_order_and_reject_stale_attempts() {
+        let mut life = ClientLifecycle::new(SERVER);
+        let first = start_handshaking(&mut life);
+        life.apply(welcome(first.get(), 3));
+        let older = inventory_entry(0, 1);
+        let newer = inventory_entry(1, 2);
+        assert!(life.apply(NetworkEvent::Inventory {
+            attempt_id: first,
+            event: purgatory_protocol::ServerInventory {
+                entries: vec![older.clone()],
+            },
+        }));
+        assert_eq!(life.view().inventory, vec![older.clone()]);
+        assert!(life.apply(NetworkEvent::Inventory {
+            attempt_id: first,
+            event: purgatory_protocol::ServerInventory {
+                entries: vec![newer.clone()],
+            },
+        }));
+        assert_eq!(life.view().inventory, vec![newer.clone()]);
+        assert_eq!(life.view().inventory_generation, 2);
+        assert!(life.apply(NetworkEvent::Item {
+            attempt_id: first,
+            event: purgatory_protocol::ServerItem::DropRejected {
+                seq: 1,
+                reason: purgatory_protocol::DropRejectReason::StateBlocked,
+            },
+        }));
+        assert_eq!(
+            life.view().last_item_result,
+            Some(purgatory_protocol::ServerItem::DropRejected {
+                seq: 1,
+                reason: purgatory_protocol::DropRejectReason::StateBlocked,
+            })
+        );
+        assert_eq!(
+            life.view().inventory_failure_label.as_deref(),
+            Some("Drop rejected: StateBlocked")
+        );
+        assert!(life.apply(NetworkEvent::Item {
+            attempt_id: first,
+            event: purgatory_protocol::ServerItem::PickupAccepted {
+                seq: 2,
+                item_instance_id: purgatory_common::ItemInstanceId::from_raw(9),
+                slot: 0,
+            },
+        }));
+        assert_eq!(
+            life.view().inventory_failure_label.as_deref(),
+            Some("Drop rejected: StateBlocked"),
+            "an unrelated later success must not hide the delivered drop failure"
+        );
+        assert!(life.apply(NetworkEvent::Item {
+            attempt_id: first,
+            event: purgatory_protocol::ServerItem::DropAccepted { seq: 3 },
+        }));
+        assert!(life.view().inventory_failure_label.is_none());
+        assert!(life.apply(NetworkEvent::Item {
+            attempt_id: first,
+            event: purgatory_protocol::ServerItem::DropRejected {
+                seq: 4,
+                reason: purgatory_protocol::DropRejectReason::StateBlocked,
+            },
+        }));
+        assert_eq!(life.view().inventory, vec![newer.clone()]);
+        life.apply(disconnected(first.get(), NetworkFailureKind::TransportLost));
+        assert!(life.view().inventory.is_empty());
+        assert!(life.view().last_item_result.is_none());
+        assert!(life.view().inventory_failure_label.is_none());
+        let second = start_handshaking(&mut life);
+        life.apply(welcome(second.get(), 4));
+        assert!(life.view().inventory.is_empty());
+        assert!(!life.apply(NetworkEvent::Inventory {
+            attempt_id: first,
+            event: purgatory_protocol::ServerInventory {
+                entries: vec![older],
+            },
+        }));
+        assert!(life.view().inventory.is_empty());
+        assert!(life.apply(NetworkEvent::Inventory {
+            attempt_id: second,
+            event: purgatory_protocol::ServerInventory {
+                entries: vec![newer.clone()],
+            },
+        }));
+        assert_eq!(life.view().inventory, vec![newer]);
+    }
+
+    #[test]
+    fn c3_reconnect_clears_previous_session_private_state() {
+        let mut life = ClientLifecycle::new(SERVER);
+        let first = start_handshaking(&mut life);
+        life.apply(welcome(first.get(), 3));
+        let dash = purgatory_common::ContentId::from_authored("skill.movement.dash").unwrap();
+        assert!(life.apply(NetworkEvent::AbilityGrants {
+            attempt_id: first,
+            event: purgatory_protocol::ServerAbilityGrants {
+                abilities: vec![dash],
+            },
+        }));
+        assert!(life.apply(NetworkEvent::Inventory {
+            attempt_id: first,
+            event: purgatory_protocol::ServerInventory {
+                entries: vec![inventory_entry(0, 7)],
+            },
+        }));
+        assert!(life.apply(NetworkEvent::Item {
+            attempt_id: first,
+            event: purgatory_protocol::ServerItem::DropRejected {
+                seq: 1,
+                reason: purgatory_protocol::DropRejectReason::StateBlocked,
+            },
+        }));
+        assert_eq!(life.view().ability_grants, vec![dash]);
+        assert!(!life.view().inventory.is_empty());
+        assert!(life.view().inventory_failure_label.is_some());
+        life.apply(disconnected(first.get(), NetworkFailureKind::TransportLost));
+        assert!(life.view().ability_grants.is_empty());
+        assert!(life.view().inventory.is_empty());
+        assert!(life.view().inventory_failure_label.is_none());
+        assert!(life.view().last_item_result.is_none());
+        let second = start_handshaking(&mut life);
+        life.apply(welcome(second.get(), 4));
+        assert!(life.view().ability_grants.is_empty());
+        assert!(life.view().inventory.is_empty());
+        assert!(life.view().inventory_failure_label.is_none());
+        assert!(!life.apply(NetworkEvent::AbilityGrants {
+            attempt_id: first,
+            event: purgatory_protocol::ServerAbilityGrants {
+                abilities: vec![dash],
+            },
+        }));
+        assert!(life.view().ability_grants.is_empty());
+        assert!(!life.apply(NetworkEvent::Inventory {
+            attempt_id: first,
+            event: purgatory_protocol::ServerInventory {
+                entries: vec![inventory_entry(0, 7)],
+            },
+        }));
+        assert!(life.view().inventory.is_empty());
+    }
 }

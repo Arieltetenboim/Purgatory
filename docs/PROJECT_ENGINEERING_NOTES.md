@@ -150,6 +150,10 @@ These are authoring-tool constraints gathered while planning C1–C8.
   at the current map's authored default spawn, and rebases the input epoch.
   Ordinary Respawn does not reset ability cooldowns
   (`World::clear_respawn_restoration_runtime` in `crates/simulation/src/runtime.rs`).
+  Logout/despawn clears runtime ability cooldowns with the entity; current
+  authored cooldowns are short (≤2 s at 30 Hz) and do not create a reconnect
+  exploit. Long-cooldown continuity policy:
+  [`PHASE_12_C7_COOLDOWN_CONTINUITY.md`](PHASE_12_C7_COOLDOWN_CONTINUITY.md).
 - The live combat creature uses 2 damage against 20 Health, giving roughly
   ten successful hits before death.
 - NPC activity currently owns free 2D movement rather than FOOTNOTE platform

@@ -373,10 +373,15 @@ async fn wait_hold(hold: Option<CommandHoldState>) {
 pub(crate) struct SaveReport {
     pub character_id: purgatory_common::CharacterId,
     pub revision: u64,
-    /// `true` only after the worker's save call returned success. That call
-    /// can still leave an older snapshot unchanged when a newer revision is
-    /// already stored.
+    /// `true` only after the worker's save call returned success. Success alone
+    /// does not mean the snapshot revision was applied.
     pub committed: bool,
+    /// Restore and persistence revision were applied, or the stored restore
+    /// already matches this snapshot revision. Session revision adoption uses
+    /// this flag.
+    pub applied: bool,
+    /// A newer health revision was stored independently of restore application.
+    pub health_applied: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1354,17 +1359,18 @@ fn save_snapshot_observed(
     let saved_revision = snapshot.persistence_revision;
     let character_id = snapshot.character_id;
     let revision = snapshot.persistence_revision;
-    let committed = match service.save_snapshot_leased(snapshot, lease.as_ref()) {
-        Ok(()) => true,
-        Err(err) => {
-            shared
-                .diagnostics
-                .save_failures
-                .fetch_add(1, Ordering::Relaxed);
-            eprintln!("PURGATORY persist save failed: {err}");
-            false
-        }
-    };
+    let (committed, applied, health_applied) =
+        match service.save_snapshot_leased_outcome(snapshot, lease.as_ref()) {
+            Ok(outcome) => (true, outcome.applied, outcome.health_applied),
+            Err(err) => {
+                shared
+                    .diagnostics
+                    .save_failures
+                    .fetch_add(1, Ordering::Relaxed);
+                eprintln!("PURGATORY persist save failed: {err}");
+                (false, false, false)
+            }
+        };
     #[cfg(test)]
     if committed {
         shared
@@ -1381,6 +1387,8 @@ fn save_snapshot_observed(
             character_id,
             revision,
             committed,
+            applied,
+            health_applied,
         });
 }
 

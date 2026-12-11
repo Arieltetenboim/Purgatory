@@ -89,7 +89,8 @@ use crate::prediction::{LocalPrediction, local_presentation_pose};
 use crate::renderer::rf_diag::{RfVertexProof, rf_probe_proof, rf_scene_quads};
 use crate::renderer::{
     Camera, DrawQuad, FOOTNOTE_LOGICAL_HEIGHT, FrameStatus, MAX_QUADS, PixelViewport, Renderer,
-    TextBlock, UiComposition, UiRect, constrained_pixel_viewport, parallax_quads,
+    TextAlignment, TextBlock, TextContent, TextStyle, UiComposition, UiRect,
+    constrained_pixel_viewport, parallax_quads,
 };
 #[cfg(feature = "dev-diagnostics")]
 use crate::renderer::{PARALLAX_FAR, PARALLAX_MID, PARALLAX_NEAR, parallax_debug_quads};
@@ -3643,12 +3644,24 @@ impl ClientApp {
                     item_icon_assets: &self.ui_item_icon_assets,
                     entries: &self.lifecycle.view().inventory,
                     registry: &self.registry,
+                    outcome_label: self.lifecycle.view().inventory_failure_label.as_deref(),
                     viewport,
                     pixels_per_unit,
                     cursor: self.cursor_position,
                 })
                 .ok()
                 .flatten();
+            if inventory_frame.is_none()
+                && let Some(label) = self.lifecycle.view().inventory_failure_label.as_deref()
+            {
+                ui_text.push(TextBlock {
+                    content: TextContent(label.to_owned()),
+                    style: TextStyle::at_size(13.0, [1.0, 0.86, 0.55, 1.0], TextAlignment::Left),
+                    anchor: [16.0 * pixels_per_unit, 16.0 * pixels_per_unit],
+                    max_width: Some((viewport.width as f32 - 32.0).max(1.0)),
+                    clip: None,
+                });
+            }
             let equipment = self
                 .replica
                 .local_entity()
