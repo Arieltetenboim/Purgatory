@@ -884,7 +884,8 @@ pub(crate) fn connect_url(url: &str) -> Result<Client, PersistError> {
     if config.get_connect_timeout().is_none() {
         config.connect_timeout(Duration::from_secs(10));
     }
-    if tls_required(url) {
+    if let Some(mode) = tls_mode(&config) {
+        config.ssl_mode(mode);
         let connector = native_tls::TlsConnector::builder()
             .build()
             .map_err(|_| PersistError::storage("tls connector failed"))?;
@@ -895,15 +896,33 @@ pub(crate) fn connect_url(url: &str) -> Result<Client, PersistError> {
     }
 }
 
-fn tls_required(url: &str) -> bool {
-    let lower = url.to_ascii_lowercase();
-    [
-        "sslmode=require",
-        "sslmode=verify-ca",
-        "sslmode=verify-full",
-    ]
-    .iter()
-    .any(|mode| lower.contains(mode))
+/// TLS policy for one parsed connection string. `None` connects without TLS.
+///
+/// `sslmode=disable` is always plain. `sslmode=require` always uses TLS.
+/// The default (`prefer`, explicit or absent) stays plain only when every
+/// target is local: a Unix socket, `localhost`, or a loopback address, with
+/// any `hostaddr` also loopback. Any other target requires TLS, so a remote
+/// server cannot be reached in plain text unless the URL says `disable`.
+fn tls_mode(config: &Config) -> Option<postgres::config::SslMode> {
+    use postgres::config::{Host, SslMode};
+    match config.get_ssl_mode() {
+        SslMode::Disable => return None,
+        SslMode::Require => return Some(SslMode::Require),
+        _ => {}
+    }
+    let local_host = |host: &Host| match host {
+        Host::Tcp(name) => {
+            name.eq_ignore_ascii_case("localhost")
+                || name
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|addr| addr.is_loopback())
+        }
+        #[cfg(unix)]
+        Host::Unix(_) => true,
+    };
+    let local = config.get_hosts().iter().all(local_host)
+        && config.get_hostaddrs().iter().all(|addr| addr.is_loopback());
+    if local { None } else { Some(SslMode::Require) }
 }
 
 pub(crate) fn database_name(url: &str) -> Result<String, PersistError> {
@@ -3211,6 +3230,57 @@ pub(crate) fn runtime_cannot_create_table(
             } else {
                 Err(mapped)
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tls_policy_tests {
+    use std::str::FromStr;
+
+    use postgres::Config;
+    use postgres::config::SslMode;
+
+    use super::tls_mode;
+
+    fn mode(url: &str) -> Option<SslMode> {
+        tls_mode(&Config::from_str(url).expect("test url parses"))
+    }
+
+    #[test]
+    fn loopback_and_unix_socket_keep_plain_connections_unless_tls_is_required() {
+        for url in [
+            "postgres://runtime@127.0.0.1:5432/purgatory_test",
+            "postgres://runtime@127.0.0.2/purgatory_test",
+            "postgres://runtime@localhost/purgatory_test",
+            "postgres://runtime@LOCALHOST/purgatory_test?sslmode=prefer",
+            "postgres://runtime@[::1]:5432/purgatory_test",
+            "host=/var/run/postgresql dbname=purgatory_test user=runtime",
+            "dbname=purgatory_test user=runtime",
+            "postgres://runtime@db.example.com/purgatory_test?sslmode=disable",
+            "postgres://runtime@10.0.0.5/purgatory_test?sslmode=disable",
+        ] {
+            assert_eq!(mode(url), None, "{url}");
+        }
+        assert_eq!(
+            mode("postgres://runtime@127.0.0.1/purgatory_test?sslmode=require"),
+            Some(SslMode::Require)
+        );
+    }
+
+    #[test]
+    fn a_remote_host_uses_required_tls_unless_disabled_explicitly() {
+        for url in [
+            "postgres://runtime@db.example.com/purgatory_test",
+            "postgres://runtime@db.example.com/purgatory_test?sslmode=prefer",
+            "postgres://runtime@db.example.com/purgatory_test?sslmode=require",
+            "postgres://runtime@10.0.0.5:5432/purgatory_test",
+            "postgres://runtime@[2001:db8::1]/purgatory_test",
+            "postgres://runtime@localhost,db.example.com/purgatory_test",
+            "postgres://runtime@localhost/purgatory_test?hostaddr=10.1.2.3",
+            "host=db.example.com dbname=purgatory_test user=runtime",
+        ] {
+            assert_eq!(mode(url), Some(SslMode::Require), "{url}");
         }
     }
 }
