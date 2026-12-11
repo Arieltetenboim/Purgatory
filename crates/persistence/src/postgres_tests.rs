@@ -2452,6 +2452,144 @@ fn current_health_migration_keeps_existing_rows() {
         assert_eq!(loaded.health_revision, 0);
         assert_eq!(loaded.restore.map_authored, "map.map2");
         assert!(service.item(ItemInstanceId::from_raw(1)).unwrap().is_some());
+        // Migration 5 leaves existing development characters without an account.
+        let unowned: i64 = client
+            .query_one(
+                "SELECT count(*)::bigint FROM characters WHERE account_id IS NULL",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(unowned, 1);
+        assert!(service.dev_login_allowed(&login("alice")).unwrap());
+    });
+}
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn account_contract_holds_on_postgresql() {
+    with_db(|dir, settings| {
+        let mut service = open(dir, settings);
+        service
+            .with_accounts(|accounts| {
+                crate::accounts::contract::run(accounts);
+                Ok(())
+            })
+            .unwrap();
+        let mut client = postgres::connect_url(&settings.url).unwrap();
+        postgres::prepare_schema(&mut client, &settings.schema, false).unwrap();
+        let revoked: Vec<String> = client
+            .query(
+                "SELECT revoke_reason FROM account_sessions ORDER BY created_at",
+                &[],
+            )
+            .unwrap()
+            .iter()
+            .map(|row| row.get::<_, Option<String>>(0).unwrap_or_default())
+            .collect();
+        assert_eq!(revoked, ["refresh_reuse", "superseded", "logout", ""]);
+        let stored: Vec<u8> = client
+            .query_one("SELECT token_hash FROM refresh_tokens LIMIT 1", &[])
+            .unwrap()
+            .get(0);
+        assert_eq!(stored.len(), 32, "refresh tokens are stored as hashes");
+    });
+}
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn runtime_role_registers_accounts_and_characters_name_their_account() {
+    use crate::accounts::{AccountStore, RegisterOutcome};
+    with_db(|_dir, settings| {
+        let roles = postgres::provision_ephemeral_roles(settings).expect("distinct test roles");
+        PersistenceService::bootstrap_postgresql(&roles.runtime).expect("migration-role bootstrap");
+        let migration = PostgresSettings {
+            url: roles.runtime.migration_url.clone().expect("migration url"),
+            migration_url: None,
+            schema: roles.runtime.schema.clone(),
+            deployment_id: roles.runtime.deployment_id.clone(),
+        };
+        {
+            let mut admin = PersistenceService::open_postgresql(&migration).expect("migrator");
+            assert!(admin.provision_dev_user(&login("alice")).unwrap());
+        }
+        let hash = crate::accounts::contract::HASH;
+        let now = crate::accounts::contract::NOW;
+        // The auth service's own connection, as the runtime role.
+        let mut auth = crate::accounts::PostgresAccounts::open(&roles.runtime).unwrap();
+        let RegisterOutcome::Created { account_id } =
+            auth.register(&login("carol"), hash, now).unwrap()
+        else {
+            panic!("carol was not created");
+        };
+        assert_eq!(
+            auth.register(&login("alice"), hash, now).unwrap(),
+            RegisterOutcome::LoginTaken,
+            "a development login cannot be taken over by registration"
+        );
+        assert_eq!(
+            auth.register(&login("dev.probe"), hash, now).unwrap(),
+            RegisterOutcome::LoginTaken
+        );
+
+        let mut service = PersistenceService::open_postgresql(&roles.runtime).unwrap();
+        service.set_durable_content_rules(rules());
+        assert!(service.dev_login_allowed(&login("alice")).unwrap());
+        assert!(
+            !service.dev_login_allowed(&login("carol")).unwrap(),
+            "an account name never enters by development login"
+        );
+        assert!(!service.dev_login_allowed(&login("nobody")).unwrap());
+        assert!(service.user_registered(&login("carol")).unwrap());
+        let carol = service.create_character(&login("carol"), "Carol").unwrap();
+        let dev = service.create_character(&login("alice"), "Alice").unwrap();
+
+        let mut client = postgres::connect_url(&roles.runtime.url).unwrap();
+        postgres::prepare_schema(&mut client, &roles.runtime.schema, false).unwrap();
+        let account_of = |client: &mut ::postgres::Client, id: CharacterId| -> Option<i64> {
+            client
+                .query_one(
+                    "SELECT account_id FROM characters WHERE character_id = $1",
+                    &[&id.raw().to_be_bytes().as_slice()],
+                )
+                .unwrap()
+                .get(0)
+        };
+        assert_eq!(
+            account_of(&mut client, carol.character_id),
+            Some(i64::try_from(account_id).unwrap())
+        );
+        assert_eq!(account_of(&mut client, dev.character_id), None);
+        // The pair must match an account row: a character cannot be pointed
+        // at another login's account.
+        let moved = client.execute(
+            "UPDATE characters SET account_id = $1 WHERE character_id = $2",
+            &[
+                &i64::try_from(account_id).unwrap(),
+                &dev.character_id.raw().to_be_bytes().as_slice(),
+            ],
+        );
+        assert!(
+            moved.is_err(),
+            "foreign key must refuse a mismatched account"
+        );
+        // The runtime role cannot write accounts or development users directly.
+        for sql in [
+            "INSERT INTO dev_users (login) VALUES ('mallory')",
+            "INSERT INTO accounts (login, password_hash, created_at) VALUES ('alice', 'xxxxxxxxxxxxxxxxxxxxxxxxx', 0)",
+            "DELETE FROM accounts",
+        ] {
+            let err = client.batch_execute(sql).unwrap_err();
+            assert!(
+                err.to_string()
+                    .to_ascii_lowercase()
+                    .contains("permission denied")
+                    || err
+                        .as_db_error()
+                        .is_some_and(|db| db.code().code() == "42501"),
+                "{sql}: {err}"
+            );
+        }
     });
 }
 

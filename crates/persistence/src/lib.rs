@@ -5,6 +5,7 @@
 //! Creating, resetting, and provisioning development users are separate
 //! administration operations. Game character state is not written to files.
 
+pub mod accounts;
 mod admin;
 mod character;
 mod domain;

@@ -34,6 +34,7 @@ const MIGRATIONS: &[(i32, &str)] = &[
         include_str!("../migrations/0003_item_id_reservations.sql"),
     ),
     (4, include_str!("../migrations/0004_current_health.sql")),
+    (5, include_str!("../migrations/0005_accounts.sql")),
 ];
 const IMPORT_LOCK_KEY: i64 = 0x120A_0001;
 /// Reserved readiness login. It is not inserted into `dev_users` and it is not
@@ -251,6 +252,31 @@ impl PostgresStore {
 
     pub(crate) fn set_rules(&mut self, rules: DurableContentRules) {
         self.rules = rules;
+    }
+
+    /// Account operations on this store's connection (ADR-0079).
+    pub(crate) fn accounts(
+        &mut self,
+    ) -> Result<crate::accounts::PostgresAccountsRef<'_>, PersistError> {
+        self.ensure_connection()?;
+        Ok(crate::accounts::PostgresAccounts::from_client(
+            &mut self.client,
+        ))
+    }
+
+    /// A development login is allowed only when it is in `dev_users` and is
+    /// not a password account.
+    pub(crate) fn dev_login_allowed(&mut self, login: &DevLogin) -> Result<bool, PersistError> {
+        let allowed: bool = self
+            .client
+            .query_one(
+                "SELECT EXISTS(SELECT 1 FROM dev_users WHERE login = $1)
+                    AND NOT EXISTS(SELECT 1 FROM accounts WHERE login = $1)",
+                &[&login.as_str()],
+            )
+            .map_err(map_sql)?
+            .get(0);
+        Ok(allowed)
     }
 
     pub(crate) fn read_item(
@@ -941,7 +967,9 @@ pub(crate) fn grant_runtime(
         .get(0);
     // Runtime can read the migration history and change character-owned rows.
     // It cannot create or drop objects, and it cannot insert development users.
-    // Fact clears are the only deletes.
+    // Registration goes through register_account (SECURITY DEFINER), which
+    // only creates a login together with its password account (ADR-0079).
+    // Character fact clears and account housekeeping are the only deletes.
     // Command retry locks the stored row with SELECT FOR UPDATE, which
     // requires UPDATE on durable_commands even though the row is not rewritten.
     let sql = format!(
@@ -953,7 +981,10 @@ pub(crate) fn grant_runtime(
          GRANT SELECT, INSERT, UPDATE ON {schema_sql}.durable_commands TO {user_sql};
          GRANT SELECT, INSERT, UPDATE, DELETE ON {schema_sql}.character_facts TO {user_sql};
          GRANT SELECT, INSERT, UPDATE, DELETE ON {schema_sql}.character_leases, {schema_sql}.channel_generations TO {user_sql};
-         GRANT SELECT, INSERT ON {schema_sql}.item_id_reservations TO {user_sql};"
+         GRANT SELECT, INSERT ON {schema_sql}.item_id_reservations TO {user_sql};
+         GRANT SELECT, UPDATE ON {schema_sql}.accounts TO {user_sql};
+         GRANT SELECT, INSERT, UPDATE, DELETE ON {schema_sql}.account_sessions, {schema_sql}.refresh_tokens, {schema_sql}.consumed_session_tokens TO {user_sql};
+         GRANT EXECUTE ON FUNCTION {schema_sql}.register_account(text, text, bigint) TO {user_sql};"
     );
     client.batch_execute(&sql).map_err(map_sql)
 }
@@ -1144,6 +1175,14 @@ fn store_from_client(client: Client, settings: &PostgresSettings) -> PostgresSto
     }
 }
 
+/// A runtime connection to an initialized deployment whose migration history
+/// matches this build. The auth service uses this; it never migrates.
+pub(crate) fn open_runtime_client(settings: &PostgresSettings) -> Result<Client, PersistError> {
+    let mut client = connect_prepared(settings, false)?;
+    require_deployment(&mut client, &settings.deployment_id)?;
+    Ok(client)
+}
+
 pub(crate) fn validate_deployment_id(id: &str) -> Result<(), PersistError> {
     let ok = (1..=64).contains(&id.len())
         && id
@@ -1322,8 +1361,9 @@ fn insert_character_row(
         "INSERT INTO characters (
             character_id, owner_login, display_name, name_key, roster_position,
             persistence_revision, restore_revision, restore_map_authored, restore_point_id,
-            restore_checkpoint_id, instance_exit_reason
-        ) VALUES ($1, $2, $3, $4, $5, $6, $6, $7, $8, $9, $10)",
+            restore_checkpoint_id, instance_exit_reason, account_id
+        ) VALUES ($1, $2, $3, $4, $5, $6, $6, $7, $8, $9, $10,
+                  (SELECT account_id FROM accounts WHERE login = $2))",
         &[
             &id.as_slice() as &(dyn ToSql + Sync),
             &login,

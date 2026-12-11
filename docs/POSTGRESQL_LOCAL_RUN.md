@@ -49,14 +49,17 @@ not reset the database.
 In pgAdmin the tables are under `Purgatory_dev` → Schemas → `purgatory_game`
 → Tables. After Create, expect `schema_migrations`, `durable_meta`,
 `dev_users`, `characters`, `item_instances`, `character_leases`,
-`channel_generations`, `item_id_reservations`, and the narrative tables.
-`dev_users` contains only usernames you provisioned. `characters` stays empty
+`channel_generations`, `item_id_reservations`, the narrative tables, and the
+account tables from migration 5 (`accounts`, `account_sessions`,
+`refresh_tokens`, `consumed_session_tokens`; ADR-0079). `dev_users` contains
+the usernames you provisioned plus the login name of every registered account. `characters` stays empty
 until the client creates one.
 
 **Reset** asks you to type `Purgatory_dev`. It stops the Hub-managed server
 and continues only after that process reports a drained shutdown with zero
 save failures. It then deletes that database and creates a new empty one.
-Users, characters, items, leases, command results, and reservations are gone.
+Users, accounts, sessions, characters, items, leases, command results, and
+reservations are gone.
 An old "shutdown drained" line in `server.log` does not authorize the delete.
 If recreation fails after the drop, Hub reports the database as absent and
 does not start the server.

@@ -27,6 +27,8 @@ pub(crate) struct MemoryStore {
     rosters: BTreeMap<String, Vec<CharacterId>>,
     characters: BTreeMap<u64, FixtureCharacter>,
     names: BTreeSet<String>,
+    /// Password accounts (ADR-0079). Their logins are also in `users`.
+    pub(crate) accounts: crate::accounts::MemoryAccounts,
 }
 
 impl MemoryStore {
@@ -38,7 +40,23 @@ impl MemoryStore {
     }
 
     pub(crate) fn provision_dev_user(&mut self, login: &DevLogin) -> Result<bool, PersistError> {
+        if self.accounts.is_account(login) {
+            return Ok(false);
+        }
+        self.accounts.add_dev_login(login);
         Ok(self.users.insert(login.as_str().to_string()))
+    }
+
+    pub(crate) fn dev_login_allowed(&self, login: &DevLogin) -> bool {
+        self.users.contains(login.as_str()) && !self.accounts.is_account(login)
+    }
+
+    /// Account logins are login names like development users: add any the
+    /// account store created.
+    pub(crate) fn sync_account_logins(&mut self) {
+        for login in self.accounts.logins() {
+            self.users.insert(login.to_string());
+        }
     }
 
     pub(crate) fn user_registered(&self, login: &DevLogin) -> bool {

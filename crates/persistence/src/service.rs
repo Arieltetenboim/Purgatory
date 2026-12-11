@@ -1,5 +1,6 @@
 use purgatory_common::{CharacterId, DevLogin, ItemInstanceId};
 
+use crate::accounts::{AccountStore, SessionTokenAdmission, TokenAdmission};
 use crate::character::{PersistentCharacter, PersistentCharacterSnapshot};
 use crate::domain::{
     CharacterNarrativeState, DurableCommand, DurableCommandResult, DurableContentRules, ItemRecord,
@@ -36,7 +37,7 @@ pub struct PersistenceService {
 
 enum Backend {
     Postgres(Box<PostgresStore>),
-    Fixture(MemoryStore),
+    Fixture(Box<MemoryStore>),
 }
 
 fn missing_database_url() -> PersistError {
@@ -56,7 +57,7 @@ impl PersistenceService {
     /// In-memory roster for unit tests. Does not open a database or write files.
     pub fn unit_fixture() -> Self {
         Self {
-            backend: Backend::Fixture(MemoryStore::new()),
+            backend: Backend::Fixture(Box::new(MemoryStore::new())),
         }
     }
 
@@ -121,6 +122,43 @@ impl PersistenceService {
             Backend::Postgres(store) => store.user_registered(login),
             Backend::Fixture(store) => Ok(store.user_registered(login)),
         }
+    }
+
+    /// A development login (no password) may enter only when the name is a
+    /// development user and not a password account (ADR-0079).
+    pub fn dev_login_allowed(&mut self, login: &DevLogin) -> Result<bool, PersistError> {
+        if login.as_str() == crate::postgres::DEVELOPMENT_PROBE_LOGIN {
+            return Ok(false);
+        }
+        match &mut self.backend {
+            Backend::Postgres(store) => store.dev_login_allowed(login),
+            Backend::Fixture(store) => Ok(store.dev_login_allowed(login)),
+        }
+    }
+
+    /// Run account operations on this service's store: PostgreSQL on the
+    /// worker's connection, or the fixture's memory accounts.
+    pub fn with_accounts<T>(
+        &mut self,
+        body: impl FnOnce(&mut dyn AccountStore) -> Result<T, PersistError>,
+    ) -> Result<T, PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => body(&mut store.accounts()?),
+            Backend::Fixture(store) => {
+                let result = body(&mut store.accounts);
+                store.sync_account_logins();
+                result
+            }
+        }
+    }
+
+    /// Channel admission of a verified session token (ADR-0079).
+    pub fn admit_session_token(
+        &mut self,
+        request: &SessionTokenAdmission,
+        now: u64,
+    ) -> Result<TokenAdmission, PersistError> {
+        self.with_accounts(|accounts| accounts.admit_session_token(request, now))
     }
 
     /// Load roster slot zero for a registered user. Does not create a user or
