@@ -19,18 +19,23 @@ import subprocess
 import sys
 from pathlib import Path
 
+# Symbol names are in the binary only where the symbol table is: not in a
+# Windows MSVC .exe (its names are in the PDB).
+SYMBOLS_IN_BINARY = os.name != "nt"
+
+# (marker, is_symbol). A string marker is a warning the code prints.
 MARKERS = {
     "purgatory-server": [
-        b"development logins are enabled",
-        b"in-memory self-signed development certificate",
+        (b"development logins are enabled", False),
+        (b"in-memory self-signed development certificate", False),
         # Symbols: rcgen's generator and the server's wrapper around it.
-        b"generate_simple_self_signed",
-        b"generate_dev_only_self_signed",
+        (b"generate_simple_self_signed", True),
+        (b"generate_dev_only_self_signed", True),
     ],
     "purgatory-client": [
-        b"server certificate verification is skipped",
+        (b"server certificate verification is skipped", False),
         # Symbol: the rustls verifier that accepts any certificate.
-        b"DevOnlySkipServerVerification",
+        (b"DevOnlySkipServerVerification", True),
     ],
 }
 
@@ -53,11 +58,13 @@ def main() -> int:
     failures = []
     for package, markers in MARKERS.items():
         development = build(package, shipping=False)
-        for marker in markers:
+        for marker, is_symbol in markers:
+            if is_symbol and not SYMBOLS_IN_BINARY:
+                continue
             if marker not in development:
                 failures.append(f"{package} (default features) lacks {marker.decode()!r}")
         shipping = build(package, shipping=True)
-        for marker in markers:
+        for marker, _ in markers:
             if marker in shipping:
                 failures.append(f"{package} --no-default-features contains {marker.decode()!r}")
         print(f"{package}: development markers present, shipping build clean")

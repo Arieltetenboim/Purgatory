@@ -1677,8 +1677,6 @@ struct SessionTarget {
     credential: HelloCredential,
 }
 
-/// Turn a login request into a channel target. An account login signs in to
-/// the account service first and takes its first listed channel.
 /// The trust anchors to connect with, or why there are none: a CA file that
 /// was named but could not be loaded fails each attempt visibly instead of
 /// falling back to anything.
@@ -1693,6 +1691,8 @@ fn trust_for_connect(
     })
 }
 
+/// Turn a login request into a channel target. An account login signs in to
+/// the account service first and takes its first listed channel.
 async fn resolve_target(
     login: &LoginRequest,
     config: &ClientEndpointConfig,

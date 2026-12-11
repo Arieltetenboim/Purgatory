@@ -15,6 +15,10 @@
 //!   accounts ([`AccountStore::begin_login`], atomic in the database), in
 //!   memory for names without an account.
 //!
+//! An attempt, from its first reservation on, runs as its own task: a client
+//! that disconnects cannot leave the database counting a failure that the
+//! in-memory layers have already released.
+//!
 //! Failed logins get one generic answer whether the name exists or not; a
 //! locked name, account or not, gets `429 locked`.
 
@@ -663,6 +667,26 @@ async fn login(
     if request.password.len() > password::MAX_PASSWORD_BYTES {
         return Err(ApiError::invalid_credentials());
     }
+    // From the first reservation on, the attempt is its own task: a client
+    // that disconnects drops this handler's future, and an attempt dropped
+    // half-way would release its in-memory reservation while the database
+    // already holds the failure it counted, so one source could trip the
+    // name-wide lock without ever being locked itself. The task always runs
+    // to its end; this handler only waits for the answer.
+    tokio::spawn(login_attempt(state, ip, login, request.password, now))
+        .await
+        .map_err(|_| ApiError::unavailable("login task failed"))?
+}
+
+/// One validated login attempt, run to the end whatever becomes of the
+/// request that started it (see [`login`]).
+async fn login_attempt(
+    state: AuthState,
+    ip: IpAddr,
+    login: DevLogin,
+    candidate: String,
+    now: u64,
+) -> Result<Response, ApiError> {
     // 1. This name from this client network. Every name alike, so it
     //    answers the same whether an account exists.
     let network = network_key(ip);
@@ -707,8 +731,8 @@ async fn login(
         || state.dummy_hash.as_ref().clone(),
         |credentials| credentials.password_hash.clone(),
     );
-    let secret = request.password;
-    let valid = AuthState::run_hashing(permit, move || password::verify(&secret, &stored)).await?;
+    let valid =
+        AuthState::run_hashing(permit, move || password::verify(&candidate, &stored)).await?;
     let credentials = match credentials {
         Some(credentials) if valid => credentials,
         _ => {
@@ -735,15 +759,33 @@ async fn login(
     };
     client.succeed();
     let account_id = credentials.account_id;
+    // The password was right, so the attempt `begin_login` counted must not
+    // stay counted, whatever happens next: a disabled account answers 403,
+    // and a failed `open_session` never reached its own clearing.
+    let forget_attempt = |state: &AuthState| {
+        let name = login.clone();
+        let state = state.clone();
+        async move {
+            // Best effort: when the store is down this fails too.
+            let _ = state
+                .with_store(move |store| store.unlock_login(&name))
+                .await;
+        }
+    };
     if credentials.disabled {
+        forget_attempt(&state).await;
         return Err(ApiError::new(StatusCode::FORBIDDEN, "account_disabled"));
     }
     let session_id: SessionId = random_bytes()?;
     let secret: [u8; 32] = random_bytes()?;
     let refresh_hash = refresh_hash_of_secret(&secret);
-    state
+    if let Err(err) = state
         .with_store(move |store| store.open_session(account_id, session_id, refresh_hash, now))
-        .await?;
+        .await
+    {
+        forget_attempt(&state).await;
+        return Err(err);
+    }
     let token = session_token(&state, account_id, &login, &session_id, now)?;
     tracing::info!(target: "purgatory_auth", account_id, "login");
     Ok(no_store(
@@ -1309,6 +1351,72 @@ mod tests {
         let h = Arc::new(harness_with(memory_store(), SMALL_NAME_LOCK));
         h.register("alice", PASSWORD).await;
         concurrent_attempts_check_at_most_the_lock_limits(h).await;
+    }
+
+    /// Review fix (Phase 2 re-review): a client that disconnects after the
+    /// attempt was counted drops the handler future. The attempt must still
+    /// finish, so its per-network count is kept like the database's.
+    #[tokio::test]
+    async fn a_client_that_disconnects_mid_login_does_not_release_its_counted_attempt() {
+        let h = harness();
+        h.register("alice", PASSWORD).await;
+        let ip = [10, 80, 0, 1];
+        // Hold the store so the attempt waits inside `begin_login`.
+        let store = Arc::clone(&h.state.store);
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _guard = store.lock().unwrap();
+            held_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        held_rx.recv().unwrap();
+        let abandoned = tokio::time::timeout(
+            Duration::from_millis(300),
+            h.login_from(ip, "alice", "wrong password!"),
+        )
+        .await;
+        assert!(abandoned.is_err(), "the attempt should still be waiting");
+        // The handler future is gone; let the attempt go on without it.
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        // The abandoned attempt is the first of the client's failures, so
+        // three more are answered and the fifth is locked. Released, it
+        // would have allowed four.
+        for _ in 1..CLIENT_LOCK.max_failures - 1 {
+            let (status, _, _) = h.login_from(ip, "alice", "wrong password!").await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+        let (status, body, _) = h.login_from(ip, "alice", "wrong password!").await;
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (StatusCode::TOO_MANY_REQUESTS, Some("locked"))
+        );
+    }
+
+    /// Review fix (Phase 2 re-review): a right password on a disabled
+    /// account answers 403 and must not leave its counted attempt behind.
+    #[tokio::test]
+    async fn right_passwords_on_a_disabled_account_do_not_build_up_the_name_lock() {
+        let mut store = MemoryAccounts::new();
+        let hash = password::hash(PASSWORD).unwrap();
+        let RegisterOutcome::Created { account_id } = store
+            .register(&DevLogin::parse("dave").unwrap(), &hash, START)
+            .unwrap()
+        else {
+            panic!("dave was not created");
+        };
+        store.set_disabled(account_id, true);
+        let h = harness_with(Box::new(store), SMALL_NAME_LOCK);
+        // Far more than the name-wide limit, each from a new network.
+        for n in 0..3 * SMALL_NAME_LOCK.name.max_failures {
+            let (status, body, _) = h.login_from(network(n as u8), "dave", PASSWORD).await;
+            assert_eq!(
+                (status, body["error"].as_str()),
+                (StatusCode::FORBIDDEN, Some("account_disabled")),
+                "attempt {n}"
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]

@@ -386,7 +386,7 @@ Status: committed locally on `feat/mmo-overhaul` (not pushed). Version `12.3.1` 
 
 - Data class: account lockout counters (`accounts.failed_logins`, `locked_until`); no schema change and no migration. Grants on the account tables change at the next bootstrap (revoke, then grant).
 - Owner and commit boundary: `apps/auth`. `begin_login` reserves an attempt in one statement (autocommit) before the password is checked; `open_session` clears the count and lock in its transaction; `unlock_login` is one statement run by the operator command.
-- Pending and retries: none. An attempt reserved and then interrupted (a crash or a panic between the reservation and the password check) stays counted: at most one extra failure per interrupted attempt.
+- Pending and retries: none. An attempt reserved and then interrupted (a crash between the reservation and the password check) stays counted: at most one extra failure per interrupted attempt. A client that disconnects does not interrupt it: from its first in-memory reservation the login runs as its own task to its end, so the database count and the per-network count are always settled together (a panic in that task still unwinds and releases the in-memory reservation; the database count stays). A right password on a disabled account (403) or a failed `open_session` clears the count (`unlock_login`, best effort).
 - Stale state: in-memory per-network locks, missing-name counts and rate limits are lost on restart and are per process (accepted, ADR-0079 amendment).
 - Rollback: the old binaries read `failed_logins` and `locked_until` the same way; the narrower grants break nothing the old code did except `UPDATE` of other columns, which the old code did not run.
 
@@ -397,6 +397,14 @@ macOS (Darwin 27), PostgreSQL 18 (Homebrew) scratch cluster, database `purgatory
 - `./scripts/check.sh`: exit 0, "PURGATORY quality gate OK"; 3283 passed, 0 failed, 113 ignored summed over all cargo test binaries; shipping markers (strings and symbols) clean for server and client. The first run failed one test, `serve::tests::a_client_that_never_finishes_its_headers_is_disconnected`. It was already flaky before these fixes: at `fb98ba4` it failed 8 of 12 runs alone, because a paused tokio clock with real sockets can jump to the client's timeout before the server arms its header timer. It now runs on real time and also checks the close comes at the header timeout; after that it passed 3 of 3 runs of the auth suite and the whole gate.
 - PostgreSQL, `-- --ignored --test-threads=1`: persistence `--lib postgres_tests` 42 passed (new: concurrent reservation; the runtime-role test now runs the auth flow and admission); server `postgres_12c` 21 passed; server `--test postgres_startup` 1 passed; `purgatory-auth postgres` 1 passed (now concurrent).
 - Live pentest of the changed rows against `purgatory-auth` (disposable schema `p12a_rf_pentest`, dropped): 12 of 12 passed; details in `docs/SECURITY_PENTEST_CHECKLIST.md`.
+
+### Re-review fixes (2026-12-11)
+
+- **Disconnect mid-login (major).** `login` validates the request, then runs `login_attempt` in `tokio::spawn` and awaits it, so a dropped handler future cannot release the in-memory reservation while the database keeps its count. Test: `a_client_that_disconnects_mid_login_does_not_release_its_counted_attempt` (fails without the spawn).
+- **Disabled account.** A right password on a disabled account (403), or a failed `open_session`, clears the count with `unlock_login` (best effort). Test: `right_passwords_on_a_disabled_account_do_not_build_up_the_name_lock` (fails without the clear); the failed-`open_session` clear has no test.
+- **Shipping markers on Windows.** Symbol markers are required in the default build only off Windows (the MSVC .exe keeps names in the PDB); absent-in-shipping is checked everywhere. `check.sh` and `check.ps1` call the same script. Not run on Windows.
+- **Client.** The `resolve_target` doc comment is back on `resolve_target`.
+- Gate: clippy (auth, persistence, client; all targets and features; `-D warnings`) clean; `cargo test -p purgatory-auth -p purgatory-persistence` pass; auth `postgres` 1 and persistence `postgres_tests` 46 pass against a throwaway database (dropped); `check_shipping_markers.py` pass.
 
 ### Not verified
 
