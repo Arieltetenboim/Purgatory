@@ -13,7 +13,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use quinn::crypto::rustls::QuicClientConfig;
-use quinn::{ClientConfig, Connection, Endpoint, RecvStream, SendStream, TransportConfig, VarInt};
+use quinn::{ClientConfig, Connection, Endpoint, SendStream, TransportConfig, VarInt};
 use tokio::sync::{mpsc, watch};
 
 use purgatory_common::impairment::{
@@ -23,15 +23,18 @@ use purgatory_common::impairment::{
 
 use purgatory_protocol::{
     ALPN_PROTOCOL, ClientControl, HANDSHAKE_TIMEOUT, Hello, InputCommand, PING_INTERVAL,
-    PROTOCOL_VERSION, ReplicationFrame, ServerControl, ServerDatagram, decode_replication_frame,
-    decode_server_control, decode_server_datagram, encode_client_control, encode_client_datagram,
-    encode_frame, peek_frame_len, peek_gameplay_frame_len,
+    PROTOCOL_VERSION, ReplicationFrame, ServerControl, ServerDatagram, decode_server_datagram,
+    encode_client_control, encode_client_datagram, encode_frame,
 };
 
 use super::cert::DevOnlySkipServerVerification;
 use super::config::ClientEndpointConfig;
 use super::failure::{NetworkFailureKind, TransportSymptom};
 use super::state::{ConnectionAttemptId, NetworkCommand, NetworkEvent};
+use super::stream_reader::{
+    ControlRead, SnapshotRead, SnapshotReadError, StreamReader, spawn_control_reader,
+    spawn_replication_reader,
+};
 
 const CMD_CAP: usize = 8;
 const INPUT_CAP: usize = 128;
@@ -919,7 +922,7 @@ async fn handshake_and_live(
     control: &mut watch::Receiver<Control>,
     impairment: &mut ImpairmentNet,
 ) -> Result<AfterSession, NetworkEvent> {
-    let (mut send, mut recv) = {
+    let (mut send, recv) = {
         let open_bi = connection.open_bi();
         tokio::pin!(open_bi);
         loop {
@@ -973,12 +976,15 @@ async fn handshake_and_live(
     write_client_control(&mut send, &hello)
         .await
         .map_err(|kind| NetworkEvent::Disconnected { attempt_id, kind })?;
+    let mut control_reader = spawn_control_reader(recv, events.verbose());
 
     let deadline = tokio::time::sleep(HANDSHAKE_TIMEOUT);
     tokio::pin!(deadline);
     let control_msg = loop {
         tokio::select! {
-            msg = read_server_control(&mut recv, events.verbose()) => break msg,
+            msg = control_reader.recv() => {
+                break msg.unwrap_or(Err(NetworkFailureKind::TransportLost));
+            }
             () = &mut deadline => {
                 connection.close(0u32.into(), b"handshake");
                 events.trace(&format!(
@@ -1133,7 +1139,7 @@ async fn handshake_and_live(
     live_loop(
         connection,
         send,
-        recv,
+        control_reader,
         attempt_id,
         epoch,
         commands,
@@ -1247,7 +1253,7 @@ async fn drain_due_snapshots(events: &EventSink, impairment: &mut ImpairmentNet)
 async fn live_loop(
     connection: Connection,
     mut send: SendStream,
-    mut recv: RecvStream,
+    mut control_reader: StreamReader<ControlRead>,
     attempt_id: ConnectionAttemptId,
     epoch: u64,
     commands: &mut mpsc::Receiver<RuntimeCommand>,
@@ -1262,7 +1268,7 @@ async fn live_loop(
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut nonce: u64 = 1;
     let mut outstanding: VecDeque<(u64, Instant)> = VecDeque::new();
-    let mut snap_recv: Option<RecvStream> = None;
+    let mut snap_recv: Option<StreamReader<SnapshotRead>> = None;
     let mut uni_accepted = false;
     let mut entering = false;
 
@@ -1376,8 +1382,8 @@ async fn live_loop(
                     }
                 }
             }
-            control_msg = read_server_control(&mut recv, events.verbose()) => {
-                match control_msg {
+            control_msg = control_reader.recv() => {
+                match control_msg.unwrap_or(Err(NetworkFailureKind::TransportLost)) {
                     Ok(ServerControl::Disconnect(reason)) => {
                         connection.close(reason.code.as_u8().into(), reason.code.as_str().as_bytes());
                         return Err(NetworkEvent::Disconnected {
@@ -1493,7 +1499,7 @@ async fn live_loop(
                 match uni {
                     Ok(stream) => {
                         // A second replication uni in one session is protocol-illegal.
-                        snap_recv = Some(stream);
+                        snap_recv = Some(spawn_replication_reader(stream, events.verbose()));
                         uni_accepted = true;
                     }
                     Err(err) => {
@@ -1505,10 +1511,10 @@ async fn live_loop(
                 }
             }
             snap = async {
-                if let Some(stream) = snap_recv.as_mut() {
-                    read_replication_frame(stream, events.verbose()).await
+                if let Some(reader) = snap_recv.as_mut() {
+                    reader.recv().await.unwrap_or(Err(SnapshotReadError::Closed))
                 } else {
-                    std::future::pending::<Result<ReplicationFrame, SnapshotReadError>>().await
+                    std::future::pending::<SnapshotRead>().await
                 }
             } => {
                 match snap {
@@ -1575,7 +1581,10 @@ async fn apply_pong(
         .await;
 }
 
-fn classify_connection_error(err: quinn::ConnectionError, verbose: bool) -> NetworkFailureKind {
+pub(super) fn classify_connection_error(
+    err: quinn::ConnectionError,
+    verbose: bool,
+) -> NetworkFailureKind {
     let symptom = match &err {
         quinn::ConnectionError::TimedOut => TransportSymptom::TimedOut,
         quinn::ConnectionError::ApplicationClosed(close) => {
@@ -1597,16 +1606,6 @@ fn classify_connection_error(err: quinn::ConnectionError, verbose: bool) -> Netw
         );
     }
     kind
-}
-
-fn classify_read_exact(err: quinn::ReadExactError, verbose: bool) -> NetworkFailureKind {
-    match err {
-        quinn::ReadExactError::FinishedEarly(_) => NetworkFailureKind::TransportLost,
-        quinn::ReadExactError::ReadError(quinn::ReadError::ConnectionLost(lost)) => {
-            classify_connection_error(lost, verbose)
-        }
-        quinn::ReadExactError::ReadError(_) => NetworkFailureKind::TransportLost,
-    }
 }
 
 fn apply_idle_timeout(transport: &mut TransportConfig, idle: std::time::Duration) {
@@ -1648,58 +1647,13 @@ async fn write_client_control(
         .map_err(|_| NetworkFailureKind::TransportLost)
 }
 
-async fn read_server_control(
-    recv: &mut RecvStream,
-    verbose: bool,
-) -> Result<ServerControl, NetworkFailureKind> {
-    let mut prefix = [0u8; 4];
-    recv.read_exact(&mut prefix)
-        .await
-        .map_err(|err| classify_read_exact(err, verbose))?;
-    let len = peek_frame_len(&prefix).map_err(|_| NetworkFailureKind::MalformedMessage)?;
-    let mut payload = vec![0u8; len as usize];
-    recv.read_exact(&mut payload)
-        .await
-        .map_err(|err| classify_read_exact(err, verbose))?;
-    decode_server_control(&payload).map_err(|_| NetworkFailureKind::MalformedMessage)
-}
-
-enum SnapshotReadError {
-    Closed,
-    Malformed,
-    FramingBroken,
-    Disconnected(NetworkFailureKind),
-}
-
-async fn read_replication_frame(
-    recv: &mut RecvStream,
-    verbose: bool,
-) -> Result<ReplicationFrame, SnapshotReadError> {
-    let mut prefix = [0u8; 4];
-    recv.read_exact(&mut prefix)
-        .await
-        .map_err(|err| match classify_read_exact(err, verbose) {
-            NetworkFailureKind::TransportLost => SnapshotReadError::Closed,
-            kind => SnapshotReadError::Disconnected(kind),
-        })?;
-    let len = match peek_gameplay_frame_len(&prefix) {
-        Ok(len) => len,
-        Err(_) => return Err(SnapshotReadError::FramingBroken),
-    };
-    let mut payload = vec![0u8; len as usize];
-    recv.read_exact(&mut payload)
-        .await
-        .map_err(|err| match classify_read_exact(err, verbose) {
-            NetworkFailureKind::TransportLost => SnapshotReadError::Closed,
-            kind => SnapshotReadError::Disconnected(kind),
-        })?;
-    decode_replication_frame(&payload).map_err(|_| SnapshotReadError::Malformed)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    use purgatory_protocol::peek_frame_len;
+    use quinn::RecvStream;
 
     use crate::replica::{FrameDecision, ReplicatedWorld};
     use purgatory_protocol::{
@@ -2385,6 +2339,9 @@ mod tests {
         Delayed,
         TwoFrames,
         CloseConnection,
+        /// Welcome and the first snapshot each arrive in two writes with a
+        /// pause between them.
+        SplitWrites,
     }
 
     /// QUIC listener that completes Hello → Welcome, then follows a scripted
@@ -2619,11 +2576,48 @@ mod tests {
             let _ = connection.closed().await;
             return;
         }
+        if matches!(mode, UniAfterWelcome::SplitWrites) {
+            let welcome = ServerControl::Welcome(Welcome {
+                protocol_version: PROTOCOL_VERSION,
+                connection_id: ConnectionId::from_raw(7),
+                server_tick_rate: 30,
+                server_label: "purgatory-server-dev".into(),
+            });
+            let control = encode_frame(&encode_server_control(&welcome).unwrap()).unwrap();
+            let snapshot = encode_gameplay_frame(
+                &encode_replication_frame(&sample_replication_frame()).unwrap(),
+            )
+            .unwrap();
+            // Split inside the control length prefix, then mid-snapshot.
+            if send.write_all(&control[..2]).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            if send.write_all(&control[2..]).await.is_err() {
+                return;
+            }
+            let Ok(mut uni) = connection.open_uni().await else {
+                return;
+            };
+            let mid = snapshot.len() / 2;
+            if uni.write_all(&snapshot[..mid]).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            if uni.write_all(&snapshot[mid..]).await.is_err() {
+                return;
+            }
+            let _ = connection.closed().await;
+            drop((uni, send));
+            return;
+        }
         if !write_welcome_frame(&mut send).await {
             return;
         }
         match mode {
-            UniAfterWelcome::Frontend | UniAfterWelcome::FrontendEnter => unreachable!(),
+            UniAfterWelcome::Frontend
+            | UniAfterWelcome::FrontendEnter
+            | UniAfterWelcome::SplitWrites => unreachable!(),
             UniAfterWelcome::Immediate => {
                 let _ = write_snapshot_uni(&connection).await;
             }
@@ -2795,6 +2789,41 @@ mod tests {
             Duration::from_secs(5),
             "close between Welcome and uni",
         );
+        server.stop();
+    }
+
+    /// Regression: Quinn `read_exact` raced against the input arm lost the
+    /// bytes of a partially received frame. Inputs flood the session loop
+    /// while Welcome and the first snapshot arrive split across writes.
+    #[test]
+    fn split_control_and_snapshot_frames_survive_input_traffic() {
+        let (mut server, mut handle) = connect_scripted(UniAfterWelcome::SplitWrites);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut connected = false;
+        let mut frames = Vec::new();
+        let mut seq = 1u32;
+        while Instant::now() < deadline && !(connected && !frames.is_empty()) {
+            let _ =
+                handle.try_send_input(axis_cmd(seq, purgatory_protocol::MoveAxis::Neutral, false));
+            seq = seq.wrapping_add(1);
+            handle.poll(|event| match event {
+                NetworkEvent::Connected { .. } => connected = true,
+                NetworkEvent::Disconnected { kind, .. } => {
+                    panic!("split frames must not desync the stream: {kind:?}")
+                }
+                _ => {}
+            });
+            frames.extend(handle.poll_frames());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(connected, "split Welcome must still connect");
+        assert_replica_from_first_frame(
+            frames
+                .into_iter()
+                .next()
+                .expect("split snapshot must still decode"),
+        );
+        join_on_drop(handle, Duration::from_secs(5), "split-write session");
         server.stop();
     }
 
