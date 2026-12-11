@@ -410,6 +410,15 @@ pub(crate) async fn handle_incoming(incoming: quinn::Incoming, ctx: super::Incom
         remote,
     };
     let lease = SessionLease::insert(sessions, session.clone());
+    // A same-process reconnect can close this connection from its own task
+    // if this task does not act on the supersede notice in time.
+    let closable = connection.clone();
+    lease.set_closer(super::session::ConnectionCloser::new(move || {
+        closable.close(
+            DisconnectReasonCode::AlreadyConnected.as_u8().into(),
+            DisconnectReasonCode::AlreadyConnected.as_str().as_bytes(),
+        );
+    }));
     lifecycle.note_session_accepted(us(welcome_at.elapsed()));
     stats
         .session_created
@@ -538,30 +547,47 @@ async fn handshake_streams(
     Ok((send, recv, hello))
 }
 
-/// How long a supersede message may wait for room in the old connection's
-/// event queue before it is given up on and logged.
+/// How long a superseded connection has to act on its `AlreadyConnected`
+/// notice (receive it and close itself) before the new connection's task
+/// closes it from outside.
 const SUPERSEDE_DELIVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// The old session's event queue was full, so the owner could not queue its
-/// `AlreadyConnected` close. Deliver it with an awaited send off the admission
-/// path, so a slow old connection cannot delay the new one entering.
-fn deliver_supersede(
-    old_events: tokio::sync::mpsc::Sender<ServerControl>,
+/// Make sure the connection a same-process reconnect superseded goes away.
+///
+/// The owner queues the `AlreadyConnected` notice with `try_send`. If the old
+/// connection's event queue was full it hands the sender back
+/// (`undelivered`), and this task delivers the notice with an awaited send.
+/// Either way the old task may never act on it: it can be parked in a write
+/// to a peer that stopped reading. So after `grace`, if the old connection is
+/// still in the session table, it is closed through its registered
+/// [`ConnectionCloser`](super::session::ConnectionCloser), which fails the
+/// parked write and ends that task. Runs off the admission path, so a slow
+/// old connection cannot delay the new one.
+fn supervise_supersede(
+    undelivered: super::gameplay::UndeliveredSupersede,
     old_connection: purgatory_protocol::ConnectionId,
+    sessions: Arc<std::sync::Mutex<super::session::SessionTable>>,
+    grace: std::time::Duration,
 ) {
     tokio::spawn(async move {
-        let sent = tokio::time::timeout(
-            SUPERSEDE_DELIVERY_TIMEOUT,
-            old_events.send(super::gameplay::superseded_disconnect()),
-        )
-        .await;
-        match sent {
-            // Delivered, or the old connection task already ended (closed).
-            Ok(_) => {}
-            Err(_) => eprintln!(
-                "PURGATORY reconnect: connection {old_connection} did not accept its supersede close within {}s",
-                SUPERSEDE_DELIVERY_TIMEOUT.as_secs()
-            ),
+        let deadline = tokio::time::Instant::now() + grace;
+        if let Some(old_events) = undelivered {
+            // Delivered, timed out, or the old task already ended (closed).
+            // The sender is dropped here, so the old loop sees its queue end.
+            let _ = tokio::time::timeout_at(
+                deadline,
+                old_events.send(super::gameplay::superseded_disconnect()),
+            )
+            .await;
+        }
+        tokio::time::sleep_until(deadline).await;
+        let closer = super::session::lock_sessions(&sessions).closer(old_connection);
+        if let Some(closer) = closer {
+            eprintln!(
+                "PURGATORY reconnect: connection {old_connection} was still open {}s after it was superseded; closing it",
+                grace.as_secs()
+            );
+            closer.close();
         }
     });
 }
@@ -573,6 +599,7 @@ async fn activate_owned_character(
     connection_id: purgatory_protocol::ConnectionId,
     character_id: purgatory_common::CharacterId,
     channel_live: &std::sync::atomic::AtomicBool,
+    sessions: &Arc<std::sync::Mutex<super::session::SessionTable>>,
 ) -> Result<
     (
         ReplicationPipe,
@@ -615,8 +642,17 @@ async fn activate_owned_character(
                 .complete_reconnect_stop(old_connection, saved.is_ok())
                 .await
                 .map_err(|_| R::GameplayEnterFailure)?;
-            if let Ok(Some(old_events)) = &stopped {
-                deliver_supersede(old_events.clone(), old_connection);
+            // Only a committed save unlinks the old session; a failed one
+            // thaws it and there is nothing to close.
+            if saved.is_ok()
+                && let Ok(undelivered) = &stopped
+            {
+                supervise_supersede(
+                    undelivered.clone(),
+                    old_connection,
+                    Arc::clone(sessions),
+                    SUPERSEDE_DELIVERY_TIMEOUT,
+                );
             }
             if let Err(err) = saved {
                 eprintln!(
@@ -1012,6 +1048,7 @@ async fn serve_connection(live: LiveSession) {
                                         id,
                                         character_id,
                                         &channel_live,
+                                        lease.table(),
                                     )
                                     .await
                                     {
@@ -2000,9 +2037,10 @@ mod admission_race {
     use crate::network::gameplay::{GameplayOwner, InputUpdate, SeqDecision, gameplay_channels};
     use crate::network::lease_clock::LocalLeaseDeadline;
     use crate::network::persist::PersistenceHandle;
+    use crate::network::session::{ConnectionCloser, ConnectionSession, SessionTable};
     use crate::network::spawn_channel_renewal;
 
-    use super::activate_owned_character;
+    use super::{SUPERSEDE_DELIVERY_TIMEOUT, activate_owned_character};
 
     fn temp_dir(label: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -2096,6 +2134,7 @@ mod admission_race {
         let channel_live = Arc::new(AtomicBool::new(true));
         let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         let connection_id = ConnectionId::from_raw(4);
+        let sessions = empty_sessions();
         let mut admission = std::pin::pin!(activate_owned_character(
             &worker,
             &tx,
@@ -2103,6 +2142,7 @@ mod admission_race {
             connection_id,
             character_id,
             &channel_live,
+            &sessions,
         ));
         let mut outcome = None;
         for _ in 0..100 {
@@ -2202,6 +2242,7 @@ mod admission_race {
         let mut owner = GameplayOwner::new();
         let channel_live = Arc::new(AtomicBool::new(true));
         let connection_id = ConnectionId::from_raw(5);
+        let sessions = empty_sessions();
         let mut admission = std::pin::pin!(activate_owned_character(
             &worker,
             &tx,
@@ -2209,6 +2250,7 @@ mod admission_race {
             connection_id,
             character_id,
             &channel_live,
+            &sessions,
         ));
         let mut outcome = None;
         for _ in 0..100 {
@@ -2271,6 +2313,183 @@ mod admission_race {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// An old session that holds `character_id` under a lease, with its event
+    /// queue (capacity 4) full of messages that are not a `Disconnect`, and a
+    /// session-table entry whose close handle sets the returned flag.
+    fn superseded_fixture(
+        owner: &mut GameplayOwner,
+        character_id: CharacterId,
+        old: ConnectionId,
+    ) -> (
+        tokio::sync::mpsc::Receiver<purgatory_protocol::ServerControl>,
+        Arc<std::sync::Mutex<SessionTable>>,
+        Arc<AtomicBool>,
+    ) {
+        let (old_tx, mut old_rx) = tokio::sync::mpsc::channel(4);
+        owner
+            .enter(
+                old,
+                PersistentCharacter::new_default(character_id),
+                None,
+                Some(old_tx.clone()),
+            )
+            .unwrap();
+        owner.set_authority(
+            old,
+            LeaseAuthority {
+                login: DevLogin::parse("dev.local").unwrap(),
+                character_id,
+                generation: 1,
+            },
+        );
+        while old_rx.try_recv().is_ok() {}
+        while old_tx.try_send(marker()).is_ok() {}
+        drop(old_tx);
+        let sessions = empty_sessions();
+        let closed = Arc::new(AtomicBool::new(false));
+        {
+            let mut table = sessions.lock().unwrap();
+            table.insert(ConnectionSession {
+                connection_id: old,
+                protocol_version: purgatory_protocol::PROTOCOL_VERSION,
+                connected_since: std::time::Instant::now(),
+                remote: "127.0.0.1:1".parse().unwrap(),
+            });
+            let flag = Arc::clone(&closed);
+            table.set_closer(
+                old,
+                ConnectionCloser::new(move || flag.store(true, Ordering::SeqCst)),
+            );
+        }
+        (old_rx, sessions, closed)
+    }
+
+    fn marker() -> purgatory_protocol::ServerControl {
+        purgatory_protocol::ServerControl::EnterCharacterRejected(CharacterEnterRejection::NotOwned)
+    }
+
+    /// Review fix (Phase 0 leftovers): the `Held` branch of
+    /// `activate_owned_character` with the old connection's queue full. The
+    /// old loop still gets every queued message and then the supersede close,
+    /// last; once it has gone, nothing is force-closed.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn held_reconnect_with_a_full_old_queue_delivers_the_close_last() {
+        let worker = PersistenceHandle::spawn_fixture().unwrap();
+        let login = DevLogin::parse("dev.local").unwrap();
+        let character_id = CharacterId::from_raw(9);
+        let (tx, mut life_rx, mut input_rx) = gameplay_channels(8, 8);
+        let mut owner = GameplayOwner::new();
+        let old = ConnectionId::from_raw(1);
+        let (mut old_rx, sessions, closed) = superseded_fixture(&mut owner, character_id, old);
+        worker.script_next_admit(SessionAdmission::Held);
+
+        let result = drive_admission_in(
+            &worker,
+            &mut owner,
+            (&mut life_rx, &mut input_rx),
+            &tx,
+            &login,
+            (ConnectionId::from_raw(2), character_id),
+            &sessions,
+        )
+        .await;
+        // The fixture store has no leases, so `supersede` fails after the
+        // old session was saved and removed. The new entry is refused; the
+        // old connection must still be told to go.
+        assert!(
+            matches!(result, Err(CharacterEnterRejection::StorageFailure)),
+            "fixture supersede: ok={}",
+            result.is_ok()
+        );
+        assert!(owner.entity_of(old).is_none(), "the old session left World");
+
+        let mut seen = Vec::new();
+        while let Some(message) = old_rx.recv().await {
+            seen.push(message);
+        }
+        assert_eq!(
+            seen.len(),
+            5,
+            "four queued messages, then the close: {seen:?}"
+        );
+        assert!(
+            seen[..4].iter().all(|m| matches!(
+                m,
+                purgatory_protocol::ServerControl::EnterCharacterRejected(_)
+            )),
+            "{seen:?}"
+        );
+        assert!(
+            matches!(
+                seen.last(),
+                Some(purgatory_protocol::ServerControl::Disconnect(reason))
+                    if reason.code == purgatory_protocol::DisconnectReasonCode::AlreadyConnected
+            ),
+            "the supersede close comes last: {seen:?}"
+        );
+        // The old loop closes itself on that message and leaves the table.
+        sessions.lock().unwrap().remove(old);
+        tokio::time::advance(SUPERSEDE_DELIVERY_TIMEOUT + Duration::from_millis(50)).await;
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !closed.load(Ordering::SeqCst),
+            "a connection that closed itself is not force-closed"
+        );
+    }
+
+    /// Review fix (Phase 0 leftovers): an old connection that never drains
+    /// its queue (its loop is parked writing to a peer that stopped reading)
+    /// is closed from outside once the grace period ends.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn held_reconnect_force_closes_an_old_connection_that_never_drains() {
+        let worker = PersistenceHandle::spawn_fixture().unwrap();
+        let login = DevLogin::parse("dev.local").unwrap();
+        let character_id = CharacterId::from_raw(9);
+        let (tx, mut life_rx, mut input_rx) = gameplay_channels(8, 8);
+        let mut owner = GameplayOwner::new();
+        let old = ConnectionId::from_raw(1);
+        let (mut old_rx, sessions, closed) = superseded_fixture(&mut owner, character_id, old);
+        worker.script_next_admit(SessionAdmission::Held);
+
+        let result = drive_admission_in(
+            &worker,
+            &mut owner,
+            (&mut life_rx, &mut input_rx),
+            &tx,
+            &login,
+            (ConnectionId::from_raw(2), character_id),
+            &sessions,
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(owner.entity_of(old).is_none());
+        assert!(
+            !closed.load(Ordering::SeqCst),
+            "not before the grace period"
+        );
+
+        tokio::time::advance(SUPERSEDE_DELIVERY_TIMEOUT + Duration::from_millis(50)).await;
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            closed.load(Ordering::SeqCst),
+            "the superseded connection was closed from outside"
+        );
+        // The notice never fit; the old queue holds only what was there.
+        let mut left = 0;
+        while let Ok(message) = old_rx.try_recv() {
+            assert!(!matches!(
+                message,
+                purgatory_protocol::ServerControl::Disconnect(_)
+            ));
+            left += 1;
+        }
+        assert_eq!(left, 4);
+    }
+
     fn equipped_restore(
         character_id: CharacterId,
         content: purgatory_common::ContentId,
@@ -2300,6 +2519,10 @@ mod admission_race {
         }
     }
 
+    fn empty_sessions() -> Arc<std::sync::Mutex<SessionTable>> {
+        Arc::new(std::sync::Mutex::new(SessionTable::new()))
+    }
+
     async fn drive_scripted_admission(
         worker: &PersistenceHandle,
         owner: &mut GameplayOwner,
@@ -2311,7 +2534,20 @@ mod admission_race {
         login: &DevLogin,
         connection_id: ConnectionId,
         character_id: CharacterId,
-    ) -> Result<
+    ) -> AdmissionOutcome {
+        drive_admission_in(
+            worker,
+            owner,
+            queues,
+            tx,
+            login,
+            (connection_id, character_id),
+            &empty_sessions(),
+        )
+        .await
+    }
+
+    type AdmissionOutcome = Result<
         (
             crate::network::replication::ReplicationPipe,
             tokio::sync::watch::Receiver<u64>,
@@ -2319,7 +2555,20 @@ mod admission_race {
             Option<(LeaseAuthority, LocalLeaseDeadline)>,
         ),
         CharacterEnterRejection,
-    > {
+    >;
+
+    async fn drive_admission_in(
+        worker: &PersistenceHandle,
+        owner: &mut GameplayOwner,
+        queues: (
+            &mut tokio::sync::mpsc::Receiver<crate::network::gameplay::LifecycleCmd>,
+            &mut tokio::sync::mpsc::Receiver<InputUpdate>,
+        ),
+        tx: &crate::network::gameplay::GameplayTx,
+        login: &DevLogin,
+        (connection_id, character_id): (ConnectionId, CharacterId),
+        sessions: &Arc<std::sync::Mutex<SessionTable>>,
+    ) -> AdmissionOutcome {
         let channel_live = Arc::new(AtomicBool::new(true));
         let mut admission = std::pin::pin!(activate_owned_character(
             worker,
@@ -2328,6 +2577,7 @@ mod admission_race {
             connection_id,
             character_id,
             &channel_live,
+            sessions,
         ));
         let (life_rx, input_rx) = queues;
         let mut outcome = None;

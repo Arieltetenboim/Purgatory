@@ -6711,8 +6711,19 @@ mod tests {
             .enter(connection, character.clone(), None, Some(tx.clone()))
             .unwrap();
         owner.set_authority(connection, test_lease(character.character_id, 3));
-        // Fill the old connection's queue so `try_send` cannot queue.
-        while tx.try_send(superseded_disconnect()).is_ok() {}
+        // Drain whatever entry queued, then fill the queue with a message
+        // that cannot be mistaken for the supersede close.
+        while rx.try_recv().is_ok() {}
+        let marker = || {
+            ServerControl::EnterCharacterRejected(
+                purgatory_protocol::CharacterEnterRejection::NotOwned,
+            )
+        };
+        let mut filled = 0;
+        while tx.try_send(marker()).is_ok() {
+            filled += 1;
+        }
+        assert_eq!(filled, 2);
         owner.freeze_for_reconnect(character.character_id).unwrap();
         let undelivered = owner
             .complete_reconnect_stop(connection, true)
@@ -6721,24 +6732,32 @@ mod tests {
         assert!(!owner.occupancy.contains_key(&character.character_id));
         drop(tx);
         // The caller's awaited send completes once the old loop drains a slot.
-        let last = tokio::runtime::Builder::new_current_thread()
+        let seen = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap()
             .block_on(async {
                 let send =
                     tokio::spawn(async move { undelivered.send(superseded_disconnect()).await });
-                let mut last = rx.recv().await;
+                let mut seen = Vec::new();
+                while let Some(message) = rx.recv().await {
+                    seen.push(message);
+                }
                 send.await
                     .unwrap()
                     .expect("the awaited send reaches the old loop");
-                while let Some(message) = rx.recv().await {
-                    last = Some(message);
-                }
-                last
+                seen
             });
+        assert_eq!(seen.len(), filled + 1, "markers then the close: {seen:?}");
         assert!(
-            matches!(last, Some(ServerControl::Disconnect(_))),
-            "the supersede close is the last message the old loop sees"
+            seen[..filled]
+                .iter()
+                .all(|message| matches!(message, ServerControl::EnterCharacterRejected(_))),
+            "the queued messages come first: {seen:?}"
+        );
+        assert!(
+            matches!(seen.last(), Some(ServerControl::Disconnect(reason))
+                if reason.code == purgatory_protocol::DisconnectReasonCode::AlreadyConnected),
+            "the supersede close is the last message the old loop sees: {seen:?}"
         );
     }
 

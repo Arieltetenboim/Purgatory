@@ -17,9 +17,33 @@ pub struct ConnectionSession {
     pub remote: SocketAddr,
 }
 
+/// Closes one live connection from outside its own task. A same-process
+/// reconnect uses it to close the superseded connection when that
+/// connection's task does not act on its close notice in time.
+#[derive(Clone)]
+pub struct ConnectionCloser(Arc<dyn Fn() + Send + Sync>);
+
+impl ConnectionCloser {
+    pub fn new(close: impl Fn() + Send + Sync + 'static) -> Self {
+        Self(Arc::new(close))
+    }
+
+    pub fn close(&self) {
+        (self.0)();
+    }
+}
+
+impl std::fmt::Debug for ConnectionCloser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ConnectionCloser")
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct SessionTable {
     sessions: HashMap<ConnectionId, ConnectionSession>,
+    /// Close handles for live sessions; removed with the session.
+    closers: HashMap<ConnectionId, ConnectionCloser>,
     /// Highest concurrent session count seen. Never decreases; it proves a
     /// bound was actually exercised. Removed sessions leave no other trace.
     high_water: usize,
@@ -30,6 +54,7 @@ impl SessionTable {
     pub fn new() -> Self {
         Self {
             sessions: HashMap::new(),
+            closers: HashMap::new(),
             high_water: 0,
         }
     }
@@ -47,7 +72,22 @@ impl SessionTable {
 
     /// Idempotent: missing ids are a no-op.
     pub fn remove(&mut self, id: ConnectionId) -> Option<ConnectionSession> {
+        self.closers.remove(&id);
         self.sessions.remove(&id)
+    }
+
+    /// Register how to close a live session. Ignored for an id that is not
+    /// (or no longer) in the table, so a closer never outlives its session.
+    pub fn set_closer(&mut self, id: ConnectionId, closer: ConnectionCloser) {
+        if self.sessions.contains_key(&id) {
+            self.closers.insert(id, closer);
+        }
+    }
+
+    /// The close handle of a session that is still in the table.
+    #[must_use]
+    pub fn closer(&self, id: ConnectionId) -> Option<ConnectionCloser> {
+        self.closers.get(&id).cloned()
     }
 
     #[cfg(test)]
@@ -106,6 +146,19 @@ impl SessionLease {
             return;
         }
         lock_sessions(&self.sessions).remove(self.id);
+    }
+
+    /// Register this session's close handle (see [`ConnectionCloser`]).
+    pub fn set_closer(&self, closer: ConnectionCloser) {
+        if !self.removed.load(Ordering::Acquire) {
+            lock_sessions(&self.sessions).set_closer(self.id, closer);
+        }
+    }
+
+    /// The table this session lives in.
+    #[must_use]
+    pub fn table(&self) -> &Arc<Mutex<SessionTable>> {
+        &self.sessions
     }
 }
 
