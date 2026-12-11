@@ -24,7 +24,7 @@ On Linux or macOS use `./scripts/check.sh` with the same arguments. On Windows t
 | `client`, `hub`, `maps` | Entire client, Developer Hub and dev runtime, or Map Lab. |
 | `content`, `load` | Content schema plus validation of repository data, or offline load-report analysis. Plot coverage requires Matplotlib. |
 | `full` | Workspace formatting, default-feature compilation, strict all-feature Clippy, all regular Cargo tests, authoring suites, load-report tests and content validation. |
-| `postgres` | Storage, durable gameplay commands and real server startup. Requires a disposable test database in `PURGATORY_TEST_DATABASE_URL`. |
+| `postgres` | Storage, durable gameplay commands and real server startup. Requires a disposable test database in `PURGATORY_TEST_DATABASE_URL` and a free UDP port 5001 for the real server startup check. |
 | `network-soak` | Extended localhost server churn and client shutdown tests. Existing network soak scripts delegate to this profile. |
 
 **Performance and manual checks.** Run `scripts/phase_78_gate.ps1` for release-mode capacity or replication-budget changes. It owns workload selection, thresholds and baseline handling. GPU captures and visual review remain explicit checks. A character placement change may need Character Lab, the client and a visual check; an equipment persistence change calls for gameplay, persistence and PostgreSQL.
