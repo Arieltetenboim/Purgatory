@@ -17,6 +17,13 @@ pub struct ServerNetStats {
     pub transport_loss: AtomicU64,
     pub rejected_oversized: AtomicU64,
     pub admission_refused: AtomicU64,
+    /// QUIC Retry packets sent to unvalidated addresses (ADR-0080).
+    pub address_retries: AtomicU64,
+    /// Hellos refused for a bad, expired, replayed or revoked session token,
+    /// or a development login in a build without them (ADR-0079).
+    pub unauthenticated: AtomicU64,
+    /// Accepted pre-game sessions closed for not entering in time (ADR-0080).
+    pub pre_game_timeouts: AtomicU64,
     pub rate_limited: AtomicU64,
     /// `Dev*` control messages refused because this build or config does not
     /// allow player dev commands (Phase 0, B8).
@@ -146,7 +153,10 @@ impl ServerNetStats {
             DisconnectReasonCode::UnexpectedMessage => {
                 self.unexpected.fetch_add(1, Ordering::Relaxed);
             }
-            DisconnectReasonCode::ServerShutdown => {}
+            DisconnectReasonCode::Unauthenticated => {
+                self.unauthenticated.fetch_add(1, Ordering::Relaxed);
+            }
+            DisconnectReasonCode::ServerShutdown | DisconnectReasonCode::PreGameTimeout => {}
             DisconnectReasonCode::AlreadyConnected | DisconnectReasonCode::UnknownUser => {}
         }
     }

@@ -33,7 +33,8 @@ use crate::presentation_oneshot::{
 };
 use crate::snapshot::{WireEntityId, read_u16};
 use crate::{
-    ConnectionId, HELLO_DEV_LOGIN_SINCE, MAX_DATAGRAM_BYTES, MAX_LABEL_BYTES, PROTOCOL_VERSION,
+    ConnectionId, HELLO_CREDENTIAL_SINCE, HELLO_DEV_LOGIN_SINCE, MAX_DATAGRAM_BYTES,
+    MAX_LABEL_BYTES, PROTOCOL_VERSION,
 };
 
 const TAG_HELLO: u8 = 1;
@@ -119,6 +120,11 @@ pub enum DisconnectReasonCode {
     AlreadyConnected = 6,
     /// The development allowlist has no row for this username.
     UnknownUser = 7,
+    /// The session token was refused (signature, expiry, replay, revoked
+    /// session), or development login is disabled (protocol v36).
+    Unauthenticated = 8,
+    /// No character was entered within the pre-game deadline (protocol v36).
+    PreGameTimeout = 9,
 }
 
 impl DisconnectReasonCode {
@@ -137,6 +143,8 @@ impl DisconnectReasonCode {
             5 => Some(Self::ServerShutdown),
             6 => Some(Self::AlreadyConnected),
             7 => Some(Self::UnknownUser),
+            8 => Some(Self::Unauthenticated),
+            9 => Some(Self::PreGameTimeout),
             _ => None,
         }
     }
@@ -151,6 +159,8 @@ impl DisconnectReasonCode {
             Self::ServerShutdown => "server shutdown",
             Self::AlreadyConnected => "already connected",
             Self::UnknownUser => "unknown user",
+            Self::Unauthenticated => "unauthenticated",
+            Self::PreGameTimeout => "pre-game timeout",
         }
     }
 }
@@ -181,13 +191,52 @@ impl DisconnectReason {
 
 /// Client Hello. Does not include a client-chosen connection id.
 ///
-/// `dev_login` is a temporary DEV lookup identity (protocol v10+). The client
-/// cannot choose `ConnectionId` or `CharacterId`.
+/// The client cannot choose `ConnectionId` or `CharacterId`. From protocol
+/// v36 the credential is a signed session token from the account service
+/// (ADR-0079) or, in development builds only, a development login.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Hello {
     pub protocol_version: u32,
     pub client_build: String,
-    pub dev_login: String,
+    pub credential: HelloCredential,
+}
+
+/// What a `Hello` proves about the player.
+///
+/// Wire (v36+): kind `u8`, then `1` = session token (`u16` LE length
+/// 1..=[`MAX_SESSION_TOKEN_BYTES`], ASCII bytes) or `2` = development login
+/// (bounded string). v10–v35 carried only the development login string;
+/// earlier versions carried nothing and decode as an empty development login.
+#[derive(Clone, Eq, PartialEq)]
+pub enum HelloCredential {
+    SessionToken(Vec<u8>),
+    DevLogin(String),
+}
+
+/// Largest session token on the wire. Matches the token crate's limit.
+pub const MAX_SESSION_TOKEN_BYTES: usize = 1024;
+const CREDENTIAL_SESSION_TOKEN: u8 = 1;
+const CREDENTIAL_DEV_LOGIN: u8 = 2;
+
+impl HelloCredential {
+    /// The development login text, if this is one.
+    #[must_use]
+    pub fn dev_login(&self) -> Option<&str> {
+        match self {
+            Self::DevLogin(login) => Some(login),
+            Self::SessionToken(_) => None,
+        }
+    }
+}
+
+/// A bearer token is never printed.
+impl std::fmt::Debug for HelloCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SessionToken(token) => write!(f, "SessionToken(<{} bytes>)", token.len()),
+            Self::DevLogin(login) => f.debug_tuple("DevLogin").field(login).finish(),
+        }
+    }
 }
 
 /// Server Welcome only after authoritative gameplay entry.
@@ -370,11 +419,23 @@ pub fn validate_hello(hello: &Hello) -> Result<(), DisconnectReason> {
             "client_build too long",
         ));
     }
-    if purgatory_common::DevLogin::parse(&hello.dev_login).is_err() {
-        return Err(DisconnectReason::new(
-            DisconnectReasonCode::Malformed,
-            "dev_login",
-        ));
+    match &hello.credential {
+        HelloCredential::DevLogin(login) => {
+            if purgatory_common::DevLogin::parse(login).is_err() {
+                return Err(DisconnectReason::new(
+                    DisconnectReasonCode::Malformed,
+                    "dev_login",
+                ));
+            }
+        }
+        HelloCredential::SessionToken(token) => {
+            if token.is_empty() || token.len() > MAX_SESSION_TOKEN_BYTES || !token.is_ascii() {
+                return Err(DisconnectReason::new(
+                    DisconnectReasonCode::Malformed,
+                    "session_token",
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -396,9 +457,7 @@ pub fn encode_client_control(msg: &ClientControl) -> Result<Vec<u8>, CodecError>
             out.push(TAG_HELLO);
             out.extend_from_slice(&hello.protocol_version.to_le_bytes());
             write_bounded_string(&mut out, &hello.client_build)?;
-            if hello.protocol_version >= HELLO_DEV_LOGIN_SINCE {
-                write_bounded_string(&mut out, &hello.dev_login)?;
-            }
+            write_hello_credential(&mut out, hello.protocol_version, &hello.credential)?;
             Ok(out)
         }
         ClientControl::Input(cmd) => {
@@ -576,16 +635,12 @@ pub fn decode_client_control(bytes: &[u8]) -> Result<ClientControl, CodecError> 
         TAG_HELLO => {
             let (protocol_version, rest) = read_u32(rest)?;
             let (client_build, rest) = read_bounded_string(rest)?;
-            let (dev_login, rest) = if protocol_version >= HELLO_DEV_LOGIN_SINCE {
-                read_bounded_string(rest)?
-            } else {
-                (String::new(), rest)
-            };
+            let (credential, rest) = read_hello_credential(rest, protocol_version)?;
             expect_empty(rest)?;
             Ok(ClientControl::Hello(Hello {
                 protocol_version,
                 client_build,
-                dev_login,
+                credential,
             }))
         }
         TAG_INPUT => {
@@ -1482,6 +1537,77 @@ pub(crate) fn read_u64(bytes: &[u8]) -> Result<(u64, &[u8]), CodecError> {
     Ok((u64::from_le_bytes(buf), &bytes[8..]))
 }
 
+fn write_hello_credential(
+    out: &mut Vec<u8>,
+    protocol_version: u32,
+    credential: &HelloCredential,
+) -> Result<(), CodecError> {
+    if protocol_version >= HELLO_CREDENTIAL_SINCE {
+        match credential {
+            HelloCredential::SessionToken(token) => {
+                if token.is_empty() || token.len() > MAX_SESSION_TOKEN_BYTES {
+                    return Err(CodecError::InvalidValue);
+                }
+                let len = u16::try_from(token.len()).map_err(|_| CodecError::InvalidValue)?;
+                out.push(CREDENTIAL_SESSION_TOKEN);
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(token);
+            }
+            HelloCredential::DevLogin(login) => {
+                out.push(CREDENTIAL_DEV_LOGIN);
+                write_bounded_string(out, login)?;
+            }
+        }
+        return Ok(());
+    }
+    // Older layouts have no token field.
+    let HelloCredential::DevLogin(login) = credential else {
+        return Err(CodecError::InvalidValue);
+    };
+    if protocol_version >= HELLO_DEV_LOGIN_SINCE {
+        write_bounded_string(out, login)?;
+    }
+    Ok(())
+}
+
+fn read_hello_credential(
+    bytes: &[u8],
+    protocol_version: u32,
+) -> Result<(HelloCredential, &[u8]), CodecError> {
+    if protocol_version < HELLO_DEV_LOGIN_SINCE {
+        return Ok((HelloCredential::DevLogin(String::new()), bytes));
+    }
+    if protocol_version < HELLO_CREDENTIAL_SINCE {
+        let (login, rest) = read_bounded_string(bytes)?;
+        return Ok((HelloCredential::DevLogin(login), rest));
+    }
+    let (&kind, rest) = bytes.split_first().ok_or(CodecError::Truncated)?;
+    match kind {
+        CREDENTIAL_SESSION_TOKEN => {
+            if rest.len() < 2 {
+                return Err(CodecError::Truncated);
+            }
+            let len = usize::from(u16::from_le_bytes([rest[0], rest[1]]));
+            if len == 0 || len > MAX_SESSION_TOKEN_BYTES {
+                return Err(CodecError::InvalidValue);
+            }
+            let rest = &rest[2..];
+            if rest.len() < len {
+                return Err(CodecError::Truncated);
+            }
+            Ok((
+                HelloCredential::SessionToken(rest[..len].to_vec()),
+                &rest[len..],
+            ))
+        }
+        CREDENTIAL_DEV_LOGIN => {
+            let (login, rest) = read_bounded_string(rest)?;
+            Ok((HelloCredential::DevLogin(login), rest))
+        }
+        _ => Err(CodecError::InvalidValue),
+    }
+}
+
 pub(crate) fn write_bounded_string(out: &mut Vec<u8>, value: &str) -> Result<(), CodecError> {
     if value.len() > MAX_LABEL_BYTES {
         return Err(CodecError::StringTooLong);
@@ -1533,7 +1659,7 @@ mod tests {
         Hello {
             protocol_version: PROTOCOL_VERSION,
             client_build: "dev".into(),
-            dev_login: purgatory_common::DEFAULT_DEV_LOGIN.into(),
+            credential: HelloCredential::DevLogin(purgatory_common::DEFAULT_DEV_LOGIN.into()),
         }
     }
 
@@ -1698,7 +1824,7 @@ mod tests {
         let hello = Hello {
             protocol_version: PROTOCOL_VERSION + 9,
             client_build: "dev".into(),
-            dev_login: String::new(),
+            credential: HelloCredential::DevLogin(String::new()),
         };
         let err = validate_hello(&hello).expect_err("mismatch");
         assert_eq!(err.code, DisconnectReasonCode::VersionMismatch);
@@ -1710,7 +1836,7 @@ mod tests {
         let hello = Hello {
             protocol_version: 1,
             client_build: "legacy-v1".into(),
-            dev_login: String::new(),
+            credential: HelloCredential::DevLogin(String::new()),
         };
         let err = validate_hello(&hello).expect_err("v1");
         assert_eq!(err.code, DisconnectReasonCode::VersionMismatch);
@@ -1722,7 +1848,7 @@ mod tests {
         let hello = Hello {
             protocol_version: PROTOCOL_VERSION,
             client_build: "dev".into(),
-            dev_login: "A".into(),
+            credential: HelloCredential::DevLogin("A".into()),
         };
         let err = validate_hello(&hello).expect_err("login");
         assert_eq!(err.code, DisconnectReasonCode::Malformed);
@@ -1733,13 +1859,13 @@ mod tests {
         let encoded = encode_client_control(&ClientControl::Hello(Hello {
             protocol_version: 9,
             client_build: "test".into(),
-            dev_login: String::new(),
+            credential: HelloCredential::DevLogin(String::new()),
         }))
         .unwrap();
         let ClientControl::Hello(hello) = decode_client_control(&encoded).unwrap() else {
             panic!("hello");
         };
-        assert_eq!(hello.dev_login, "");
+        assert_eq!(hello.credential, HelloCredential::DevLogin(String::new()));
         let err = validate_hello(&hello).expect_err("v9");
         assert_eq!(err.code, DisconnectReasonCode::VersionMismatch);
     }
@@ -1977,7 +2103,7 @@ mod tests {
         let hello = Hello {
             protocol_version: 2,
             client_build: "legacy-v2".into(),
-            dev_login: String::new(),
+            credential: HelloCredential::DevLogin(String::new()),
         };
         let err = validate_hello(&hello).expect_err("v2");
         assert_eq!(err.code, DisconnectReasonCode::VersionMismatch);
@@ -1989,7 +2115,7 @@ mod tests {
         let hello = Hello {
             protocol_version: 3,
             client_build: "legacy-v3".into(),
-            dev_login: String::new(),
+            credential: HelloCredential::DevLogin(String::new()),
         };
         let err = validate_hello(&hello).expect_err("v3");
         assert_eq!(err.code, DisconnectReasonCode::VersionMismatch);
@@ -2001,7 +2127,7 @@ mod tests {
         let hello = Hello {
             protocol_version: 4,
             client_build: "legacy-v4".into(),
-            dev_login: String::new(),
+            credential: HelloCredential::DevLogin(String::new()),
         };
         let err = validate_hello(&hello).expect_err("v4");
         assert_eq!(err.code, DisconnectReasonCode::VersionMismatch);
@@ -2013,7 +2139,7 @@ mod tests {
         let hello = Hello {
             protocol_version: 5,
             client_build: "legacy-v5".into(),
-            dev_login: String::new(),
+            credential: HelloCredential::DevLogin(String::new()),
         };
         let err = validate_hello(&hello).expect_err("v5");
         assert_eq!(err.code, DisconnectReasonCode::VersionMismatch);
@@ -2026,7 +2152,7 @@ mod tests {
         let hello = Hello {
             protocol_version: PROTOCOL_VERSION,
             client_build: "x".repeat(MAX_LABEL_BYTES + 1),
-            dev_login: String::new(),
+            credential: HelloCredential::DevLogin(String::new()),
         };
         assert_eq!(
             encode_client_control(&ClientControl::Hello(hello)),
@@ -2059,8 +2185,8 @@ mod tests {
     #[test]
     fn hello_does_not_carry_connection_id() {
         let encoded = encode_client_control(&ClientControl::Hello(hello_dev())).unwrap();
-        // tag + u32 version + u8 strlen + "dev" + u8 strlen + "dev.local"
-        assert_eq!(encoded.len(), 1 + 4 + 1 + 3 + 1 + 9);
+        // tag + u32 version + u8 strlen + "dev" + credential kind + u8 strlen + "dev.local"
+        assert_eq!(encoded.len(), 1 + 4 + 1 + 3 + 1 + 1 + 9);
         let decoded = decode_client_control(&encoded).unwrap();
         let ClientControl::Hello(hello) = decoded else {
             panic!("expected Hello");

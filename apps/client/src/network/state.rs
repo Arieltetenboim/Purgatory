@@ -81,10 +81,40 @@ pub enum NetworkCommand {
     },
     Connect {
         attempt_id: ConnectionAttemptId,
-        dev_login: String,
+        login: LoginRequest,
     },
     Disconnect,
     Shutdown,
+}
+
+/// How a Connect proves who the player is (ADR-0079).
+#[derive(Clone, Eq, PartialEq)]
+pub enum LoginRequest {
+    /// Development login (servers built with `dev-login` only).
+    Dev(String),
+    /// Sign in to the account service, optionally registering first, then
+    /// enter the first listed channel with the session token.
+    Account {
+        username: String,
+        password: String,
+        register: bool,
+    },
+}
+
+impl std::fmt::Debug for LoginRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Dev(login) => f.debug_tuple("Dev").field(login).finish(),
+            Self::Account {
+                username, register, ..
+            } => f
+                .debug_struct("Account")
+                .field("username", username)
+                .field("password", &"<redacted>")
+                .field("register", register)
+                .finish(),
+        }
+    }
 }
 
 /// Semantic events consumed by presentation. No Quinn types.

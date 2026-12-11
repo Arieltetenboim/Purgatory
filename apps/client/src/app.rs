@@ -1912,6 +1912,12 @@ impl ClientApp {
     }
 
     fn request_connect(&mut self) {
+        if !self.lifecycle.view().can_connect() {
+            return;
+        }
+        let Some(login) = self.frontend_ui.take_login_request(&self.dev_login) else {
+            return;
+        };
         let Some(id) = self.lifecycle.try_begin_connect() else {
             return;
         };
@@ -1920,7 +1926,7 @@ impl ClientApp {
         let sent = self.network.as_ref().is_some_and(|net| {
             net.try_send(NetworkCommand::Connect {
                 attempt_id: id,
-                dev_login: self.dev_login.clone(),
+                login: login.clone(),
             })
         });
         if !sent {

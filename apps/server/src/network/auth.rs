@@ -1,0 +1,172 @@
+//! Who a `Hello` is (ADR-0079).
+//!
+//! A session token is verified with the account service's public keys
+//! (`PURGATORY_AUTH_PUBLIC_KEYS`), then admitted once through persistence:
+//! the account and session must be live and the token id unused. A
+//! development login is accepted only when the server allows it (the
+//! `dev-login` feature) and the name is a development user that is not an
+//! account. The game below this point keeps using the login name.
+
+use std::sync::Arc;
+
+use purgatory_auth_token::{CLOCK_SKEW_SECS, VerifyingKeys, unix_now};
+use purgatory_common::DevLogin;
+use purgatory_persistence::accounts::{SessionTokenAdmission, TokenAdmission};
+use purgatory_protocol::{DisconnectReason, DisconnectReasonCode, Hello, HelloCredential};
+
+use super::abuse::NetworkAbuseConfig;
+use super::persist::PersistenceHandle;
+
+/// Reserved readiness login and the build prefix it must come with.
+pub(crate) const READINESS_PROBE_LOGIN: &str = "dev.probe";
+pub(crate) const READINESS_PROBE_BUILD_PREFIX: &str = "purgatory-probe";
+
+/// Public keys from `PURGATORY_AUTH_PUBLIC_KEYS`, or `None` when unset.
+pub(crate) fn keys_from_env() -> Result<Option<Arc<VerifyingKeys>>, String> {
+    match std::env::var("PURGATORY_AUTH_PUBLIC_KEYS") {
+        Ok(list) if !list.trim().is_empty() => VerifyingKeys::parse_list(&list)
+            .map(|keys| Some(Arc::new(keys)))
+            .map_err(|err| format!("PURGATORY_AUTH_PUBLIC_KEYS: {err}")),
+        _ => Ok(None),
+    }
+}
+
+/// The identity a connection proved.
+pub(crate) struct Identity {
+    pub login: DevLogin,
+    pub readiness_probe: bool,
+    /// How it was proved, for the log line.
+    pub method: &'static str,
+}
+
+/// A refusal: the reason sent to the client, and whether storage failed
+/// (closed as a server problem instead).
+pub(crate) enum Refusal {
+    Reject(DisconnectReason),
+    StorageUnavailable(String),
+}
+
+fn unauthenticated(detail: &str) -> Refusal {
+    Refusal::Reject(DisconnectReason::new(
+        DisconnectReasonCode::Unauthenticated,
+        detail,
+    ))
+}
+
+fn parse_hex16(text: &str) -> Option<[u8; 16]> {
+    if text.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (index, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(text.get(index * 2..index * 2 + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
+/// Decide who `hello` is. `hello` already passed `validate_hello`.
+pub(crate) async fn resolve(
+    hello: &Hello,
+    abuse: &NetworkAbuseConfig,
+    keys: Option<&VerifyingKeys>,
+    persist: Option<&PersistenceHandle>,
+) -> Result<Identity, Refusal> {
+    match &hello.credential {
+        HelloCredential::SessionToken(token) => {
+            let Some(keys) = keys else {
+                return Err(unauthenticated("token login is not configured"));
+            };
+            let now = unix_now();
+            let claims = keys
+                .verify_session(token, now)
+                .map_err(|err| unauthenticated(err.as_str()))?;
+            let login = DevLogin::parse(&claims.login).map_err(|_| unauthenticated("claims"))?;
+            let (Some(session_id), Some(token_id)) =
+                (parse_hex16(&claims.sid), parse_hex16(&claims.jti))
+            else {
+                return Err(unauthenticated("claims"));
+            };
+            let Some(worker) = persist else {
+                return Err(Refusal::StorageUnavailable(
+                    "token login needs the account store".into(),
+                ));
+            };
+            let request = SessionTokenAdmission {
+                account_id: claims.sub,
+                login: login.clone(),
+                session_id,
+                token_id,
+                keep_until: claims.exp.saturating_add(CLOCK_SKEW_SECS),
+            };
+            match worker.admit_session_token(request, now).await {
+                Ok(TokenAdmission::Admitted) => Ok(Identity {
+                    login,
+                    readiness_probe: false,
+                    method: "session_token",
+                }),
+                Ok(refused) => Err(unauthenticated(refused.as_str())),
+                Err(err) => Err(Refusal::StorageUnavailable(err.to_string())),
+            }
+        }
+        HelloCredential::DevLogin(text) => {
+            if !abuse.allow_dev_login {
+                return Err(unauthenticated("development login is disabled"));
+            }
+            let login = DevLogin::parse(text).map_err(|_| {
+                Refusal::Reject(DisconnectReason::new(
+                    DisconnectReasonCode::Malformed,
+                    "dev_login",
+                ))
+            })?;
+            let readiness_probe = login.as_str() == READINESS_PROBE_LOGIN
+                && hello.client_build.starts_with(READINESS_PROBE_BUILD_PREFIX);
+            if login.as_str() == READINESS_PROBE_LOGIN && !readiness_probe {
+                return Err(Refusal::Reject(DisconnectReason::new(
+                    DisconnectReasonCode::UnknownUser,
+                    "dev_login",
+                )));
+            }
+            if let Some(worker) = persist.filter(|_| !readiness_probe) {
+                match worker.dev_login_allowed(login.clone()).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Err(Refusal::Reject(DisconnectReason::new(
+                            DisconnectReasonCode::UnknownUser,
+                            "dev_login",
+                        )));
+                    }
+                    Err(err) => return Err(Refusal::StorageUnavailable(err.to_string())),
+                }
+            }
+            Ok(Identity {
+                login,
+                readiness_probe,
+                method: if readiness_probe {
+                    "readiness_probe"
+                } else {
+                    "dev_login"
+                },
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex_ids_parse_only_at_full_width() {
+        assert_eq!(parse_hex16(&"ab".repeat(16)), Some([0xab; 16]));
+        assert_eq!(parse_hex16("ab"), None);
+        assert_eq!(parse_hex16(&"zz".repeat(16)), None);
+        assert_eq!(parse_hex16(&"é".repeat(16)), None);
+    }
+
+    #[test]
+    fn development_login_is_on_in_test_binaries_only_through_the_config() {
+        // The shipping guarantee (feature off => refused) is checked on the
+        // built binary by scripts/check.sh; tests flip the field directly.
+        const { assert!(NetworkAbuseConfig::DEV.allow_dev_login) };
+    }
+}

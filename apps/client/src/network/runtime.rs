@@ -28,10 +28,12 @@ use purgatory_protocol::{
     encode_frame, peek_frame_len, peek_gameplay_frame_len,
 };
 
-use super::cert::DevOnlySkipServerVerification;
+use super::auth_client::{AuthEndpoint, AuthFailure};
+use super::cert::ServerTrust;
 use super::config::ClientEndpointConfig;
 use super::failure::{NetworkFailureKind, TransportSymptom};
-use super::state::{ConnectionAttemptId, NetworkCommand, NetworkEvent};
+use super::state::{ConnectionAttemptId, LoginRequest, NetworkCommand, NetworkEvent};
+use purgatory_protocol::HelloCredential;
 
 const CMD_CAP: usize = 8;
 const INPUT_CAP: usize = 128;
@@ -68,7 +70,7 @@ enum RuntimeCommand {
     Connect {
         attempt_id: ConnectionAttemptId,
         epoch: u64,
-        dev_login: String,
+        login: LoginRequest,
     },
 }
 
@@ -429,16 +431,13 @@ impl NetworkHandle {
                 .commands
                 .try_send(RuntimeCommand::CreateCharacter { attempt_id, name })
                 .is_ok(),
-            NetworkCommand::Connect {
-                attempt_id,
-                dev_login,
-            } => {
+            NetworkCommand::Connect { attempt_id, login } => {
                 let epoch = self.control.borrow().disconnect_epoch;
                 self.commands
                     .try_send(RuntimeCommand::Connect {
                         attempt_id,
                         epoch,
-                        dev_login,
+                        login,
                     })
                     .is_ok()
             }
@@ -694,10 +693,18 @@ async fn network_loop(
     log_verbose: Arc<AtomicBool>,
     mut impairment: ImpairmentNet,
 ) {
-    let endpoint = match make_endpoint(config.idle_timeout) {
+    let endpoint = match make_endpoint() {
         Ok(ep) => ep,
         Err(err) => {
             eprintln!("PURGATORY client network endpoint failed: {err}");
+            return;
+        }
+    };
+    // ADR-0080: trust anchors for channel and account service certificates.
+    let trust = match ServerTrust::from_env() {
+        Ok(trust) => trust,
+        Err(err) => {
+            eprintln!("PURGATORY client TLS trust failed: {err}");
             return;
         }
     };
@@ -717,7 +724,7 @@ async fn network_loop(
                     Some(RuntimeCommand::Connect {
                         attempt_id,
                         epoch,
-                        dev_login,
+                        login,
                     }) => {
                         while let Ok(RuntimeCommand::Connect { .. }) = commands.try_recv() {}
                         drain_inputs(&mut inputs);
@@ -726,12 +733,29 @@ async fn network_loop(
                                 "PURGATORY net verbose attempt={attempt_id} starting connect"
                             );
                         }
+                        let target = match resolve_target(&login, &config, &trust).await {
+                            Ok(target) => target,
+                            Err((kind, cause)) => {
+                                events
+                                    .emit(NetworkEvent::Connecting { attempt_id }, &control)
+                                    .await;
+                                events.trace(&format!(
+                                    "attempt={attempt_id} {} cause={cause}",
+                                    kind.debug_label()
+                                ));
+                                events
+                                    .emit(NetworkEvent::Disconnected { attempt_id, kind }, &control)
+                                    .await;
+                                continue;
+                            }
+                        };
                         let end = run_session(
                             &endpoint,
-                            config.server,
+                            &trust,
+                            config.idle_timeout,
+                            &target,
                             attempt_id,
                             epoch,
-                            &dev_login,
                             &mut commands,
                             &mut inputs,
                             &events,
@@ -784,10 +808,11 @@ fn drain_inputs(inputs: &mut mpsc::Receiver<ClientGameplayMsg>) {
 #[allow(clippy::too_many_arguments)]
 async fn run_session(
     endpoint: &Endpoint,
-    server: SocketAddr,
+    trust: &ServerTrust,
+    idle: std::time::Duration,
+    target: &SessionTarget,
     attempt_id: ConnectionAttemptId,
     epoch: u64,
-    dev_login: &str,
     commands: &mut mpsc::Receiver<RuntimeCommand>,
     inputs: &mut mpsc::Receiver<ClientGameplayMsg>,
     events: &EventSink,
@@ -800,7 +825,22 @@ async fn run_session(
     if let Some(end) = session_cut(control, epoch) {
         return emit_closed(attempt_id, events, control, end).await;
     }
-    let connecting = match endpoint.connect(server, "localhost") {
+    let client_config = match quic_client_config(trust, target.address, idle) {
+        Ok(config) => config,
+        Err(kind) => {
+            events.trace(&format!(
+                "attempt={attempt_id} {} address={}",
+                kind.debug_label(),
+                target.address
+            ));
+            events
+                .emit(NetworkEvent::Disconnected { attempt_id, kind }, control)
+                .await;
+            return AfterSession::Idle;
+        }
+    };
+    let connecting = match endpoint.connect_with(client_config, target.address, &target.server_name)
+    {
         Ok(c) => c,
         Err(err) => {
             let kind = NetworkFailureKind::from_transport(TransportSymptom::ConnectRefused);
@@ -873,7 +913,15 @@ async fn run_session(
         .await;
 
     match handshake_and_live(
-        connection, attempt_id, epoch, dev_login, commands, inputs, events, control, impairment,
+        connection,
+        attempt_id,
+        epoch,
+        &target.credential,
+        commands,
+        inputs,
+        events,
+        control,
+        impairment,
     )
     .await
     {
@@ -912,7 +960,7 @@ async fn handshake_and_live(
     connection: Connection,
     attempt_id: ConnectionAttemptId,
     epoch: u64,
-    dev_login: &str,
+    credential: &HelloCredential,
     commands: &mut mpsc::Receiver<RuntimeCommand>,
     inputs: &mut mpsc::Receiver<ClientGameplayMsg>,
     events: &EventSink,
@@ -968,7 +1016,7 @@ async fn handshake_and_live(
     let hello = ClientControl::Hello(Hello {
         protocol_version: PROTOCOL_VERSION,
         client_build: format!("purgatory-client-{}", purgatory_common::version()),
-        dev_login: dev_login.to_string(),
+        credential: credential.clone(),
     });
     write_client_control(&mut send, &hello)
         .await
@@ -1616,25 +1664,90 @@ fn apply_idle_timeout(transport: &mut TransportConfig, idle: std::time::Duration
     }
 }
 
-fn make_endpoint(idle: std::time::Duration) -> Result<Endpoint, String> {
-    let mut tls = rustls::ClientConfig::builder()
-        .dangerous()
-        .with_custom_certificate_verifier(DevOnlySkipServerVerification::new())
-        .with_no_client_auth();
+/// Where one session connects and what its `Hello` carries.
+struct SessionTarget {
+    address: SocketAddr,
+    /// TLS server name verified against the certificate.
+    server_name: String,
+    credential: HelloCredential,
+}
+
+/// Turn a login request into a channel target. An account login signs in to
+/// the account service first and takes its first listed channel.
+async fn resolve_target(
+    login: &LoginRequest,
+    config: &ClientEndpointConfig,
+    trust: &ServerTrust,
+) -> Result<SessionTarget, (NetworkFailureKind, String)> {
+    match login {
+        LoginRequest::Dev(name) => Ok(SessionTarget {
+            address: config.server,
+            server_name: "localhost".into(),
+            credential: HelloCredential::DevLogin(name.clone()),
+        }),
+        LoginRequest::Account {
+            username,
+            password,
+            register,
+        } => {
+            let auth = AuthEndpoint::from_env()
+                .map_err(|err| (NetworkFailureKind::AuthUnavailable, err))?;
+            let signed = super::auth_client::sign_in(&auth, trust, username, password, *register)
+                .await
+                .map_err(|failure| match failure {
+                    AuthFailure::Rejected(code) => (NetworkFailureKind::LoginRejected, code),
+                    AuthFailure::Unavailable(why) => (NetworkFailureKind::AuthUnavailable, why),
+                    AuthFailure::Untrusted => (
+                        NetworkFailureKind::TlsNotConfigured,
+                        "account service".into(),
+                    ),
+                })?;
+            let channel = signed.channels.first().ok_or((
+                NetworkFailureKind::AuthUnavailable,
+                "no channel listed".to_string(),
+            ))?;
+            let address = super::auth_client::resolve_channel(channel)
+                .await
+                .ok_or((NetworkFailureKind::ConnectFailed, channel.address.clone()))?;
+            println!(
+                "PURGATORY signed in; entering channel \"{}\"",
+                channel.name.escape_debug()
+            );
+            Ok(SessionTarget {
+                address,
+                server_name: channel.server_name.clone(),
+                credential: HelloCredential::SessionToken(signed.session_token.into_bytes()),
+            })
+        }
+    }
+}
+
+/// QUIC client configuration for `address`, verified per [`ServerTrust`].
+fn quic_client_config(
+    trust: &ServerTrust,
+    address: SocketAddr,
+    idle: std::time::Duration,
+) -> Result<ClientConfig, NetworkFailureKind> {
+    let mut tls = trust
+        .client_config(address.ip())
+        .map_err(|_| NetworkFailureKind::TlsNotConfigured)?;
     tls.alpn_protocols = vec![ALPN_PROTOCOL.to_vec()];
-    let mut client = ClientConfig::new(Arc::new(
-        QuicClientConfig::try_from(tls).map_err(|err| format!("quic client tls: {err}"))?,
-    ));
+    let quic =
+        QuicClientConfig::try_from(tls).map_err(|_| NetworkFailureKind::InternalNetworkError)?;
+    let mut client = ClientConfig::new(Arc::new(quic));
     let mut transport = TransportConfig::default();
     transport.datagram_receive_buffer_size(Some(4096));
     transport.datagram_send_buffer_size(4096);
     transport.max_concurrent_uni_streams(VarInt::from_u32(1));
     apply_idle_timeout(&mut transport, idle);
     client.transport_config(Arc::new(transport));
-    let mut endpoint = Endpoint::client(SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)))
-        .map_err(|err| format!("client bind: {err}"))?;
-    endpoint.set_default_client_config(client);
-    Ok(endpoint)
+    Ok(client)
+}
+
+fn make_endpoint() -> Result<Endpoint, String> {
+    // Any local IPv4 address, so a channel on another host is reachable.
+    Endpoint::client(SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0)))
+        .map_err(|err| format!("client bind: {err}"))
 }
 
 async fn write_client_control(
@@ -2058,7 +2171,7 @@ mod tests {
             let handle = NetworkHandle::start(closed_port_config()).expect("start");
             assert!(handle.try_send(NetworkCommand::Connect {
                 attempt_id: ConnectionAttemptId::from_raw(round as u64 + 1),
-                dev_login: "dev.local".into(),
+                login: LoginRequest::Dev("dev.local".into()),
             }));
             if delay_ms > 0 {
                 std::thread::sleep(Duration::from_millis(delay_ms));
@@ -2078,7 +2191,7 @@ mod tests {
             let handle = NetworkHandle::start(closed_port_config()).expect("start");
             assert!(handle.try_send(NetworkCommand::Connect {
                 attempt_id: ConnectionAttemptId::from_raw(round + 1),
-                dev_login: "dev.local".into(),
+                login: LoginRequest::Dev("dev.local".into()),
             }));
             // Repeated Disconnect and Shutdown in both orders must be harmless.
             for _ in 0..4 {
@@ -2101,13 +2214,13 @@ mod tests {
         let mut handle = NetworkHandle::start(closed_port_config()).expect("start");
         assert!(handle.try_send(NetworkCommand::Connect {
             attempt_id: ConnectionAttemptId::from_raw(1),
-            dev_login: "dev.local".into(),
+            login: LoginRequest::Dev("dev.local".into()),
         }));
         let mut accepted = 0;
         for i in 0..64 {
             if handle.try_send(NetworkCommand::Connect {
                 attempt_id: ConnectionAttemptId::from_raw(i + 2),
-                dev_login: "dev.local".into(),
+                login: LoginRequest::Dev("dev.local".into()),
             }) {
                 accepted += 1;
             }
@@ -2274,7 +2387,7 @@ mod tests {
         let attempt = ConnectionAttemptId::from_raw(round + 1);
         assert!(handle.try_send(NetworkCommand::Connect {
             attempt_id: attempt,
-            dev_login: "dev.local".into(),
+            login: LoginRequest::Dev("dev.local".into()),
         }));
 
         let mut saw_handshaking = false;
@@ -2349,7 +2462,7 @@ mod tests {
         .expect("start");
         assert!(handle.try_send(NetworkCommand::Connect {
             attempt_id: ConnectionAttemptId::from_raw(1),
-            dev_login: "dev.local".into(),
+            login: LoginRequest::Dev("dev.local".into()),
         }));
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -2366,7 +2479,7 @@ mod tests {
         for i in 0..32 {
             let _ = handle.try_send(NetworkCommand::Connect {
                 attempt_id: ConnectionAttemptId::from_raw(i + 1),
-                dev_login: "dev.local".into(),
+                login: LoginRequest::Dev("dev.local".into()),
             });
         }
         assert!(handle.try_send(NetworkCommand::Shutdown));
@@ -2388,7 +2501,7 @@ mod tests {
         .expect("start");
         assert!(handle.try_send(NetworkCommand::Connect {
             attempt_id: ConnectionAttemptId::from_raw(1),
-            dev_login: "dev.local".into(),
+            login: LoginRequest::Dev("dev.local".into()),
         }));
         std::thread::sleep(Duration::from_millis(20));
         assert!(handle.try_send(NetworkCommand::Disconnect));
@@ -2807,7 +2920,7 @@ mod tests {
         .expect("start");
         assert!(handle.try_send(NetworkCommand::Connect {
             attempt_id: ConnectionAttemptId::from_raw(1),
-            dev_login: "dev.local".into(),
+            login: LoginRequest::Dev("dev.local".into()),
         }));
         (server, handle)
     }

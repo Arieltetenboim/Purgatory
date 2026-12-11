@@ -10,6 +10,7 @@
 //! Every remote peer remains untrusted after QUIC connect and Hello/Welcome.
 
 mod abuse;
+mod auth;
 mod cert;
 mod config;
 mod connection_lifecycle;
@@ -63,9 +64,23 @@ pub(crate) struct IncomingDispatch {
     /// False after this process loses its channel generation. New gameplay
     /// admission stops. File mode leaves this true.
     pub channel_live: Arc<AtomicBool>,
+    /// Account service public keys. `None` refuses every session token.
+    pub auth_keys: Option<Arc<purgatory_auth_token::VerifyingKeys>>,
 }
 
 pub(crate) fn dispatch_incoming(incoming: quinn::Incoming, ctx: IncomingDispatch) {
+    // ADR-0080: prove the source address before it can hold an admission
+    // slot. The client repeats its Initial with the Retry token; that second
+    // attempt is validated.
+    if ctx.abuse.require_address_validation && !incoming.remote_address_validated() {
+        if incoming.may_retry() {
+            ctx.stats.address_retries.fetch_add(1, Ordering::Relaxed);
+            let _ = incoming.retry();
+        } else {
+            incoming.ignore();
+        }
+        return;
+    }
     let limiter = ctx.limiter.clone();
     let inflight = ctx.inflight.clone();
     let Ok(permit) = limiter.try_acquire_owned() else {
@@ -93,6 +108,18 @@ pub fn run_blocking(config: ServerEndpointConfig) -> Result<(), String> {
         .map_err(|err| format!("tokio runtime: {err}"))?;
     runtime.block_on(run(config))
 }
+
+#[cfg(feature = "dev-login")]
+fn announce_dev_login(config: &ServerEndpointConfig) {
+    if config.abuse.allow_dev_login {
+        eprintln!(
+            "PURGATORY WARNING: development logins are enabled (dev-login feature); a shipping build uses --no-default-features"
+        );
+    }
+}
+
+#[cfg(not(feature = "dev-login"))]
+fn announce_dev_login(_config: &ServerEndpointConfig) {}
 
 pub(crate) fn install_crypto_provider() -> Result<(), String> {
     // Err means a provider is already installed; that is fine for tests.
@@ -171,6 +198,20 @@ fn spawn_durable_commits(
 }
 
 async fn run(config: ServerEndpointConfig) -> Result<(), String> {
+    let auth_keys = auth::keys_from_env()?;
+    match &auth_keys {
+        Some(keys) => println!("PURGATORY auth session tokens accepted keys={}", keys.len()),
+        None => {
+            println!("PURGATORY auth PURGATORY_AUTH_PUBLIC_KEYS unset; session tokens are refused")
+        }
+    }
+    announce_dev_login(&config);
+    if auth_keys.is_none() && !config.abuse.allow_dev_login {
+        return Err(
+            "no way to log in: set PURGATORY_AUTH_PUBLIC_KEYS (this build has no development login)"
+                .into(),
+        );
+    }
     let bound = endpoint::bind(&config)?;
     let persist = persist::PersistenceHandle::spawn_from_env().await?;
     println!("network listening on {}", bound.local_addr());
@@ -281,6 +322,7 @@ async fn run(config: ServerEndpointConfig) -> Result<(), String> {
                         lifecycle: lifecycle.clone(),
                         pressure: pressure.clone(),
                         channel_live: channel_live.clone(),
+                        auth_keys: auth_keys.clone(),
                     },
                 );
             }

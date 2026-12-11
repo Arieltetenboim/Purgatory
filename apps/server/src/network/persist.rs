@@ -17,6 +17,9 @@ use purgatory_persistence::{
     PersistenceService, PersistentCharacterSnapshot,
 };
 
+#[cfg(test)]
+type AccountsBody = Box<dyn FnOnce(&mut dyn purgatory_persistence::accounts::AccountStore) + Send>;
+
 enum PersistCmd {
     #[allow(dead_code)]
     LoadOwned {
@@ -47,9 +50,23 @@ enum PersistCmd {
         name: String,
         reply: tokio::sync::oneshot::Sender<purgatory_protocol::CreateCharacterResult>,
     },
-    UserRegistered {
+    /// A development login may enter: in `dev_users` and not an account.
+    DevLoginAllowed {
         login: DevLogin,
         reply: tokio::sync::oneshot::Sender<Result<bool, PersistError>>,
+    },
+    /// Channel admission of a verified session token (ADR-0079).
+    AdmitSessionToken {
+        request: purgatory_persistence::accounts::SessionTokenAdmission,
+        now: u64,
+        reply: tokio::sync::oneshot::Sender<
+            Result<purgatory_persistence::accounts::TokenAdmission, PersistError>,
+        >,
+    },
+    #[cfg(test)]
+    AccountsForTest {
+        body: AccountsBody,
+        reply: tokio::sync::oneshot::Sender<()>,
     },
     #[cfg(test)]
     ProvisionDevUser {
@@ -579,8 +596,23 @@ fn run_worker(
                 };
                 let _ = reply.send(result);
             }
-            PersistCmd::UserRegistered { login, reply } => {
-                let _ = reply.send(service.user_registered(&login));
+            PersistCmd::DevLoginAllowed { login, reply } => {
+                let _ = reply.send(service.dev_login_allowed(&login));
+            }
+            PersistCmd::AdmitSessionToken {
+                request,
+                now,
+                reply,
+            } => {
+                let _ = reply.send(service.admit_session_token(&request, now));
+            }
+            #[cfg(test)]
+            PersistCmd::AccountsForTest { body, reply } => {
+                let _ = service.with_accounts(|accounts| {
+                    body(accounts);
+                    Ok(())
+                });
+                let _ = reply.send(());
             }
             #[cfg(test)]
             PersistCmd::ProvisionDevUser { login, reply } => {
@@ -760,13 +792,51 @@ impl PersistenceHandle {
         rx.await.map_err(|_| R::StorageFailure)?
     }
 
-    pub async fn user_registered(&self, login: DevLogin) -> Result<bool, PersistError> {
+    pub async fn dev_login_allowed(&self, login: DevLogin) -> Result<bool, PersistError> {
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.tx
-            .send(PersistCmd::UserRegistered { login, reply })
+            .send(PersistCmd::DevLoginAllowed { login, reply })
             .await
             .map_err(|_| worker_closed())?;
         rx.await.map_err(|_| worker_closed())?
+    }
+
+    pub async fn admit_session_token(
+        &self,
+        request: purgatory_persistence::accounts::SessionTokenAdmission,
+        now: u64,
+    ) -> Result<purgatory_persistence::accounts::TokenAdmission, PersistError> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(PersistCmd::AdmitSessionToken {
+                request,
+                now,
+                reply,
+            })
+            .await
+            .map_err(|_| worker_closed())?;
+        rx.await.map_err(|_| worker_closed())?
+    }
+
+    /// Run account operations on the worker's store (tests only).
+    #[cfg(test)]
+    pub async fn accounts_for_test<T: Send + 'static>(
+        &self,
+        body: impl FnOnce(&mut dyn purgatory_persistence::accounts::AccountStore) -> T + Send + 'static,
+    ) -> T {
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(PersistCmd::AccountsForTest {
+                body: Box::new(move |accounts| {
+                    let _ = result_tx.send(body(accounts));
+                }),
+                reply,
+            })
+            .await
+            .expect("persistence worker");
+        rx.await.expect("persistence worker reply");
+        result_rx.recv().expect("account body ran")
     }
 
     #[cfg(test)]

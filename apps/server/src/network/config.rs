@@ -49,7 +49,7 @@ impl ServerEndpointConfig {
         let input_cap = (admission.saturating_mul(2)).max(128);
         let metrics_port = parse_metrics_port().unwrap_or(DEFAULT_METRICS_PORT);
         Self {
-            bind: NetworkConfig::DEV.socket_addr(),
+            bind: parse_bind_addr().unwrap_or_else(|| NetworkConfig::DEV.socket_addr()),
             idle_timeout: IDLE_TIMEOUT,
             abuse,
             lifecycle_cap,
@@ -73,6 +73,23 @@ impl ServerEndpointConfig {
 impl Default for ServerEndpointConfig {
     fn default() -> Self {
         Self::dev()
+    }
+}
+
+/// `PURGATORY_BIND_ADDR` (`ip:port`). A value that does not parse is
+/// reported and the local default is used.
+fn parse_bind_addr() -> Option<SocketAddr> {
+    let raw = std::env::var("PURGATORY_BIND_ADDR").ok()?;
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    match raw.parse() {
+        Ok(addr) => Some(addr),
+        Err(_) => {
+            eprintln!("PURGATORY_BIND_ADDR is not ip:port; using the local default");
+            None
+        }
     }
 }
 

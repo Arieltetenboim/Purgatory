@@ -92,10 +92,11 @@ pub use item::{
     PickupRequest, ServerItem,
 };
 pub use message::{
-    ClientControl, CodecError, DisconnectReason, DisconnectReasonCode, Hello, InputCommand,
-    MoveAxis, ServerControl, ServerDatagram, Welcome, decode_client_control,
-    decode_client_datagram, decode_server_control, decode_server_datagram, encode_client_control,
-    encode_client_datagram, encode_server_control, encode_server_datagram, validate_hello,
+    ClientControl, CodecError, DisconnectReason, DisconnectReasonCode, Hello, HelloCredential,
+    InputCommand, MAX_SESSION_TOKEN_BYTES, MoveAxis, ServerControl, ServerDatagram, Welcome,
+    decode_client_control, decode_client_datagram, decode_server_control, decode_server_datagram,
+    encode_client_control, encode_client_datagram, encode_server_control, encode_server_datagram,
+    validate_hello,
 };
 pub use presentation_oneshot::{
     DEV_PRESENTATION_ONESHOT_BYTES, DevPresentationOneShot, SERVER_PRESENTATION_ONESHOT_BYTES,
@@ -106,7 +107,9 @@ pub use snapshot::{
     PlatformSupportId, ReplicatedKind, SnapshotEntity, WireEntityId, WorldSnapshot,
     decode_world_snapshot, encode_world_snapshot,
 };
-pub use version::{DEV_CHANNEL_MAX, HELLO_DEV_LOGIN_SINCE, PROTOCOL_VERSION};
+pub use version::{
+    DEV_CHANNEL_MAX, HELLO_CREDENTIAL_SINCE, HELLO_DEV_LOGIN_SINCE, PROTOCOL_VERSION,
+};
 
 /// Cargo package version for this crate.
 pub fn version() -> &'static str {
@@ -129,7 +132,7 @@ mod tests {
 
     #[test]
     fn protocol_version_is_defined() {
-        assert_eq!(PROTOCOL_VERSION, 35);
+        assert_eq!(PROTOCOL_VERSION, 36);
     }
 
     #[test]

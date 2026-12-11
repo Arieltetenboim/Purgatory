@@ -12,6 +12,11 @@ use purgatory_protocol::{
 /// Admission/concurrency safety, not future MMO player capacity.
 pub const MAX_INFLIGHT_CONNECTION_TASKS: usize = 32;
 
+/// Character select and channel select must finish within this. Long enough
+/// for a person to read the roster and type a name; short enough that an idle
+/// pre-game connection does not hold an admission slot for the idle timeout.
+pub const PRE_GAME_TIMEOUT: Duration = Duration::from_secs(180);
+
 /// Development abuse limits. Wire sizes come from `purgatory-protocol`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NetworkAbuseConfig {
@@ -34,6 +39,15 @@ pub struct NetworkAbuseConfig {
     /// spawns, reset, presentation one-shots). Off unless the server was built
     /// with the `dev-commands` feature. Not client-configurable.
     pub allow_dev_commands: bool,
+    /// Accept a development login in `Hello` (and the readiness probe). Off
+    /// unless the server was built with the `dev-login` feature (ADR-0079).
+    pub allow_dev_login: bool,
+    /// A connection that has not entered a character this long after
+    /// `FrontendSessionReady` is closed with `PreGameTimeout` (ADR-0080).
+    pub pre_game_timeout: Duration,
+    /// Answer a QUIC Initial from an unvalidated address with a Retry, so a
+    /// spoofed source cannot take an admission slot (ADR-0080).
+    pub require_address_validation: bool,
 }
 
 impl NetworkAbuseConfig {
@@ -58,6 +72,12 @@ impl NetworkAbuseConfig {
         input_rate_window: Duration::from_secs(1),
         input_drops_before_disconnect: 256,
         allow_dev_commands: cfg!(feature = "dev-commands"),
+        // Test binaries keep development logins so the many fixture tests
+        // run in the shipping-feature test pass too; refusal is tested with
+        // this set to false. A non-test build follows the feature only.
+        allow_dev_login: cfg!(any(test, feature = "dev-login")),
+        pre_game_timeout: PRE_GAME_TIMEOUT,
+        require_address_validation: true,
     };
 }
 

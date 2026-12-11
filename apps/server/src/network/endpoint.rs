@@ -11,7 +11,7 @@ use purgatory_protocol::ALPN_PROTOCOL;
 use quinn::VarInt;
 
 use super::abuse::NetworkAbuseConfig;
-use super::cert::generate_dev_only_self_signed;
+use super::cert::TlsSource;
 use super::config::ServerEndpointConfig;
 use super::session::{ConnectionIdAllocator, SessionTable};
 use super::stats::ServerNetStats;
@@ -34,10 +34,17 @@ impl BoundEndpoint {
 }
 
 pub(crate) fn bind(config: &ServerEndpointConfig) -> Result<BoundEndpoint, String> {
-    let (cert, key) = generate_dev_only_self_signed()?;
+    bind_with_tls(config, &TlsSource::from_env()?)
+}
+
+pub(crate) fn bind_with_tls(
+    config: &ServerEndpointConfig,
+    source: &TlsSource,
+) -> Result<BoundEndpoint, String> {
+    let (chain, key) = source.load()?;
     let mut tls = rustls::ServerConfig::builder()
         .with_no_client_auth()
-        .with_single_cert(vec![cert], key)
+        .with_single_cert(chain, key)
         .map_err(|err| format!("tls server config: {err}"))?;
     tls.alpn_protocols = vec![ALPN_PROTOCOL.to_vec()];
     tls.max_early_data_size = 0;

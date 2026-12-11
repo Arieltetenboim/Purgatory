@@ -7,10 +7,10 @@ use quinn::{Connection, Endpoint, RecvStream, SendStream};
 
 use purgatory_protocol::{
     ClientControl, ConnectionId, DevSetChannel, DisconnectReasonCode, HANDSHAKE_TIMEOUT, Hello,
-    InteractRejectReason, MoveAxis, PROTOCOL_VERSION, PortalActivate, ReplicatedKind,
-    ReplicationFrame, ReplicationRecord, ServerControl, ServerInteract, WireEntityId,
-    decode_replication_frame, decode_server_control, encode_client_control, encode_frame,
-    peek_frame_len, peek_gameplay_frame_len,
+    HelloCredential, InteractRejectReason, MoveAxis, PROTOCOL_VERSION, PortalActivate,
+    ReplicatedKind, ReplicationFrame, ReplicationRecord, ServerControl, ServerInteract,
+    WireEntityId, decode_replication_frame, decode_server_control, encode_client_control,
+    encode_frame, peek_frame_len, peek_gameplay_frame_len,
 };
 
 use crate::behavior::{BotBehavior, BotProfile};
@@ -250,7 +250,9 @@ impl BotSession {
         let hello = ClientControl::Hello(Hello {
             protocol_version: PROTOCOL_VERSION,
             client_build: build,
-            dev_login: dev_login.to_string(),
+            // Load bots use development logins: they run against servers
+            // built with the `dev-login` feature (ADR-0079).
+            credential: HelloCredential::DevLogin(dev_login.to_string()),
         });
         write_client_control(&mut send, &hello).await?;
 

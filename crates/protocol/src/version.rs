@@ -53,10 +53,18 @@
 /// Protocol v34 rejects an unregistered development username before
 /// `FrontendSessionReady`. The username is a development allowlist, not a password.
 /// Protocol v35 adds semantic `RespawnRecovery` presentation oneshot kind `4`.
-pub const PROTOCOL_VERSION: u32 = 35;
+/// Protocol v36 replaces `Hello.dev_login` with a credential: a signed session
+/// token from the account service, or a development login that only
+/// dev-login server builds accept (ADR-0079). It adds disconnect reasons
+/// `Unauthenticated` (8) and `PreGameTimeout` (9).
+pub const PROTOCOL_VERSION: u32 = 36;
 
 /// `Hello` includes `dev_login` from this version onward. Older goldens omit it.
 pub const HELLO_DEV_LOGIN_SINCE: u32 = 10;
+
+/// `Hello` carries a typed credential (session token or development login)
+/// from this version onward.
+pub const HELLO_CREDENTIAL_SINCE: u32 = 36;
 
 /// Highest `ChannelId` the DEV overlay may request. Not a capacity, allocation,
 /// or persistence policy.

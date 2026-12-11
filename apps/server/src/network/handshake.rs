@@ -12,7 +12,6 @@ use purgatory_protocol::{
     encode_frame, encode_gameplay_frame, encode_server_control, encode_server_datagram,
     peek_frame_len, validate_hello,
 };
-use tokio::time::timeout;
 
 use super::abuse::{
     ConnectionAbuse, ControlRateLimit, NetworkAbuseConfig, RateDecision, sanitize_log_text,
@@ -104,14 +103,24 @@ pub(crate) async fn handle_incoming(incoming: quinn::Incoming, ctx: super::Incom
         lifecycle,
         pressure,
         channel_live,
+        auth_keys,
         ..
     } = ctx;
     stats.enter_handshake();
-    let connection = match incoming.await {
-        Ok(conn) => conn,
+    // ADR-0080: one deadline covers the QUIC handshake and the Hello, so a
+    // peer that stalls the TLS handshake cannot hold an admission slot longer.
+    let deadline = tokio::time::Instant::now() + abuse.handshake_timeout;
+    let connection = match tokio::time::timeout_at(deadline, incoming).await {
+        Ok(Ok(conn)) => conn,
+        Ok(Err(_)) => {
+            lifecycle.note_transport_accept_fail();
+            stats.leave_handshake();
+            return;
+        }
         Err(_) => {
             lifecycle.note_transport_accept_fail();
             stats.leave_handshake();
+            stats.note_reject(DisconnectReasonCode::HandshakeTimeout);
             return;
         }
     };
@@ -119,11 +128,7 @@ pub(crate) async fn handle_incoming(incoming: quinn::Incoming, ctx: super::Incom
     lifecycle.note_transport_accept_ok();
     let remote = connection.remote_address();
 
-    let handshake = timeout(
-        abuse.handshake_timeout,
-        handshake_streams(&connection, &stats),
-    )
-    .await;
+    let handshake = tokio::time::timeout_at(deadline, handshake_streams(&connection, &stats)).await;
     let (mut send, recv, hello) = match handshake {
         Ok(Ok(parts)) => parts,
         Ok(Err(reason)) => {
@@ -180,70 +185,43 @@ pub(crate) async fn handle_incoming(incoming: quinn::Incoming, ctx: super::Incom
         return;
     }
 
-    let connection_id = ids.allocate();
-    let login = match DevLogin::parse(&hello.dev_login) {
-        Ok(login) => login,
-        Err(_) => {
+    let identity =
+        super::auth::resolve(&hello, &abuse, auth_keys.as_deref(), persist.as_ref()).await;
+    let super::auth::Identity {
+        login,
+        readiness_probe,
+        method,
+    } = match identity {
+        Ok(identity) => identity,
+        Err(super::auth::Refusal::Reject(reason)) => {
             lifecycle.note_hello_fail();
             stats.leave_handshake();
-            let reason = DisconnectReason::new(DisconnectReasonCode::Malformed, "dev_login");
             stats.note_reject(reason.code);
-            let _ =
-                write_server_control(&mut send, &ServerControl::Disconnect(reason.clone())).await;
-            connection.close(reason.code.as_u8().into(), reason.code.as_str().as_bytes());
+            println!(
+                "handshake rejected {} reason={} detail={}",
+                sanitize_log_text(&remote.to_string()),
+                reason.code.as_str(),
+                sanitize_log_text(&reason.detail)
+            );
+            disconnect_flushed(&connection, &mut send, &reason).await;
+            return;
+        }
+        Err(super::auth::Refusal::StorageUnavailable(err)) => {
+            eprintln!(
+                "PURGATORY identity check failed: {}",
+                sanitize_log_text(&err)
+            );
+            lifecycle.note_hello_fail();
+            stats.leave_handshake();
+            connection.close(
+                DisconnectReasonCode::ServerShutdown.as_u8().into(),
+                b"storage unavailable",
+            );
             return;
         }
     };
-    const READINESS_PROBE_LOGIN: &str = "dev.probe";
-    const READINESS_PROBE_BUILD_PREFIX: &str = "purgatory-probe";
-    let readiness_probe = login.as_str() == READINESS_PROBE_LOGIN
-        && hello.client_build.starts_with(READINESS_PROBE_BUILD_PREFIX);
-    if login.as_str() == READINESS_PROBE_LOGIN && !readiness_probe {
-        lifecycle.note_hello_fail();
-        stats.leave_handshake();
-        let reason = DisconnectReason::new(DisconnectReasonCode::UnknownUser, "dev_login");
-        stats.note_reject(reason.code);
-        println!(
-            "handshake rejected {} reason={} detail={}",
-            sanitize_log_text(&remote.to_string()),
-            reason.code.as_str(),
-            sanitize_log_text(&reason.detail)
-        );
-        let _ = write_server_control(&mut send, &ServerControl::Disconnect(reason.clone())).await;
-        connection.close(reason.code.as_u8().into(), reason.code.as_str().as_bytes());
-        return;
-    }
-    if let Some(worker) = persist.as_ref().filter(|_| !readiness_probe) {
-        match worker.user_registered(login.clone()).await {
-            Ok(true) => {}
-            Ok(false) => {
-                lifecycle.note_hello_fail();
-                stats.leave_handshake();
-                let reason = DisconnectReason::new(DisconnectReasonCode::UnknownUser, "dev_login");
-                stats.note_reject(reason.code);
-                println!(
-                    "handshake rejected {} reason={} detail={}",
-                    sanitize_log_text(&remote.to_string()),
-                    reason.code.as_str(),
-                    sanitize_log_text(&reason.detail)
-                );
-                let _ = write_server_control(&mut send, &ServerControl::Disconnect(reason.clone()))
-                    .await;
-                connection.close(reason.code.as_u8().into(), reason.code.as_str().as_bytes());
-                return;
-            }
-            Err(err) => {
-                eprintln!("PURGATORY user lookup failed: {err}");
-                lifecycle.note_hello_fail();
-                stats.leave_handshake();
-                connection.close(
-                    DisconnectReasonCode::ServerShutdown.as_u8().into(),
-                    b"storage unavailable",
-                );
-                return;
-            }
-        }
-    }
+    let connection_id = ids.allocate();
+    println!("handshake identity connection_id={connection_id} method={method}");
 
     // Historical gameplay integration fixtures opt in only in test binaries.
     // Shipping builds have no legacy entry route, regardless of client_build.
@@ -985,9 +963,22 @@ async fn serve_connection(live: LiveSession) {
         None => None,
     };
     let mut input_stash: Option<InputUpdate> = None;
+    // ADR-0080: character select must end in an entered character within
+    // the pre-game deadline; an idle pre-game connection is closed.
+    let pre_game = tokio::time::sleep(abuse_cfg.pre_game_timeout);
+    tokio::pin!(pre_game);
     loop {
         tokio::select! {
             biased;
+            () = &mut pre_game, if !active => {
+                exit = "pre_game_timeout";
+                stats
+                    .pre_game_timeouts
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let reason = DisconnectReason::new(DisconnectReasonCode::PreGameTimeout, "");
+                disconnect_flushed(&connection, &mut send, &reason).await;
+                break;
+            }
             datagram = connection.read_datagram() => {
                 match datagram {
                     Ok(bytes) => {
@@ -1061,16 +1052,17 @@ async fn serve_connection(live: LiveSession) {
                 match control {
                     Ok(ClientControl::EnterCharacter { character_id }) => {
                         use purgatory_protocol::CharacterEnterRejection as R;
+                        // The readiness probe is rate limited like a player (ADR-0080).
+                        if !matches!(rate.note(Instant::now(), abuse_cfg), RateDecision::Allow) {
+                            connection.close(DisconnectReasonCode::Malformed.as_u8().into(), b"rate");
+                            break;
+                        }
                         if readiness_probe {
                             let response = ServerControl::EnterCharacterRejected(R::NotOwned);
                             if write_server_control(&mut send, &response).await.is_err() {
                                 break;
                             }
                             continue;
-                        }
-                        if !matches!(rate.note(Instant::now(), abuse_cfg), RateDecision::Allow) {
-                            connection.close(DisconnectReasonCode::Malformed.as_u8().into(), b"rate");
-                            break;
                         }
                         // Control processing is serialized: a second request cannot race entry.
                         let result = if active { Err(R::InvalidSelection) } else {
@@ -1126,6 +1118,10 @@ async fn serve_connection(live: LiveSession) {
                         if write_server_control(&mut send, &response).await.is_err() { break; }
                     }
                     Ok(ClientControl::CreateCharacter { name }) => {
+                        if !matches!(rate.note(Instant::now(), abuse_cfg), RateDecision::Allow) {
+                            connection.close(DisconnectReasonCode::Malformed.as_u8().into(), b"rate");
+                            break;
+                        }
                         if readiness_probe {
                             let result = purgatory_protocol::CreateCharacterResult::Rejected(
                                 purgatory_protocol::CharacterCreateRejection::Unregistered,
@@ -1140,10 +1136,6 @@ async fn serve_connection(live: LiveSession) {
                                 break;
                             }
                             continue;
-                        }
-                        if !matches!(rate.note(Instant::now(), abuse_cfg), RateDecision::Allow) {
-                            connection.close(DisconnectReasonCode::Malformed.as_u8().into(), b"rate");
-                            break;
                         }
                         let result = match &persist {
                             Some(worker) => worker.create_character(login.clone(), name).await,
@@ -2140,6 +2132,28 @@ async fn write_replication_payload(
     } else {
         false
     }
+}
+
+/// Longest a refusal waits for the peer to acknowledge the Disconnect frame.
+const DISCONNECT_FLUSH: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Send `reason`, finish the stream and give the peer a bounded moment to
+/// acknowledge it before closing, so the client sees the reason and detail
+/// (for example `expired`, which tells it to refresh) rather than only the
+/// QUIC close code.
+async fn disconnect_flushed(
+    connection: &Connection,
+    send: &mut SendStream,
+    reason: &DisconnectReason,
+) {
+    if write_server_control(send, &ServerControl::Disconnect(reason.clone()))
+        .await
+        .is_ok()
+        && send.finish().is_ok()
+    {
+        let _ = tokio::time::timeout(DISCONNECT_FLUSH, send.stopped()).await;
+    }
+    connection.close(reason.code.as_u8().into(), reason.code.as_str().as_bytes());
 }
 
 async fn send_disconnect_best_effort(connection: &Connection, reason: &DisconnectReason) {
