@@ -54,6 +54,12 @@ fn enter_leave_xor_count(
         .count()
 }
 
+/// Phase 1: a mover is dirty as an observer only when its own rects change.
+fn own_rects_changed(world: &World, address: WorldAddress, old: [f32; 2], new: [f32; 2]) -> bool {
+    let bounds = world.bounds_for(address);
+    aoi_policy_rects(old, bounds) != aoi_policy_rects(new, bounds)
+}
+
 fn clear_all_dirty(world: &mut World) {
     for id in world
         .iter_kind(crate::EntityKind::Player)
@@ -118,7 +124,10 @@ fn x_enter_boundary_dirties_xor_observers() {
     assert!(xor >= 1, "crossing into enter must XOR at least observer");
     world.set_transform(remote, t);
     assert!(world.interest_observer_dirty(observer));
-    assert!(world.interest_observer_dirty(remote));
+    assert_eq!(
+        world.interest_observer_dirty(remote),
+        own_rects_changed(&world, addr, old, new)
+    );
 }
 
 #[test]
@@ -187,14 +196,20 @@ fn large_multi_cell_motion_still_local_vs_far_cluster() {
     }
     let mover = spawn_player_at(&mut world, right);
     clear_all_dirty(&mut world);
+    let old = world.transform_of(mover).unwrap().position;
     let mut t = world.transform_of(mover).unwrap();
     t.position[0] += SPATIAL_CELL_SIZE_WU * 3.0;
+    let new = t.position;
     world.set_transform(mover, t);
     let dirty = world.interest_dirty_observers_sorted();
     for id in &far {
         assert!(!dirty.contains(id), "far cluster must stay clean");
     }
-    assert!(dirty.contains(&mover));
+    let addr = world.address_of(mover).unwrap();
+    assert_eq!(
+        dirty.contains(&mover),
+        own_rects_changed(&world, addr, old, new)
+    );
 }
 
 #[test]
@@ -216,14 +231,68 @@ fn separated_clusters_zero_cross_talk() {
     }
     world.reset_interest_locality();
     let mover = right_ids[0];
+    let old = world.transform_of(mover).unwrap().position;
     let mut t = world.transform_of(mover).unwrap();
     t.position[0] -= 0.2;
+    let new = t.position;
+    let addr = world.address_of(mover).unwrap();
+    let xor = enter_leave_xor_count(&world, addr, old, new, Some(mover));
     world.set_transform(mover, t);
     let dirty = world.interest_dirty_observers_sorted();
     for id in &left_ids {
         assert!(!dirty.contains(id));
     }
-    assert!(dirty.iter().any(|id| right_ids.contains(id)));
+    // Only the right cluster can be touched: the XOR observers, plus the
+    // mover when its own rects moved.
+    let dirty_right_others = dirty
+        .iter()
+        .filter(|id| **id != mover && right_ids.contains(id))
+        .count();
+    assert_eq!(dirty_right_others, xor);
+    assert_eq!(
+        dirty.contains(&mover),
+        own_rects_changed(&world, addr, old, new)
+    );
+}
+
+#[test]
+fn a_move_on_a_map_inside_every_view_dirties_nobody() {
+    // Phase 1 (B3/M1): when every observer's rects equal the map bounds, a
+    // move inside the bounds cannot change any membership, so no observer,
+    // the mover included, is dirtied and no influence query runs.
+    let mut world = World::footnote_test_stage();
+    if let Some(id) = world.player_id() {
+        world.despawn(id);
+    }
+    let small = crate::WorldBounds {
+        min_x: -11.0,
+        max_x: 11.0,
+        min_y: -8.0,
+        max_y: 5.0,
+    };
+    assert!(crate::aoi_rects_cover_bounds(small));
+    world.set_bounds(small);
+    let mut ids = Vec::new();
+    for i in 0..30 {
+        ids.push(spawn_player_at(&mut world, -8.0 + i as f32 * 0.5));
+    }
+    clear_all_dirty(&mut world);
+    let mover = ids[5];
+    let mut t = world.transform_of(mover).unwrap();
+    t.position[0] += 3.0;
+    world.set_transform(mover, t);
+    assert_eq!(world.interest_dirty_observer_count(), 0);
+    let snap = world.interest_locality_snapshot();
+    assert_eq!(snap.membership_xor_total, 0);
+    assert_eq!(snap.influence_prefilter_total, 0, "no influence query ran");
+
+    // Leaving the bounds is a real membership change for everyone.
+    let mut t = world.transform_of(mover).unwrap();
+    t.position[0] = small.max_x + 5.0;
+    world.set_transform(mover, t);
+    let dirty = world.interest_dirty_observers_sorted();
+    assert_eq!(dirty.len(), ids.len() - 1, "every other observer flips");
+    assert!(!dirty.contains(&mover));
 }
 
 #[test]

@@ -4,12 +4,16 @@
 //! [`EntityId`] is index + generation; reusing a slot never resurrects a
 //! stale ID. Pointers and memory addresses are not used as identity.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::aabb::Aabb;
 use crate::ability::{AbilityGrantSource, AbilityGrantTable, AbilityRuntimeTable, CooldownTable};
 use crate::action::ActionTable;
-use crate::aoi::{AOI_INFLUENCE_HALF_EXTENTS, AoiRects, aoi_policy_rects, point_in_aabb};
+use crate::aoi::{
+    AOI_INFLUENCE_HALF_EXTENTS, AoiRects, aoi_policy_rects, aoi_rects_cover_bounds, point_in_aabb,
+};
 use crate::body::{PlayerBody, PlayerState};
 use crate::bounds::WorldBounds;
 use crate::cadence::CadenceTable;
@@ -104,12 +108,20 @@ pub struct World {
     pub(crate) instantiated: HashMap<WorldAddress, InstantiatedMap>,
     portal_reentry: HashMap<EntityId, EntityId>,
     spatial: SpatialIndex,
+    /// Platform entities per address, sorted by slot index (Phase 1, review
+    /// M2/#12). Replaces the per-tick scan of every world slot and the silent
+    /// 64-platform stack cap.
+    platforms_by_address: FxHashMap<WorldAddress, Vec<EntityId>>,
+    /// Reused buffer for influence queries (no allocation per moving entity).
+    influence_scratch: Vec<EntityId>,
+    /// Reused buffer for one mover's platform views during FOOTNOTE / NPC physics.
+    pub(crate) platform_scratch: Vec<PlatformView>,
     /// Observers (players) whose AOI classify is stale (6G.5 incremental dirty).
-    interest_dirty_observers: HashSet<EntityId>,
+    interest_dirty_observers: FxHashSet<EntityId>,
     /// 6G.6 characterization: observers dirtied per invalidation.
     interest_locality: InterestLocalityAccounting,
     /// Entities with transform/health/equipment domain bumps since last drain (6G.7B).
-    replication_dirty: HashMap<EntityId, ReplicationDirtyMask>,
+    replication_dirty: FxHashMap<EntityId, ReplicationDirtyMask>,
     item_runtime: ItemRuntimeState,
     pub(crate) tick: SimulationTick,
     pub(crate) scheduler: Scheduler,
@@ -142,9 +154,12 @@ impl Default for World {
             instantiated: HashMap::new(),
             portal_reentry: HashMap::new(),
             spatial: SpatialIndex::default(),
-            interest_dirty_observers: HashSet::new(),
+            platforms_by_address: FxHashMap::default(),
+            influence_scratch: Vec::new(),
+            platform_scratch: Vec::new(),
+            interest_dirty_observers: FxHashSet::default(),
             interest_locality: InterestLocalityAccounting::default(),
-            replication_dirty: HashMap::new(),
+            replication_dirty: FxHashMap::default(),
             item_runtime: ItemRuntimeState::default(),
             tick: SimulationTick::ZERO,
             scheduler: Scheduler::new(),
@@ -191,7 +206,7 @@ impl World {
 
     /// Drain pending replication dirty set (consumed once per publish pass).
     #[must_use]
-    pub fn drain_replication_dirty(&mut self) -> HashMap<EntityId, ReplicationDirtyMask> {
+    pub fn drain_replication_dirty(&mut self) -> FxHashMap<EntityId, ReplicationDirtyMask> {
         std::mem::take(&mut self.replication_dirty)
     }
 
@@ -238,7 +253,41 @@ impl World {
         self.interest_locality.reset();
     }
 
+    /// Influence query box around one or two poses, into the reused scratch.
+    ///
+    /// The spatial index clamps the scanned cells to the address's occupied
+    /// extent, so a box larger than the map costs no empty-cell probes.
+    fn influence_players_into(
+        &mut self,
+        address: WorldAddress,
+        old: [f32; 2],
+        new: [f32; 2],
+    ) -> Vec<EntityId> {
+        let half = AOI_INFLUENCE_HALF_EXTENTS;
+        let aabb = Aabb::from_min_max(
+            old[0].min(new[0]) - half[0],
+            old[1].min(new[1]) - half[1],
+            old[0].max(new[0]) + half[0],
+            old[1].max(new[1]) + half[1],
+        );
+        let mut found = std::mem::take(&mut self.influence_scratch);
+        found.clear();
+        self.spatial.query_aabb_into(address, aabb, &mut found);
+        found
+    }
+
+    fn restore_influence_scratch(&mut self, mut found: Vec<EntityId>) {
+        found.clear();
+        self.influence_scratch = found;
+    }
+
     /// Invalidate observers for a pose pair (6G.7A: enter/leave XOR after influence prefilter).
+    ///
+    /// Phase 1 (review B3/M1): on a map that every observer's rects cover, no
+    /// observer's membership can change unless the pose crosses the map
+    /// bounds, so the influence query is skipped. The moving entity, as an
+    /// observer, is dirtied only when its own rects change (or when the call
+    /// carries no motion); other entities' moves reach it through their own XOR.
     fn invalidate_interest_motion(
         &mut self,
         address: WorldAddress,
@@ -246,60 +295,62 @@ impl World {
         new: [f32; 2],
         subject: Option<EntityId>,
     ) {
-        let half = AOI_INFLUENCE_HALF_EXTENTS;
         let cell_size = self.spatial.cell_size();
         let c0 = crate::spatial::cell_of(old, cell_size);
         let c1 = crate::spatial::cell_of(new, cell_size);
         let cell_crossed = c0 != c1;
         let cells_touched = if cell_crossed { 2 } else { 1 };
-
-        let min_x = old[0].min(new[0]) - half[0];
-        let min_y = old[1].min(new[1]) - half[1];
-        let max_x = old[0].max(new[0]) + half[0];
-        let max_y = old[1].max(new[1]) + half[1];
-        let aabb = Aabb::from_min_max(min_x, min_y, max_x, max_y);
-        let found = self.spatial.query_aabb_unsorted(address, aabb);
         let bounds = self.bounds_for(address);
+        let covered = aoi_rects_cover_bounds(bounds);
+
+        let subject_is_player = subject.is_some_and(|id| self.kind(id) == Some(EntityKind::Player));
+        let subject_rects_changed = old == new
+            || (!covered && aoi_policy_rects(old, bounds) != aoi_policy_rects(new, bounds));
+        let mark_subject = subject_is_player && subject_rects_changed;
 
         let mut prefilter = 0u32;
         let mut xor_hits = 0u32;
-        let mut subject_marked = false;
 
-        for id in found {
-            if self.kind(id) != Some(EntityKind::Player) {
-                continue;
-            }
-            prefilter = prefilter.saturating_add(1);
-            if Some(id) == subject {
-                self.interest_dirty_observers.insert(id);
-                subject_marked = true;
-                continue;
-            }
-            let Some(obs_pos) = self.transform_of(id).map(|t| t.position) else {
-                continue;
-            };
-            let rects = aoi_policy_rects(obs_pos, bounds);
-            let old_enter = point_in_aabb(old, rects.enter);
-            let new_enter = point_in_aabb(new, rects.enter);
-            let old_leave = point_in_aabb(old, rects.leave);
-            let new_leave = point_in_aabb(new, rects.leave);
-            if old_enter != new_enter || old_leave != new_leave {
-                xor_hits = xor_hits.saturating_add(1);
-                self.interest_dirty_observers.insert(id);
-            }
-        }
+        let shared = covered.then(|| aoi_policy_rects(old, bounds));
+        let shared_xor = shared.is_some_and(|rects| {
+            point_in_aabb(old, rects.enter) != point_in_aabb(new, rects.enter)
+                || point_in_aabb(old, rects.leave) != point_in_aabb(new, rects.leave)
+        });
 
-        if let Some(id) = subject
-            && self.kind(id) == Some(EntityKind::Player)
-        {
-            if !subject_marked {
+        if shared.is_none() || shared_xor {
+            let found = self.influence_players_into(address, old, new);
+            for &id in &found {
+                if self.kind(id) != Some(EntityKind::Player) {
+                    continue;
+                }
                 prefilter = prefilter.saturating_add(1);
+                if Some(id) == subject {
+                    continue;
+                }
+                let flips = if shared.is_some() {
+                    true
+                } else {
+                    let Some(obs_pos) = self.transform_of(id).map(|t| t.position) else {
+                        continue;
+                    };
+                    let rects = aoi_policy_rects(obs_pos, bounds);
+                    point_in_aabb(old, rects.enter) != point_in_aabb(new, rects.enter)
+                        || point_in_aabb(old, rects.leave) != point_in_aabb(new, rects.leave)
+                };
+                if flips {
+                    xor_hits = xor_hits.saturating_add(1);
+                    self.interest_dirty_observers.insert(id);
+                }
             }
-            self.interest_dirty_observers.insert(id);
-            subject_marked = true;
+            self.restore_influence_scratch(found);
         }
 
-        let marked = xor_hits.saturating_add(u32::from(subject_marked));
+        if mark_subject && let Some(id) = subject {
+            prefilter = prefilter.saturating_add(1);
+            self.interest_dirty_observers.insert(id);
+        }
+
+        let marked = xor_hits.saturating_add(u32::from(mark_subject));
         self.interest_locality.record_invalidation(
             marked,
             cell_crossed,
@@ -317,22 +368,14 @@ impl World {
         pos: [f32; 2],
         subject: Option<EntityId>,
     ) {
-        let half = AOI_INFLUENCE_HALF_EXTENTS;
-        let aabb = Aabb::from_min_max(
-            pos[0] - half[0],
-            pos[1] - half[1],
-            pos[0] + half[0],
-            pos[1] + half[1],
-        );
-        let found = self.spatial.query_aabb_unsorted(address, aabb);
         let bounds = self.bounds_for(address);
-        let cell = crate::spatial::cell_of(pos, self.spatial.cell_size());
-        let _ = cell;
+        let shared = aoi_rects_cover_bounds(bounds).then(|| aoi_policy_rects(pos, bounds));
+        let found = self.influence_players_into(address, pos, pos);
 
         let mut prefilter = 0u32;
         let mut hits = 0u32;
         let mut subject_seen = false;
-        for id in found {
+        for &id in &found {
             if self.kind(id) != Some(EntityKind::Player) {
                 continue;
             }
@@ -343,15 +386,21 @@ impl World {
                 hits = hits.saturating_add(1);
                 continue;
             }
-            let Some(obs_pos) = self.transform_of(id).map(|t| t.position) else {
-                continue;
+            let rects = match shared {
+                Some(rects) => rects,
+                None => {
+                    let Some(obs_pos) = self.transform_of(id).map(|t| t.position) else {
+                        continue;
+                    };
+                    aoi_policy_rects(obs_pos, bounds)
+                }
             };
-            let rects = aoi_policy_rects(obs_pos, bounds);
             if point_in_aabb(pos, rects.enter) || point_in_aabb(pos, rects.leave) {
                 self.interest_dirty_observers.insert(id);
                 hits = hits.saturating_add(1);
             }
         }
+        self.restore_influence_scratch(found);
         if let Some(id) = subject
             && self.kind(id) == Some(EntityKind::Player)
             && !subject_seen
@@ -486,6 +535,13 @@ impl World {
             data.address = address;
             data.lifecycle = EntityLifecycle::Active;
             data.dirty.membership = true;
+        }
+        if let Some((old_addr, _)) = old
+            && old_addr != address
+            && self.kind(id) == Some(EntityKind::Platform)
+        {
+            self.platform_index_remove(old_addr, id);
+            self.platform_index_insert(address, id);
         }
         if bumped {
             self.note_domain_rev();
@@ -2142,6 +2198,11 @@ impl World {
             .map(|d| (d.address, d.transform.map(|t| t.position)));
         self.cleanup_owned_runtime(id);
         self.spatial.remove(id);
+        if let Some((addr, _)) = interest
+            && self.kind(id) == Some(EntityKind::Platform)
+        {
+            self.platform_index_remove(addr, id);
+        }
         if let Some((addr, Some(pos))) = interest {
             self.invalidate_interest_presence(addr, pos, None);
         }
@@ -2321,6 +2382,66 @@ impl World {
         self.iter_platforms().collect()
     }
 
+    /// Platforms at `address`, in slot order (the order [`Self::iter_platforms`]
+    /// yields them). Reads the per-address list; never scans every slot.
+    pub fn platforms_at(&self, address: WorldAddress) -> impl Iterator<Item = PlatformView> + '_ {
+        self.platforms_by_address
+            .get(&address)
+            .into_iter()
+            .flat_map(|ids| ids.iter())
+            .filter_map(|&id| {
+                let data = self.slot_live(id)?;
+                Some(PlatformView {
+                    id,
+                    transform: data.transform?,
+                    platform: data.platform?,
+                })
+            })
+    }
+
+    /// Number of platform entities indexed at `address` (tests / diagnostics).
+    #[must_use]
+    pub fn platform_count_at(&self, address: WorldAddress) -> usize {
+        self.platforms_by_address.get(&address).map_or(0, Vec::len)
+    }
+
+    /// Fill the reused platform scratch with the platforms at `address`.
+    /// Callers return it with [`Self::return_platform_scratch`].
+    pub(crate) fn take_platform_scratch(&mut self, address: WorldAddress) -> Vec<PlatformView> {
+        let mut views = std::mem::take(&mut self.platform_scratch);
+        views.clear();
+        views.extend(self.platforms_at(address));
+        views
+    }
+
+    pub(crate) fn return_platform_scratch(&mut self, mut views: Vec<PlatformView>) {
+        views.clear();
+        self.platform_scratch = views;
+    }
+
+    fn platform_index_insert(&mut self, address: WorldAddress, id: EntityId) {
+        let list = self.platforms_by_address.entry(address).or_default();
+        match list.binary_search_by_key(&id.index(), |e| e.index()) {
+            // A reused slot index replaces its stale id.
+            Ok(at) => list[at] = id,
+            Err(at) => list.insert(at, id),
+        }
+    }
+
+    fn platform_index_remove(&mut self, address: WorldAddress, id: EntityId) {
+        let Some(list) = self.platforms_by_address.get_mut(&address) else {
+            return;
+        };
+        if let Ok(at) = list.binary_search_by_key(&id.index(), |e| e.index())
+            && list[at] == id
+        {
+            list.remove(at);
+        }
+        if list.is_empty() {
+            self.platforms_by_address.remove(&address);
+        }
+    }
+
     /// If `grounded_on` names a despawned entity, clear grounding so the next
     /// tick applies gravity instead of trusting a stale ID.
     pub fn clear_stale_grounding(&mut self) {
@@ -2370,6 +2491,13 @@ impl World {
     }
 
     fn spatial_insert_if_active(&mut self, id: EntityId) {
+        let Some(data) = self.slot_live(id) else {
+            return;
+        };
+        if data.platform.is_some() {
+            let address = data.address;
+            self.platform_index_insert(address, id);
+        }
         let Some(data) = self.slot_live(id) else {
             return;
         };
@@ -2725,12 +2853,19 @@ mod tests {
         }
         assert_eq!(world.interest_dirty_observer_count(), 0);
 
+        let old = world.transform_of(mover).unwrap().position;
         let mut t = world.transform_of(mover).unwrap();
         t.position[0] -= 0.3;
+        let new = t.position;
         world.set_transform(mover, t);
 
         let dirty = world.interest_dirty_observers_sorted();
-        assert!(dirty.contains(&mover));
+        // Phase 1: the mover reclassifies only when its own rects moved.
+        let bounds = world.bounds();
+        assert_eq!(
+            dirty.contains(&mover),
+            aoi_policy_rects(old, bounds) != aoi_policy_rects(new, bounds)
+        );
         for id in &far {
             assert!(
                 !dirty.contains(id),

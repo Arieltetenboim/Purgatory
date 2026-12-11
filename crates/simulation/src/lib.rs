@@ -74,6 +74,8 @@ mod phase6c_tests;
 #[cfg(test)]
 mod phase72_tests;
 mod platform;
+#[cfg(test)]
+mod platform_index_behavior_tests;
 mod presentation_oneshot;
 mod query;
 mod replication;
@@ -106,7 +108,8 @@ pub use action_gate::{ActionDenialReason, ActionGateContext, evaluate_action_gat
 pub use aoi::{
     AOI_CAMERA_DEAD_ZONE_HALF, AOI_INFLUENCE_HALF_EXTENTS, AOI_LEAVE_MARGIN,
     AOI_POLICY_HALF_EXTENTS, AOI_PREFETCH_MARGIN, AOI_VIEWPORT_ASPECT, AoiRects,
-    aoi_clamp_camera_center, aoi_policy_rects, aoi_view_envelope, aoi_viewport_size, point_in_aabb,
+    aoi_clamp_camera_center, aoi_policy_rects, aoi_rects_cover_bounds, aoi_view_envelope,
+    aoi_viewport_size, point_in_aabb,
 };
 pub use body::{DashState, PLAYER_HALF_EXTENTS, PlayerBody, PlayerState};
 pub use bounds::WorldBounds;

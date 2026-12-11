@@ -30,6 +30,7 @@ purgatory-protocol = { path = "../../crates/protocol" }
 purgatory-simulation = { path = "../../crates/simulation" }
 quinn = { workspace = true }
 rcgen = { workspace = true }
+rustc-hash = { workspace = true }
 rustls = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

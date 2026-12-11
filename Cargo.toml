@@ -35,6 +35,10 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 # OS CSPRNG for the DEV_ADMIN token. 0.3 is already in Cargo.lock (via quinn/rustls deps).
 getrandom = "0.3"
+# Fast non-cryptographic hashing for simulation and replication hot-path maps
+# keyed by trusted, server-allocated ids (Phase 1, ADR-0077). Already in
+# Cargo.lock through quinn.
+rustc-hash = "2.1"
 tiled = { version = "0.16.0", default-features = false }
 clap = { version = "4", features = ["derive"] }
 tracing = "0.1"
