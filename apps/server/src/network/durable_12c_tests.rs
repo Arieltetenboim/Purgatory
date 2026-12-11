@@ -2487,8 +2487,9 @@
                 purgatory_common::ABILITY_PRACTICE_SWORD_STRIKE
             ));
 
-            let (authority, _) = pg.owner.stop_for_reconnect(a.character).unwrap();
+            let (held, authority, _) = pg.owner.stop_for_reconnect(a.character).unwrap();
             let (next, again) = pg.service.supersede(&authority).unwrap();
+            assert!(pg.owner.complete_reconnect(held, a.character));
             let reconnected = ConnectionId::from_raw(pg.next_connection);
             pg.owner
                 .enter_restored(reconnected, again, Some(next), None, None, None)

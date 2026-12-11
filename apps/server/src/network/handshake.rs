@@ -21,6 +21,7 @@ use super::abuse::{
 use super::connection_lifecycle::ConnectionLifecycleBook;
 use super::gameplay::EnterError;
 use super::gameplay::GameplayTx;
+use super::gameplay::LogoutStep;
 use super::network_pressure::NetworkPressureBook;
 use super::replication::ReplicationPipe;
 use super::session::{ConnectionSession, SessionLease};
@@ -515,24 +516,45 @@ async fn activate_owned_character(
     let (owned, authority, deadline) = match admission {
         SessionAdmission::NotOwned => return Err(R::NotOwned),
         SessionAdmission::Held => {
+            // Order: hold the old binding and take its final snapshot, save it
+            // under the old generation, supersede, and only then remove the old
+            // binding. A failed save or supersede gives the old session its
+            // character back instead of discarding live state.
             let stopped = tx
                 .stop_for_reconnect(character_id)
                 .await
                 .map_err(|_| R::GameplayEnterFailure)?;
-            let (old, snapshot) = match stopped {
-                Ok(pair) => pair,
+            let (old_connection, old, snapshot) = match stopped {
+                Ok(handoff) => handoff,
                 Err(EnterError::Pending | EnterError::Occupied) => return Err(R::Occupied),
                 Err(_) => return Err(R::GameplayEnterFailure),
             };
+            let mut hold = ReconnectHold::new(tx.clone(), old_connection);
+            let saved_revision = snapshot.persistence_revision;
             if let Err(err) = worker.save_leased(snapshot, Some(old.clone())).await {
                 eprintln!(
-                    "PURGATORY persist reconnect save failed; new generation was not taken: {err}"
+                    "PURGATORY persist reconnect save failed; the old session keeps the character and the new generation was not taken: {err}"
                 );
+                hold.abort(None).await;
                 return Err(R::StorageFailure);
             }
             let supersede_sent = tokio::time::Instant::now();
             match worker.supersede(old).await {
                 Ok((authority, owned)) => {
+                    // The old generation can no longer write. Remove the old
+                    // binding and close its connection before the new entry.
+                    if matches!(
+                        tx.complete_reconnect(old_connection, character_id).await,
+                        Ok(true)
+                    ) {
+                        hold.disarm();
+                    } else {
+                        release_unused_lease(worker, Some(authority)).await;
+                        eprintln!(
+                            "PURGATORY persist reconnect could not remove the superseded session; gameplay was not entered"
+                        );
+                        return Err(R::GameplayEnterFailure);
+                    }
                     let deadline = super::lease_clock::LocalLeaseDeadline::from_request(
                         supersede_sent,
                         purgatory_persistence::CHARACTER_LEASE_EXPIRY,
@@ -547,7 +569,10 @@ async fn activate_owned_character(
                     (owned, Some(authority), Some(deadline))
                 }
                 Err(err) => {
-                    eprintln!("PURGATORY persist supersede failed: {err}");
+                    eprintln!(
+                        "PURGATORY persist supersede failed; the old session keeps the character: {err}"
+                    );
+                    hold.abort(Some(saved_revision)).await;
                     return Err(R::StorageFailure);
                 }
             }
@@ -641,6 +666,60 @@ async fn activate_owned_character(
     }
 }
 
+/// Gives a held binding its control back if a same-process reconnect stops
+/// before it completes, including when the reconnecting task is dropped.
+struct ReconnectHold {
+    tx: GameplayTx,
+    old_connection: purgatory_protocol::ConnectionId,
+    armed: bool,
+}
+
+impl ReconnectHold {
+    fn new(tx: GameplayTx, old_connection: purgatory_protocol::ConnectionId) -> Self {
+        Self {
+            tx,
+            old_connection,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    async fn abort(&mut self, saved_revision: Option<u64>) {
+        self.armed = false;
+        if !self
+            .tx
+            .abort_reconnect(self.old_connection, saved_revision)
+            .await
+        {
+            eprintln!(
+                "PURGATORY reconnect abort could not reach gameplay connection={}",
+                self.old_connection
+            );
+        }
+    }
+}
+
+impl Drop for ReconnectHold {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if self.tx.try_abort_reconnect(self.old_connection) {
+            return;
+        }
+        let tx = self.tx.clone();
+        let old = self.old_connection;
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = tx.abort_reconnect(old, None).await;
+            });
+        }
+    }
+}
+
 async fn release_unused_lease(
     worker: &super::persist::PersistenceHandle,
     authority: Option<purgatory_persistence::LeaseAuthority>,
@@ -686,36 +765,69 @@ fn spawn_lease_renewal(
     stop_tx
 }
 
+/// Log out a session that has left the game loop. The leased snapshot is
+/// saved and awaited before the lease is released. When the binding is busy
+/// (a durable command or a reconnect is in flight), this waits for it to go
+/// idle and keeps renewing the lease meanwhile, so the deferred save still has
+/// authority and the lease is released instead of being left to expire.
 async fn finish_logout(
     worker: &super::persist::PersistenceHandle,
     tx: &GameplayTx,
     connection_id: purgatory_protocol::ConnectionId,
+    mut lease_renewal: Option<tokio::sync::watch::Sender<bool>>,
 ) -> bool {
-    match tx.prepare_logout(connection_id).await {
-        Ok(Ok(Some((authority, snapshot)))) => {
-            match worker.save_leased(snapshot, Some(authority.clone())).await {
-                Ok(()) => {
-                    if let Err(err) = worker.release_lease(authority).await {
-                        eprintln!("PURGATORY persist lease release failed: {err}");
-                    }
-                }
-                Err(err) => {
+    let mut stop_renewal = || {
+        if let Some(stop) = lease_renewal.take() {
+            let _ = stop.send(true);
+        }
+    };
+    let handoff = match tx.prepare_logout(connection_id).await {
+        Ok(Ok(LogoutStep::Done(handoff))) => {
+            stop_renewal();
+            handoff
+        }
+        Ok(Ok(LogoutStep::Deferred(rx))) => {
+            eprintln!("PURGATORY persist logout waiting: binding busy connection={connection_id}");
+            // Bounded by one lease expiry: a binding still busy after that is
+            // left to the earlier fallback (its queued save when it settles,
+            // and lease expiry), and the occupancy guard stays armed.
+            let settled =
+                tokio::time::timeout(purgatory_persistence::CHARACTER_LEASE_EXPIRY, rx).await;
+            stop_renewal();
+            match settled {
+                Ok(Ok(handoff)) => handoff,
+                // The binding left World another way (a completed reconnect
+                // superseded this lease, or gameplay stopped). Nothing to
+                // release; detach is idempotent.
+                Ok(Err(_)) => return tx.send_detach(connection_id).await,
+                Err(_) => {
                     eprintln!(
-                        "PURGATORY persist logout save failed; lease was not released and the save was not confirmed: {err}"
+                        "PURGATORY persist logout gave up waiting for a busy binding connection={connection_id}; the lease will expire"
                     );
+                    return false;
                 }
             }
-            true
         }
-        Ok(Ok(None)) => true,
-        Ok(Err(EnterError::Pending)) => {
-            eprintln!(
-                "PURGATORY persist logout blocked: durable command still pending connection={connection_id}"
-            );
-            false
+        _ => {
+            stop_renewal();
+            return tx.send_detach(connection_id).await;
         }
-        _ => tx.send_detach(connection_id).await,
+    };
+    if let Some((authority, snapshot)) = handoff {
+        match worker.save_leased(snapshot, Some(authority.clone())).await {
+            Ok(()) => {
+                if let Err(err) = worker.release_lease(authority).await {
+                    eprintln!("PURGATORY persist lease release failed: {err}");
+                }
+            }
+            Err(err) => {
+                eprintln!(
+                    "PURGATORY persist logout save failed; lease was not released and the save was not confirmed: {err}"
+                );
+            }
+        }
     }
+    true
 }
 
 async fn serve_connection(live: LiveSession) {
@@ -1656,23 +1768,48 @@ async fn serve_connection(live: LiveSession) {
                 }
             } => {
                 match maybe_interact {
+                    Some(ServerControl::Disconnect(reason)) => {
+                        // Gameplay ended this session (a same-process reconnect
+                        // superseded its lease). Tell the client and close.
+                        println!(
+                            "session superseded connection_id={id} reason={}",
+                            reason.code
+                        );
+                        let _ = write_server_control(
+                            &mut send,
+                            &ServerControl::Disconnect(reason.clone()),
+                        )
+                        .await;
+                        connection.close(reason.code.as_u8().into(), reason.code.as_str().as_bytes());
+                        break;
+                    }
                     Some(event) => {
                         if write_server_control(&mut send, &event).await.is_err() {
                             break;
                         }
                     }
-                    None => interact_rx = None,
+                    None => {
+                        interact_rx = None;
+                        if occupancy.is_some() {
+                            // The binding left World while this connection was
+                            // still in game and no explicit notice arrived
+                            // (gameplay stopped, or the notice queue was full).
+                            // The session has no character any more.
+                            connection.close(
+                                DisconnectReasonCode::ServerShutdown.as_u8().into(),
+                                DisconnectReasonCode::ServerShutdown.as_str().as_bytes(),
+                            );
+                            break;
+                        }
+                    }
                 }
             }
         }
     }
 
-    if let Some(tx) = lease_renewal.take() {
-        let _ = tx.send(true);
-    }
     if let Some(mut lease) = occupancy.take() {
         let logged_out = if let (Some(worker), Some(tx)) = (&persist, &gameplay) {
-            finish_logout(worker, tx, id).await
+            finish_logout(worker, tx, id, lease_renewal.take()).await
         } else {
             lease.tx.send_detach(id).await
         };
@@ -1683,6 +1820,9 @@ async fn serve_connection(live: LiveSession) {
                 .lifecycle_handoff_dropped
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+    }
+    if let Some(tx) = lease_renewal.take() {
+        let _ = tx.send(true);
     }
     lease.remove_once();
     stats
@@ -2182,6 +2322,138 @@ mod admission_race {
                 portal_held: false,
             },
         }
+    }
+
+    /// F5: a same-process reconnect whose supersede fails must leave the old
+    /// session holding its character, with control back, instead of having
+    /// removed it from World before the lease changed hands.
+    #[tokio::test]
+    async fn a_failed_reconnect_supersede_leaves_the_old_session_in_world() {
+        let worker = PersistenceHandle::spawn_fixture().unwrap();
+        let login = DevLogin::parse("dev.local").unwrap();
+        let (tx, mut life_rx, mut input_rx) = gameplay_channels(8, 8);
+        let mut owner = GameplayOwner::new();
+        let character_id = CharacterId::from_raw(42);
+        let old_connection = ConnectionId::from_raw(42);
+        owner
+            .enter(
+                old_connection,
+                PersistentCharacter::new_default(character_id),
+                None,
+                None,
+            )
+            .unwrap();
+        owner.set_authority(
+            old_connection,
+            LeaseAuthority {
+                login: login.clone(),
+                character_id,
+                generation: 1,
+            },
+        );
+        let entity = owner.entity_of(old_connection).unwrap();
+        // The fixture store has no leases, so the save succeeds and the
+        // supersede fails.
+        worker.script_next_admit(SessionAdmission::Held);
+        let result = drive_scripted_admission(
+            &worker,
+            &mut owner,
+            (&mut life_rx, &mut input_rx),
+            &tx,
+            &login,
+            ConnectionId::from_raw(43),
+            character_id,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(CharacterEnterRejection::StorageFailure)),
+            "ok={}",
+            result.is_ok()
+        );
+        for _ in 0..20 {
+            owner.drain(&mut life_rx, &mut input_rx);
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(owner.entity_of(old_connection), Some(entity));
+        assert!(owner.entity_of(ConnectionId::from_raw(43)).is_none());
+        assert!(
+            owner.begin_durable(old_connection),
+            "control did not come back"
+        );
+        worker.shutdown(Duration::from_secs(2), None).await;
+    }
+
+    /// F4: a logout that meets an in-flight durable command must still save
+    /// under the lease and then release it, and keep renewing meanwhile.
+    #[tokio::test]
+    async fn a_logout_behind_a_durable_command_saves_then_releases_the_lease() {
+        let worker = PersistenceHandle::spawn_fixture().unwrap();
+        let (tx, mut life_rx, mut input_rx) = gameplay_channels(8, 8);
+        let mut owner = GameplayOwner::new();
+        let character_id = CharacterId::from_raw(41);
+        let connection_id = ConnectionId::from_raw(41);
+        owner
+            .enter(
+                connection_id,
+                PersistentCharacter::new_default(character_id),
+                None,
+                None,
+            )
+            .unwrap();
+        owner.set_authority(
+            connection_id,
+            LeaseAuthority {
+                login: DevLogin::parse("dev.local").unwrap(),
+                character_id,
+                generation: 1,
+            },
+        );
+        assert!(owner.begin_durable(connection_id));
+        let (renewal, renewal_stopped) = tokio::sync::watch::channel(false);
+        {
+            let mut logout = std::pin::pin!(super::finish_logout(
+                &worker,
+                &tx,
+                connection_id,
+                Some(renewal)
+            ));
+            let mut done = None;
+            for round in 0..220 {
+                if round == 20 {
+                    assert!(
+                        done.is_none(),
+                        "logout finished while the command was pending"
+                    );
+                    assert!(owner.entity_of(connection_id).is_some());
+                    assert!(
+                        !*renewal_stopped.borrow(),
+                        "renewal stopped before the save"
+                    );
+                    assert_eq!(worker.release_calls_for_test(), 0);
+                    owner.finish_durable(connection_id, 3);
+                }
+                owner.drain(&mut life_rx, &mut input_rx);
+                std::future::poll_fn(|cx| {
+                    if done.is_none()
+                        && let std::task::Poll::Ready(value) = logout.as_mut().poll(cx)
+                    {
+                        done = Some(value);
+                    }
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                if round > 20 && done.is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(done, Some(true));
+        }
+        assert!(owner.entity_of(connection_id).is_none());
+        assert!(*renewal_stopped.borrow());
+        assert_eq!(worker.release_calls_for_test(), 1);
+        worker.shutdown(Duration::from_secs(2), None).await;
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]

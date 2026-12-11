@@ -466,6 +466,33 @@ pub struct PlayerBinding {
     commit_uncertain: bool,
     pending_durable: u32,
     detach_when_idle: bool,
+    /// A same-process reconnect took this character's final snapshot and is
+    /// saving it under this binding's lease. Player control and new durable
+    /// commands stay stopped, and the binding stays in `World`, until that
+    /// reconnect completes (the binding is removed) or aborts (control resumes).
+    reconnect_hold: bool,
+    /// The connection task that asked to log out while this binding was busy.
+    /// It receives the leased snapshot once the binding is idle, then saves
+    /// and releases the lease itself. `None` here means it sends nothing.
+    logout_waiter: Option<tokio::sync::oneshot::Sender<LogoutHandoff>>,
+}
+
+/// Leased snapshot handed to the connection task for its awaited logout save
+/// and lease release. `None` is a session with nothing to save under a lease.
+pub type LogoutHandoff = Option<(
+    purgatory_persistence::LeaseAuthority,
+    PersistentCharacterSnapshot,
+)>;
+
+/// Result of a logout request on the lifecycle channel.
+pub enum LogoutStep {
+    /// The binding was idle and is already out of `World`.
+    Done(LogoutHandoff),
+    /// The binding is busy (a durable command or a reconnect is in flight).
+    /// The handoff arrives once it is idle. A closed channel means the binding
+    /// left `World` another way (for example a completed reconnect) and there
+    /// is nothing for this task to save or release.
+    Deferred(tokio::sync::oneshot::Receiver<LogoutHandoff>),
 }
 
 /// One character's snapshot handoffs that the worker has not reported yet.
@@ -764,6 +791,14 @@ pub enum EnterError {
     AuthorityLost,
 }
 
+/// The held session's connection, its lease, and the final snapshot that the
+/// reconnecting task saves under that lease before it supersedes.
+pub type ReconnectHandoff = (
+    ConnectionId,
+    purgatory_persistence::LeaseAuthority,
+    PersistentCharacterSnapshot,
+);
+
 pub enum LifecycleCmd {
     Attach {
         connection_id: ConnectionId,
@@ -788,27 +823,20 @@ pub enum LifecycleCmd {
     },
     StopForReconnect {
         character_id: CharacterId,
-        reply: tokio::sync::oneshot::Sender<
-            Result<
-                (
-                    purgatory_persistence::LeaseAuthority,
-                    PersistentCharacterSnapshot,
-                ),
-                EnterError,
-            >,
-        >,
+        reply: tokio::sync::oneshot::Sender<Result<ReconnectHandoff, EnterError>>,
+    },
+    CompleteReconnect {
+        connection_id: ConnectionId,
+        character_id: CharacterId,
+        reply: tokio::sync::oneshot::Sender<bool>,
+    },
+    AbortReconnect {
+        connection_id: ConnectionId,
+        saved_revision: Option<u64>,
     },
     PrepareLogout {
         connection_id: ConnectionId,
-        reply: tokio::sync::oneshot::Sender<
-            Result<
-                Option<(
-                    purgatory_persistence::LeaseAuthority,
-                    PersistentCharacterSnapshot,
-                )>,
-                EnterError,
-            >,
-        >,
+        reply: tokio::sync::oneshot::Sender<Result<LogoutStep, EnterError>>,
     },
     EnterRestored {
         connection_id: ConnectionId,
@@ -1096,16 +1124,7 @@ impl GameplayTx {
     pub async fn stop_for_reconnect(
         &self,
         character_id: CharacterId,
-    ) -> Result<
-        Result<
-            (
-                purgatory_persistence::LeaseAuthority,
-                PersistentCharacterSnapshot,
-            ),
-            EnterError,
-        >,
-        (),
-    > {
+    ) -> Result<Result<ReconnectHandoff, EnterError>, ()> {
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.lifecycle
             .send(LifecycleCmd::StopForReconnect {
@@ -1117,19 +1136,55 @@ impl GameplayTx {
         rx.await.map_err(|_| ())
     }
 
+    /// Remove the held binding after its lease was superseded. `false` means
+    /// there was no held binding for that character on that connection.
+    pub async fn complete_reconnect(
+        &self,
+        connection_id: ConnectionId,
+        character_id: CharacterId,
+    ) -> Result<bool, ()> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.lifecycle
+            .send(LifecycleCmd::CompleteReconnect {
+                connection_id,
+                character_id,
+                reply,
+            })
+            .await
+            .map_err(|_| ())?;
+        rx.await.map_err(|_| ())
+    }
+
+    /// Give control back to the held binding. `saved_revision` is the
+    /// snapshot revision that committed before the reconnect failed, if any.
+    pub async fn abort_reconnect(
+        &self,
+        connection_id: ConnectionId,
+        saved_revision: Option<u64>,
+    ) -> bool {
+        self.lifecycle
+            .send(LifecycleCmd::AbortReconnect {
+                connection_id,
+                saved_revision,
+            })
+            .await
+            .is_ok()
+    }
+
+    /// Non-blocking abort for drop guards.
+    pub fn try_abort_reconnect(&self, connection_id: ConnectionId) -> bool {
+        self.lifecycle
+            .try_send(LifecycleCmd::AbortReconnect {
+                connection_id,
+                saved_revision: None,
+            })
+            .is_ok()
+    }
+
     pub async fn prepare_logout(
         &self,
         connection_id: ConnectionId,
-    ) -> Result<
-        Result<
-            Option<(
-                purgatory_persistence::LeaseAuthority,
-                PersistentCharacterSnapshot,
-            )>,
-            EnterError,
-        >,
-        (),
-    > {
+    ) -> Result<Result<LogoutStep, EnterError>, ()> {
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.lifecycle
             .send(LifecycleCmd::PrepareLogout {
@@ -1973,6 +2028,8 @@ impl GameplayOwner {
                 commit_uncertain: false,
                 pending_durable: 0,
                 detach_when_idle: false,
+                reconnect_hold: false,
+                logout_waiter: None,
             },
         );
         self.player_entity_spawned = self.player_entity_spawned.saturating_add(1);
@@ -2096,6 +2153,7 @@ impl GameplayOwner {
             binding.authority_lost
                 || binding.reconcile_required
                 || binding.commit_uncertain
+                || binding.reconnect_hold
                 || Self::deadline_expired(binding.lease_deadline)
         })
     }
@@ -2105,6 +2163,7 @@ impl GameplayOwner {
             || binding.authority_lost
             || binding.reconcile_required
             || binding.commit_uncertain
+            || binding.reconnect_hold
             || Self::deadline_expired(binding.lease_deadline)
     }
 
@@ -2168,6 +2227,7 @@ impl GameplayOwner {
         };
         if binding.authority_lost
             || binding.pending_durable > 0
+            || binding.reconnect_hold
             || Self::deadline_expired(binding.lease_deadline)
         {
             return false;
@@ -2177,7 +2237,7 @@ impl GameplayOwner {
     }
 
     pub fn finish_durable(&mut self, connection_id: ConnectionId, revision: u64) {
-        let detach = if let Some(binding) = self.bindings.get_mut(&connection_id) {
+        if let Some(binding) = self.bindings.get_mut(&connection_id) {
             if revision > binding.persistence_revision {
                 binding.persistence_revision = revision;
             }
@@ -2186,59 +2246,160 @@ impl GameplayOwner {
             }
             binding.commit_uncertain = false;
             binding.pending_durable = binding.pending_durable.saturating_sub(1);
-            binding.pending_durable == 0 && binding.detach_when_idle
-        } else {
-            false
+        }
+        self.settle_idle(connection_id);
+    }
+
+    /// A busy binding is one whose leave must wait: a durable command is in
+    /// flight, or a reconnect holds its final snapshot.
+    fn binding_busy(binding: &PlayerBinding) -> bool {
+        binding.pending_durable > 0 || binding.reconnect_hold
+    }
+
+    /// Run a leave that was requested while the binding was busy. A waiting
+    /// logout receives the leased snapshot so its connection task can await
+    /// the save and then release the lease; otherwise the binding detaches.
+    fn settle_idle(&mut self, connection_id: ConnectionId) {
+        let waiter = match self.bindings.get_mut(&connection_id) {
+            Some(binding) if !Self::binding_busy(binding) && binding.detach_when_idle => {
+                binding.logout_waiter.take()
+            }
+            _ => return,
         };
-        if detach {
+        let Some(waiter) = waiter else {
             self.detach(connection_id);
+            return;
+        };
+        match self.prepare_logout(connection_id) {
+            Ok(handoff) => {
+                if let Err(Some((authority, snapshot))) = waiter.send(handoff) {
+                    // The connection task is gone. Keep the earlier behavior:
+                    // a queued save under the lease, which expires on its own.
+                    self.emit_save(&snapshot, Some(authority));
+                }
+            }
+            Err(_) => {
+                drop(waiter);
+                self.detach(connection_id);
+            }
         }
     }
 
-    /// Remove a leased character from `World` before a same-process reconnect
-    /// may take a new generation. Does not write a save. The caller awaits the
-    /// returned snapshot, then supersedes. A different process cannot call this.
+    /// `prepare_logout` for the lifecycle channel. A busy binding registers
+    /// the caller as its logout waiter instead of failing.
+    fn request_logout(&mut self, connection_id: ConnectionId) -> Result<LogoutStep, EnterError> {
+        match self.prepare_logout(connection_id) {
+            Ok(handoff) => Ok(LogoutStep::Done(handoff)),
+            Err(EnterError::Pending) => {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                match self.bindings.get_mut(&connection_id) {
+                    Some(binding) => {
+                        binding.logout_waiter = Some(tx);
+                        Ok(LogoutStep::Deferred(rx))
+                    }
+                    None => Ok(LogoutStep::Done(None)),
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Hold a leased character for a same-process reconnect. Returns its final
+    /// snapshot without writing it. The binding stays in `World` with player
+    /// control and new durable commands stopped, so nothing changes after the
+    /// snapshot and a failed save loses nothing. The caller awaits the save
+    /// under the returned lease, supersedes, and then calls
+    /// [`Self::complete_reconnect`]; any failure calls
+    /// [`Self::abort_reconnect`]. A different process cannot call this.
     pub fn stop_for_reconnect(
         &mut self,
         character_id: CharacterId,
-    ) -> Result<
-        (
-            purgatory_persistence::LeaseAuthority,
-            PersistentCharacterSnapshot,
-        ),
-        EnterError,
-    > {
+    ) -> Result<ReconnectHandoff, EnterError> {
         let Some(connection_id) = self.occupancy.get(&character_id).copied() else {
             return Err(EnterError::Occupied);
         };
-        let handoff = {
+        {
             let Some(binding) = self.bindings.get(&connection_id) else {
                 return Err(EnterError::Occupied);
             };
-            if binding.pending_durable > 0 {
+            if Self::binding_busy(binding) || binding.detach_when_idle {
                 return Err(EnterError::Pending);
             }
-            if binding.authority_lost {
+            if binding.authority_lost || binding.authority.is_none() {
                 return Err(EnterError::Occupied);
             }
-            let Some(authority) = binding.authority.clone() else {
-                return Err(EnterError::Occupied);
-            };
-            let Some(snapshot) = logout_snapshot(binding) else {
-                return Err(EnterError::Occupied);
-            };
-            (authority, snapshot)
-        };
-        self.unlink(connection_id, false);
-        if self.occupancy.contains_key(&character_id) {
-            return Err(EnterError::Occupied);
         }
-        Ok(handoff)
+        self.sync_live_health(connection_id);
+        let Some(binding) = self.bindings.get_mut(&connection_id) else {
+            return Err(EnterError::Occupied);
+        };
+        let Some(authority) = binding.authority.clone() else {
+            return Err(EnterError::Occupied);
+        };
+        let Some(snapshot) = logout_snapshot(binding) else {
+            return Err(EnterError::Occupied);
+        };
+        // A later queued snapshot from this binding must be newer than this one.
+        binding.persistence_revision = snapshot.persistence_revision;
+        binding.reconnect_hold = true;
+        Ok((connection_id, authority, snapshot))
+    }
+
+    /// The held binding's lease was superseded. Tell its connection, which
+    /// then closes, and remove the binding without a save: its snapshot
+    /// already committed and the old generation can no longer write.
+    pub fn complete_reconnect(
+        &mut self,
+        connection_id: ConnectionId,
+        character_id: CharacterId,
+    ) -> bool {
+        let Some(binding) = self.bindings.get_mut(&connection_id) else {
+            return false;
+        };
+        if !binding.reconnect_hold || binding.character_id != Some(character_id) {
+            return false;
+        }
+        binding.reconnect_hold = false;
+        if let Some(tx) = &binding.interact {
+            let _ = tx.try_send(ServerControl::Disconnect(
+                purgatory_protocol::DisconnectReason::new(
+                    purgatory_protocol::DisconnectReasonCode::AlreadyConnected,
+                    "superseded",
+                ),
+            ));
+        }
+        self.unlink(connection_id, false);
+        !self.occupancy.contains_key(&character_id)
+    }
+
+    /// The reconnect did not take a new generation. The held binding keeps its
+    /// character and lease and gets control back. A save that committed before
+    /// the failure is adopted, so the next durable command expects that
+    /// revision. A leave requested meanwhile runs now.
+    pub fn abort_reconnect(&mut self, connection_id: ConnectionId, saved_revision: Option<u64>) {
+        let Some(binding) = self.bindings.get_mut(&connection_id) else {
+            return;
+        };
+        if !binding.reconnect_hold {
+            return;
+        }
+        binding.reconnect_hold = false;
+        if let Some(revision) = saved_revision {
+            if revision > binding.persistence_revision {
+                binding.persistence_revision = revision;
+            }
+            if revision > binding.committed_revision {
+                binding.committed_revision = revision;
+            }
+        }
+        self.settle_idle(connection_id);
     }
 
     /// Stop the session in `World`. A leased character returns its snapshot so
     /// the connection task can await the save and then release. File mode
-    /// keeps the queued save. Pending durable work stays in `World`.
+    /// keeps the queued save. A busy binding (pending durable work or a held
+    /// reconnect) stays in `World` and returns `Pending`; the lifecycle
+    /// channel then registers the caller as its logout waiter.
     pub fn prepare_logout(
         &mut self,
         connection_id: ConnectionId,
@@ -2262,7 +2423,7 @@ impl GameplayOwner {
             let Some(binding) = self.bindings.get(&connection_id) else {
                 return Ok(None);
             };
-            if binding.pending_durable > 0 {
+            if Self::binding_busy(binding) {
                 None
             } else if binding.authority_lost {
                 Some(LogoutKind::Lost)
@@ -2443,7 +2604,7 @@ impl GameplayOwner {
         if self
             .bindings
             .get(&connection_id)
-            .is_some_and(|binding| binding.pending_durable > 0)
+            .is_some_and(Self::binding_busy)
         {
             if let Some(binding) = self.bindings.get_mut(&connection_id) {
                 binding.detach_when_idle = true;
@@ -3011,11 +3172,22 @@ impl GameplayOwner {
                 } => {
                     let _ = reply.send(self.stop_for_reconnect(character_id));
                 }
+                LifecycleCmd::CompleteReconnect {
+                    connection_id,
+                    character_id,
+                    reply,
+                } => {
+                    let _ = reply.send(self.complete_reconnect(connection_id, character_id));
+                }
+                LifecycleCmd::AbortReconnect {
+                    connection_id,
+                    saved_revision,
+                } => self.abort_reconnect(connection_id, saved_revision),
                 LifecycleCmd::PrepareLogout {
                     connection_id,
                     reply,
                 } => {
-                    let _ = reply.send(self.prepare_logout(connection_id));
+                    let _ = reply.send(self.request_logout(connection_id));
                 }
                 LifecycleCmd::EnterRestored {
                     connection_id,
@@ -6331,28 +6503,152 @@ mod tests {
     }
 
     #[test]
-    fn same_process_reconnect_removes_the_old_entity_before_the_new_enter() {
+    fn same_process_reconnect_holds_the_old_entity_until_the_supersede_completes() {
         let mut owner = GameplayOwner::new();
         let character = PersistentCharacter::new_default(CharacterId::from_raw(7));
         let first_connection = ConnectionId::from_raw(1);
+        let (interact_tx, mut interact_rx) = tokio::sync::mpsc::channel(4);
         owner
-            .enter(first_connection, character.clone(), None, None)
+            .enter(first_connection, character.clone(), None, Some(interact_tx))
             .unwrap();
         owner.set_authority(first_connection, test_lease(character.character_id, 3));
         let first = owner.entity_of(first_connection).unwrap();
-        let (authority, snapshot) = owner.stop_for_reconnect(character.character_id).unwrap();
+        let (held, authority, snapshot) = owner.stop_for_reconnect(character.character_id).unwrap();
+        assert_eq!(held, first_connection);
         assert_eq!(authority.generation, 3);
         assert_eq!(
             snapshot.persistence_revision,
             character.persistence_revision.saturating_add(1)
         );
+        // Held, not removed: a failed save or supersede must not lose it.
+        assert!(owner.contains_entity(first));
+        assert!(owner.player_actions_blocked(first_connection));
+        assert!(!owner.begin_durable(first_connection));
+        assert_eq!(
+            owner
+                .stop_for_reconnect(character.character_id)
+                .unwrap_err(),
+            EnterError::Pending
+        );
+        let second_connection = ConnectionId::from_raw(2);
+        assert!(
+            owner
+                .enter(second_connection, character.clone(), None, None)
+                .is_err()
+        );
+        assert!(!owner.complete_reconnect(second_connection, character.character_id));
+
+        assert!(owner.complete_reconnect(held, character.character_id));
         assert!(!owner.contains_entity(first));
         assert!(!owner.occupancy.contains_key(&character.character_id));
-        let second_connection = ConnectionId::from_raw(2);
+        let mut notices = Vec::new();
+        while let Ok(event) = interact_rx.try_recv() {
+            notices.push(event);
+        }
+        assert!(
+            matches!(
+                notices.last(),
+                Some(ServerControl::Disconnect(reason))
+                    if reason.code == purgatory_protocol::DisconnectReasonCode::AlreadyConnected
+            ),
+            "{notices:?}"
+        );
         owner
             .enter(second_connection, character, None, None)
             .unwrap();
         assert_ne!(owner.entity_of(second_connection).unwrap(), first);
+    }
+
+    #[test]
+    fn an_aborted_reconnect_gives_the_old_session_its_character_back() {
+        let mut owner = GameplayOwner::new();
+        let character = PersistentCharacter::new_default(CharacterId::from_raw(7));
+        let connection = ConnectionId::from_raw(1);
+        owner
+            .enter(connection, character.clone(), None, None)
+            .unwrap();
+        owner.set_authority(connection, test_lease(character.character_id, 1));
+        let entity = owner.entity_of(connection).unwrap();
+        let (held, _, snapshot) = owner.stop_for_reconnect(character.character_id).unwrap();
+        // The save committed and then the supersede failed.
+        owner.abort_reconnect(held, Some(snapshot.persistence_revision));
+        assert_eq!(owner.entity_of(connection), Some(entity));
+        assert!(!owner.player_actions_blocked(connection));
+        assert!(owner.begin_durable(connection));
+        let binding = owner.bindings.get(&connection).unwrap();
+        assert_eq!(binding.committed_revision, snapshot.persistence_revision);
+        owner.finish_durable(connection, snapshot.persistence_revision + 1);
+        // A save failure adopts nothing, and the binding is usable again.
+        let (held, _, _) = owner.stop_for_reconnect(character.character_id).unwrap();
+        owner.abort_reconnect(held, None);
+        assert!(owner.begin_durable(connection));
+    }
+
+    #[test]
+    fn logout_during_a_held_reconnect_hands_off_after_the_abort() {
+        let mut owner = GameplayOwner::new();
+        let character = PersistentCharacter::new_default(CharacterId::from_raw(7));
+        let connection = ConnectionId::from_raw(1);
+        owner
+            .enter(connection, character.clone(), None, None)
+            .unwrap();
+        owner.set_authority(connection, test_lease(character.character_id, 1));
+        let (held, _, _) = owner.stop_for_reconnect(character.character_id).unwrap();
+        let LogoutStep::Deferred(mut rx) = owner.request_logout(connection).unwrap() else {
+            panic!("a held binding must defer the logout");
+        };
+        assert!(owner.entity_of(connection).is_some());
+        owner.abort_reconnect(held, None);
+        let handoff = rx.try_recv().expect("handoff after the abort");
+        let (authority, _) = handoff.expect("leased snapshot");
+        assert_eq!(authority.generation, 1);
+        assert!(owner.entity_of(connection).is_none());
+    }
+
+    #[test]
+    fn a_logout_behind_a_durable_command_hands_off_the_lease_instead_of_detaching() {
+        let mut owner = GameplayOwner::new();
+        let character = PersistentCharacter::new_default(CharacterId::from_raw(7));
+        let connection = ConnectionId::from_raw(1);
+        owner
+            .enter(connection, character.clone(), None, None)
+            .unwrap();
+        owner.set_authority(connection, test_lease(character.character_id, 4));
+        assert!(owner.begin_durable(connection));
+        let LogoutStep::Deferred(mut rx) = owner.request_logout(connection).unwrap() else {
+            panic!("a busy binding must defer the logout");
+        };
+        assert!(rx.try_recv().is_err());
+        assert!(owner.entity_of(connection).is_some());
+        owner.finish_durable(connection, 9);
+        let (authority, snapshot) = rx
+            .try_recv()
+            .expect("handoff once idle")
+            .expect("leased snapshot");
+        assert_eq!(authority.generation, 4);
+        assert_eq!(snapshot.persistence_revision, 10);
+        assert!(owner.entity_of(connection).is_none());
+        assert!(!owner.occupancy.contains_key(&character.character_id));
+    }
+
+    #[test]
+    fn a_completed_reconnect_closes_a_waiting_logout_without_a_handoff() {
+        let mut owner = GameplayOwner::new();
+        let character = PersistentCharacter::new_default(CharacterId::from_raw(7));
+        let connection = ConnectionId::from_raw(1);
+        owner
+            .enter(connection, character.clone(), None, None)
+            .unwrap();
+        owner.set_authority(connection, test_lease(character.character_id, 1));
+        let (held, _, _) = owner.stop_for_reconnect(character.character_id).unwrap();
+        let LogoutStep::Deferred(mut rx) = owner.request_logout(connection).unwrap() else {
+            panic!("a held binding must defer the logout");
+        };
+        assert!(owner.complete_reconnect(held, character.character_id));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        ));
     }
 
     #[test]
@@ -6366,7 +6662,7 @@ mod tests {
         owner.set_authority(connection, test_lease(character.character_id, 1));
         assert!(owner.begin_durable(connection));
         owner.finish_durable(connection, 9);
-        let (_, snapshot) = owner.stop_for_reconnect(character.character_id).unwrap();
+        let (_, _, snapshot) = owner.stop_for_reconnect(character.character_id).unwrap();
         assert_eq!(snapshot.persistence_revision, 10);
     }
 
