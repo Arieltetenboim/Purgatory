@@ -395,11 +395,23 @@ pub fn observer_frame_budget_bytes(base: usize, pressure: PressureLevel) -> usiz
 pub const REPLICATION_STRANGER_CADENCE_MULT_ENV: &str =
     "PURGATORY_REPLICATION_STRANGER_CADENCE_MULT";
 
+/// Read once per process and cached: selective policy consults it for every
+/// observer↔stranger edge on every tick, and the value is launch configuration.
 #[must_use]
 pub fn stranger_cadence_mult_from_env() -> u64 {
-    std::env::var(REPLICATION_STRANGER_CADENCE_MULT_ENV)
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
+    static MULT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MULT.get_or_init(|| {
+        parse_stranger_cadence_mult(
+            std::env::var(REPLICATION_STRANGER_CADENCE_MULT_ENV)
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+/// Parse a stranger cadence multiplier; missing or invalid means 1. Clamped to 1–8.
+fn parse_stranger_cadence_mult(raw: Option<&str>) -> u64 {
+    raw.and_then(|s| s.trim().parse::<u64>().ok())
         .unwrap_or(1)
         .clamp(1, 8)
 }
@@ -538,5 +550,18 @@ mod tests {
         assert!(d.eligibility.equipment);
         assert!(!d.eligibility.health);
         assert!(!d.suppress_emit);
+    }
+
+    #[test]
+    fn stranger_cadence_mult_parses_and_clamps() {
+        assert_eq!(parse_stranger_cadence_mult(None), 1);
+        assert_eq!(parse_stranger_cadence_mult(Some("x")), 1);
+        assert_eq!(parse_stranger_cadence_mult(Some("0")), 1);
+        assert_eq!(parse_stranger_cadence_mult(Some(" 3 ")), 3);
+        assert_eq!(parse_stranger_cadence_mult(Some("64")), 8);
+        assert_eq!(
+            stranger_cadence_mult_from_env(),
+            stranger_cadence_mult_from_env()
+        );
     }
 }

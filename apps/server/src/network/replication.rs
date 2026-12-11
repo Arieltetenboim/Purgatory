@@ -7,10 +7,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use purgatory_protocol::{
-    DomainMask, MAX_GAMEPLAY_SNAPSHOT_BYTES, ObserverAoiDebug, PlatformSupportId, ReplicatedDash,
-    ReplicatedEquipment, ReplicatedEquipmentDelta, ReplicatedHealth, ReplicatedKind,
-    ReplicationFrame, ReplicationRecord, SnapshotEntity, encode_gameplay_frame,
-    encode_replication_frame, encode_replication_record,
+    DomainMask, MAX_ENTITIES_PER_SNAPSHOT, MAX_GAMEPLAY_SNAPSHOT_BYTES, ObserverAoiDebug,
+    PlatformSupportId, ReplicatedDash, ReplicatedEquipment, ReplicatedEquipmentDelta,
+    ReplicatedHealth, ReplicatedKind, ReplicationFrame, ReplicationRecord, SnapshotEntity,
+    WireEntityId, encode_replication_frame, encode_replication_record,
 };
 use purgatory_simulation::{
     EntityId, EquipmentDirtyMask, EquipmentSlot, EquipmentState, ReplicationDirtyMask,
@@ -35,11 +35,21 @@ pub const REPLICATION_FRAME_BUDGET_BYTES: usize = 4096;
 pub const REPLICATION_FRAME_BUDGET_ENV: &str = "PURGATORY_REPLICATION_FRAME_BUDGET_BYTES";
 
 /// Soft byte budget base for this process (env override or default).
+///
+/// The env var is read once per process and cached: this runs for every
+/// observer on every tick, and the value is launch configuration.
 #[must_use]
 pub fn replication_frame_budget_base() -> usize {
-    std::env::var(REPLICATION_FRAME_BUDGET_ENV)
-        .ok()
-        .and_then(|s| s.trim().parse::<usize>().ok())
+    static BASE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BASE.get_or_init(|| {
+        parse_frame_budget_base(std::env::var(REPLICATION_FRAME_BUDGET_ENV).ok().as_deref())
+    })
+}
+
+/// Parse a frame-budget override; missing or invalid means the default.
+/// Clamped to [512, hard max].
+fn parse_frame_budget_base(raw: Option<&str>) -> usize {
+    raw.and_then(|s| s.trim().parse::<usize>().ok())
         .unwrap_or(REPLICATION_FRAME_BUDGET_BYTES)
         .clamp(512, MAX_GAMEPLAY_SNAPSHOT_BYTES as usize)
 }
@@ -230,6 +240,62 @@ pub struct ObserverReplicationState {
     /// Subjects with pending domain work (dirty fan-out or recovery) (6G.7B).
     pending_update_ids: HashSet<EntityId>,
     last_recovery_tick: u64,
+    /// Publish buffers kept across ticks so steady-state publish does not
+    /// allocate them per observer per tick.
+    scratch: PublishScratch,
+}
+
+/// Reusable per-observer publish buffers. Contents are meaningless between
+/// publishes; only capacity is retained.
+#[derive(Debug, Default)]
+struct PublishScratch {
+    records: Vec<ReplicationRecord>,
+    commit_leaves: Vec<EntityId>,
+    commit_enters: Vec<(EntityId, CommittedRevs)>,
+    commit_updates: Vec<(EntityId, CommittedRevs)>,
+    clear_pending: Vec<EntityId>,
+    keep_pending: Vec<EntityId>,
+    /// Leave, Enter, then pending-update ids (used sequentially).
+    ids: Vec<EntityId>,
+    ranked: Vec<(ReplicationPriority, EntityId, DomainEligibility)>,
+}
+
+impl PublishScratch {
+    fn clear(&mut self) {
+        self.records.clear();
+        self.commit_leaves.clear();
+        self.commit_enters.clear();
+        self.commit_updates.clear();
+        self.clear_pending.clear();
+        self.keep_pending.clear();
+        self.ids.clear();
+        self.ranked.clear();
+    }
+}
+
+/// One-pass lifecycle tallies for an observer's tracked entities.
+#[derive(Clone, Copy, Debug, Default)]
+struct LifeCounts {
+    known: u32,
+    want_enter: u32,
+    want_leave: u32,
+    oldest_pending_ticks: u64,
+}
+
+/// Smallest encoded size of any replication record. Every record starts with
+/// a tag and an entity id, which is exactly a Leave; used only as a lower
+/// bound to stop scanning a full frame.
+fn min_record_bytes() -> usize {
+    static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        encode_replication_record(&ReplicationRecord::Leave {
+            entity_id: WireEntityId {
+                index: 0,
+                generation: 0,
+            },
+        })
+        .map_or(1, |bytes| bytes.len().max(1))
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -407,6 +473,7 @@ impl ObserverReplicationState {
     }
 
     #[must_use]
+    #[cfg(test)]
     pub fn want_leave_count(&self) -> u32 {
         self.entities
             .values()
@@ -437,23 +504,31 @@ impl ObserverReplicationState {
         matches!(self.entities.get(&id), Some(Life::Known { .. }))
     }
 
-    #[must_use]
-    fn knows_dead_health(&self, id: EntityId) -> bool {
-        self.known_dead.contains(&id)
+    fn life_counts(&self, now: u64) -> LifeCounts {
+        let mut counts = LifeCounts::default();
+        for life in self.entities.values() {
+            match life {
+                Life::Known { .. } => counts.known = counts.known.saturating_add(1),
+                Life::WantEnter { since_tick } => {
+                    counts.want_enter = counts.want_enter.saturating_add(1);
+                    counts.oldest_pending_ticks = counts
+                        .oldest_pending_ticks
+                        .max(now.saturating_sub(*since_tick));
+                }
+                Life::WantLeave { since_tick, .. } => {
+                    counts.want_leave = counts.want_leave.saturating_add(1);
+                    counts.oldest_pending_ticks = counts
+                        .oldest_pending_ticks
+                        .max(now.saturating_sub(*since_tick));
+                }
+            }
+        }
+        counts
     }
 
     #[must_use]
-    pub fn oldest_pending_age(&self, now: u64) -> u64 {
-        self.entities
-            .values()
-            .filter_map(|life| match life {
-                Life::WantEnter { since_tick } | Life::WantLeave { since_tick, .. } => {
-                    Some(now.saturating_sub(*since_tick))
-                }
-                Life::Known { .. } => None,
-            })
-            .max()
-            .unwrap_or(0)
+    fn knows_dead_health(&self, id: EntityId) -> bool {
+        self.known_dead.contains(&id)
     }
 
     /// True when this observer's interest may be stale (never classified or dirty).
@@ -897,11 +972,12 @@ pub fn publish_observer_frame_with_budget(
     policy: PublishPolicyInput<'_>,
 ) -> ReplicationTickStats {
     let aoi_t0 = std::time::Instant::now();
+    let before = state.life_counts(tick);
     let mut stats = ReplicationTickStats {
-        known: state.known_count() as u32,
-        known_relationships_present: state.known_count() as u32,
+        known: before.known,
+        known_relationships_present: before.known,
         queue_depth: pipe.len() as u32,
-        oldest_pending_ticks: state.oldest_pending_age(tick),
+        oldest_pending_ticks: before.oldest_pending_ticks,
         ..ReplicationTickStats::default()
     };
     if pipe.len() >= WRITER_QUEUE_CAP {
@@ -926,14 +1002,20 @@ pub fn publish_observer_frame_with_budget(
         // Steady interest: skip spatial query + classify (6G.3 / 6G.5).
         stats.candidates = state.entities.len() as u32;
     }
-    stats.known = state.known_count() as u32;
+    // Membership is fixed from here until the post-push commit.
+    let classified = state.life_counts(tick);
+    stats.known = classified.known;
     stats.known_relationships_present = stats.known;
     stats.aoi_us = u64::try_from(aoi_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
     let repl_t0 = std::time::Instant::now();
     let mut encode_t0 = repl_t0;
 
     let budget = budget_bytes.min(MAX_GAMEPLAY_SNAPSHOT_BYTES as usize);
-    let empty = header_frame(
+    // Wire record-count cap: `encode_replication_frame` rejects more, which
+    // would commit nothing and rebuild the same frame every tick.
+    let max_records = usize::from(MAX_ENTITIES_PER_SNAPSHOT);
+    let min_record = min_record_bytes();
+    let mut frame = header_frame(
         sequence,
         tick,
         observer,
@@ -944,25 +1026,40 @@ pub fn publish_observer_frame_with_budget(
         debt,
         Vec::new(),
     );
-    let Some(mut total) = encoded_len(&empty) else {
+    // Measure with the fixed-size aoi_debug trailer present: the shipped
+    // frame carries it, so the budget must include it.
+    frame.aoi_debug = Some(ObserverAoiDebug::default());
+    let Some(mut total) = encoded_len(&frame) else {
         stats.replicate_us = u64::try_from(repl_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
         return stats;
     };
 
-    let mut records: Vec<ReplicationRecord> = Vec::new();
-    let mut commit_leaves: Vec<EntityId> = Vec::new();
-    let mut commit_enters: Vec<(EntityId, CommittedRevs)> = Vec::new();
-    let mut commit_updates: Vec<(EntityId, CommittedRevs)> = Vec::new();
-    let mut clear_pending: Vec<EntityId> = Vec::new();
-    let mut keep_pending: Vec<EntityId> = Vec::new();
+    // Reuse this observer's buffers; a lost scratch on an early return only
+    // costs a fresh allocation next tick.
+    let mut scratch = std::mem::take(&mut state.scratch);
+    scratch.clear();
+    let PublishScratch {
+        records,
+        commit_leaves,
+        commit_enters,
+        commit_updates,
+        clear_pending,
+        keep_pending,
+        ids,
+        ranked,
+    } = &mut scratch;
 
-    let mut leave_ids: Vec<EntityId> = state
-        .entities
-        .iter()
-        .filter_map(|(id, life)| matches!(life, Life::WantLeave { .. }).then_some(*id))
-        .collect();
-    leave_ids.sort_by_key(|id| (id.index(), id.generation()));
-    for id in leave_ids {
+    ids.extend(
+        state
+            .entities
+            .iter()
+            .filter_map(|(id, life)| matches!(life, Life::WantLeave { .. }).then_some(*id)),
+    );
+    ids.sort_by_key(|id| (id.index(), id.generation()));
+    for &id in ids.iter() {
+        if records.len() >= max_records {
+            break;
+        }
         let rec = ReplicationRecord::Leave {
             entity_id: to_wire_id(id),
         };
@@ -978,23 +1075,26 @@ pub fn publish_observer_frame_with_budget(
         stats.leaves = stats.leaves.saturating_add(1);
     }
 
-    let mut enter_ids: Vec<EntityId> = state
-        .entities
-        .iter()
-        .filter_map(|(id, life)| matches!(life, Life::WantEnter { .. }).then_some(*id))
-        .collect();
-    enter_ids.sort_by_key(|id| (u8::from(*id != observer), id.index(), id.generation()));
-    if !enter_ids.is_empty() {
-        let start = state.enter_cursor % enter_ids.len();
-        let rotated: Vec<EntityId> = enter_ids
+    ids.clear();
+    ids.extend(
+        state
+            .entities
             .iter()
-            .cycle()
-            .skip(start)
-            .take(enter_ids.len())
-            .copied()
-            .collect();
+            .filter_map(|(id, life)| matches!(life, Life::WantEnter { .. }).then_some(*id)),
+    );
+    ids.sort_by_key(|id| (u8::from(*id != observer), id.index(), id.generation()));
+    if !ids.is_empty() {
+        let n = ids.len();
+        let start = state.enter_cursor % n;
         let mut advanced = 0usize;
-        for id in rotated {
+        for k in 0..n {
+            // Enters carry no priority beyond the rotation order, so stop at
+            // the first one that does not fit instead of rebuilding and
+            // re-encoding every remaining Enter each tick.
+            if records.len() >= max_records || budget.saturating_sub(total) < min_record {
+                break;
+            }
+            let id = ids[(start + k) % n];
             advanced += 1;
             let Some(rec) = enter_record(world, id) else {
                 continue;
@@ -1003,7 +1103,7 @@ pub fn publish_observer_frame_with_budget(
                 continue;
             };
             if total + bytes.len() > budget {
-                continue;
+                break;
             }
             total += bytes.len();
             records.push(rec);
@@ -1038,10 +1138,10 @@ pub fn publish_observer_frame_with_budget(
         }
     }
 
-    let pending_ids: Vec<EntityId> = state.pending_update_ids.iter().copied().collect();
-    let mut ranked: Vec<(ReplicationPriority, EntityId, DomainEligibility)> = Vec::new();
-    let known_n = state.known_count() as u32;
-    for id in pending_ids {
+    ids.clear();
+    ids.extend(state.pending_update_ids.iter().copied());
+    let known_n = classified.known;
+    for &id in ids.iter() {
         stats.known_relationships_scanned = stats.known_relationships_scanned.saturating_add(1);
         let Some(Life::Known { revs: last, .. }) = state.entities.get(&id).copied() else {
             clear_pending.push(id);
@@ -1155,7 +1255,7 @@ pub fn publish_observer_frame_with_budget(
     });
     stats.policy_us = u64::try_from(policy_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
     encode_t0 = std::time::Instant::now();
-    for (_prio, id, allow) in ranked {
+    for &(_prio, id, allow) in ranked.iter() {
         let Some(Life::Known { revs: last, .. }) = state.entities.get(&id).copied() else {
             clear_pending.push(id);
             continue;
@@ -1170,41 +1270,42 @@ pub fn publish_observer_frame_with_budget(
             clear_pending.push(id);
             continue;
         };
-        stats.serialize_attempts = stats.serialize_attempts.saturating_add(1);
-        let Ok(bytes) = encode_replication_record(&rec) else {
-            keep_pending.push(id);
-            continue;
+        // Frame full (record cap, or no record of any kind can fit): defer
+        // without encoding. Silent catch-ups above still commit; a smaller
+        // lower-priority update can still fill space a larger one could not.
+        let exhausted = records.len() >= max_records || budget.saturating_sub(total) < min_record;
+        let bytes = if exhausted {
+            None
+        } else {
+            stats.serialize_attempts = stats.serialize_attempts.saturating_add(1);
+            let Ok(bytes) = encode_replication_record(&rec) else {
+                keep_pending.push(id);
+                continue;
+            };
+            Some(bytes.len())
         };
-        if total + bytes.len() > budget {
+        let Some(len) = bytes.filter(|len| total + len <= budget) else {
             stats.budget_deferred_updates = stats.budget_deferred_updates.saturating_add(1);
             stats.priority_deferred = stats.priority_deferred.saturating_add(1);
             keep_pending.push(id);
             continue;
-        }
-        total += bytes.len();
+        };
+        total += len;
         records.push(rec);
         commit_updates.push((id, reconcile.next));
         clear_pending.push(id);
         stats.updates = stats.updates.saturating_add(1);
     }
 
-    let mut frame = header_frame(
-        sequence,
-        tick,
-        observer,
-        world,
-        state.epoch,
-        input_epoch,
-        ack,
-        debt,
-        records,
-    );
+    frame.records = std::mem::take(records);
     frame.aoi_debug = Some(ObserverAoiDebug {
         candidates: u16::try_from(stats.candidates).unwrap_or(u16::MAX),
-        known: u16::try_from(state.known_count()).unwrap_or(u16::MAX),
-        want_enter: u16::try_from(state.want_enter_count()).unwrap_or(u16::MAX),
-        want_leave: u16::try_from(state.want_leave_count()).unwrap_or(u16::MAX),
+        known: u16::try_from(classified.known).unwrap_or(u16::MAX),
+        want_enter: u16::try_from(classified.want_enter).unwrap_or(u16::MAX),
+        want_leave: u16::try_from(classified.want_leave).unwrap_or(u16::MAX),
     });
+    // `encode_replication_frame` enforces the record cap and the 8192 byte
+    // wall, so the payload is valid for `encode_gameplay_frame` at write time.
     let Ok(payload) = encode_replication_frame(&frame) else {
         stats.encode_us = stats
             .encode_us
@@ -1212,13 +1313,11 @@ pub fn publish_observer_frame_with_budget(
         stats.replicate_us = u64::try_from(repl_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
         return stats;
     };
-    if encode_gameplay_frame(&payload).is_err() {
-        stats.encode_us = stats
-            .encode_us
-            .saturating_add(u64::try_from(encode_t0.elapsed().as_micros()).unwrap_or(u64::MAX));
-        stats.replicate_us = u64::try_from(repl_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
-        return stats;
-    }
+    debug_assert_eq!(
+        payload.len(),
+        total,
+        "frame size accounting drifted from codec"
+    );
     stats.encode_us = stats
         .encode_us
         .saturating_add(u64::try_from(encode_t0.elapsed().as_micros()).unwrap_or(u64::MAX));
@@ -1241,14 +1340,14 @@ pub fn publish_observer_frame_with_budget(
     // Phase 7.5A: keep enqueue Instant open through post-push Known/Leave/pending
     // commit so detail-mode remainder does not absorb that handoff work.
 
-    for id in commit_leaves {
+    for &id in commit_leaves.iter() {
         fanout.remove_known(observer, id);
         state.pending_update_ids.remove(&id);
         state.entities.remove(&id);
         state.known_dead.remove(&id);
         state.last_leave_tick.insert(id, tick);
     }
-    for (id, revs) in commit_enters {
+    for &(id, revs) in commit_enters.iter() {
         if state
             .last_leave_tick
             .get(&id)
@@ -1270,7 +1369,7 @@ pub fn publish_observer_frame_with_budget(
         }
         fanout.insert_known(observer, id);
     }
-    for (id, next) in commit_updates {
+    for &(id, next) in commit_updates.iter() {
         if let Some(Life::Known { since_tick, .. }) = state.entities.get(&id).copied() {
             state.entities.insert(
                 id,
@@ -1298,20 +1397,19 @@ pub fn publish_observer_frame_with_budget(
             }
         }
     }
-    for id in clear_pending {
-        state.pending_update_ids.remove(&id);
+    for id in clear_pending.iter() {
+        state.pending_update_ids.remove(id);
     }
-    for id in keep_pending {
+    for &id in keep_pending.iter() {
         state.pending_update_ids.insert(id);
     }
-    stats.pending = state
-        .entities
-        .values()
-        .filter(|l| !matches!(l, Life::Known { .. }))
-        .count() as u32;
-    stats.known = state.known_count() as u32;
+    *records = std::mem::take(&mut frame.records);
+    state.scratch = scratch;
+    let after = state.life_counts(tick);
+    stats.pending = after.want_enter.saturating_add(after.want_leave);
+    stats.known = after.known;
     stats.queue_depth = pipe.len() as u32;
-    stats.oldest_pending_ticks = state.oldest_pending_age(tick);
+    stats.oldest_pending_ticks = after.oldest_pending_ticks;
     stats.enqueue_us = u64::try_from(enqueue_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
     stats.replicate_us = u64::try_from(repl_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
     stats
@@ -3036,5 +3134,226 @@ mod tests {
             panic!("re-enter must carry current equipment, got {rec:?}");
         };
         assert_eq!(eq.get(EquipmentSlot::Weapon as u8), Some(sword));
+    }
+
+    /// Observer plus `n` remote players packed inside the observer's enter rect.
+    fn crowd(n: usize) -> (World, EntityId, Vec<EntityId>) {
+        let mut world = World::footnote_test_stage();
+        if let Some(id) = world.player_id() {
+            world.despawn(id);
+        }
+        let floor = world.iter_platforms().next().expect("floor");
+        let top = floor.top_surface();
+        let x0 = purgatory_simulation::FOOTNOTE_SPAWN_X;
+        let (t, s) = PlayerState::standing_on_at(floor.id, top, x0);
+        let observer = world.spawn_player(t, s);
+        let remotes = (0..n)
+            .map(|i| {
+                let (t, s) =
+                    PlayerState::standing_on_at(floor.id, top, x0 + 0.01 * (i as f32 + 1.0));
+                world.spawn_player(t, s)
+            })
+            .collect();
+        (world, observer, remotes)
+    }
+
+    /// Publish until every remote is Known. Every produced frame must decode.
+    fn enter_all(
+        world: &mut World,
+        state: &mut ObserverReplicationState,
+        pipe: &ReplicationPipe,
+        fanout: &mut InterestFanoutIndex,
+        observer: EntityId,
+        remotes: &[EntityId],
+    ) -> u32 {
+        let mut seq = 0u32;
+        while remotes.iter().any(|id| !state.is_known(*id)) {
+            seq += 1;
+            assert!(seq <= 32, "crowd failed to enter within 32 frames");
+            publish_budget(
+                state,
+                pipe,
+                world,
+                fanout,
+                observer,
+                seq,
+                u64::from(seq),
+                MAX_GAMEPLAY_SNAPSHOT_BYTES as usize,
+            );
+            let queued = pipe.pop().expect("enter frame must encode and enqueue");
+            let frame = decode_replication_frame(&queued.payload).expect("decode");
+            assert!(frame.records.len() <= usize::from(MAX_ENTITIES_PER_SNAPSHOT));
+        }
+        seq
+    }
+
+    #[test]
+    fn leave_burst_beyond_record_cap_ships_across_frames() {
+        // 300 Leave records are 300 * 9 bytes: well inside the 4096 byte budget
+        // but above the 256-record codec cap. The frame must split by record
+        // count instead of failing to encode (which commits nothing, forever).
+        let n = usize::from(MAX_ENTITIES_PER_SNAPSHOT) + 44;
+        let (mut world, observer, remotes) = crowd(n);
+        let (pipe, _rx) = ReplicationPipe::new();
+        let mut state = ObserverReplicationState::new();
+        let mut fanout = InterestFanoutIndex::new();
+        let mut seq = enter_all(
+            &mut world,
+            &mut state,
+            &pipe,
+            &mut fanout,
+            observer,
+            &remotes,
+        );
+
+        let mut t = world.transform_of(observer).unwrap();
+        t.position[0] = world.bounds().max_x - 0.4;
+        world.set_transform(observer, t);
+        let mut left = HashSet::new();
+        for _ in 0..8 {
+            seq += 1;
+            let stats = publish_budget(
+                &mut state,
+                &pipe,
+                &mut world,
+                &mut fanout,
+                observer,
+                seq,
+                u64::from(seq),
+                REPLICATION_FRAME_BUDGET_BYTES,
+            );
+            assert_eq!(stats.frame_encoded, 1, "leave frame must encode");
+            let queued = pipe.pop().expect("leave frame must enqueue");
+            let frame = decode_replication_frame(&queued.payload).expect("decode");
+            assert!(frame.records.len() <= usize::from(MAX_ENTITIES_PER_SNAPSHOT));
+            for rec in &frame.records {
+                if let ReplicationRecord::Leave { entity_id } = rec {
+                    left.insert(from_wire_id(*entity_id));
+                }
+            }
+            if remotes.iter().all(|id| left.contains(id)) {
+                break;
+            }
+        }
+        assert!(
+            remotes.iter().all(|id| left.contains(id)),
+            "every remote must eventually Leave, got {} of {n}",
+            left.len()
+        );
+        assert!(remotes.iter().all(|id| !state.is_known(*id)));
+        assert_eq!(state.want_leave_count(), 0);
+    }
+
+    #[test]
+    fn update_burst_beyond_record_cap_ships_across_frames() {
+        // 300 transform Updates (~26 bytes each) fit the 8192 byte wall but not
+        // the 256-record cap.
+        let n = usize::from(MAX_ENTITIES_PER_SNAPSHOT) + 44;
+        let (mut world, observer, remotes) = crowd(n);
+        let (pipe, _rx) = ReplicationPipe::new();
+        let mut state = ObserverReplicationState::new();
+        let mut fanout = InterestFanoutIndex::new();
+        let mut seq = enter_all(
+            &mut world,
+            &mut state,
+            &pipe,
+            &mut fanout,
+            observer,
+            &remotes,
+        );
+
+        for id in &remotes {
+            let mut t = world.transform_of(*id).unwrap();
+            t.position[1] += 0.1;
+            world.set_transform(*id, t);
+        }
+        let mut updated = HashSet::new();
+        for _ in 0..4 {
+            seq += 1;
+            let stats = publish_budget(
+                &mut state,
+                &pipe,
+                &mut world,
+                &mut fanout,
+                observer,
+                seq,
+                u64::from(seq),
+                MAX_GAMEPLAY_SNAPSHOT_BYTES as usize,
+            );
+            assert_eq!(stats.frame_encoded, 1, "update frame must encode");
+            let queued = pipe.pop().expect("update frame must enqueue");
+            let frame = decode_replication_frame(&queued.payload).expect("decode");
+            assert!(frame.records.len() <= usize::from(MAX_ENTITIES_PER_SNAPSHOT));
+            for rec in &frame.records {
+                if let ReplicationRecord::Update { entity_id, .. } = rec {
+                    updated.insert(from_wire_id(*entity_id));
+                }
+            }
+        }
+        assert!(
+            remotes.iter().all(|id| updated.contains(id)),
+            "every moved remote must eventually Update, got {} of {n}",
+            updated.len()
+        );
+        for id in &remotes {
+            let committed = state.committed_revs(*id).expect("known");
+            assert_eq!(
+                committed.transform,
+                world.domain_revs_of(*id).unwrap().transform,
+                "committed transform rev must catch up for {id:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn encoded_payload_never_exceeds_soft_budget() {
+        // The aoi_debug trailer is part of the encoded frame. If the budget
+        // check ignores it, a frame filled to the 8192 wall fails to encode.
+        let (mut world, observer, remotes) = crowd(64);
+        for budget in 512..=640 {
+            let (pipe, _rx) = ReplicationPipe::new();
+            let mut state = ObserverReplicationState::new();
+            let mut fanout = InterestFanoutIndex::new();
+            let stats = publish_budget(
+                &mut state,
+                &pipe,
+                &mut world,
+                &mut fanout,
+                observer,
+                1,
+                1,
+                budget,
+            );
+            assert_eq!(stats.frame_encoded, 1);
+            assert!(
+                stats.bytes as usize <= budget,
+                "payload {} exceeds soft budget {budget}",
+                stats.bytes
+            );
+        }
+        let _ = remotes;
+    }
+
+    #[test]
+    fn frame_budget_override_parses_and_clamps() {
+        assert_eq!(
+            parse_frame_budget_base(None),
+            REPLICATION_FRAME_BUDGET_BYTES
+        );
+        assert_eq!(
+            parse_frame_budget_base(Some("junk")),
+            REPLICATION_FRAME_BUDGET_BYTES
+        );
+        assert_eq!(parse_frame_budget_base(Some(" 1024 ")), 1024);
+        assert_eq!(parse_frame_budget_base(Some("1")), 512);
+        assert_eq!(
+            parse_frame_budget_base(Some("999999")),
+            MAX_GAMEPLAY_SNAPSHOT_BYTES as usize
+        );
+        // Cached: repeated calls agree.
+        assert_eq!(
+            replication_frame_budget_base(),
+            replication_frame_budget_base()
+        );
     }
 }
