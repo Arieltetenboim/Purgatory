@@ -4,10 +4,31 @@ on:
   push:
     branches: [ "master" ]
   pull_request:
-    branches: [ "master" ]
+    branches: [ "DEV", "master" ]
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      profiles: ${{ steps.pick.outputs.profiles }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - id: pick
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          TARGET: ${{ github.base_ref }}
+        run: |
+          profiles=full
+          if [[ "$TARGET" == DEV ]]; then
+            profiles=$(node scripts/ci-gates.mjs "$BASE_SHA") || profiles=full
+          fi
+          echo "profiles=$profiles" >> "$GITHUB_OUTPUT"
+          echo "Selected gates: $profiles"
+
   quality:
+    needs: plan
     name: PURGATORY quality gate
     runs-on: ubuntu-latest
     steps:
@@ -34,10 +55,16 @@ jobs:
       - name: Make scripts executable
         run: chmod +x ./scripts/check.sh
 
-      - name: Run PURGATORY canonical quality gate
-        run: ./scripts/check.sh
+      - name: Run selected quality gates
+        env:
+          PROFILES: ${{ needs.plan.outputs.profiles }}
+        run: |
+          read -ra selected <<< "$PROFILES"
+          ./scripts/check.sh "${selected[@]}"
 
   postgres_12a:
+    needs: plan
+    if: needs.plan.outputs.profiles == 'full'
     name: PostgreSQL 12A, 12B, and 12C tests
     runs-on: ubuntu-latest
     services:
@@ -78,11 +105,5 @@ jobs:
       - name: Install Rust toolchain and components
         run: rustup show
 
-      - name: Run PostgreSQL 12A and 12B integration tests
-        run: cargo test -p purgatory-persistence --lib postgres_tests -- --ignored --nocapture --test-threads=1
-
-      - name: Run PostgreSQL 12C gameplay command tests
-        run: cargo test -p purgatory-server --bin purgatory-server postgres_12c -- --ignored --nocapture --test-threads=1
-
-      - name: Run PostgreSQL server process startup tests
-        run: cargo test -p purgatory-server --test postgres_startup -- --ignored --nocapture --test-threads=1
+      - name: Run database integration profile
+        run: bash scripts/check.sh postgres

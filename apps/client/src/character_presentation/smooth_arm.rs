@@ -1606,12 +1606,14 @@ mod tests {
     }
 
     #[test]
-    fn selected_density_raster_matches_the_dense_art() {
+    #[ignore = "exports PNG pairs for visual comparison through the character-visual gate"]
+    fn export_character_density_comparison() {
         let dense = super::arm(SmoothSurface::Skin);
         let selected =
             super::resample_arm(dense, super::PRESENTATION_COLS, super::PRESENTATION_ROWS);
-        let dir = "/opt/cursor/artifacts/character-density";
-        std::fs::create_dir_all(dir).unwrap();
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/quality/character-density");
+        std::fs::create_dir_all(&dir).unwrap();
         for (name, degrees, preview, px_per_wu) in [
             ("gameplay_bind", 0.0_f32, 1.15_f32, 720.0 / 13.0),
             ("gameplay_elbow90", 90.0, 1.15, 720.0 / 13.0),
@@ -1649,14 +1651,14 @@ mod tests {
                 &dense.indices,
                 &dense.image,
                 px_per_wu,
-                &format!("{dir}/{name}_dense.png"),
+                &dir.join(format!("{name}_dense.png")),
             );
             paint_mesh(
                 &coarse.samples,
                 &selected.arm.indices,
                 &dense.image,
                 px_per_wu,
-                &format!("{dir}/{name}_5x33.png"),
+                &dir.join(format!("{name}_selected.png")),
             );
         }
     }
@@ -1666,7 +1668,7 @@ mod tests {
         indices: &[u16],
         texture: &image::RgbaImage,
         px_per_wu: f32,
-        path: &str,
+        path: &std::path::Path,
     ) {
         let mut min_x = f32::MAX;
         let mut min_y = f32::MAX;

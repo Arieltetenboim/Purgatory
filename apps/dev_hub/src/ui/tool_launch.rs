@@ -106,12 +106,18 @@ pub(crate) fn launch_character_lab() -> Result<(), String> {
     }
 }
 
-pub(crate) fn launch_quality_gate() -> Result<(), String> {
+pub(crate) fn launch_quality_gate(profile: &str) -> Result<(), String> {
     let root = workspace_root()?;
     let script = root.join("scripts").join("check.ps1");
     let log_path = root.join("logs").join("dev-tools").join("quality-gate.log");
 
-    match launch_hidden_powershell(&root, &script, &[], "quality-gate.log", LogMode::Truncate) {
+    match launch_hidden_powershell(
+        &root,
+        &script,
+        &[profile],
+        "quality-gate.log",
+        LogMode::Truncate,
+    ) {
         Ok(()) => Ok(()),
         Err(err) => {
             record_quality_gate_launch_failure(&log_path, &err);

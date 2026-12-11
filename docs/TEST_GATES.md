@@ -1,6 +1,41 @@
 # Test gates
 
-Current-status reading rule: this file preserves historical gate entries with the status that was true when they were recorded. For current project sequencing use [`README.md`](README.md), [`ROADMAP.md`](ROADMAP.md), and root `PHASE`.
+## Choosing a gate
+
+For a local edit, select the profile covering the changed owner. Combine profiles when a change crosses owners. Use `full` before integrating changes to shared interfaces, workspace dependencies, or gate infrastructure. A bare command retains the full integration run. Pull requests to DEV select profiles for recognized character-client or standalone tool paths. A mixed change includes all matching profiles. Any unclassified path selects full integration plus PostgreSQL. Pull requests to master and pushes to master always run both integration jobs.
+
+```powershell
+./scripts/check.ps1 --list
+./scripts/check.ps1 --plan character
+./scripts/check.ps1 character-lab
+./scripts/check.ps1 character items
+```
+
+On Linux or macOS use `./scripts/check.sh` with the same arguments. On Windows the Developer Hub Dashboard's **Quality Gate** menu runs a single profile and shows its planned steps. The CLI accepts multiple profiles and runs each shared step once. Node.js runs the catalog, Cargo runs Rust steps, and Python 3 runs the Python suites. Python discovery and filtered Rust runs fail when they execute zero tests.
+
+| Profile | Choose it for |
+| --- | --- |
+| `character-lab` | Character Lab assembly, atlas generation, template conversion and preview/export parity. Fast JavaScript-only check. |
+| `character` | Rig, animation, Animation Lab, character presentation, client character assets and skeleton debugging. Includes Character Lab. Inspect the in-game result for art or pose changes. |
+| `character-visual` | Export five dense/selected arm raster pairs to `target/quality/character-density/` for visual review. Export success confirms file generation. The regular character gate tests numeric mesh and texture-coordinate tolerances. |
+| `assets` | Asset Slicer geometry and export. Combine with `character` when a change affects both tools. |
+| `items`, `mobs`, `npcs` | Item Lab and Mob Lab include their shared drop chart. NPC Lab checks its own authoring, pools and preview. Add `content` for changed authored files. |
+| `gameplay`, `network`, `persistence` | Simulation and server, protocol and network consumers, or offline storage and server tests respectively. For changes to wire behavior in the client, also select `client`. |
+| `client`, `hub`, `maps` | Entire client, Developer Hub and dev runtime, or Map Lab. |
+| `content`, `load` | Content schema plus validation of repository data, or offline load-report analysis. Plot coverage requires Matplotlib. |
+| `full` | Workspace formatting, default-feature compilation, strict all-feature Clippy, all regular Cargo tests, authoring suites, load-report tests and content validation. |
+| `postgres` | Storage, durable gameplay commands and real server startup. Requires a disposable test database in `PURGATORY_TEST_DATABASE_URL` and a free UDP port 5001 for the real server startup check. |
+| `network-soak` | Extended localhost server churn and client shutdown tests. Existing network soak scripts delegate to this profile. |
+
+**Performance and manual checks.** Run `scripts/phase_78_gate.ps1` for release-mode capacity or replication-budget changes. It owns workload selection, thresholds and baseline handling. GPU captures and visual review remain explicit checks. A character placement change may need Character Lab, the client and a visual check; an equipment persistence change calls for gameplay, persistence and PostgreSQL.
+
+**Audit decisions.** Formatting, default-feature compilation and all-feature lint cover different configurations. Workspace tests check behavior and the content validator checks authored inputs. Retain these steps for integration. Run the previously omitted Character Lab, Asset Slicer, NPC Lab and load-analysis suites in their own profiles and in full. Scope extended network runs to the relevant ignored network tests. Treat rest-pose coordinates as editable data and test inherited rotation with an explicit rotated fixture.
+
+The executable catalog is [quality-gates.json](../scripts/quality-gates.json). Use `--plan` to inspect the selected steps without running them.
+
+## Historical evidence
+
+The dated entries below record results at their original revisions. For the current phase, see the root [PHASE](../PHASE) and [roadmap](ROADMAP.md).
 
 ## 2026-10-03 — editable-content fixture regression repair
 
