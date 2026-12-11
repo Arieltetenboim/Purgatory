@@ -36,6 +36,9 @@ pub struct ServerNetStats {
     pub input_queue_overflow: AtomicU64,
     pub input_invalid: AtomicU64,
     pub input_rate_limited: AtomicU64,
+    /// Input updates that found their connection's mailbox full and waited
+    /// in the connection task (Phase 1, review M6). Nothing is dropped.
+    pub input_mailbox_stalls: AtomicU64,
     pub input_handoff_dropped: AtomicU64,
     pub input_queue_current: AtomicU64,
     pub input_queue_max: AtomicU64,

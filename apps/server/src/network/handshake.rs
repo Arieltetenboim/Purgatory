@@ -19,7 +19,7 @@ use super::abuse::{
 };
 use super::connection_lifecycle::ConnectionLifecycleBook;
 use super::gameplay::EnterError;
-use super::gameplay::GameplayTx;
+use super::gameplay::{GameplayTx, InputUpdate};
 use super::network_pressure::NetworkPressureBook;
 use super::replication::ReplicationPipe;
 use super::session::{ConnectionSession, SessionLease};
@@ -842,6 +842,39 @@ async fn finish_logout_within(
     }
 }
 
+/// Result of handing one input update to the connection's mailbox.
+enum InputHandoff {
+    Sent,
+    /// The mailbox is full. The caller keeps the update and stops reading
+    /// control messages until [`reserve_input`] gives it a slot, so order is
+    /// kept and nothing is dropped.
+    Stashed(InputUpdate),
+    Closed,
+}
+
+fn hand_off_input(tx: &GameplayTx, update: InputUpdate, stats: &ServerNetStats) -> InputHandoff {
+    match tx.input.try_send(update) {
+        Ok(()) => InputHandoff::Sent,
+        Err(tokio::sync::mpsc::error::TrySendError::Full(update)) => {
+            stats
+                .input_mailbox_stalls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            InputHandoff::Stashed(update)
+        }
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => InputHandoff::Closed,
+    }
+}
+
+/// A slot in this connection's input mailbox; never resolves without one.
+async fn reserve_input(
+    tx: Option<&GameplayTx>,
+) -> Option<tokio::sync::mpsc::Permit<'_, InputUpdate>> {
+    match tx {
+        Some(tx) => tx.input.reserve().await.ok(),
+        None => std::future::pending().await,
+    }
+}
+
 async fn serve_connection(live: LiveSession) {
     let LiveSession {
         connection,
@@ -874,6 +907,18 @@ async fn serve_connection(live: LiveSession) {
     let mut snap_send = None;
     let mut uni_opened = !want_uni;
     let mut control_reader = ControlReader::spawn(recv, stats.clone());
+    // Phase 1 (review M6): this connection's gameplay input goes to its own
+    // mailbox. Input and HeldCancel are handed over without waiting; when
+    // the mailbox is full the update waits in `input_stash` and the control
+    // reader pauses, while datagrams and replication writes keep flowing.
+    let gameplay = match gameplay {
+        Some(shared) => match shared.with_connection_mailbox(id).await {
+            Some(own) => Some(own),
+            None => return,
+        },
+        None => None,
+    };
+    let mut input_stash: Option<InputUpdate> = None;
     loop {
         tokio::select! {
             biased;
@@ -935,7 +980,14 @@ async fn serve_connection(live: LiveSession) {
                 snap_send = s.ok();
                 uni_opened = true;
             }
-            control = control_reader.next() => {
+            permit = reserve_input(gameplay.as_ref()), if input_stash.is_some() => {
+                match (permit, input_stash.take()) {
+                    (Some(permit), Some(update)) => permit.send(update),
+                    // Receiver gone (sim shutdown) — not a capacity drop.
+                    _ => break,
+                }
+            }
+            control = control_reader.next(), if input_stash.is_none() => {
                 match control {
                     Ok(ClientControl::EnterCharacter { character_id }) => {
                         use purgatory_protocol::CharacterEnterRejection as R;
@@ -1071,11 +1123,17 @@ async fn serve_connection(live: LiveSession) {
                             stats
                                 .input_received
                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if let Some(tx) = &gameplay
-                                && !tx.send_input(id, command).await
-                            {
-                                // Receiver gone (sim shutdown) — not a capacity drop.
-                                break;
+                            if let Some(tx) = &gameplay {
+                                let update = InputUpdate::Command {
+                                    connection_id: id,
+                                    command,
+                                };
+                                match hand_off_input(tx, update, &stats) {
+                                    InputHandoff::Sent => {}
+                                    InputHandoff::Stashed(update) => input_stash = Some(update),
+                                    // Receiver gone (sim shutdown) — not a capacity drop.
+                                    InputHandoff::Closed => break,
+                                }
                             }
                         }
                     },
@@ -1099,10 +1157,13 @@ async fn serve_connection(live: LiveSession) {
                             stats
                                 .input_received
                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if let Some(tx) = &gameplay
-                                && !tx.send_held_cancel(id).await
-                            {
-                                break;
+                            if let Some(tx) = &gameplay {
+                                let update = InputUpdate::HeldCancel { connection_id: id };
+                                match hand_off_input(tx, update, &stats) {
+                                    InputHandoff::Sent => {}
+                                    InputHandoff::Stashed(update) => input_stash = Some(update),
+                                    InputHandoff::Closed => break,
+                                }
                             }
                         }
                     },
@@ -2554,5 +2615,81 @@ mod logout_wait {
             "the deferred detach applies once the command settles"
         );
         worker.shutdown(Duration::from_secs(2), None).await;
+    }
+}
+
+/// Phase 1 (review M6): input hand-off never waits inside the select loop.
+#[cfg(test)]
+mod input_handoff {
+    use purgatory_protocol::ConnectionId;
+
+    use super::{InputHandoff, hand_off_input, reserve_input};
+    use crate::network::gameplay::{GameplayTx, InputUpdate};
+    use crate::network::stats::ServerNetStats;
+
+    fn tx_with_capacity(cap: usize) -> (GameplayTx, tokio::sync::mpsc::Receiver<InputUpdate>) {
+        let (lifecycle, _life_rx) = tokio::sync::mpsc::channel(1);
+        let (input, rx) = tokio::sync::mpsc::channel(cap);
+        (GameplayTx { lifecycle, input }, rx)
+    }
+
+    fn cancel() -> InputUpdate {
+        InputUpdate::HeldCancel {
+            connection_id: ConnectionId::from_raw(5),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_full_mailbox_stashes_instead_of_waiting_or_dropping() {
+        let stats = ServerNetStats::default();
+        let (tx, mut rx) = tx_with_capacity(1);
+        assert!(matches!(
+            hand_off_input(&tx, cancel(), &stats),
+            InputHandoff::Sent
+        ));
+        let InputHandoff::Stashed(kept) = hand_off_input(&tx, cancel(), &stats) else {
+            panic!("a full mailbox must hand the update back");
+        };
+        assert_eq!(
+            stats
+                .input_mailbox_stalls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+
+        // The reserve arm resolves only once the owner makes room.
+        let mut reserve = Box::pin(reserve_input(Some(&tx)));
+        assert!(futures_poll_once(reserve.as_mut()).await.is_none());
+        let _ = rx.recv().await;
+        let permit = reserve.await.expect("slot after drain");
+        permit.send(kept);
+        assert!(matches!(
+            rx.recv().await,
+            Some(InputUpdate::HeldCancel { .. })
+        ));
+
+        drop(rx);
+        assert!(matches!(
+            hand_off_input(&tx, cancel(), &stats),
+            InputHandoff::Closed
+        ));
+    }
+
+    #[tokio::test]
+    async fn without_gameplay_the_reserve_arm_never_fires() {
+        let mut reserve = Box::pin(reserve_input(None));
+        assert!(futures_poll_once(reserve.as_mut()).await.is_none());
+    }
+
+    /// Poll a future once; `Some` if it finished.
+    async fn futures_poll_once<F: std::future::Future + Unpin>(fut: F) -> Option<F::Output> {
+        let mut fut = fut;
+        std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(match std::pin::Pin::new(&mut fut).poll(cx) {
+                std::task::Poll::Ready(v) => Some(v),
+                std::task::Poll::Pending => None,
+            })
+        })
+        .await
     }
 }

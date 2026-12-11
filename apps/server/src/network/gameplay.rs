@@ -675,6 +675,10 @@ pub struct GameplayOwner {
     loot_manifested: u64,
     loot_allocation_deferred: u64,
     loot_abandoned: u64,
+    /// Per-connection input mailboxes (Phase 1, review M6), drained after the
+    /// shared input queue in connection-id order. A mailbox goes away when
+    /// its connection drops the last sender.
+    input_mailboxes: BTreeMap<ConnectionId, tokio::sync::mpsc::Receiver<InputUpdate>>,
 }
 
 /// Ordinary ground stays visible for 200 seconds. Monster loot is exclusive to
@@ -778,6 +782,12 @@ pub enum EnterError {
 }
 
 pub enum LifecycleCmd {
+    /// Hand the owner this connection's input mailbox (Phase 1, review M6).
+    /// Sent before any input, on the same FIFO as Attach and Enter.
+    BindInput {
+        connection_id: ConnectionId,
+        input: tokio::sync::mpsc::Receiver<InputUpdate>,
+    },
     Attach {
         connection_id: ConnectionId,
         replication: Option<ReplicationPipe>,
@@ -992,7 +1002,30 @@ pub struct GameplayTx {
     pub input: tokio::sync::mpsc::Sender<InputUpdate>,
 }
 
+/// Capacity of one connection's input mailbox (Phase 1, review M6). The
+/// owner drains every mailbox each tick, so a client within its input rate
+/// limit never fills it unless the tick stalls.
+pub const CONNECTION_INPUT_MAILBOX_CAP: usize = 64;
+
 impl GameplayTx {
+    /// Bind a fresh input mailbox for `connection_id` and return senders that
+    /// route this connection's input there instead of the shared queue.
+    /// `None` when the owner is gone.
+    pub async fn with_connection_mailbox(&self, connection_id: ConnectionId) -> Option<Self> {
+        let (input, rx) = tokio::sync::mpsc::channel(CONNECTION_INPUT_MAILBOX_CAP);
+        self.lifecycle
+            .send(LifecycleCmd::BindInput {
+                connection_id,
+                input: rx,
+            })
+            .await
+            .ok()?;
+        Some(Self {
+            lifecycle: self.lifecycle.clone(),
+            input,
+        })
+    }
+
     #[allow(dead_code)]
     pub fn attach(&self, connection_id: ConnectionId) {
         self.attach_with_snapshots(connection_id, None, None);
@@ -1192,7 +1225,8 @@ impl GameplayTx {
             .is_ok()
     }
 
-    /// Non-blocking probe (tests / diagnostics). Production path uses [`Self::send_input`].
+    /// Non-blocking probe (tests / diagnostics). Production goes through
+    /// `handshake::hand_off_input` on the connection's own mailbox.
     #[allow(dead_code)]
     pub fn try_input(&self, connection_id: ConnectionId, command: InputCommand) -> bool {
         self.input
@@ -1210,25 +1244,12 @@ impl GameplayTx {
             .is_ok()
     }
 
-    /// Authoritative gameplay input must not be silently discarded: sequences are
-    /// contiguous and `jump_pressed` is an edge. Await backpressure instead of
-    /// `try_send` drop (which would open a Gap and soft-brick the session).
-    pub async fn send_input(&self, connection_id: ConnectionId, command: InputCommand) -> bool {
-        self.input
-            .send(InputUpdate::Command {
-                connection_id,
-                command,
-            })
-            .await
-            .is_ok()
-    }
-
-    pub async fn send_held_cancel(&self, connection_id: ConnectionId) -> bool {
-        self.input
-            .send(InputUpdate::HeldCancel { connection_id })
-            .await
-            .is_ok()
-    }
+    // Authoritative gameplay input must not be silently discarded: sequences
+    // are contiguous and `jump_pressed` is an edge. The connection task hands
+    // Input and HeldCancel to its own mailbox with `try_send` and, when that
+    // mailbox is full, keeps the update and pauses its control reader instead
+    // of dropping it or awaiting inside its select loop (Phase 1, review M6;
+    // `handshake::hand_off_input`).
 
     pub async fn send_interact_open(
         &self,
@@ -1661,6 +1682,7 @@ impl GameplayOwner {
             loot_manifested: 0,
             loot_allocation_deferred: 0,
             loot_abandoned: 0,
+            input_mailboxes: BTreeMap::new(),
         }
     }
 
@@ -3101,6 +3123,12 @@ impl GameplayOwner {
     ) {
         while let Ok(cmd) = lifecycle.try_recv() {
             match cmd {
+                LifecycleCmd::BindInput {
+                    connection_id,
+                    input,
+                } => {
+                    self.input_mailboxes.insert(connection_id, input);
+                }
                 LifecycleCmd::Attach {
                     connection_id,
                     replication,
@@ -3221,6 +3249,38 @@ impl GameplayOwner {
         while let Ok(update) = input.try_recv() {
             let _ = self.apply_input(update);
         }
+        self.drain_input_mailboxes();
+    }
+
+    /// Apply everything queued in each connection's mailbox. A mailbox holds
+    /// at most [`CONNECTION_INPUT_MAILBOX_CAP`] updates, so one connection's
+    /// share of a tick is bounded, and a full mailbox stalls only that
+    /// connection's control reader, never another connection or any
+    /// connection's outbound replication.
+    fn drain_input_mailboxes(&mut self) {
+        let mut mailboxes = std::mem::take(&mut self.input_mailboxes);
+        mailboxes.retain(|_, rx| {
+            loop {
+                match rx.try_recv() {
+                    Ok(update) => {
+                        let _ = self.apply_input(update);
+                    }
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break true,
+                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break false,
+                }
+            }
+        });
+        // A BindInput applied during this drain cannot exist (lifecycle is
+        // drained first), so nothing in `self.input_mailboxes` is lost here.
+        debug_assert!(self.input_mailboxes.is_empty());
+        self.input_mailboxes = mailboxes;
+    }
+
+    /// Number of bound input mailboxes (tests).
+    #[cfg(test)]
+    #[must_use]
+    pub fn input_mailbox_count(&self) -> usize {
+        self.input_mailboxes.len()
     }
 
     /// 6G.6 capacity artifact: interest-invalidation locality snapshot.
@@ -5878,6 +5938,58 @@ mod tests {
             down_held: down,
             portal_held: false,
         }
+    }
+
+    /// Phase 1 (review M6): a connection's mailbox is bound on the lifecycle
+    /// queue, drained every tick, and dropped once the connection's senders go.
+    #[tokio::test]
+    async fn connection_input_mailbox_is_drained_and_released() {
+        let (shared, mut life_rx, mut input_rx) = gameplay_channels(8, 8);
+        let mut owner = GameplayOwner::new();
+        let id = ConnectionId::from_raw(41);
+        owner.attach(id);
+        let own = shared
+            .with_connection_mailbox(id)
+            .await
+            .expect("owner alive");
+        for seq in 1..=3 {
+            own.input
+                .try_send(InputUpdate::Command {
+                    connection_id: id,
+                    command: cmd(seq, MoveAxis::Right, false, false),
+                })
+                .expect("mailbox has room");
+        }
+        let accepted_before = owner.input_accepted;
+        owner.drain(&mut life_rx, &mut input_rx);
+        assert_eq!(owner.input_mailbox_count(), 1);
+        assert_eq!(owner.input_accepted, accepted_before + 3);
+        assert_eq!(own.input.capacity(), CONNECTION_INPUT_MAILBOX_CAP);
+
+        // Another connection's full mailbox does not hold this one up.
+        let other = ConnectionId::from_raw(42);
+        owner.attach(other);
+        let flood = shared.with_connection_mailbox(other).await.unwrap();
+        while flood
+            .input
+            .try_send(InputUpdate::HeldCancel {
+                connection_id: other,
+            })
+            .is_ok()
+        {}
+        own.input
+            .try_send(InputUpdate::Command {
+                connection_id: id,
+                command: cmd(4, MoveAxis::Right, false, false),
+            })
+            .expect("own mailbox is independent of the flood");
+        owner.drain(&mut life_rx, &mut input_rx);
+        assert_eq!(owner.input_accepted, accepted_before + 4);
+
+        drop(own);
+        drop(flood);
+        owner.drain(&mut life_rx, &mut input_rx);
+        assert_eq!(owner.input_mailbox_count(), 0);
     }
 
     fn latch_cmd(epoch: u16, seq: u32, portal_held: bool) -> InputCommand {
