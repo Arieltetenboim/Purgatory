@@ -21,6 +21,8 @@ pub enum NetworkFailureKind {
     Unauthenticated,
     /// Character select took longer than the server's pre-game deadline (v36).
     PreGameTimeout,
+    /// A channel change could not be confirmed; log in again (v37).
+    TransferFailed,
     /// The account service refused the name and password (local, ADR-0079).
     LoginRejected,
     /// The account service could not be reached or answered unexpectedly.
@@ -63,6 +65,7 @@ impl NetworkFailureKind {
             DisconnectReasonCode::UnknownUser => Self::UnknownUser,
             DisconnectReasonCode::Unauthenticated => Self::Unauthenticated,
             DisconnectReasonCode::PreGameTimeout => Self::PreGameTimeout,
+            DisconnectReasonCode::TransferFailed => Self::TransferFailed,
         }
     }
 
@@ -93,7 +96,8 @@ impl NetworkFailureKind {
             | Self::AlreadyConnected
             | Self::UnknownUser
             | Self::Unauthenticated
-            | Self::PreGameTimeout => FailureOrigin::Wire,
+            | Self::PreGameTimeout
+            | Self::TransferFailed => FailureOrigin::Wire,
             Self::ConnectFailed
             | Self::LoginRejected
             | Self::AuthUnavailable
@@ -118,6 +122,7 @@ impl NetworkFailureKind {
             | Self::ServerShutdown
             | Self::HandshakeTimeout
             | Self::PreGameTimeout
+            | Self::TransferFailed
             | Self::AuthUnavailable
             | Self::InternalNetworkError => true,
             Self::VersionMismatch
@@ -158,6 +163,7 @@ impl NetworkFailureKind {
             Self::UnknownUser => "Unknown username",
             Self::Unauthenticated => "Session not accepted; log in again",
             Self::PreGameTimeout => "Timed out at character select",
+            Self::TransferFailed => "Channel change failed; log in again",
             Self::LoginRejected => "Login refused",
             Self::AuthUnavailable => "Account service unavailable",
             Self::TlsNotConfigured => "Server certificate not trusted",
@@ -181,6 +187,7 @@ impl NetworkFailureKind {
             Self::UnknownUser => "UnknownUser",
             Self::Unauthenticated => "Unauthenticated",
             Self::PreGameTimeout => "PreGameTimeout",
+            Self::TransferFailed => "TransferFailed",
             Self::LoginRejected => "LoginRejected",
             Self::AuthUnavailable => "AuthUnavailable",
             Self::TlsNotConfigured => "TlsNotConfigured",

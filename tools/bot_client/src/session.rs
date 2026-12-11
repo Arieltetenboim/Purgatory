@@ -315,6 +315,9 @@ impl BotSession {
             ServerControl::EnterCharacterRejected(_) | ServerControl::CreateCharacterResult(_) => {
                 Err("unexpected create result during handshake".into())
             }
+            ServerControl::TransferTo(_) | ServerControl::ChangeChannelRejected(_) => {
+                Err("unexpected channel change message during handshake".into())
+            }
             ServerControl::Welcome(welcome) => {
                 self.intent.set_epoch(0);
                 self.connection_id = Some(welcome.connection_id);
@@ -496,7 +499,9 @@ impl BotSession {
             | ServerControl::Ability(_)
             | ServerControl::AbilityGrants(_)
             | ServerControl::Item(_)
-            | ServerControl::Inventory(_) => {}
+            | ServerControl::Inventory(_)
+            | ServerControl::TransferTo(_)
+            | ServerControl::ChangeChannelRejected(_) => {}
         }
         Ok(poll)
     }

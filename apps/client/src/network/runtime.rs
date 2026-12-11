@@ -1088,7 +1088,9 @@ async fn handshake_and_live(
                 .await;
         }
         Ok(ServerControl::EnterCharacterRejected(_))
-        | Ok(ServerControl::CreateCharacterResult(_)) => {
+        | Ok(ServerControl::CreateCharacterResult(_))
+        | Ok(ServerControl::TransferTo(_))
+        | Ok(ServerControl::ChangeChannelRejected(_)) => {
             return Err(NetworkEvent::Disconnected {
                 attempt_id,
                 kind: NetworkFailureKind::UnexpectedMessage,
@@ -1452,7 +1454,8 @@ async fn live_loop(
                         entering = false;
                         events.emit(NetworkEvent::CharacterEnterRejected { attempt_id, reason }, control).await;
                     }
-                    Ok(ServerControl::EnterCharacterRejected(_)) | Ok(ServerControl::FrontendSessionReady(_)) | Ok(ServerControl::Welcome(_)) => {
+                    Ok(ServerControl::EnterCharacterRejected(_)) | Ok(ServerControl::FrontendSessionReady(_)) | Ok(ServerControl::Welcome(_))
+                    | Ok(ServerControl::TransferTo(_)) | Ok(ServerControl::ChangeChannelRejected(_)) => {
                         return Err(NetworkEvent::Disconnected {
                             attempt_id,
                             kind: NetworkFailureKind::UnexpectedMessage,

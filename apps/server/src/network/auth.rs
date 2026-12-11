@@ -120,6 +120,8 @@ pub(crate) async fn resolve(
                 Err(err) => Err(Refusal::StorageUnavailable(err.to_string())),
             }
         }
+        // Channel tickets are admitted from the channel change commit on.
+        HelloCredential::TransferTicket(_) => Err(unauthenticated("channel tickets not accepted")),
         HelloCredential::DevLogin(text) => {
             if !abuse.allow_dev_login {
                 return Err(unauthenticated("development login is disabled"));

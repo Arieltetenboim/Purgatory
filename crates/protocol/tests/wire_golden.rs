@@ -700,8 +700,8 @@ fn v3_golden_vectors_remain_frozen() {
 }
 
 #[test]
-fn current_protocol_version_is_36() {
-    assert_eq!(PROTOCOL_VERSION, 36);
+fn current_protocol_version_is_37() {
+    assert_eq!(PROTOCOL_VERSION, 37);
 }
 
 /// v36 `Hello` with a session token: kind `1`, `u16` LE length, token bytes.
@@ -1026,12 +1026,14 @@ fn disconnect_reason_codes_keep_their_wire_discriminants() {
         (DisconnectReasonCode::UnknownUser, 7),
         (DisconnectReasonCode::Unauthenticated, 8),
         (DisconnectReasonCode::PreGameTimeout, 9),
+        // Added in v37.
+        (DisconnectReasonCode::TransferFailed, 10),
     ] {
         assert_eq!(code.as_u8(), byte, "{code:?} discriminant moved");
         assert_eq!(DisconnectReasonCode::from_u8(byte), Some(code));
     }
     assert_eq!(DisconnectReasonCode::from_u8(0), None);
-    assert_eq!(DisconnectReasonCode::from_u8(10), None);
+    assert_eq!(DisconnectReasonCode::from_u8(11), None);
 }
 
 #[test]
@@ -2030,4 +2032,202 @@ fn v8_replication_frame_roundtrip_and_tag() {
     let encoded = encode_replication_frame(&frame).expect("encode");
     assert_eq!(encoded[0], 16, "v8 frames use tag 16, not WorldSnapshot 7");
     assert_eq!(decode_replication_frame(&encoded).expect("decode"), frame);
+}
+
+// ------------------------------------------------------------------ v37
+
+/// v37 `Hello` with a channel ticket: kind `3`, `u16` LE length, ticket bytes.
+const HELLO_V37_TRANSFER_TICKET: &[u8] = &[
+    0x01, // ClientControl::Hello discriminant
+    0x25, 0x00, 0x00, 0x00, // protocol_version = 37
+    0x04, // client_build byte length = 4
+    0x74, 0x65, 0x73, 0x74, // "test"
+    0x03, // credential kind = channel ticket
+    0x0B, 0x00, // ticket byte length = 11 (u16 LE)
+    0x70, 0x67, 0x74, 0x31, 0x2E, 0x64, 0x31, 0x2E, 0x61, 0x2E, 0x62, // "pgt1.d1.a.b"
+];
+
+/// v37 `ClientControl::ChangeChannel`: tag 50, `u32` LE channel.
+const CHANGE_CHANNEL_V37: &[u8] = &[
+    0x32, // ClientControl::ChangeChannel discriminant (50)
+    0x02, 0x00, 0x00, 0x00, // channel = 2
+];
+
+/// v37 `ServerControl::TransferTo`: tag 51, channel, address, TLS name, ticket.
+const TRANSFER_TO_V37: &[u8] = &[
+    0x33, // ServerControl::TransferTo discriminant (51)
+    0x02, 0x00, 0x00, 0x00, // channel = 2
+    0x0E, // address byte length = 14
+    0x31, 0x32, 0x37, 0x2E, 0x30, 0x2E, 0x30, 0x2E, 0x31, 0x3A, 0x35, 0x30, 0x30,
+    0x32, // "127.0.0.1:5002"
+    0x09, // server_name byte length = 9
+    0x6C, 0x6F, 0x63, 0x61, 0x6C, 0x68, 0x6F, 0x73, 0x74, // "localhost"
+    0x0B, 0x00, // ticket byte length = 11 (u16 LE)
+    0x70, 0x67, 0x74, 0x31, 0x2E, 0x64, 0x31, 0x2E, 0x61, 0x2E, 0x62, // "pgt1.d1.a.b"
+];
+
+/// v37 `ServerControl::ChangeChannelRejected`: tag 52, reason `u8`.
+const CHANGE_CHANNEL_REJECTED_COOLDOWN_V37: &[u8] = &[
+    0x34, // ServerControl::ChangeChannelRejected discriminant (52)
+    0x01, // ChangeChannelRejection::Cooldown
+];
+
+const DISCONNECT_TRANSFER_FAILED_V37: &[u8] = &[
+    0x03, // ServerControl::Disconnect discriminant
+    0x0A, // DisconnectReasonCode::TransferFailed
+    0x00, // detail byte length = 0
+];
+
+#[test]
+fn hello_v37_transfer_ticket_matches_golden_bytes() {
+    let hello = ClientControl::Hello(Hello {
+        protocol_version: 37,
+        client_build: "test".to_string(),
+        credential: HelloCredential::TransferTicket(b"pgt1.d1.a.b".to_vec()),
+    });
+    assert_eq!(
+        encode_client_control(&hello).expect("encode"),
+        HELLO_V37_TRANSFER_TICKET
+    );
+    assert_eq!(
+        decode_client_control(HELLO_V37_TRANSFER_TICKET).expect("decode"),
+        hello
+    );
+    // A ticket cannot be sent or read on a v36 Hello.
+    let on_v36 = ClientControl::Hello(Hello {
+        protocol_version: 36,
+        client_build: "test".to_string(),
+        credential: HelloCredential::TransferTicket(b"pgt1.d1.a.b".to_vec()),
+    });
+    assert!(encode_client_control(&on_v36).is_err());
+    let mut v36 = HELLO_V37_TRANSFER_TICKET.to_vec();
+    v36[1] = 36;
+    assert!(decode_client_control(&v36).is_err());
+    // v36 vectors still decode unchanged.
+    assert!(decode_client_control(HELLO_V36_SESSION_TOKEN).is_ok());
+    assert!(decode_client_control(HELLO_V36_DEV_LOGIN).is_ok());
+}
+
+#[test]
+fn channel_change_messages_v37_match_golden_bytes() {
+    use purgatory_protocol::{ChangeChannel, ChangeChannelRejection, TransferTo};
+    let request = ClientControl::ChangeChannel(ChangeChannel { channel: 2 });
+    assert_eq!(
+        encode_client_control(&request).expect("encode"),
+        CHANGE_CHANNEL_V37
+    );
+    assert_eq!(
+        decode_client_control(CHANGE_CHANNEL_V37).expect("decode"),
+        request
+    );
+    let transfer = ServerControl::TransferTo(TransferTo {
+        channel: 2,
+        address: "127.0.0.1:5002".into(),
+        server_name: "localhost".into(),
+        ticket: b"pgt1.d1.a.b".to_vec(),
+    });
+    assert_eq!(
+        encode_server_control(&transfer).expect("encode"),
+        TRANSFER_TO_V37
+    );
+    assert_eq!(
+        decode_server_control(TRANSFER_TO_V37).expect("decode"),
+        transfer
+    );
+    let rejected = ServerControl::ChangeChannelRejected(ChangeChannelRejection::Cooldown);
+    assert_eq!(
+        encode_server_control(&rejected).expect("encode"),
+        CHANGE_CHANNEL_REJECTED_COOLDOWN_V37
+    );
+    assert_eq!(
+        decode_server_control(CHANGE_CHANNEL_REJECTED_COOLDOWN_V37).expect("decode"),
+        rejected
+    );
+    let failed = ServerControl::Disconnect(DisconnectReason {
+        code: DisconnectReasonCode::TransferFailed,
+        detail: String::new(),
+    });
+    assert_eq!(
+        encode_server_control(&failed).expect("encode"),
+        DISCONNECT_TRANSFER_FAILED_V37
+    );
+    assert_eq!(
+        decode_server_control(DISCONNECT_TRANSFER_FAILED_V37).expect("decode"),
+        failed
+    );
+}
+
+#[test]
+fn channel_change_v37_bounds_are_enforced() {
+    use purgatory_protocol::{
+        ChangeChannel, MAX_CHANNEL_ID, MAX_TRANSFER_TICKET_BYTES, TransferTo,
+    };
+    for channel in [0, MAX_CHANNEL_ID + 1, u32::MAX] {
+        assert!(
+            encode_client_control(&ClientControl::ChangeChannel(ChangeChannel { channel }))
+                .is_err()
+        );
+        let mut bytes = CHANGE_CHANNEL_V37.to_vec();
+        bytes[1..5].copy_from_slice(&channel.to_le_bytes());
+        assert!(decode_client_control(&bytes).is_err());
+    }
+    let mut trailing = CHANGE_CHANNEL_V37.to_vec();
+    trailing.push(0);
+    assert!(decode_client_control(&trailing).is_err());
+    let good = TransferTo {
+        channel: 2,
+        address: "127.0.0.1:5002".into(),
+        server_name: "localhost".into(),
+        ticket: b"pgt1.d1.a.b".to_vec(),
+    };
+    for bad in [
+        TransferTo {
+            channel: 0,
+            ..good.clone()
+        },
+        TransferTo {
+            address: String::new(),
+            ..good.clone()
+        },
+        TransferTo {
+            server_name: String::new(),
+            ..good.clone()
+        },
+        TransferTo {
+            ticket: Vec::new(),
+            ..good.clone()
+        },
+        TransferTo {
+            ticket: vec![b'a'; MAX_TRANSFER_TICKET_BYTES + 1],
+            ..good.clone()
+        },
+        TransferTo {
+            ticket: vec![0xFF; 4],
+            ..good.clone()
+        },
+    ] {
+        assert!(encode_server_control(&ServerControl::TransferTo(bad)).is_err());
+    }
+    let truncated = &TRANSFER_TO_V37[..TRANSFER_TO_V37.len() - 1];
+    let mut trailing = TRANSFER_TO_V37.to_vec();
+    trailing.push(0);
+    for bytes in [
+        truncated,
+        trailing.as_slice(),
+        &[0x34],
+        &[0x34, 0x00],
+        &[0x34, 0x0A],
+    ] {
+        assert!(decode_server_control(bytes).is_err(), "{bytes:?}");
+    }
+    let printed = format!(
+        "{:?}",
+        TransferTo {
+            ticket: b"pgt1.d1.secret.sig".to_vec(),
+            ..good
+        }
+    );
+    assert!(!printed.contains("secret"), "{printed}");
+    let credential = HelloCredential::TransferTicket(b"pgt1.d1.secret.sig".to_vec());
+    assert!(!format!("{credential:?}").contains("secret"));
 }

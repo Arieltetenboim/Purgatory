@@ -164,7 +164,9 @@ impl ServerNetStats {
             DisconnectReasonCode::Unauthenticated => {
                 self.unauthenticated.fetch_add(1, Ordering::Relaxed);
             }
-            DisconnectReasonCode::ServerShutdown | DisconnectReasonCode::PreGameTimeout => {}
+            DisconnectReasonCode::ServerShutdown
+            | DisconnectReasonCode::PreGameTimeout
+            | DisconnectReasonCode::TransferFailed => {}
             DisconnectReasonCode::AlreadyConnected | DisconnectReasonCode::UnknownUser => {}
         }
     }
