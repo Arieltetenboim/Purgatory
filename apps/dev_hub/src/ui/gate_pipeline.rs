@@ -14,22 +14,11 @@ enum StepState {
 }
 
 #[derive(Clone, Debug)]
-struct GateStep {
-    id: &'static str,
-    label: &'static str,
+struct GateStep<'a> {
+    id: &'a str,
+    label: &'a str,
     state: StepState,
 }
-
-const STEPS: [(&str, &str); 8] = [
-    ("fmt", "Format"),
-    ("check", "Cargo Check"),
-    ("clippy", "Clippy"),
-    ("tests", "Workspace Tests"),
-    ("mob-lab", "Mob Lab Tests"),
-    ("item-lab", "Item Lab Tests"),
-    ("authoring-chart", "Shared drop chart"),
-    ("content", "Content Validation"),
-];
 
 pub fn show(ui: &mut egui::Ui, log_path: &Path) {
     let text = std::fs::read_to_string(log_path).unwrap_or_default();
@@ -67,12 +56,12 @@ pub fn show(ui: &mut egui::Ui, log_path: &Path) {
     });
 }
 
-pub fn failed_step(log_path: &Path) -> Option<&'static str> {
+pub fn failed_step(log_path: &Path) -> Option<String> {
     let text = std::fs::read_to_string(log_path).ok()?;
     parse(&text)
         .into_iter()
         .find(|step| step.state == StepState::Failed)
-        .map(|step| step.label)
+        .map(|step| step.label.to_owned())
 }
 
 fn launch_failure(text: &str) -> Option<String> {
@@ -89,16 +78,8 @@ fn launch_failure(text: &str) -> Option<String> {
         .or_else(|| Some("Quality Gate launch failed. See Logs → Quality Gate.".to_owned()))
 }
 
-fn parse(text: &str) -> Vec<GateStep> {
-    let mut steps: Vec<GateStep> = STEPS
-        .iter()
-        .map(|(id, label)| GateStep {
-            id,
-            label,
-            state: StepState::Waiting,
-        })
-        .collect();
-
+fn parse(text: &str) -> Vec<GateStep<'_>> {
+    let mut steps: Vec<GateStep<'_>> = Vec::new();
     for line in text.lines() {
         let clean = line.trim();
         let mut parts = clean.split('|');
@@ -111,15 +92,19 @@ fn parse(text: &str) -> Vec<GateStep> {
         let Some(id) = parts.next() else {
             continue;
         };
-        let Some(step) = steps.iter_mut().find(|step| step.id == id) else {
-            continue;
-        };
-        step.state = match event {
+        let Some(label) = parts.next() else { continue };
+        let state = match event {
+            "PLAN" => StepState::Waiting,
             "START" => StepState::Running,
             "PASS" => StepState::Passed,
             "FAIL" => StepState::Failed,
-            _ => step.state,
+            _ => continue,
         };
+        if let Some(step) = steps.iter_mut().find(|step| step.id == id) {
+            step.state = state;
+        } else {
+            steps.push(GateStep { id, label, state });
+        }
     }
     steps
 }
@@ -131,11 +116,11 @@ mod tests {
     #[test]
     fn parses_gate_markers_without_reading_human_output() {
         let steps = parse(
-            "HUB_GATE|START|fmt|Format\nHUB_GATE|PASS|fmt|Format\nHUB_GATE|START|check|Cargo Check\n",
+            "HUB_GATE|PLAN|fmt|Format\nHUB_GATE|PLAN|check|Cargo Check\nHUB_GATE|START|fmt|Format\nHUB_GATE|PASS|fmt|Format\nHUB_GATE|START|check|Cargo Check\n",
         );
         assert_eq!(steps[0].state, StepState::Passed);
         assert_eq!(steps[1].state, StepState::Running);
-        assert_eq!(steps[2].state, StepState::Waiting);
+        assert_eq!(steps.len(), 2);
     }
 
     #[test]

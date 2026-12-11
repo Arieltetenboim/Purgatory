@@ -146,19 +146,7 @@ Authoritative detail: [`docs/VERSIONING.md`](docs/VERSIONING.md) and ADR-0074.
 - Cargo package `version` fields remain technical SemVer and stay independent of the human-facing label. Wire `PROTOCOL_VERSION` is independent of both.
 
 
-Main local quality gate:
-
-```powershell
-./scripts/check.ps1
-```
-
-Linux / macOS:
-
-```bash
-./scripts/check.sh
-```
-
-The detailed validation policy and extended network/load gates live in the docs rather than here.
+Select a local quality gate by topic. For example, run `./scripts/check.ps1 character` for character presentation or `./scripts/check.sh character-lab` for Character Lab. Use `--list` for all topics, `--plan` to preview a selection, and `full` for integration. The Developer Hub exposes the same profiles under **Quality Gate**. See [Test gates](docs/TEST_GATES.md) for coverage and prerequisites.
 
 ## Important docs
 

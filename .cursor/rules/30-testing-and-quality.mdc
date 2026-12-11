@@ -9,21 +9,9 @@ alwaysApply: true
 
 ## Automated quality gate
 
-Windows: `./scripts/check.ps1`  
-Linux / macOS: `./scripts/check.sh`
+Select the smallest profile that covers the changed behavior. Use `./scripts/check.ps1 --list` or `./scripts/check.sh --list`, then pass one or more profile names. Use `--plan` to inspect the selection. Run `full` for integration and shared-contract changes; run `postgres` or `network-soak` when the change calls for those environments. Commands without arguments run the full integration gate.
 
-Those scripts run, in order, failing on the first error:
-
-```text
-cargo fmt --all -- --check
-cargo check --workspace
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo test --workspace
-```
-
-Clippy warnings are denied. Never claim a task is complete merely because the code compiles.
-
-Extended network soaks are `#[ignore]` and are **not** part of the default gate. Run them only when the task or `docs/TEST_GATES.md` requires them (`./scripts/network_soak.ps1` / `./scripts/network_soak.sh`). Localhost soaks are not player-capacity claims.
+The catalog and prerequisites are documented in `docs/TEST_GATES.md`. Clippy warnings are denied in the full gate.
 
 ## Verification kinds
 
