@@ -41,6 +41,7 @@ if ($null -eq $python) {
 Invoke-GateStep -Id "fmt" -Label "Format" -FilePath $cargo.Source -ArgumentList @("fmt", "--all", "--", "--check")
 Invoke-GateStep -Id "check" -Label "Cargo Check" -FilePath $cargo.Source -ArgumentList @("check", "--workspace")
 Invoke-GateStep -Id "clippy" -Label "Clippy" -FilePath $cargo.Source -ArgumentList @("clippy", "--workspace", "--all-targets", "--all-features", "--", "-D", "warnings")
+Invoke-GateStep -Id "clippy-shipping" -Label "Clippy (shipping client)" -FilePath $cargo.Source -ArgumentList @("clippy", "-p", "purgatory-client", "--no-default-features", "--all-targets", "--", "-D", "warnings")
 Invoke-GateStep -Id "tests" -Label "Workspace Tests" -FilePath $cargo.Source -ArgumentList @("test", "--workspace")
 Invoke-GateStep -Id "mob-lab" -Label "Mob Lab Tests" -FilePath $python.Source -ArgumentList ($pythonArgs + @("-m", "unittest", "discover", "-s", ".\tools\mob_lab", "-p", "test_*.py"))
 Invoke-GateStep -Id "item-lab" -Label "Item Lab Tests" -FilePath $python.Source -ArgumentList ($pythonArgs + @("-m", "unittest", "discover", "-s", ".\tools\item_lab", "-p", "test_*.py"))

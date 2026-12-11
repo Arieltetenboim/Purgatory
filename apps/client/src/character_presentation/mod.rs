@@ -43,26 +43,36 @@ pub(crate) use adapters::{
     apply_local_dialogue_facing, equipment_view_from_replica, from_local_with_presentation,
     from_remote_with_presentation, from_social_npc,
 };
+#[cfg(feature = "dev-diagnostics")]
 pub(crate) use attachment_calib::{AttachmentCalibSession, RigidAttachId};
 pub(crate) use collection::{
     CharacterPresentationSet, DialogueAnimationRequest, PresentationEntityKey,
 };
-pub(crate) use debug_visual::{
-    presentation_debug_quads_with_assets, presentation_draw_with_assets_calib,
-};
-pub(crate) use full_body::{FullBodyAppearance, register_assets as register_full_body_assets};
+pub(crate) use debug_visual::presentation_debug_quads_with_assets;
+#[cfg(feature = "dev-diagnostics")]
+pub(crate) use debug_visual::presentation_draw_with_assets_calib;
+// Used by the dev overlay and the (non-macOS) smooth_capture test.
+#[cfg(any(all(test, not(target_os = "macos")), feature = "dev-diagnostics"))]
+pub(crate) use full_body::FullBodyAppearance;
+pub(crate) use full_body::register_assets as register_full_body_assets;
 pub(crate) use oneshot_table::PresentationOneShotTable;
 pub(crate) use skeleton_input::skeleton_root;
 #[cfg(test)]
 pub(crate) use skeleton_input::{CHARACTER_COLLISION_FOOT_OVERLAP, SOLE_GROUND_ALIGN_TOLERANCE};
 pub(crate) use smooth_arm::{register_smooth_skin_texture, register_smooth_sleeve_texture};
 pub(crate) use state::{Facing, PresentationActivity, PresentationView, immunity_flash_visible};
+#[cfg(any(test, feature = "dev-diagnostics"))]
+pub(crate) use weighted_mesh::ElbowInspect;
 pub(crate) use weighted_mesh::{
-    ArmEquipment, ArmMeshKind, ArmPrototypeMode, ArmPrototypeParams, ArmSurface, ElbowCorrection,
-    ElbowInspect, LimbTarget, advance_arm_diagnostic, diagnostic_depth_enabled,
-    forearm_proof_radians, hand_wander, register_anatomical_arm_texture,
+    ArmEquipment, ArmMeshKind, ArmSurface, register_anatomical_arm_texture,
     register_diagnostic_arm_texture, register_equipment_textures, register_neutral_arm_texture,
     register_sleeve_arm_texture,
+};
+// Arm prototype controls are only driven from the dev-diagnostics overlay.
+#[cfg(feature = "dev-diagnostics")]
+pub(crate) use weighted_mesh::{
+    ArmPrototypeMode, ArmPrototypeParams, ElbowCorrection, LimbTarget, advance_arm_diagnostic,
+    diagnostic_depth_enabled, forearm_proof_radians, hand_wander,
 };
 
 #[cfg(test)]

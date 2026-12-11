@@ -25,6 +25,7 @@ gate_step() {
 gate_step fmt "Format" cargo fmt --all -- --check
 gate_step check "Cargo Check" cargo check --workspace
 gate_step clippy "Clippy" cargo clippy --workspace --all-targets --all-features -- -D warnings
+gate_step clippy-shipping "Clippy (shipping client)" cargo clippy -p purgatory-client --no-default-features --all-targets -- -D warnings
 gate_step tests "Workspace Tests" cargo test --workspace
 gate_step mob-lab "Mob Lab Tests" python3 -m unittest discover -s ./tools/mob_lab -p "test_*.py"
 gate_step item-lab "Item Lab Tests" python3 -m unittest discover -s ./tools/item_lab -p "test_*.py"

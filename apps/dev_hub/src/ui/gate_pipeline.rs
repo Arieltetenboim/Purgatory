@@ -20,10 +20,11 @@ struct GateStep {
     state: StepState,
 }
 
-const STEPS: [(&str, &str); 10] = [
+const STEPS: [(&str, &str); 11] = [
     ("fmt", "Format"),
     ("check", "Cargo Check"),
     ("clippy", "Clippy"),
+    ("clippy-shipping", "Clippy (shipping client)"),
     ("tests", "Workspace Tests"),
     ("mob-lab", "Mob Lab Tests"),
     ("item-lab", "Item Lab Tests"),
