@@ -35,11 +35,21 @@ pub const REPLICATION_FRAME_BUDGET_BYTES: usize = 4096;
 pub const REPLICATION_FRAME_BUDGET_ENV: &str = "PURGATORY_REPLICATION_FRAME_BUDGET_BYTES";
 
 /// Soft byte budget base for this process (env override or default).
+///
+/// The env var is read once per process and cached: this runs for every
+/// observer on every tick, and the value is launch configuration.
 #[must_use]
 pub fn replication_frame_budget_base() -> usize {
-    std::env::var(REPLICATION_FRAME_BUDGET_ENV)
-        .ok()
-        .and_then(|s| s.trim().parse::<usize>().ok())
+    static BASE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BASE.get_or_init(|| {
+        parse_frame_budget_base(std::env::var(REPLICATION_FRAME_BUDGET_ENV).ok().as_deref())
+    })
+}
+
+/// Parse a frame-budget override; missing or invalid means the default.
+/// Clamped to [512, hard max].
+fn parse_frame_budget_base(raw: Option<&str>) -> usize {
+    raw.and_then(|s| s.trim().parse::<usize>().ok())
         .unwrap_or(REPLICATION_FRAME_BUDGET_BYTES)
         .clamp(512, MAX_GAMEPLAY_SNAPSHOT_BYTES as usize)
 }
@@ -3322,5 +3332,28 @@ mod tests {
             );
         }
         let _ = remotes;
+    }
+
+    #[test]
+    fn frame_budget_override_parses_and_clamps() {
+        assert_eq!(
+            parse_frame_budget_base(None),
+            REPLICATION_FRAME_BUDGET_BYTES
+        );
+        assert_eq!(
+            parse_frame_budget_base(Some("junk")),
+            REPLICATION_FRAME_BUDGET_BYTES
+        );
+        assert_eq!(parse_frame_budget_base(Some(" 1024 ")), 1024);
+        assert_eq!(parse_frame_budget_base(Some("1")), 512);
+        assert_eq!(
+            parse_frame_budget_base(Some("999999")),
+            MAX_GAMEPLAY_SNAPSHOT_BYTES as usize
+        );
+        // Cached: repeated calls agree.
+        assert_eq!(
+            replication_frame_budget_base(),
+            replication_frame_budget_base()
+        );
     }
 }
