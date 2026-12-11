@@ -41,7 +41,7 @@ Version `12.1.16` (PATCH). Protocol stays **v35**; Phase 0 has no wire change.
 
 Run on macOS (Darwin 27, cargo 1.100.1, PostgreSQL 18 from Homebrew), 2026-12-11:
 
-- `./scripts/check.sh`: see the Phase 0 report for the exact final run. The script runs `cargo fmt --all -- --check`, `cargo check --locked --workspace`, `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings`, `cargo test --locked --workspace`, the shipping client build, shipping server clippy, the Python and Node tests, and the content validator.
+- `./scripts/check.sh` runs `cargo fmt --all -- --check`, `cargo check --locked --workspace`, `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings`, `cargo test --locked --workspace`, the shipping client build, shipping server clippy, the Python and Node tests, and the content validator.
 - PostgreSQL (`PURGATORY_TEST_DATABASE_URL` pointing at a local disposable database, `--ignored --test-threads=1`): persistence `postgres_tests`, server `postgres_12c`, server `--test postgres_startup`.
 
 The exact outcomes are recorded in the "Final gate" section at the end of this file.
@@ -83,3 +83,15 @@ The exact outcomes are recorded in the "Final gate" section at the end of this f
 - `NetworkAbuseConfig.allow_dev_commands` and the `dev_commands_refused` stat are new.
 - Protocol is still v35. `replication_record_encoded_len` is new public API in `purgatory-protocol`.
 - `GameplayTx::stop_for_reconnect` is replaced by `freeze_for_reconnect` plus `complete_reconnect_stop`; the owner keeps `stop_for_reconnect` as a test helper only.
+
+### Final gate
+
+Run on the tree of commit `06f0adf` (the progress doc itself was edited during the run), macOS, 2026-12-11:
+
+- `./scripts/check.sh` (includes `cargo fmt --all -- --check`, workspace clippy `--all-features -D warnings`, `cargo test --locked --workspace`): exit 0, "PURGATORY quality gate OK". Cargo tests: 2692 passed, 0 failed, 78 ignored. Python: Mob Lab, Item Lab, NPC Lab (50), load analyzer (5, 1 skipped, no matplotlib) OK. Node: authoring chart and asset slicer OK. Content validator OK.
+- `PURGATORY_TEST_DATABASE_URL=postgres://<local user>@localhost:5432/<disposable db> cargo test --locked -p purgatory-persistence --lib postgres_tests -- --ignored --test-threads=1`: 39 passed.
+- Same URL, `cargo test --locked -p purgatory-server --bin purgatory-server postgres_12c -- --ignored --test-threads=1`: 21 passed (includes the new F4 test).
+- Same URL, `cargo test --locked -p purgatory-server --test postgres_startup -- --ignored --test-threads=1`: 1 passed.
+- Earlier runs on this branch: `cargo test -p purgatory-server --no-default-features` 388 passed, 29 ignored (before the F3-F6 commit); `cargo clippy -p purgatory-server --no-default-features --all-targets -- -D warnings` clean.
+
+Before the lock-test fix, one `check.sh` run failed only on `dev_runtime` `second_lock_on_same_workspace_fails`; the same test failed 1 of 8 runs on unmodified `DEV` `9d97763`. After the fix it passed 12 of 12 library runs and the full gate. A second run then failed only on the Mob Lab macOS temp-path test, which is also fixed. With the fixes in place, the run above was the only full run, so it is one clean run, not a flake rate.
