@@ -81,6 +81,15 @@ impl NetworkAbuseConfig {
     };
 }
 
+// A shipping (non-test, no `dev-login`) build cannot admit development
+// logins: checked when the binary is compiled, so a later edit to `DEV`
+// fails the build rather than a review (ADR-0080 amendment).
+#[cfg(not(any(test, feature = "dev-login")))]
+const _: () = assert!(
+    !NetworkAbuseConfig::DEV.allow_dev_login,
+    "development logins must be off without the dev-login feature"
+);
+
 impl Default for NetworkAbuseConfig {
     fn default() -> Self {
         Self::DEV
