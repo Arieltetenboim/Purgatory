@@ -2981,6 +2981,7 @@ dependencies = [
  "purgatory-auth-token",
  "purgatory-common",
  "purgatory-persistence",
+ "purgatory-world-link",
  "rcgen",
  "ring",
  "rustls",

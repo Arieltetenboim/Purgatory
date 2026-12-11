@@ -84,6 +84,128 @@ pub struct ChannelInfo {
     pub address: String,
     /// TLS server name the client verifies.
     pub server_name: String,
+    /// Live load and state, when the list comes from the World Director.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub players: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity: Option<u32>,
+    /// `up`, `full` or `down`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+}
+
+impl ChannelInfo {
+    /// A configured channel without live state.
+    pub fn fixed(id: u32, name: &str, address: &str, server_name: &str) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            address: address.into(),
+            server_name: server_name.into(),
+            players: None,
+            capacity: None,
+            status: None,
+        }
+    }
+}
+
+type CachedList = (std::time::Instant, Arc<Vec<ChannelInfo>>);
+
+/// How long a Director channel list is reused.
+const CHANNEL_LIST_CACHE: Duration = Duration::from_secs(1);
+
+/// Where the channel list comes from (ADR-0082): the World Director's live
+/// list, ordered for login placement, or the configured list
+/// (`PURGATORY_AUTH_CHANNELS`) when no Director is set or it cannot be
+/// reached.
+#[derive(Clone)]
+pub struct ChannelSource {
+    fallback: Arc<Vec<ChannelInfo>>,
+    director: Option<purgatory_world_link::DirectorClient>,
+    cache: Arc<Mutex<Option<CachedList>>>,
+}
+
+impl ChannelSource {
+    pub fn fixed(channels: Vec<ChannelInfo>) -> Self {
+        Self {
+            fallback: Arc::new(channels),
+            director: None,
+            cache: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn with_director(
+        channels: Vec<ChannelInfo>,
+        director: purgatory_world_link::DirectorClient,
+    ) -> Self {
+        Self {
+            director: Some(director),
+            ..Self::fixed(channels)
+        }
+    }
+
+    /// Current list. Live channels come first, least loaded first, so a
+    /// client that takes the first entry is placed on the emptiest channel.
+    pub async fn list(&self) -> Arc<Vec<ChannelInfo>> {
+        let Some(director) = &self.director else {
+            return Arc::clone(&self.fallback);
+        };
+        if let Some((at, list)) = self
+            .cache
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .as_ref()
+            && at.elapsed() < CHANNEL_LIST_CACHE
+        {
+            return Arc::clone(list);
+        }
+        match director.channels().await {
+            Ok(live) if !live.channels.is_empty() => {
+                let list = Arc::new(placement_order(live.channels));
+                *self.cache.lock().unwrap_or_else(|err| err.into_inner()) =
+                    Some((std::time::Instant::now(), Arc::clone(&list)));
+                list
+            }
+            Ok(_) => Arc::clone(&self.fallback),
+            Err(err) => {
+                tracing::warn!(target: "purgatory_auth", %err, "World Director unavailable; using the configured channel list");
+                Arc::clone(&self.fallback)
+            }
+        }
+    }
+}
+
+/// Up channels by load, then full ones, then down ones; ties by id.
+pub fn placement_order(channels: Vec<purgatory_world_link::ChannelStatus>) -> Vec<ChannelInfo> {
+    use purgatory_world_link::ChannelState;
+    let mut channels = channels;
+    let rank = |state: ChannelState| match state {
+        ChannelState::Up => 0u8,
+        ChannelState::Full => 1,
+        ChannelState::Down => 2,
+    };
+    // Load as players per capacity, compared without floats.
+    channels.sort_by(|a, b| {
+        rank(a.status)
+            .cmp(&rank(b.status))
+            .then_with(|| {
+                (u64::from(a.players) * u64::from(b.capacity.max(1)))
+                    .cmp(&(u64::from(b.players) * u64::from(a.capacity.max(1))))
+            })
+            .then(a.id.cmp(&b.id))
+    });
+    channels
+        .into_iter()
+        .map(|c| ChannelInfo {
+            id: c.id,
+            name: c.name,
+            address: c.address,
+            server_name: c.server_name,
+            players: Some(c.players),
+            capacity: Some(c.capacity),
+            status: Some(c.status.as_str().to_string()),
+        })
+        .collect()
 }
 
 /// Login lockout thresholds (see the module notes).
@@ -213,7 +335,7 @@ pub struct AuthState {
     limits: Arc<Mutex<Limits>>,
     lockout: LockoutPolicy,
     dummy_hash: Arc<String>,
-    channels: Arc<Vec<ChannelInfo>>,
+    channels: ChannelSource,
 }
 
 impl AuthState {
@@ -223,7 +345,7 @@ impl AuthState {
         store: Box<dyn AccountStore>,
         signer: SigningKey,
         audience: &str,
-        channels: Vec<ChannelInfo>,
+        channels: ChannelSource,
         clock: Clock,
     ) -> Result<Self, String> {
         if !is_valid_audience(audience) {
@@ -243,7 +365,7 @@ impl AuthState {
             limits: Arc::new(Mutex::new(Limits::new(LockoutPolicy::DEFAULT))),
             lockout: LockoutPolicy::DEFAULT,
             dummy_hash: Arc::new(dummy_hash),
-            channels: Arc::new(channels),
+            channels,
         })
     }
 
@@ -797,7 +919,7 @@ async fn login_attempt(
             session_expires_in: SESSION_TOKEN_TTL_SECS,
             refresh_token: refresh_text(&secret),
             refresh_expires_in: REFRESH_TOKEN_TTL_SECS,
-            channels: state.channels.as_ref().clone(),
+            channels: state.channels.list().await.as_ref().clone(),
         }),
     ))
 }
@@ -855,12 +977,8 @@ async fn logout(
 }
 
 async fn channels(State(state): State<AuthState>) -> Response {
-    no_store(
-        StatusCode::OK,
-        Json(ChannelsResponse {
-            channels: &state.channels,
-        }),
-    )
+    let list = state.channels.list().await;
+    no_store(StatusCode::OK, Json(ChannelsResponse { channels: &list }))
 }
 
 #[cfg(test)]
@@ -915,12 +1033,12 @@ mod tests {
             store,
             signer,
             AUDIENCE,
-            vec![ChannelInfo {
-                id: 1,
-                name: "Channel 1".into(),
-                address: "127.0.0.1:5001".into(),
-                server_name: "localhost".into(),
-            }],
+            ChannelSource::fixed(vec![ChannelInfo::fixed(
+                1,
+                "Channel 1",
+                "127.0.0.1:5001",
+                "localhost",
+            )]),
             Arc::new(move || tick.load(Ordering::SeqCst)),
         )
         .unwrap()
@@ -1064,6 +1182,56 @@ mod tests {
         let (status, body) = h.call("GET", "/v1/channels", "").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["channels"][0]["server_name"], "localhost");
+    }
+
+    #[test]
+    fn director_lists_put_the_emptiest_live_channel_first() {
+        use purgatory_world_link::{ChannelState, ChannelStatus};
+        let ch = |id, players, capacity, status| ChannelStatus {
+            id,
+            name: format!("Channel {id}"),
+            address: format!("127.0.0.1:500{id}"),
+            server_name: "localhost".into(),
+            players,
+            capacity,
+            status,
+        };
+        let ordered = placement_order(vec![
+            ch(1, 50, 100, ChannelState::Up),
+            ch(2, 0, 100, ChannelState::Down),
+            ch(3, 10, 100, ChannelState::Up),
+            ch(4, 100, 100, ChannelState::Full),
+            ch(5, 10, 100, ChannelState::Up),
+        ]);
+        let ids: Vec<u32> = ordered.iter().map(|c| c.id).collect();
+        assert_eq!(ids, [3, 5, 1, 4, 2]);
+        assert_eq!(ordered[0].status.as_deref(), Some("up"));
+        assert_eq!(ordered[0].players, Some(10));
+        let fixed = serde_json::to_value(ChannelInfo::fixed(1, "a", "h:1", "s")).unwrap();
+        assert!(
+            fixed.get("status").is_none(),
+            "fixed entries keep the old shape"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_director_falls_back_to_the_configured_list() {
+        // Nothing listens on port 1 of loopback.
+        let director = purgatory_world_link::DirectorClient::new("http://127.0.0.1:1", None)
+            .unwrap()
+            .with_timeout(Duration::from_millis(500));
+        let source = ChannelSource::with_director(
+            vec![ChannelInfo::fixed(
+                1,
+                "Channel 1",
+                "127.0.0.1:5001",
+                "localhost",
+            )],
+            director,
+        );
+        let list = source.list().await;
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].address, "127.0.0.1:5001");
     }
 
     #[tokio::test]

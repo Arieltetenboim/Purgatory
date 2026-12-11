@@ -154,11 +154,19 @@ fn run() -> Result<(), String> {
         None => None,
     };
     // Tokens name this world; its channel servers verify the same id.
+    let channels = match &config.director_url {
+        Some(url) => api::ChannelSource::with_director(
+            config.channels.clone(),
+            purgatory_world_link::DirectorClient::new(url, None)?
+                .with_timeout(std::time::Duration::from_millis(800)),
+        ),
+        None => api::ChannelSource::fixed(config.channels.clone()),
+    };
     let state = api::AuthState::new(
         Box::new(store),
         signer,
         &settings.deployment_id,
-        config.channels.clone(),
+        channels,
         Arc::new(unix_now),
     )?;
     // The synchronous database client owns a runtime of its own and must not
@@ -179,6 +187,7 @@ fn run() -> Result<(), String> {
             tls = config.tls.is_some(),
             key_id = %config.key_id,
             channels = config.channels.len(),
+            director = config.director_url.is_some(),
             audience = %settings.deployment_id,
             "account service listening"
         );

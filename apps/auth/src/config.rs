@@ -7,6 +7,7 @@
 //! | `PURGATORY_AUTH_SIGNING_KEY_FILE` | Ed25519 PKCS#8 PEM (from `--generate-key`), required |
 //! | `PURGATORY_AUTH_KEY_ID` | key id put in tokens, default `k1` |
 //! | `PURGATORY_AUTH_CHANNELS` | `name@host:port/server_name;...`, default one local channel |
+//! | `PURGATORY_AUTH_DIRECTOR_URL` | World Director (`http://` loopback); its live list, least loaded first, replaces the configured one while it answers |
 //! | `PURGATORY_DATABASE_URL` and friends | the deployment database, as for the game server |
 //!
 //! Plain HTTP is refused unless the bind address is loopback.
@@ -30,6 +31,9 @@ pub struct AuthConfig {
     pub signing_key_file: PathBuf,
     pub key_id: String,
     pub channels: Vec<ChannelInfo>,
+    /// World Director whose live channel list replaces `channels` while it
+    /// answers (ADR-0082).
+    pub director_url: Option<String>,
 }
 
 impl AuthConfig {
@@ -75,19 +79,25 @@ impl AuthConfig {
         }
         let channels = match get("PURGATORY_AUTH_CHANNELS") {
             Some(list) => parse_channels(&list)?,
-            None => vec![ChannelInfo {
-                id: 1,
-                name: "Channel 1".into(),
-                address: "127.0.0.1:5001".into(),
-                server_name: "localhost".into(),
-            }],
+            None => vec![ChannelInfo::fixed(
+                1,
+                "Channel 1",
+                "127.0.0.1:5001",
+                "localhost",
+            )],
         };
+        let director_url = get("PURGATORY_AUTH_DIRECTOR_URL");
+        if let Some(url) = &director_url {
+            purgatory_world_link::DirectorClient::new(url, None)
+                .map_err(|err| format!("PURGATORY_AUTH_DIRECTOR_URL: {err}"))?;
+        }
         Ok(Self {
             bind,
             tls,
             signing_key_file,
             key_id,
             channels,
+            director_url,
         })
     }
 }
@@ -118,12 +128,12 @@ pub fn parse_channels(list: &str) -> Result<Vec<ChannelInfo>, String> {
         if name.is_empty() || name.len() > 32 || !port_ok || server_name.is_empty() {
             return Err(bad());
         }
-        channels.push(ChannelInfo {
-            id: u32::try_from(index + 1).map_err(|_| "too many channels".to_string())?,
-            name: name.into(),
-            address: address.into(),
-            server_name: server_name.into(),
-        });
+        channels.push(ChannelInfo::fixed(
+            u32::try_from(index + 1).map_err(|_| "too many channels".to_string())?,
+            name,
+            address,
+            server_name,
+        ));
     }
     if channels.is_empty() {
         return Err("PURGATORY_AUTH_CHANNELS has no channels".into());
@@ -188,6 +198,23 @@ mod tests {
         assert!(half.is_err());
         assert!(AuthConfig::from_vars(vars(&[])).is_err());
         assert!(AuthConfig::from_vars(vars(&[key, ("PURGATORY_AUTH_KEY_ID", "Bad Id")])).is_err());
+        assert!(config.director_url.is_none());
+        let director = AuthConfig::from_vars(vars(&[
+            key,
+            ("PURGATORY_AUTH_DIRECTOR_URL", "http://127.0.0.1:7790"),
+        ]))
+        .unwrap();
+        assert_eq!(
+            director.director_url.as_deref(),
+            Some("http://127.0.0.1:7790")
+        );
+        assert!(
+            AuthConfig::from_vars(vars(&[
+                key,
+                ("PURGATORY_AUTH_DIRECTOR_URL", "http://10.0.0.1:7790")
+            ]))
+            .is_err()
+        );
     }
 
     #[test]

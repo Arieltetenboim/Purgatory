@@ -53,6 +53,16 @@ pub enum ChannelState {
     Down,
 }
 
+impl ChannelState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Up => "up",
+            Self::Full => "full",
+            Self::Down => "down",
+        }
+    }
+}
+
 /// One row of the channel list for login and the in-game picker.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ChannelStatus {
