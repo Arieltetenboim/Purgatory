@@ -315,12 +315,9 @@ async fn run(config: ServerEndpointConfig) -> Result<(), String> {
                     samples.push(work, lateness);
                     domain.total = work;
                     domain.finalize(purgatory_common::capacity_detail_enabled());
-                    domains.push(domain);
-                    domains.note_interest_locality(owner.world_interest_locality());
-                    domains.note_replication_fanout(owner.replication_fanout_snapshot());
-                    domains.note_gameplay_workload(gameplay_workload_from_runtime(
-                        owner.runtime_stats(),
-                    ));
+                    // Artifact-only snapshots copy and sort rings: build them
+                    // only on the tick that hands a job to the writer.
+                    domains.push_with(domain, |d| note_domain_snapshots(d, &owner));
                     // Drain between ticks so long snapshot work does not starve
                     // awaiting producers on the input handoff.
                     owner.drain(&mut life_rx, &mut input_rx);
@@ -398,6 +395,7 @@ async fn finish_shutdown(
             .summary(active, bound.inflight_tasks.load(Ordering::Relaxed), peak,)
     );
     owner.flush_persistent_snapshots();
+    note_domain_snapshots(domains, owner);
     domains.force_write();
     let _ = stop_channel_tx.send(true);
     let status = persist.clone().shutdown(timeout, held_channel).await;
@@ -509,6 +507,12 @@ pub(crate) fn spawn_channel_renewal(
             let _ = gameplay.lose_all_authority().await;
         }
     });
+}
+
+fn note_domain_snapshots(domains: &mut TickDomainAccounting, owner: &gameplay::GameplayOwner) {
+    domains.note_interest_locality(owner.world_interest_locality());
+    domains.note_replication_fanout(owner.replication_fanout_snapshot());
+    domains.note_gameplay_workload(gameplay_workload_from_runtime(owner.runtime_stats()));
 }
 
 fn gameplay_workload_from_runtime(
