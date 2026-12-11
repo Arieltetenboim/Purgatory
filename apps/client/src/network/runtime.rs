@@ -919,7 +919,7 @@ async fn handshake_and_live(
     control: &mut watch::Receiver<Control>,
     impairment: &mut ImpairmentNet,
 ) -> Result<AfterSession, NetworkEvent> {
-    let (mut send, mut recv) = {
+    let (mut send, recv) = {
         let open_bi = connection.open_bi();
         tokio::pin!(open_bi);
         loop {
@@ -974,11 +974,12 @@ async fn handshake_and_live(
         .await
         .map_err(|kind| NetworkEvent::Disconnected { attempt_id, kind })?;
 
+    let mut control_reader = ServerControlReader::spawn(recv, events.verbose());
     let deadline = tokio::time::sleep(HANDSHAKE_TIMEOUT);
     tokio::pin!(deadline);
     let control_msg = loop {
         tokio::select! {
-            msg = read_server_control(&mut recv, events.verbose()) => break msg,
+            msg = control_reader.next() => break msg,
             () = &mut deadline => {
                 connection.close(0u32.into(), b"handshake");
                 events.trace(&format!(
@@ -1133,7 +1134,7 @@ async fn handshake_and_live(
     live_loop(
         connection,
         send,
-        recv,
+        control_reader,
         attempt_id,
         epoch,
         commands,
@@ -1247,7 +1248,7 @@ async fn drain_due_snapshots(events: &EventSink, impairment: &mut ImpairmentNet)
 async fn live_loop(
     connection: Connection,
     mut send: SendStream,
-    mut recv: RecvStream,
+    mut control_reader: ServerControlReader,
     attempt_id: ConnectionAttemptId,
     epoch: u64,
     commands: &mut mpsc::Receiver<RuntimeCommand>,
@@ -1262,7 +1263,7 @@ async fn live_loop(
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut nonce: u64 = 1;
     let mut outstanding: VecDeque<(u64, Instant)> = VecDeque::new();
-    let mut snap_recv: Option<RecvStream> = None;
+    let mut snap_reader: Option<ReplicationReader> = None;
     let mut uni_accepted = false;
     let mut entering = false;
 
@@ -1376,7 +1377,7 @@ async fn live_loop(
                     }
                 }
             }
-            control_msg = read_server_control(&mut recv, events.verbose()) => {
+            control_msg = control_reader.next() => {
                 match control_msg {
                     Ok(ServerControl::Disconnect(reason)) => {
                         connection.close(reason.code.as_u8().into(), reason.code.as_str().as_bytes());
@@ -1493,7 +1494,7 @@ async fn live_loop(
                 match uni {
                     Ok(stream) => {
                         // A second replication uni in one session is protocol-illegal.
-                        snap_recv = Some(stream);
+                        snap_reader = Some(ReplicationReader::spawn(stream, events.verbose()));
                         uni_accepted = true;
                     }
                     Err(err) => {
@@ -1505,8 +1506,8 @@ async fn live_loop(
                 }
             }
             snap = async {
-                if let Some(stream) = snap_recv.as_mut() {
-                    read_replication_frame(stream, events.verbose()).await
+                if let Some(reader) = snap_reader.as_mut() {
+                    reader.next().await
                 } else {
                     std::future::pending::<Result<ReplicationFrame, SnapshotReadError>>().await
                 }
@@ -1669,6 +1670,83 @@ enum SnapshotReadError {
     Malformed,
     FramingBroken,
     Disconnected(NetworkFailureKind),
+}
+
+/// Decoded control frames the reader task may hold ahead of the session loop.
+const CONTROL_READ_AHEAD: usize = 1;
+/// Decoded replication frames the reader task may hold ahead of the session
+/// loop. The reader awaits when full, so QUIC flow control still applies and
+/// no Enter/Leave record is dropped.
+const REPLICATION_READ_AHEAD: usize = 8;
+
+/// Cancel-safe framing (Phase 0, B1; ADR-0075). Quinn's `read_exact` loses the
+/// bytes it already consumed when its future is dropped, and every session
+/// loop here is a `select!`. Each stream therefore gets one reader task that
+/// is the only code awaiting `read_exact`; the loops select on the cancel-safe
+/// `mpsc::Receiver::recv`. The task is aborted when the reader is dropped.
+struct StreamReader<T> {
+    rx: mpsc::Receiver<T>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl<T> Drop for StreamReader<T> {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+type ServerControlReader = StreamReader<Result<ServerControl, NetworkFailureKind>>;
+type ReplicationReader = StreamReader<Result<ReplicationFrame, SnapshotReadError>>;
+
+impl ServerControlReader {
+    fn spawn(mut recv: RecvStream, verbose: bool) -> Self {
+        let (tx, rx) = mpsc::channel(CONTROL_READ_AHEAD);
+        let task = tokio::spawn(async move {
+            loop {
+                let msg = read_server_control(&mut recv, verbose).await;
+                // Every control read error ends the session, so stop reading.
+                let ended = msg.is_err();
+                if tx.send(msg).await.is_err() || ended {
+                    break;
+                }
+            }
+        });
+        Self { rx, task }
+    }
+
+    /// Cancel-safe. A reader that ended without reporting reads as lost.
+    async fn next(&mut self) -> Result<ServerControl, NetworkFailureKind> {
+        self.rx
+            .recv()
+            .await
+            .unwrap_or(Err(NetworkFailureKind::TransportLost))
+    }
+}
+
+impl ReplicationReader {
+    fn spawn(mut recv: RecvStream, verbose: bool) -> Self {
+        let (tx, rx) = mpsc::channel(REPLICATION_READ_AHEAD);
+        let task = tokio::spawn(async move {
+            loop {
+                let frame = read_replication_frame(&mut recv, verbose).await;
+                // A malformed payload consumed exactly one whole frame, so the
+                // stream is still aligned. Every other error ends the stream.
+                let aligned = matches!(frame, Ok(_) | Err(SnapshotReadError::Malformed));
+                if tx.send(frame).await.is_err() || !aligned {
+                    break;
+                }
+            }
+        });
+        Self { rx, task }
+    }
+
+    /// Cancel-safe. A reader that ended without reporting reads as closed.
+    async fn next(&mut self) -> Result<ReplicationFrame, SnapshotReadError> {
+        self.rx
+            .recv()
+            .await
+            .unwrap_or(Err(SnapshotReadError::Closed))
+    }
 }
 
 async fn read_replication_frame(
@@ -2385,6 +2463,9 @@ mod tests {
         Delayed,
         TwoFrames,
         CloseConnection,
+        /// Phase 0 (B1): drip two replication frames and one control frame
+        /// one byte at a time, with a server datagram after every byte.
+        Drip,
     }
 
     /// QUIC listener that completes Hello → Welcome, then follows a scripted
@@ -2647,9 +2728,55 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 connection.close(0u32.into(), b"test close");
             }
+            UniAfterWelcome::Drip => {
+                drip_frames_between_datagrams(&connection, &mut send).await;
+            }
         }
         let _ = connection.closed().await;
         drop(send);
+    }
+
+    /// Writes every replication and control byte separately and sends an
+    /// unsolicited Pong datagram after each one. The client's datagram branch
+    /// is ahead of both stream branches in its biased `select!`, so before the
+    /// reader tasks it cancelled the in-flight `read_exact` and lost bytes.
+    async fn drip_frames_between_datagrams(connection: &Connection, send: &mut SendStream) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let Ok(mut uni) = connection.open_uni().await else {
+            return;
+        };
+        let mut snapshot_bytes = Vec::new();
+        for frame in [sample_replication_frame(), sample_followup_update()] {
+            let payload = encode_replication_frame(&frame).unwrap();
+            snapshot_bytes.extend(encode_gameplay_frame(&payload).unwrap());
+        }
+        let created = ServerControl::CreateCharacterResult(
+            purgatory_protocol::CreateCharacterResult::Rejected(
+                purgatory_protocol::CharacterCreateRejection::StorageFailure,
+            ),
+        );
+        let control_bytes = encode_frame(&encode_server_control(&created).unwrap()).unwrap();
+        let steps = snapshot_bytes.len().max(control_bytes.len());
+        for (nonce, step) in (1_000u64..).zip(0..steps) {
+            if let Some(byte) = snapshot_bytes.get(step)
+                && uni.write_all(&[*byte]).await.is_err()
+            {
+                return;
+            }
+            if let Some(byte) = control_bytes.get(step)
+                && send.write_all(&[*byte]).await.is_err()
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            let pong = purgatory_protocol::encode_server_datagram(ServerDatagram::Pong { nonce });
+            if let Ok(pong) = pong {
+                let _ = connection.send_datagram(pong.into());
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let _ = connection.closed().await;
+        drop(uni);
     }
 
     fn connect_scripted(mode: UniAfterWelcome) -> (SnapshotScriptServer, NetworkHandle) {
@@ -2765,6 +2892,50 @@ mod tests {
             Duration::from_secs(5),
             "two-frame replication session",
         );
+        server.stop();
+    }
+
+    #[test]
+    fn dripped_frames_survive_datagrams_between_every_byte() {
+        let (mut server, mut handle) = connect_scripted(UniAfterWelcome::Drip);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut connected = false;
+        let mut created = false;
+        let mut disconnected = None;
+        let mut frames = Vec::new();
+        while Instant::now() < deadline && !(created && frames.len() >= 2) {
+            handle.poll(|event| match event {
+                NetworkEvent::Connected { .. } => connected = true,
+                NetworkEvent::CharacterCreateResult { result, .. } => {
+                    assert!(matches!(
+                        result,
+                        purgatory_protocol::CreateCharacterResult::Rejected(
+                            purgatory_protocol::CharacterCreateRejection::StorageFailure
+                        )
+                    ));
+                    created = true;
+                }
+                NetworkEvent::Disconnected { kind, .. } => disconnected = Some(kind),
+                _ => {}
+            });
+            frames.extend(handle.poll_frames());
+            assert!(
+                disconnected.is_none(),
+                "dripped frames misframed the stream: {disconnected:?}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(connected, "Welcome must emit Connected");
+        assert!(created, "dripped control frame must decode intact");
+        assert_eq!(frames.len(), 2, "both dripped replication frames decode");
+        let mut replica = ReplicatedWorld::new();
+        for frame in frames {
+            assert!(matches!(
+                replica.apply_frame(frame),
+                FrameDecision::Applied { .. }
+            ));
+        }
+        join_on_drop(handle, Duration::from_secs(5), "dripped-frame session");
         server.stop();
     }
 

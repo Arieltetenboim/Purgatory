@@ -30,6 +30,10 @@ pub struct NetworkAbuseConfig {
     pub input_messages_per_window: u32,
     pub input_rate_window: Duration,
     pub input_drops_before_disconnect: u32,
+    /// Accept `Dev*` gameplay control messages (speed, jump, channel hop,
+    /// spawns, reset, presentation one-shots). Off unless the server was built
+    /// with the `dev-commands` feature. Not client-configurable.
+    pub allow_dev_commands: bool,
 }
 
 impl NetworkAbuseConfig {
@@ -53,6 +57,7 @@ impl NetworkAbuseConfig {
         input_messages_per_window: 128,
         input_rate_window: Duration::from_secs(1),
         input_drops_before_disconnect: 256,
+        allow_dev_commands: cfg!(feature = "dev-commands"),
     };
 }
 

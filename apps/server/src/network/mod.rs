@@ -183,8 +183,14 @@ async fn run(config: ServerEndpointConfig) -> Result<(), String> {
 
     let (gameplay_tx, mut life_rx, mut input_rx) =
         gameplay::gameplay_channels(config.lifecycle_cap, config.input_cap);
-    if let Err(err) = dev_admin::spawn(gameplay_tx.clone(), bound.sessions.clone()) {
-        eprintln!("DEV_ADMIN unavailable: {err}");
+    // Phase 0 (ADR-0075): the admin plane exists only in `dev-admin` builds.
+    // `cfg!` keeps the handler type-checked in both builds without dead code.
+    if cfg!(feature = "dev-admin") {
+        if let Err(err) = dev_admin::spawn(gameplay_tx.clone(), bound.sessions.clone()) {
+            eprintln!("DEV_ADMIN unavailable: {err}");
+        }
+    } else {
+        println!("DEV_ADMIN not built (feature dev-admin is off)");
     }
     let channel_live = Arc::new(AtomicBool::new(true));
     let held_channel = claim_startup_channel(&persist, &channel_live).await?;

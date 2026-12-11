@@ -99,6 +99,9 @@ pub struct HubSession<B: ProcessBackend, H: HealthSource> {
     /// Administrator password held only so Hub logs can redact it. Cleared when the
     /// Create or Reset operation ends. Never written to the local configuration file.
     database_admin_secret: Option<String>,
+    /// Per-launch DEV_ADMIN secret for the server this Hub started (ADR-0075).
+    /// Regenerated on every server start; `None` until the first start.
+    dev_admin_token: Option<purgatory_common::DevAdminToken>,
 }
 
 pub(crate) struct BuildSlot {
@@ -168,6 +171,9 @@ pub struct HubSnapshot {
     pub database_status: String,
     pub database_detail: String,
     pub database_busy: bool,
+    /// Token for the DEV_ADMIN plane of the server this Hub launched. `None`
+    /// for an adopted server, whose token the Hub never saw. `Debug` redacts it.
+    pub dev_admin_token: Option<purgatory_common::DevAdminToken>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -292,6 +298,7 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             validation: None,
             load: None,
             server_launch: ServerLaunchOptions::default(),
+            dev_admin_token: None,
             validation_restart_after_stop: false,
             load_restart_after_stop: false,
             server_log,
@@ -561,6 +568,7 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             database_status: self.database_status.clone(),
             database_detail: self.redact_secrets(&self.database_detail),
             database_busy: self.database_pid.is_some() || self.database_shutdown_deadline.is_some(),
+            dev_admin_token: self.dev_admin_token.clone(),
         }
     }
 
@@ -2024,6 +2032,12 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             "PURGATORY_SHUTDOWN_FILE".to_string(),
             shutdown.to_string_lossy().replace('\\', "/"),
         ));
+        if let Some(token) = &self.dev_admin_token {
+            env.push((
+                purgatory_common::DEV_ADMIN_TOKEN_ENV.to_string(),
+                token.as_str().to_string(),
+            ));
+        }
         env
     }
 
@@ -2554,6 +2568,7 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             self.set_state(ServerState::Starting, None);
             return;
         }
+        self.dev_admin_token = Some(purgatory_common::DevAdminToken::generate());
         let spec = SpawnSpec {
             program: exe.clone(),
             args: Vec::new(),

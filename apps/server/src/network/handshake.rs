@@ -36,6 +36,63 @@ enum ControlReadError {
     Decode,
 }
 
+/// One decoded control frame, or the read error that ended or skipped it.
+type ControlFrame = Result<ClientControl, ControlReadError>;
+
+/// Decoded control frames the reader task may hold ahead of the connection
+/// loop. One keeps the old one-message-at-a-time backpressure: the reader
+/// blocks on `send` until the loop has taken the previous frame, so QUIC flow
+/// control still throttles a fast client.
+const CONTROL_READ_AHEAD: usize = 1;
+
+/// Cancel-safe framing for the control stream (Phase 0, B1; ADR-0075).
+///
+/// Quinn's `read_exact` is not cancel-safe: bytes it has consumed are lost if
+/// its future is dropped. The connection loop is a `select!`, so a datagram,
+/// replication wake or interact event that wins mid-frame used to drop part of
+/// a control frame and misframe every later read. This task is now the only
+/// code that awaits `read_exact` on the stream, and it is never a `select!`
+/// branch. The loop selects on `mpsc::Receiver::recv`, which is cancel-safe.
+struct ControlReader {
+    rx: tokio::sync::mpsc::Receiver<ControlFrame>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl ControlReader {
+    fn spawn(mut recv: RecvStream, stats: Arc<ServerNetStats>) -> Self {
+        let (tx, rx) = tokio::sync::mpsc::channel(CONTROL_READ_AHEAD);
+        let task = tokio::spawn(async move {
+            loop {
+                let frame = read_client_control(&mut recv, &stats).await;
+                // A decode error consumed exactly one whole frame, so the
+                // stream is still aligned and the loop decides (rate limit,
+                // malformed budget) whether to continue. Every other error
+                // leaves the stream unusable and ends the reader.
+                let aligned = matches!(frame, Ok(_) | Err(ControlReadError::Decode));
+                if tx.send(frame).await.is_err() || !aligned {
+                    break;
+                }
+            }
+        });
+        Self { rx, task }
+    }
+
+    /// Cancel-safe: dropping this future loses no frame. A reader that has
+    /// ended without reporting an error reads as a closed stream.
+    async fn next(&mut self) -> ControlFrame {
+        self.rx
+            .recv()
+            .await
+            .unwrap_or(Err(ControlReadError::Closed))
+    }
+}
+
+impl Drop for ControlReader {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 pub(crate) async fn handle_incoming(incoming: quinn::Incoming, ctx: super::IncomingDispatch) {
     let super::IncomingDispatch {
         sessions,
@@ -721,7 +778,7 @@ async fn serve_connection(live: LiveSession) {
     let LiveSession {
         connection,
         mut send,
-        mut recv,
+        recv,
         session,
         lease,
         abuse_cfg,
@@ -748,6 +805,7 @@ async fn serve_connection(live: LiveSession) {
     let want_uni = replication.is_some();
     let mut snap_send = None;
     let mut uni_opened = !want_uni;
+    let mut control_reader = ControlReader::spawn(recv, stats.clone());
     loop {
         tokio::select! {
             biased;
@@ -809,7 +867,7 @@ async fn serve_connection(live: LiveSession) {
                 snap_send = s.ok();
                 uni_opened = true;
             }
-            control = read_client_control(&mut recv, &stats) => {
+            control = control_reader.next() => {
                 match control {
                     Ok(ClientControl::EnterCharacter { character_id }) => {
                         use purgatory_protocol::CharacterEnterRejection as R;
@@ -906,6 +964,24 @@ async fn serve_connection(live: LiveSession) {
                     Ok(_) if !active => {
                         connection.close(DisconnectReasonCode::UnexpectedMessage.as_u8().into(), b"pre-game");
                         break;
+                    }
+                    // Phase 0 (B8): player dev commands are a build-time
+                    // privilege. Refuse without touching gameplay; a flood
+                    // still trips the ordinary control rate limit.
+                    Ok(msg) if is_dev_command(&msg) && !abuse_cfg.allow_dev_commands => {
+                        stats
+                            .dev_commands_refused
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if matches!(rate.note(Instant::now(), abuse_cfg), RateDecision::Disconnect) {
+                            stats
+                                .rate_limited
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            connection.close(
+                                DisconnectReasonCode::Malformed.as_u8().into(),
+                                b"protocol",
+                            );
+                            break;
+                        }
                     }
                     Ok(ClientControl::Input(command)) => match input_rate.note_input(Instant::now(), abuse_cfg) {
                         RateDecision::Disconnect => {
@@ -1664,6 +1740,20 @@ async fn serve_connection(live: LiveSession) {
     );
     lifecycle.note_disconnect(us(session.connected_since.elapsed()));
     pressure.remove_client(id.get());
+}
+
+/// Player-sent developer commands gated by `allow_dev_commands`.
+fn is_dev_command(msg: &ClientControl) -> bool {
+    matches!(
+        msg,
+        ClientControl::DevSetChannel(_)
+            | ClientControl::DevSetSpeed(_)
+            | ClientControl::DevSetJump(_)
+            | ClientControl::DevSpawnNpc(_)
+            | ClientControl::DevSpawnMonster(_)
+            | ClientControl::DevPresentationOneShot(_)
+            | ClientControl::DevResetPlayer
+    )
 }
 
 async fn read_client_control(

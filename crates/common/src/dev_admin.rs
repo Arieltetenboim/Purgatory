@@ -7,7 +7,87 @@ use serde::{Deserialize, Serialize};
 
 pub const DEV_ADMIN_PORT_ENV: &str = "PURGATORY_DEV_ADMIN_PORT";
 pub const DEFAULT_DEV_ADMIN_PORT: u16 = 7790;
+/// Longest request line, newline excluded. The server stops reading a line at
+/// this bound and closes the connection; it never buffers more.
 pub const DEV_ADMIN_MAX_LINE_BYTES: usize = 16 * 1024;
+/// Per-launch shared secret (Phase 0, B7/B8; ADR-0075). The launcher (the
+/// Developer Hub) generates one for each server launch and passes it in this
+/// variable. A server without it does not open DEV_ADMIN.
+pub const DEV_ADMIN_TOKEN_ENV: &str = "PURGATORY_DEV_ADMIN_TOKEN";
+/// Shortest token the server accepts in [`DEV_ADMIN_TOKEN_ENV`].
+pub const DEV_ADMIN_MIN_TOKEN_BYTES: usize = 32;
+
+/// DEV_ADMIN shared secret. `Debug` never prints the value.
+#[derive(Clone, Eq, PartialEq)]
+pub struct DevAdminToken(String);
+
+impl DevAdminToken {
+    /// A fresh 256-bit hex token. Each lane is std's SipHash keyed from OS
+    /// randomness (`RandomState`), so other processes cannot predict it. This
+    /// is a loopback development secret, not a production credential.
+    #[must_use]
+    pub fn generate() -> Self {
+        use std::fmt::Write as _;
+        use std::hash::{BuildHasher, Hasher};
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let mut token = String::with_capacity(64);
+        for lane in 0u64..4 {
+            let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+            hasher.write_u64(lane);
+            hasher.write_u128(nanos);
+            hasher.write_u32(std::process::id());
+            let _ = write!(token, "{:016x}", hasher.finish());
+        }
+        Self(token)
+    }
+
+    /// Accepts a configured token only when it is long enough.
+    #[must_use]
+    pub fn from_configured(value: &str) -> Option<Self> {
+        let value = value.trim();
+        (value.len() >= DEV_ADMIN_MIN_TOKEN_BYTES).then(|| Self(value.to_owned()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Length-and-content comparison that does not stop at the first
+    /// differing byte.
+    #[must_use]
+    pub fn matches(&self, presented: &str) -> bool {
+        let expected = self.0.as_bytes();
+        let presented = presented.as_bytes();
+        let mut diff = expected.len() ^ presented.len();
+        for (index, byte) in expected.iter().enumerate() {
+            let other = presented.get(index).copied().unwrap_or(0);
+            diff |= usize::from(byte ^ other);
+        }
+        diff == 0
+    }
+}
+
+impl std::fmt::Debug for DevAdminToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DevAdminToken(<redacted>)")
+    }
+}
+
+/// First line on every DEV_ADMIN connection. The server answers a missing or
+/// wrong token with one `unauthorized` error and closes the connection.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DevAdminAuth {
+    pub token: String,
+}
+
+impl std::fmt::Debug for DevAdminAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DevAdminAuth { token: <redacted> }")
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -137,6 +217,34 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<DevAdminRequest>(&json).expect("decode"),
             request
+        );
+    }
+
+    #[test]
+    fn generated_tokens_are_long_distinct_and_redacted() {
+        let a = DevAdminToken::generate();
+        let b = DevAdminToken::generate();
+        assert_eq!(a.as_str().len(), 64);
+        assert!(a.as_str().len() >= DEV_ADMIN_MIN_TOKEN_BYTES);
+        assert_ne!(a, b);
+        assert!(!format!("{a:?}").contains(a.as_str()));
+        let auth = DevAdminAuth {
+            token: a.as_str().to_owned(),
+        };
+        assert!(!format!("{auth:?}").contains(a.as_str()));
+    }
+
+    #[test]
+    fn token_match_rejects_prefixes_and_short_configuration() {
+        let token = DevAdminToken::generate();
+        assert!(token.matches(token.as_str()));
+        assert!(!token.matches(&token.as_str()[..63]));
+        assert!(!token.matches(&format!("{}0", token.as_str())));
+        assert!(!token.matches(""));
+        assert!(DevAdminToken::from_configured("short").is_none());
+        assert_eq!(
+            DevAdminToken::from_configured(token.as_str()),
+            Some(token.clone())
         );
     }
 

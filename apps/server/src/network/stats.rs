@@ -18,6 +18,9 @@ pub struct ServerNetStats {
     pub rejected_oversized: AtomicU64,
     pub admission_refused: AtomicU64,
     pub rate_limited: AtomicU64,
+    /// `Dev*` control messages refused because this build or config does not
+    /// allow player dev commands (Phase 0, B8).
+    pub dev_commands_refused: AtomicU64,
     pub max_inflight: AtomicU64,
     pub max_handshakes: AtomicU64,
     pub session_created: AtomicU64,

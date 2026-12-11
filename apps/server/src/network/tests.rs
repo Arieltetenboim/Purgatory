@@ -545,6 +545,77 @@ async fn duplicate_live_character_is_rejected() {
     server.shutdown();
 }
 
+/// Phase 0 (B8): with player dev commands disallowed (a `--no-default-features`
+/// build), every `Dev*` control message is refused at the connection task and
+/// never reaches gameplay. The session stays up; an ordinary message after the
+/// refusals is still framed and handled.
+#[tokio::test]
+async fn dev_commands_are_refused_when_not_allowed() {
+    let abuse = NetworkAbuseConfig {
+        allow_dev_commands: false,
+        ..NetworkAbuseConfig::DEV
+    };
+    let (server, sim) = spawn_gameplay_abuse(
+        Duration::from_secs(2),
+        purgatory_protocol::IDLE_TIMEOUT,
+        abuse,
+    )
+    .await;
+    let login = "devgate";
+    provision_legacy_player(&server, login).await;
+    let client = connect(server.addr).await;
+    let (mut send, mut recv) = client.conn.open_bi().await.expect("bi");
+    write_hello_login(&mut send, PROTOCOL_VERSION, "devgate", login).await;
+    let id = match timeout(Duration::from_secs(5), read_server_control(&mut recv)).await {
+        Ok(Ok(ServerControl::Welcome(welcome))) => welcome.connection_id,
+        other => panic!("expected welcome, got {other:?}"),
+    };
+    assert!(wait_attached(&sim, id).await);
+    let refused = [
+        ClientControl::DevSetSpeed(purgatory_protocol::DevSetSpeed { speed: Some(200) }),
+        ClientControl::DevSetJump(purgatory_protocol::DevSetJump { jump: Some(200) }),
+        ClientControl::DevSetChannel(purgatory_protocol::DevSetChannel { channel: 1 }),
+        ClientControl::DevResetPlayer,
+    ];
+    let count = refused.len() as u64;
+    for msg in refused {
+        write_control(&mut send, msg).await;
+    }
+    // The pre-game-only CreateCharacter request is answered in-game too; its
+    // reply proves the refused frames were consumed and the stream is aligned.
+    write_control(
+        &mut send,
+        ClientControl::CreateCharacter { name: "X".into() },
+    )
+    .await;
+    let reply = timeout(Duration::from_secs(2), async {
+        loop {
+            match read_server_control(&mut recv).await {
+                Ok(ServerControl::CreateCharacterResult(_)) => break true,
+                Ok(_) => continue,
+                Err(_) => break false,
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        reply,
+        "session must keep serving after refused dev commands"
+    );
+    assert_eq!(server.stat(|s| &s.dev_commands_refused), count);
+    assert!(server.contains(id));
+    server.shutdown();
+}
+
+#[test]
+fn dev_command_gate_follows_the_cargo_feature() {
+    assert_eq!(
+        NetworkAbuseConfig::DEV.allow_dev_commands,
+        cfg!(feature = "dev-commands")
+    );
+}
+
 #[tokio::test]
 async fn abrupt_drop_releases_character_occupancy() {
     let (server, sim) = spawn_gameplay_abuse(
@@ -774,6 +845,52 @@ async fn datagram_ping_echoes_nonce() {
         decoded,
         purgatory_protocol::ServerDatagram::Pong { nonce: 7 }
     );
+    server.shutdown();
+}
+
+/// Phase 0 (B1): a control frame that arrives one byte at a time while the
+/// connection's other `select!` branch (datagram ping/pong) wins between every
+/// byte must still decode intact. Before the reader-task framing, each
+/// datagram cancelled the in-flight `read_exact` and dropped the bytes it had
+/// already consumed, so the next read misframed the stream.
+#[tokio::test]
+async fn control_frame_dripped_between_datagrams_stays_framed() {
+    let server = TestServer::spawn(Duration::from_secs(2)).await;
+    let (client, mut send, mut recv, id) = handshake_ok(&server).await;
+    let mut nonce = 1u64;
+    for name in ["Drip", "Second"] {
+        let payload = encode_client_control(&ClientControl::CreateCharacter { name: name.into() })
+            .expect("encode create");
+        let frame = encode_frame(&payload).expect("frame");
+        for byte in frame {
+            send.write_all(&[byte]).await.expect("write one byte");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            // Make the server's datagram branch win while the frame is partial.
+            let ping = encode_client_datagram(nonce).expect("ping");
+            nonce += 1;
+            client.conn.send_datagram(ping.into()).expect("datagram");
+            let pong = timeout(Duration::from_secs(2), client.conn.read_datagram())
+                .await
+                .expect("pong wait")
+                .expect("pong");
+            assert!(purgatory_protocol::decode_server_datagram(&pong).is_ok());
+        }
+        // This test server has no persistence, so the reply is a typed
+        // storage rejection. Receiving it proves the frame decoded intact.
+        match timeout(Duration::from_secs(2), read_server_control(&mut recv)).await {
+            Ok(Ok(ServerControl::CreateCharacterResult(
+                purgatory_protocol::CreateCharacterResult::Rejected(
+                    purgatory_protocol::CharacterCreateRejection::StorageFailure,
+                ),
+            ))) => {}
+            other => panic!("dripped frame {name} misframed: {other:?}"),
+        }
+    }
+    assert!(
+        server.contains(id),
+        "session must survive the dripped frames"
+    );
+    assert_eq!(server.stat(|s| &s.malformed), 0);
     server.shutdown();
 }
 

@@ -22,6 +22,84 @@ pub const STREAM_POLL_TIMEOUT: Duration = Duration::from_millis(1);
 /// Payload `read_exact` must not block other bots past the idle timeout.
 pub const SNAPSHOT_PAYLOAD_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Why a background frame read stopped or skipped a frame.
+enum FrameReadError {
+    /// The stream ended or the connection was lost before a prefix.
+    Closed,
+    /// The stream can no longer be framed (bad prefix, lost payload).
+    Broken(String),
+    /// One whole frame was read but did not decode; framing is intact.
+    Decode(String),
+}
+
+/// Cancel-safe framing for the load harness (Phase 0, B1; ADR-0075).
+///
+/// The controller polls with a 1 ms timeout. A timeout that fires after part
+/// of a length prefix arrived used to drop those bytes inside `read_exact`
+/// and misframe the stream. A reader task now owns each stream and is the only
+/// code that awaits `read_exact`; polling is a non-blocking `try_recv`. One
+/// frame of read-ahead keeps slow-drain bots back-pressuring the server.
+struct FrameReader<T> {
+    rx: tokio::sync::mpsc::Receiver<Result<T, FrameReadError>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl<T: Send + 'static> FrameReader<T> {
+    fn spawn(
+        mut recv: RecvStream,
+        peek: fn(&[u8; 4]) -> Result<u32, purgatory_protocol::FrameError>,
+        decode: fn(&[u8]) -> Result<T, purgatory_protocol::CodecError>,
+    ) -> Self {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let task = tokio::spawn(async move {
+            loop {
+                let frame = read_frame(&mut recv, peek, decode).await;
+                let aligned = matches!(frame, Ok(_) | Err(FrameReadError::Decode(_)));
+                if tx.send(frame).await.is_err() || !aligned {
+                    break;
+                }
+            }
+        });
+        Self { rx, task }
+    }
+
+    /// Non-blocking. `None` means no whole frame is ready yet.
+    fn try_next(&mut self) -> Option<Result<T, FrameReadError>> {
+        match self.rx.try_recv() {
+            Ok(frame) => Some(frame),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => None,
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                Some(Err(FrameReadError::Closed))
+            }
+        }
+    }
+}
+
+impl<T> Drop for FrameReader<T> {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn read_frame<T>(
+    recv: &mut RecvStream,
+    peek: fn(&[u8; 4]) -> Result<u32, purgatory_protocol::FrameError>,
+    decode: fn(&[u8]) -> Result<T, purgatory_protocol::CodecError>,
+) -> Result<T, FrameReadError> {
+    let mut prefix = [0u8; 4];
+    recv.read_exact(&mut prefix)
+        .await
+        .map_err(|_| FrameReadError::Closed)?;
+    let len = peek(&prefix).map_err(|e| FrameReadError::Broken(format!("peek len: {e}")))?;
+    let mut payload = vec![0u8; len as usize];
+    match tokio::time::timeout(SNAPSHOT_PAYLOAD_TIMEOUT, recv.read_exact(&mut payload)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return Err(FrameReadError::Broken(format!("read payload: {e}"))),
+        Err(_) => return Err(FrameReadError::Broken("payload timeout".into())),
+    }
+    decode(&payload).map_err(|e| FrameReadError::Decode(format!("decode: {e}")))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionState {
     Disconnected,
@@ -66,8 +144,8 @@ pub struct BotSession {
     pub replica: ReplicaView,
     connection: Option<Connection>,
     send_stream: Option<SendStream>,
-    control_recv: Option<RecvStream>,
-    snapshot_recv: Option<RecvStream>,
+    control_recv: Option<FrameReader<ServerControl>>,
+    snapshot_recv: Option<FrameReader<ReplicationFrame>>,
     /// Client-owned connect-attempt start (not a server timestamp).
     pub attempt_to_quic_ready_us: Option<u64>,
     pub quic_ready_to_welcome_us: Option<u64>,
@@ -224,7 +302,11 @@ impl BotSession {
                 self.connection_id = Some(ready.connection_id);
                 self.connection = Some(connection);
                 self.send_stream = Some(send);
-                self.control_recv = Some(recv);
+                self.control_recv = Some(FrameReader::spawn(
+                    recv,
+                    peek_frame_len,
+                    decode_server_control,
+                ));
                 self.state = SessionState::Connected;
                 Ok(())
             }
@@ -236,7 +318,11 @@ impl BotSession {
                 self.connection_id = Some(welcome.connection_id);
                 self.connection = Some(connection);
                 self.send_stream = Some(send);
-                self.control_recv = Some(recv);
+                self.control_recv = Some(FrameReader::spawn(
+                    recv,
+                    peek_frame_len,
+                    decode_server_control,
+                ));
                 self.state = SessionState::Connected;
                 self.quic_ready_to_welcome_us = Some(us(quic_ready.elapsed()));
                 self.attempt_to_welcome_us = Some(us(attempt.elapsed()));
@@ -294,7 +380,11 @@ impl BotSession {
         let conn = self.connection.as_ref().ok_or("not connected")?;
         match tokio::time::timeout(STREAM_POLL_TIMEOUT, conn.accept_uni()).await {
             Ok(Ok(stream)) => {
-                self.snapshot_recv = Some(stream);
+                self.snapshot_recv = Some(FrameReader::spawn(
+                    stream,
+                    peek_gameplay_frame_len,
+                    decode_replication_frame,
+                ));
                 Ok(())
             }
             Ok(Err(e)) => Err(format!("accept uni: {e}")),
@@ -315,35 +405,22 @@ impl BotSession {
     }
 
     pub async fn poll_snapshot(&mut self) -> Result<Option<ReplicationFrame>, String> {
-        let Some(recv) = self.snapshot_recv.as_mut() else {
+        let Some(reader) = self.snapshot_recv.as_mut() else {
             return Ok(None);
         };
-
-        let mut prefix = [0u8; 4];
-        match tokio::time::timeout(STREAM_POLL_TIMEOUT, recv.read_exact(&mut prefix)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => {
+        let frame = match reader.try_next() {
+            None => return Ok(None),
+            Some(Ok(frame)) => frame,
+            Some(Err(FrameReadError::Closed)) => {
                 self.snapshot_recv = None;
                 return Ok(None);
             }
-            Err(_) => return Ok(None),
-        }
-
-        let len = peek_gameplay_frame_len(&prefix).map_err(|_| "framing broken")?;
-        let mut payload = vec![0u8; len as usize];
-        match tokio::time::timeout(SNAPSHOT_PAYLOAD_TIMEOUT, recv.read_exact(&mut payload)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
+            Some(Err(FrameReadError::Broken(e))) => {
                 self.snapshot_recv = None;
-                return Err(format!("read snapshot payload: {e}"));
+                return Err(format!("snapshot framing broken: {e}"));
             }
-            Err(_) => {
-                self.snapshot_recv = None;
-                return Err("snapshot payload timeout".into());
-            }
-        }
-
-        let frame = decode_replication_frame(&payload).map_err(|e| format!("decode frame: {e}"))?;
+            Some(Err(FrameReadError::Decode(e))) => return Err(format!("snapshot {e}")),
+        };
 
         self.metrics.snapshots_received += 1;
         self.metrics.last_snapshot_at = Some(Instant::now());
@@ -374,29 +451,24 @@ impl BotSession {
 
     pub async fn poll_control(&mut self) -> Result<ControlPoll, String> {
         let mut poll = ControlPoll::default();
-        let Some(recv) = self.control_recv.as_mut() else {
+        let Some(reader) = self.control_recv.as_mut() else {
             return Ok(poll);
         };
-
-        let mut prefix = [0u8; 4];
-        match tokio::time::timeout(STREAM_POLL_TIMEOUT, recv.read_exact(&mut prefix)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => {
+        let control = match reader.try_next() {
+            None => return Ok(poll),
+            Some(Ok(control)) => control,
+            Some(Err(FrameReadError::Closed)) => {
                 self.control_recv = None;
                 return Ok(poll);
             }
-            Err(_) => return Ok(poll),
-        }
+            Some(Err(FrameReadError::Broken(e))) => {
+                self.control_recv = None;
+                return Err(format!("control framing broken: {e}"));
+            }
+            Some(Err(FrameReadError::Decode(e))) => return Err(format!("control {e}")),
+        };
 
-        let len = peek_frame_len(&prefix).map_err(|e| format!("peek len: {e}"))?;
-        let mut payload = vec![0u8; len as usize];
-        match tokio::time::timeout(SNAPSHOT_PAYLOAD_TIMEOUT, recv.read_exact(&mut payload)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => return Err(format!("read control payload: {e}")),
-            Err(_) => return Err("control payload timeout".into()),
-        }
-
-        match decode_server_control(&payload).map_err(|e| format!("decode control: {e}"))? {
+        match control {
             ServerControl::Disconnect(reason) => {
                 self.last_disconnect = Some(reason.code);
                 poll.disconnected = true;

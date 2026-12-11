@@ -327,12 +327,18 @@ fn redact_process_text(text: &str, secrets: &[String]) -> String {
     text
 }
 
-/// Passwords embedded in connection URLs this child received. Used only to
-/// redact process output. The returned values must not be logged.
+/// Passwords embedded in connection URLs this child received, plus the
+/// DEV_ADMIN token. Used only to redact process output. The returned values
+/// must not be logged.
 fn connection_secrets(env: &[(String, String)]) -> Vec<String> {
     let mut secrets = Vec::new();
-    for (_, value) in env {
-        let Some(secret) = password_in_connection_url(value) else {
+    for (key, value) in env {
+        let secret = if key == purgatory_common::DEV_ADMIN_TOKEN_ENV {
+            Some(value.clone())
+        } else {
+            password_in_connection_url(value)
+        };
+        let Some(secret) = secret else {
             continue;
         };
         if secret.len() >= 4 && !secrets.iter().any(|known| known == &secret) {
