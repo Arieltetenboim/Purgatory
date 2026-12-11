@@ -20,13 +20,15 @@ struct GateStep {
     state: StepState,
 }
 
-const STEPS: [(&str, &str); 8] = [
+const STEPS: [(&str, &str); 10] = [
     ("fmt", "Format"),
     ("check", "Cargo Check"),
     ("clippy", "Clippy"),
     ("tests", "Workspace Tests"),
     ("mob-lab", "Mob Lab Tests"),
     ("item-lab", "Item Lab Tests"),
+    ("npc-lab", "NPC Lab Tests"),
+    ("load-analysis", "Load Analysis Tests"),
     ("authoring-chart", "Shared drop chart"),
     ("content", "Content Validation"),
 ];
@@ -39,7 +41,7 @@ pub fn show(ui: &mut egui::Ui, log_path: &Path) {
     card(ui, "Quality Gate Pipeline", |ui| {
         ui.colored_label(
             theme::muted(),
-            "Live progress from scripts/check.ps1. The detailed output stays in Logs → Quality Gate.",
+            "Live progress from the quality gate script (check.ps1 / check.sh). The detailed output stays in Logs → Quality Gate.",
         );
         if let Some(message) = launch_failure {
             ui.add_space(6.0);

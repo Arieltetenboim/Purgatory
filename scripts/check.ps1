@@ -44,6 +44,8 @@ Invoke-GateStep -Id "clippy" -Label "Clippy" -FilePath $cargo.Source -ArgumentLi
 Invoke-GateStep -Id "tests" -Label "Workspace Tests" -FilePath $cargo.Source -ArgumentList @("test", "--workspace")
 Invoke-GateStep -Id "mob-lab" -Label "Mob Lab Tests" -FilePath $python.Source -ArgumentList ($pythonArgs + @("-m", "unittest", "discover", "-s", ".\tools\mob_lab", "-p", "test_*.py"))
 Invoke-GateStep -Id "item-lab" -Label "Item Lab Tests" -FilePath $python.Source -ArgumentList ($pythonArgs + @("-m", "unittest", "discover", "-s", ".\tools\item_lab", "-p", "test_*.py"))
+Invoke-GateStep -Id "npc-lab" -Label "NPC Lab Tests" -FilePath $python.Source -ArgumentList ($pythonArgs + @("-m", "unittest", "discover", "-s", ".\tools\npc_lab", "-p", "test_*.py"))
+Invoke-GateStep -Id "load-analysis" -Label "Load Analysis Tests" -FilePath $python.Source -ArgumentList ($pythonArgs + @("-m", "unittest", "discover", "-s", ".\tools", "-p", "test_analyze_load_run.py"))
 $node = Get-Command node -ErrorAction Stop
 Invoke-GateStep -Id "authoring-chart" -Label "Shared drop chart" -FilePath $node.Source -ArgumentList @("tools/test_authoring_chart.mjs")
 Invoke-GateStep -Id "content" -Label "Content Validation" -FilePath $cargo.Source -ArgumentList @("run", "-p", "purgatory-content-validator", "-q")
