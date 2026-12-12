@@ -2522,7 +2522,12 @@ impl GameplayOwner {
             let Some(authority) = binding.authority.clone() else {
                 return Err(EnterError::Occupied);
             };
-            let Some(snapshot) = logout_snapshot(binding) else {
+            let cooldowns = super::cooldown_continuity::capture_ability_cooldowns(
+                &self.world,
+                binding.entity,
+                super::cooldown_continuity::unix_now_ms(),
+            );
+            let Some(snapshot) = logout_snapshot(binding, Some(cooldowns)) else {
                 return Err(EnterError::Occupied);
             };
             (authority, snapshot)
@@ -2565,7 +2570,13 @@ impl GameplayOwner {
             } else if binding.authority_lost {
                 Some(LogoutKind::Lost)
             } else if let Some(authority) = binding.authority.clone() {
-                let snapshot = logout_snapshot(binding).ok_or(EnterError::RestoreFailed)?;
+                let cooldowns = super::cooldown_continuity::capture_ability_cooldowns(
+                    &self.world,
+                    binding.entity,
+                    super::cooldown_continuity::unix_now_ms(),
+                );
+                let snapshot =
+                    logout_snapshot(binding, Some(cooldowns)).ok_or(EnterError::RestoreFailed)?;
                 Some(LogoutKind::Leased(authority, snapshot))
             } else {
                 Some(LogoutKind::File)
@@ -2718,6 +2729,12 @@ impl GameplayOwner {
                 return Err(EnterError::RestoreFailed);
             }
         }
+        super::cooldown_continuity::apply_ability_cooldowns(
+            &mut self.world,
+            entity,
+            &owned.ability_cooldowns,
+            super::cooldown_continuity::unix_now_ms(),
+        );
         self.send_inventory_snapshot(connection_id);
         self.send_ability_grants(connection_id);
         Ok(())
@@ -2754,6 +2771,11 @@ impl GameplayOwner {
             self.narrative.forget_actor(binding.entity);
             if let Some(character_id) = binding.character_id {
                 self.occupancy.remove(&character_id);
+                let cooldowns = super::cooldown_continuity::capture_ability_cooldowns(
+                    &self.world,
+                    binding.entity,
+                    super::cooldown_continuity::unix_now_ms(),
+                );
                 let snapshot = PersistentCharacterSnapshot {
                     character_id,
                     persistence_revision: binding.persistence_revision.saturating_add(1),
@@ -2761,6 +2783,7 @@ impl GameplayOwner {
                     instance_exit: None,
                     current_health_milli: binding.stored_health_milli,
                     health_revision: binding.health_revision,
+                    ability_cooldowns: Some(cooldowns),
                 };
                 if !save || binding.authority_lost {
                     if binding.authority_lost {
@@ -2855,10 +2878,18 @@ impl GameplayOwner {
 
     fn request_save(&mut self, connection_id: ConnectionId) {
         self.sync_live_health(connection_id);
-        let Some(binding) = self.bindings.get_mut(&connection_id) else {
+        let Some(binding) = self.bindings.get(&connection_id) else {
             return;
         };
         let Some(character_id) = binding.character_id else {
+            return;
+        };
+        let cooldowns = super::cooldown_continuity::capture_ability_cooldowns(
+            &self.world,
+            binding.entity,
+            super::cooldown_continuity::unix_now_ms(),
+        );
+        let Some(binding) = self.bindings.get_mut(&connection_id) else {
             return;
         };
         binding.persistence_revision = binding.persistence_revision.saturating_add(1);
@@ -2869,6 +2900,7 @@ impl GameplayOwner {
             instance_exit: None,
             current_health_milli: binding.stored_health_milli,
             health_revision: binding.health_revision,
+            ability_cooldowns: Some(cooldowns),
         };
         let lease = binding.authority.clone();
         if binding.authority_lost {
@@ -3000,7 +3032,10 @@ impl GameplayOwner {
     }
 }
 
-fn logout_snapshot(binding: &PlayerBinding) -> Option<PersistentCharacterSnapshot> {
+fn logout_snapshot(
+    binding: &PlayerBinding,
+    ability_cooldowns: Option<Vec<purgatory_persistence::DurableAbilityCooldown>>,
+) -> Option<PersistentCharacterSnapshot> {
     let character_id = binding.character_id?;
     Some(PersistentCharacterSnapshot {
         character_id,
@@ -3009,6 +3044,7 @@ fn logout_snapshot(binding: &PlayerBinding) -> Option<PersistentCharacterSnapsho
         instance_exit: None,
         current_health_milli: binding.stored_health_milli,
         health_revision: binding.health_revision,
+        ability_cooldowns,
     })
 }
 
@@ -6657,6 +6693,7 @@ mod tests {
             character,
             items: Vec::new(),
             narrative: purgatory_persistence::CharacterNarrativeState::default(),
+            ability_cooldowns: Vec::new(),
         }
     }
 

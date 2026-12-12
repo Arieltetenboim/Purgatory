@@ -23,8 +23,8 @@ pub use admin::{
     inspect_runtime as inspect_runtime_database, reset as reset_database,
 };
 pub use character::{
-    PERSISTENCE_SCHEMA_VERSION, PersistentCharacter, PersistentCharacterSnapshot,
-    SnapshotSaveOutcome, current_from_milli, health_milli,
+    DurableAbilityCooldown, PERSISTENCE_SCHEMA_VERSION, PersistentCharacter,
+    PersistentCharacterSnapshot, SnapshotSaveOutcome, current_from_milli, health_milli,
 };
 pub use domain::{
     CharacterItemLocation, CharacterNarrativeState, DURABLE_INVENTORY_CAPACITY, DurableCommand,

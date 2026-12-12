@@ -18,6 +18,7 @@ Unrelated local work (`content/shared/animations/dev/attack_slash_up.anim`) was 
 | C5 | `PHASE_12_C5_BACKUP_RESTORE.md` dump/restore/admit | Valid; process-startup gap closed here |
 | C6 | `PHASE_12_C6_MEASURED_LOAD.md` 1/8/32 ladder | Valid; live-server gap closed here |
 | C7 | `PHASE_12_C7_COOLDOWN_CONTINUITY.md` | Valid; reconnect duration measured here |
+| C7R | `PHASE_12_C7R_COOLDOWN_CONTINUITY.md` | Follow-on on this candidate lineage: durable wall-clock ability cooldowns |
 
 ## Small enablement
 
@@ -50,13 +51,13 @@ Tip `ef589b2` (plus this status-recording commit), disposable `postgres:18` `pur
 
 **Development acceptance (this slice):** continuity, isolation, backup/restore process startup, measured and live persistence evidence, cooldown policy, and reconnect timing are evidenced on disposable PostgreSQL without stopping the owner development server.
 
-**Not production ready:** no disaster-recovery certification, no WAL/PITR, no capacity claim, no hardware power-loss proof, no multi-host restore, no production authentication, no long-cooldown durability implementation.
+**Not production ready:** no disaster-recovery certification, no WAL/PITR, no capacity claim, no hardware power-loss proof, no multi-host restore, no production authentication. Ability cooldown durability across logout/reconnect/clean restart is implemented in C7R; abrupt process-crash cooldown durability remains out of scope.
 
 ## Remaining risks and future requirements
 
 - True mid-`COMMIT` TCP kill (before the server acknowledges `COMMIT`) remains harder than post-reply connection death; recovery contract is the same unknown→key lookup path.
 - Live load evidence is localhost debug-profile, not a capacity claim.
-- Long-cooldown abilities still require the C7 durable wall-clock rule before shipping.
+- Ability cooldown continuity across logout/reconnect/clean restart is implemented in C7R (`PHASE_12_C7R_COOLDOWN_CONTINUITY.md`). Abrupt process-crash cooldown loss remains an accepted limitation.
 - `durable_commands` retention, replica failover, and production RPO/RTO remain future operational work.
 - Normal-client visual inventory UX was covered by client unit paths, not a fresh manual GUI session in C8.
 

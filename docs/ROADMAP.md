@@ -116,9 +116,10 @@ item actions were observed. Phase 12 exit still requires owner-private
 baseline/resync and failure visibility, two-character isolation, database
 recovery/backup rehearsal, and measured-load review against the exit bar.
 Measured load evidence for the existing persistence path is recorded in C6
-and is not a capacity claim. The long-cooldown continuity policy is accepted
-in C7. Live Quests, progression, currency, Trade and production authentication
-remain separately scoped. Do not call Phase 12 GREEN yet.
+and is not a capacity claim. The cooldown continuity policy is accepted in C7
+and implemented for player ability cooldowns in C7R. Live Quests, progression,
+currency, Trade and production authentication remain separately scoped. Do not
+call Phase 12 GREEN yet.
 C3 keeps owner-private ability grants on the same bounded retry used for
 inventory baselines. A grant baseline that cannot enter a full interact
 channel is retried with the current authoritative grant set.
@@ -144,13 +145,16 @@ Phase 12 exit and not a production capacity claim.
 
 C7 accepts the cooldown continuity policy: logout must not create an
 unintended cooldown-reset advantage; ordinary respawn and map/channel
-transitions keep ability cooldowns; long cooldowns that must survive
-restart require durable wall-clock expiry before those abilities ship;
-short combat cooldowns stay runtime-only unless gameplay or an exploit
-requires otherwise. Current authored abilities (≤2 s) do not violate the
-policy. See
+transitions keep ability cooldowns; restart-safe continuity uses durable
+wall-clock expiry. See
 [`PHASE_12_C7_COOLDOWN_CONTINUITY.md`](PHASE_12_C7_COOLDOWN_CONTINUITY.md).
-This is not a Phase 12 exit and does not add cooldown persistence.
+This is not a Phase 12 exit.
+
+C7R implements that continuity for all player ability cooldowns via
+`character_ability_cooldowns` absolute deadlines on the existing leased
+snapshot path. See
+[`PHASE_12_C7R_COOLDOWN_CONTINUITY.md`](PHASE_12_C7R_COOLDOWN_CONTINUITY.md).
+This is not a Phase 12 exit and does not advance `PHASE`.
 
 C8 records development-acceptance evidence for the C0–C7 integration
 candidate: restored-database process startup on an alternate bind port,

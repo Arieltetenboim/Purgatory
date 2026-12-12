@@ -34,6 +34,10 @@ const MIGRATIONS: &[(i32, &str)] = &[
         include_str!("../migrations/0003_item_id_reservations.sql"),
     ),
     (4, include_str!("../migrations/0004_current_health.sql")),
+    (
+        5,
+        include_str!("../migrations/0005_character_ability_cooldowns.sql"),
+    ),
 ];
 const IMPORT_LOCK_KEY: i64 = 0x120A_0001;
 /// Reserved readiness login. It is not inserted into `dev_users` and it is not
@@ -844,7 +848,8 @@ pub(crate) fn count_table(settings: &PostgresSettings, table: &str) -> Result<i6
         | "item_instances"
         | "durable_commands"
         | "character_facts"
-        | "character_learned_abilities" => {}
+        | "character_learned_abilities"
+        | "character_ability_cooldowns" => {}
         _ => return Err(PersistError::storage("unsupported postgresql test count")),
     }
     let mut client = connect_url(&settings.url)?;
@@ -950,6 +955,7 @@ pub(crate) fn grant_runtime(
          GRANT SELECT, INSERT, UPDATE ON {schema_sql}.durable_meta, {schema_sql}.characters, {schema_sql}.item_instances TO {user_sql};
          GRANT SELECT ON {schema_sql}.dev_users TO {user_sql};
          GRANT SELECT, INSERT ON {schema_sql}.character_npcs_met, {schema_sql}.character_dialogue_heard, {schema_sql}.character_learned_abilities TO {user_sql};
+         GRANT SELECT, INSERT, UPDATE, DELETE ON {schema_sql}.character_ability_cooldowns TO {user_sql};
          GRANT SELECT, INSERT, UPDATE ON {schema_sql}.durable_commands TO {user_sql};
          GRANT SELECT, INSERT, UPDATE, DELETE ON {schema_sql}.character_facts TO {user_sql};
          GRANT SELECT, INSERT, UPDATE, DELETE ON {schema_sql}.character_leases, {schema_sql}.channel_generations TO {user_sql};
@@ -2304,43 +2310,49 @@ fn save_restore(
         // restore_revision behind. The first snapshot at the new revision
         // records the restore. A different snapshot at that same revision is
         // stale, including one that arrives later.
-        if snapshot.persistence_revision < current {
-            return Ok(crate::character::SnapshotSaveOutcome {
+        let outcome = if snapshot.persistence_revision < current {
+            crate::character::SnapshotSaveOutcome {
                 applied: false,
                 ignored_stale: true,
                 health_applied,
-            });
-        }
-        if snapshot.persistence_revision == current {
+            }
+        } else if snapshot.persistence_revision == current {
             if recorded == current && same_restore {
-                return Ok(crate::character::SnapshotSaveOutcome {
+                crate::character::SnapshotSaveOutcome {
                     applied: true,
                     ignored_stale: false,
                     health_applied,
-                });
-            }
-            if recorded < current {
+                }
+            } else if recorded < current {
                 let revision = revision_i64(current)?;
                 write_restore(&mut tx, &raw, None, revision, &snapshot)?;
-                return Ok(crate::character::SnapshotSaveOutcome {
+                crate::character::SnapshotSaveOutcome {
                     applied: true,
                     ignored_stale: false,
                     health_applied,
-                });
+                }
+            } else {
+                crate::character::SnapshotSaveOutcome {
+                    applied: false,
+                    ignored_stale: true,
+                    health_applied,
+                }
             }
-            return Ok(crate::character::SnapshotSaveOutcome {
-                applied: false,
-                ignored_stale: true,
+        } else {
+            let revision = revision_i64(snapshot.persistence_revision)?;
+            write_restore(&mut tx, &raw, Some(revision), revision, &snapshot)?;
+            crate::character::SnapshotSaveOutcome {
+                applied: true,
+                ignored_stale: false,
                 health_applied,
-            });
+            }
+        };
+        if outcome.applied
+            && let Some(cooldowns) = snapshot.ability_cooldowns.as_deref()
+        {
+            lifecycle::replace_ability_cooldowns(&mut tx, &raw, cooldowns)?;
         }
-        let revision = revision_i64(snapshot.persistence_revision)?;
-        write_restore(&mut tx, &raw, Some(revision), revision, &snapshot)?;
-        Ok(crate::character::SnapshotSaveOutcome {
-            applied: true,
-            ignored_stale: false,
-            health_applied,
-        })
+        Ok(outcome)
     })();
     match result {
         Ok(outcome) => {

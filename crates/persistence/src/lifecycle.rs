@@ -9,7 +9,7 @@ use std::time::Duration;
 use postgres::Transaction;
 use purgatory_common::{CharacterId, ContentId, DevLogin, ItemInstanceId};
 
-use crate::character::{PERSISTENCE_SCHEMA_VERSION, PersistentCharacter};
+use crate::character::{DurableAbilityCooldown, PERSISTENCE_SCHEMA_VERSION, PersistentCharacter};
 use crate::domain::{
     CharacterItemLocation, CharacterNarrativeState, DurableEquipmentSlot, ItemOwner, ItemRecord,
     db_path,
@@ -47,6 +47,9 @@ pub struct OwnedRestore {
     pub character: PersistentCharacter,
     pub items: Vec<ItemRecord>,
     pub narrative: CharacterNarrativeState,
+    /// Unexpired ability cooldowns at load time. Absolute deadlines that have
+    /// already passed are omitted so offline expiry is honored.
+    pub ability_cooldowns: Vec<crate::character::DurableAbilityCooldown>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -612,10 +615,12 @@ pub(crate) fn load_restore(
     };
     let items = load_items(tx, &raw)?;
     let narrative = load_narrative(tx, &raw)?;
+    let ability_cooldowns = load_ability_cooldowns(tx, &raw)?;
     Ok(OwnedRestore {
         character,
         items,
         narrative,
+        ability_cooldowns,
     })
 }
 
@@ -754,6 +759,90 @@ fn load_narrative(
         );
     }
     Ok(state)
+}
+
+fn load_ability_cooldowns(
+    tx: &mut Transaction<'_>,
+    raw: &[u8; 8],
+) -> Result<Vec<DurableAbilityCooldown>, PersistError> {
+    let now_ms = unix_now_ms()?;
+    let now_i64 = i64::try_from(now_ms).map_err(|_| {
+        PersistError::integrity(db_path(), "wall-clock millis exceed signed 64-bit storage")
+    })?;
+    let rows = tx
+        .query(
+            "SELECT ability_content_id, ready_at_unix_ms FROM character_ability_cooldowns
+             WHERE character_id = $1 AND ready_at_unix_ms > $2
+             ORDER BY ability_content_id",
+            &[&raw.as_slice(), &now_i64],
+        )
+        .map_err(map_sql)?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let ability: i32 = row.get(0);
+        let ready_at: i64 = row.get(1);
+        if ready_at <= 0 {
+            return Err(PersistError::corrupt(
+                db_path(),
+                "ability cooldown ready_at must be positive",
+            ));
+        }
+        out.push(DurableAbilityCooldown {
+            ability_content_id: u32::try_from(ability)
+                .map_err(|_| PersistError::integrity(db_path(), "ability id is negative"))?,
+            ready_at_unix_ms: u64::try_from(ready_at).map_err(|_| {
+                PersistError::integrity(db_path(), "ability cooldown ready_at is negative")
+            })?,
+        });
+    }
+    Ok(out)
+}
+
+pub(crate) fn replace_ability_cooldowns(
+    tx: &mut Transaction<'_>,
+    raw: &[u8; 8],
+    cooldowns: &[DurableAbilityCooldown],
+) -> Result<(), PersistError> {
+    tx.execute(
+        "DELETE FROM character_ability_cooldowns WHERE character_id = $1",
+        &[&raw.as_slice()],
+    )
+    .map_err(map_sql)?;
+    for cooldown in cooldowns {
+        if cooldown.ready_at_unix_ms == 0 {
+            return Err(PersistError::integrity(
+                db_path(),
+                "ability cooldown ready_at must be positive",
+            ));
+        }
+        let ability = i32::try_from(cooldown.ability_content_id).map_err(|_| {
+            PersistError::integrity(
+                db_path(),
+                "ability content id exceeds signed 32-bit storage",
+            )
+        })?;
+        let ready_at = i64::try_from(cooldown.ready_at_unix_ms).map_err(|_| {
+            PersistError::integrity(
+                db_path(),
+                "ability cooldown ready_at exceeds signed storage",
+            )
+        })?;
+        tx.execute(
+            "INSERT INTO character_ability_cooldowns
+                (character_id, ability_content_id, ready_at_unix_ms)
+             VALUES ($1, $2, $3)",
+            &[&raw.as_slice(), &ability, &ready_at],
+        )
+        .map_err(map_sql)?;
+    }
+    Ok(())
+}
+
+fn unix_now_ms() -> Result<u64, PersistError> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+        .map_err(|_| PersistError::integrity(db_path(), "system clock is before the Unix epoch"))
 }
 
 fn id_bytes(raw: u64) -> [u8; 8] {

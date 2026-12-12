@@ -431,6 +431,7 @@ fn ownership_is_isolated_and_restore_does_not_erase_items() {
                 instance_exit: None,
                 current_health_milli: None,
                 health_revision: 0,
+                ability_cooldowns: None,
             })
             .unwrap();
         let restored = service
@@ -629,6 +630,7 @@ fn gameplay_save_at_the_command_revision_keeps_its_restore() {
                 instance_exit: None,
                 current_health_milli: None,
                 health_revision: 0,
+                ability_cooldowns: None,
             })
             .unwrap();
         let loaded = service
@@ -649,6 +651,7 @@ fn gameplay_save_at_the_command_revision_keeps_its_restore() {
                 instance_exit: None,
                 current_health_milli: None,
                 health_revision: 0,
+                ability_cooldowns: None,
             })
             .unwrap();
         let loaded = service
@@ -929,6 +932,7 @@ fn later_equal_revision_restore_does_not_replace_the_recorded_one() {
                 instance_exit: None,
                 current_health_milli: None,
                 health_revision: 0,
+                ability_cooldowns: None,
             })
             .unwrap();
         service
@@ -943,6 +947,7 @@ fn later_equal_revision_restore_does_not_replace_the_recorded_one() {
                 instance_exit: None,
                 current_health_milli: None,
                 health_revision: 0,
+                ability_cooldowns: None,
             })
             .unwrap();
         let loaded = service
@@ -963,6 +968,7 @@ fn later_equal_revision_restore_does_not_replace_the_recorded_one() {
                 instance_exit: None,
                 current_health_milli: None,
                 health_revision: 0,
+                ability_cooldowns: None,
             })
             .unwrap();
         let loaded = service
@@ -2474,6 +2480,7 @@ fn older_map_or_equipment_write_does_not_raise_stored_health() {
                 instance_exit: None,
                 current_health_milli: Some(15_000),
                 health_revision: 2,
+                ability_cooldowns: None,
             })
             .unwrap();
         service
@@ -2488,6 +2495,7 @@ fn older_map_or_equipment_write_does_not_raise_stored_health() {
                 instance_exit: None,
                 current_health_milli: Some(20_000),
                 health_revision: 1,
+                ability_cooldowns: None,
             })
             .unwrap();
         let loaded = service
@@ -2537,6 +2545,7 @@ fn older_map_or_equipment_write_does_not_raise_stored_health() {
                 instance_exit: None,
                 current_health_milli: Some(4_000),
                 health_revision: 3,
+                ability_cooldowns: None,
             })
             .unwrap();
         let loaded = service
@@ -2580,6 +2589,7 @@ fn c0_stale_snapshot_returns_success_without_changing_committed_revision() {
                 instance_exit: None,
                 current_health_milli: Some(8_000),
                 health_revision: 1,
+                ability_cooldowns: None,
             })
             .unwrap();
         let before = service
@@ -2597,6 +2607,7 @@ fn c0_stale_snapshot_returns_success_without_changing_committed_revision() {
             instance_exit: None,
             current_health_milli: Some(4_000),
             health_revision: 2,
+            ability_cooldowns: None,
         };
         let stale_outcome = service
             .save_snapshot_leased_outcome(stale_snapshot.clone(), None)

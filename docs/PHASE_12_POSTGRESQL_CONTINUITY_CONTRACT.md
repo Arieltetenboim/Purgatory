@@ -195,13 +195,15 @@ the durable transaction foundation.
   revisions cannot overwrite a newer respawn). Revival HP stays whatever the
   revival ability applies. Ordinary Respawn preserves ability cooldowns
   (simulation `clear_respawn_restoration_runtime`; see Death/Respawn acceptance
-  checklist). Cooldown continuity policy is accepted in
-  [`PHASE_12_C7_COOLDOWN_CONTINUITY.md`](PHASE_12_C7_COOLDOWN_CONTINUITY.md):
-  logout must not create an unintended reset advantage; ordinary respawn and
-  map/channel transitions keep ability cooldowns; long cooldowns that must
-  survive restart require durable wall-clock expiry before introduction;
-  short combat cooldowns stay runtime-only unless gameplay or an exploit
-  requires otherwise. That policy acceptance is not by itself a Phase 12 exit.
+  checklist). Ability cooldown continuity is implemented in
+  [`PHASE_12_C7R_COOLDOWN_CONTINUITY.md`](PHASE_12_C7R_COOLDOWN_CONTINUITY.md)
+  under the C7 policy
+  ([`PHASE_12_C7_COOLDOWN_CONTINUITY.md`](PHASE_12_C7_COOLDOWN_CONTINUITY.md)):
+  player ability cooldowns use durable absolute `ready_at_unix_ms` across
+  logout, reconnect, character switch, and clean restart, continue expiring
+  offline, and stay live across ordinary respawn and map/channel transitions.
+  Abrupt process-crash cooldown durability is not required. This is not by
+  itself a Phase 12 exit.
 - Measure connection limits, transaction latency, restart cleanup and restore
   time on the intended development workload; do not infer international
   production capacity from a local PostgreSQL installation.

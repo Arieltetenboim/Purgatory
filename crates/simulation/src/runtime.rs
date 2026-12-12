@@ -598,6 +598,36 @@ impl World {
         self.cooldowns.is_ready(owner, id, self.tick)
     }
 
+    #[must_use]
+    pub fn ability_cooldown_ready_at(
+        &self,
+        owner: EntityId,
+        id: crate::ability::AbilityId,
+    ) -> Option<SimulationTick> {
+        self.cooldowns.ready_at(owner, id)
+    }
+
+    #[must_use]
+    pub fn ability_cooldowns_for(
+        &self,
+        owner: EntityId,
+    ) -> Vec<(crate::ability::AbilityId, SimulationTick)> {
+        self.cooldowns.entries_for_owner(owner)
+    }
+
+    pub fn set_ability_cooldown(
+        &mut self,
+        owner: EntityId,
+        id: crate::ability::AbilityId,
+        ready_at: SimulationTick,
+    ) -> bool {
+        if !self.contains(owner) {
+            return false;
+        }
+        self.cooldowns.set(owner, id, ready_at);
+        true
+    }
+
     pub fn grant_ability(&mut self, owner: EntityId, id: crate::ability::AbilityId) -> bool {
         if !self.contains(owner) {
             return false;

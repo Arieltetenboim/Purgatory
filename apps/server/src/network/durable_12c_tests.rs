@@ -955,6 +955,7 @@
             character: purgatory_persistence::PersistentCharacter::new_default(character),
             items,
             narrative: purgatory_persistence::CharacterNarrativeState::default(),
+            ability_cooldowns: Vec::new(),
         }
     }
 
@@ -4096,6 +4097,7 @@
                     character: character.clone(),
                     items: Vec::new(),
                     narrative: CharacterNarrativeState::default(),
+                    ability_cooldowns: Vec::new(),
                 },
                 None,
                 None,
@@ -4174,6 +4176,7 @@
                 instance_exit: None,
                 current_health_milli: Some(half_milli),
                 health_revision: 3,
+                ability_cooldowns: None,
             })
             .unwrap();
         service
@@ -4184,6 +4187,7 @@
                 instance_exit: None,
                 current_health_milli: Some(max_milli),
                 health_revision: 2,
+                ability_cooldowns: None,
             })
             .unwrap();
         let loaded = service
@@ -4192,6 +4196,284 @@
             .unwrap();
         assert_eq!(loaded.current_health_milli, Some(half_milli));
         assert_eq!(loaded.health_revision, 3);
+    }
+
+    fn arm_cooldown(
+        owner: &mut GameplayOwner,
+        actor: purgatory_simulation::EntityId,
+        ability: ContentId,
+        remaining_ticks: u64,
+    ) {
+        let ready_at = owner
+            .world()
+            .simulation_tick()
+            .saturating_add_ticks(remaining_ticks);
+        assert!(owner.world_mut().set_ability_cooldown(actor, ability, ready_at));
+        assert!(!owner.world().ability_cooldown_ready(actor, ability));
+    }
+
+    fn remaining_cooldown_ticks(
+        owner: &GameplayOwner,
+        actor: purgatory_simulation::EntityId,
+        ability: ContentId,
+    ) -> u64 {
+        let ready = owner
+            .world()
+            .ability_cooldown_ready_at(actor, ability)
+            .expect("cooldown present");
+        ready
+            .get()
+            .saturating_sub(owner.world().simulation_tick().get())
+    }
+
+    #[test]
+    #[ignore]
+    fn postgres_12c_c7r_short_and_long_cooldowns_survive_reconnect() {
+        with_db(|pg| {
+            let first = pg.enter("Mira");
+            arm_cooldown(&mut pg.owner, first.actor, basic_strike_id(), 12);
+            arm_cooldown(&mut pg.owner, first.actor, dash_id(), 60);
+            let character = first.character;
+            commit_logout(pg, &first);
+
+            let again = restart(pg, character);
+            let short = remaining_cooldown_ticks(&pg.owner, again.actor, basic_strike_id());
+            let long = remaining_cooldown_ticks(&pg.owner, again.actor, dash_id());
+            assert!(
+                (1..=12).contains(&short),
+                "short cooldown should still be active after reconnect: {short}"
+            );
+            assert!(
+                (50..=60).contains(&long),
+                "long cooldown should still be active after reconnect: {long}"
+            );
+        });
+    }
+
+    #[test]
+    #[ignore]
+    fn postgres_12c_c7r_offline_expiry_clears_ready_cooldowns() {
+        with_db(|pg| {
+            let first = pg.enter("Mira");
+            let ability = dash_id().raw().unwrap();
+            let past = purgatory_persistence::DurableAbilityCooldown {
+                ability_content_id: ability,
+                ready_at_unix_ms: 1,
+            };
+            let future = purgatory_persistence::DurableAbilityCooldown {
+                ability_content_id: basic_strike_id().raw().unwrap(),
+                ready_at_unix_ms: super::super::cooldown_continuity::unix_now_ms()
+                    .saturating_add(60_000),
+            };
+            let mut snapshot = PersistentCharacterSnapshot::from_character(
+                &pg.service
+                    .load_owned_character(&pg.login, first.character)
+                    .unwrap()
+                    .unwrap(),
+            );
+            snapshot.persistence_revision = snapshot.persistence_revision.saturating_add(1);
+            snapshot.ability_cooldowns = Some(vec![past, future]);
+            pg.service
+                .save_snapshot_leased(snapshot, Some(&first.lease))
+                .unwrap();
+            pg.owner.prepare_logout(first.connection).unwrap();
+            pg.service.release_lease(&first.lease).unwrap();
+
+            let again = restart(pg, first.character);
+            assert!(
+                pg.owner
+                    .world()
+                    .ability_cooldown_ready(again.actor, dash_id()),
+                "expired durable cooldown must not restore"
+            );
+            assert!(
+                !pg.owner
+                    .world()
+                    .ability_cooldown_ready(again.actor, basic_strike_id()),
+                "unexpired durable cooldown must restore"
+            );
+        });
+    }
+
+    #[test]
+    #[ignore]
+    fn postgres_12c_c7r_disconnect_and_clean_restart_keep_cooldowns() {
+        with_db(|pg| {
+            let first = pg.enter("Mira");
+            arm_cooldown(&mut pg.owner, first.actor, dash_id(), 90);
+            let character = first.character;
+            // Network disconnect / clean stop uses the same leased logout save.
+            commit_logout(pg, &first);
+
+            // Clean server restart: drop World, reopen admission against durable rows.
+            let settings = pg.settings.clone();
+            pg.service = PersistenceService::open_postgresql(&settings).unwrap();
+            pg.service
+                .set_durable_content_rules(GameplayOwner::new().durable_content_rules());
+            let restored = restart(pg, character);
+            let remaining = remaining_cooldown_ticks(&pg.owner, restored.actor, dash_id());
+            assert!(
+                (70..=90).contains(&remaining),
+                "clean restart must restore remaining cooldown: {remaining}"
+            );
+        });
+    }
+
+    #[test]
+    #[ignore]
+    fn postgres_12c_c7r_character_cooldowns_are_isolated() {
+        with_db(|pg| {
+            let mira = pg.enter("Mira");
+            let nia = pg.enter_as("dev.other", "Nia");
+            arm_cooldown(&mut pg.owner, mira.actor, dash_id(), 120);
+            assert!(pg.owner.world().ability_cooldown_ready(nia.actor, dash_id()));
+            let mira_id = mira.character;
+            let nia_id = nia.character;
+            commit_logout(pg, &mira);
+            pg.owner.prepare_logout(nia.connection).unwrap();
+            pg.service.release_lease(&nia.lease).unwrap();
+
+            let mira_back = restart(pg, mira_id);
+            let nia_login = DevLogin::parse("dev.other").unwrap();
+            let admission = pg.service.admit(&nia_login, nia_id).unwrap();
+            let SessionAdmission::Granted {
+                authority: Some(lease),
+                restore,
+            } = admission
+            else {
+                panic!("expected nia grant");
+            };
+            let connection = ConnectionId::from_raw(pg.next_connection);
+            pg.next_connection += 1;
+            pg.owner
+                .enter_restored(connection, *restore, Some(lease.clone()), None, None, None)
+                .unwrap();
+            let nia_actor = pg.owner.entity_of(connection).unwrap();
+            assert!(
+                !pg.owner
+                    .world()
+                    .ability_cooldown_ready(mira_back.actor, dash_id())
+            );
+            assert!(
+                pg.owner.world().ability_cooldown_ready(nia_actor, dash_id()),
+                "sibling character must not inherit cooldowns"
+            );
+            let _ = lease;
+        });
+    }
+
+    #[test]
+    #[ignore]
+    fn postgres_12c_c7r_failed_and_stale_cooldown_saves_block_reset_exploit() {
+        with_db(|pg| {
+            let first = pg.enter("Mira");
+            arm_cooldown(&mut pg.owner, first.actor, dash_id(), 180);
+            let Some((authority, snapshot)) = pg.owner.prepare_logout(first.connection).unwrap()
+            else {
+                panic!("expected leased logout");
+            };
+            assert!(
+                snapshot
+                    .ability_cooldowns
+                    .as_ref()
+                    .is_some_and(|rows| !rows.is_empty()),
+                "logout snapshot must capture cooldowns before handoff"
+            );
+            // Failed save: lease stays held so re-entry cannot observe a reset.
+            let held = pg.service.admit(&pg.login, first.character).unwrap();
+            assert!(
+                matches!(held, SessionAdmission::Held),
+                "failed logout save must keep the lease and block re-entry"
+            );
+
+            pg.service
+                .save_snapshot_leased(snapshot.clone(), Some(&authority))
+                .unwrap();
+            // Stale empty rewrite at an older revision must not clear durable cooldowns.
+            let mut stale = snapshot.clone();
+            stale.persistence_revision = stale.persistence_revision.saturating_sub(1);
+            stale.ability_cooldowns = Some(Vec::new());
+            let outcome = pg
+                .service
+                .save_snapshot_leased_outcome(stale, Some(&authority))
+                .unwrap();
+            assert!(outcome.ignored_stale);
+            assert!(!outcome.applied);
+            pg.service.release_lease(&authority).unwrap();
+
+            let again = restart(pg, first.character);
+            assert!(
+                !pg.owner
+                    .world()
+                    .ability_cooldown_ready(again.actor, dash_id()),
+                "stale empty cooldown save must not reset the committed cooldown"
+            );
+        });
+    }
+
+    #[test]
+    #[ignore]
+    fn postgres_12c_c7r_respawn_and_map_transition_keep_live_cooldowns() {
+        with_db(|pg| {
+            let entered = pg.enter("Mira");
+            arm_cooldown(&mut pg.owner, entered.actor, dash_id(), 75);
+            assert!(pg.owner.world_mut().set_health(
+                entered.actor,
+                Health {
+                    current: 0.0,
+                    max: PLAYER_HEALTH_MAX,
+                },
+            ));
+            pg.owner.handle_respawn(entered.connection);
+            assert_eq!(
+                remaining_cooldown_ticks(&pg.owner, entered.actor, dash_id()),
+                75,
+                "ordinary respawn must keep the live cooldown"
+            );
+
+            let before = remaining_cooldown_ticks(&pg.owner, entered.actor, dash_id());
+            let map = pg.owner.registry.map("map.map2").expect("MAP2");
+            let map_id = pg.owner.registry.map_id(map.content_id).expect("MAP2 id");
+            let address = purgatory_simulation::WorldAddress::new(
+                map_id,
+                purgatory_simulation::ChannelId::DEFAULT,
+                purgatory_simulation::InstanceId::DEFAULT,
+            );
+            assert!(pg.owner.set_entity_address(entered.connection, address));
+            assert_eq!(
+                remaining_cooldown_ticks(&pg.owner, entered.actor, dash_id()),
+                before,
+                "map/channel address change must keep the same live entity cooldown"
+            );
+            assert_eq!(pg.owner.entity_of(entered.connection), Some(entered.actor));
+        });
+    }
+
+    #[test]
+    #[ignore]
+    fn postgres_12c_c7r_cooldown_survives_ability_ungrant_and_regrant() {
+        with_db(|pg| {
+            let first = pg.enter("Mira");
+            assert!(pg.owner.world_mut().grant_learned_ability(first.actor, dash_id()));
+            arm_cooldown(&mut pg.owner, first.actor, dash_id(), 150);
+            // Capture while granted, then prove restore still arms the timer even
+            // before a later re-grant path (rows are ability-identity keyed).
+            let character = first.character;
+            commit_logout(pg, &first);
+            let again = restart(pg, character);
+            assert!(
+                !pg.owner
+                    .world()
+                    .ability_cooldown_ready(again.actor, dash_id())
+            );
+            assert!(pg.owner.world_mut().grant_learned_ability(again.actor, dash_id()));
+            assert!(
+                !pg.owner
+                    .world()
+                    .ability_cooldown_ready(again.actor, dash_id()),
+                "re-grant must not clear a durable remaining cooldown"
+            );
+        });
     }
 
     fn stored_character(

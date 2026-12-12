@@ -1832,6 +1832,7 @@ mod admission_race {
                 character: PersistentCharacter::new_default(character_id),
                 items: Vec::new(),
                 narrative: CharacterNarrativeState::default(),
+                ability_cooldowns: Vec::new(),
             }),
         }
     }
@@ -2068,6 +2069,7 @@ mod admission_race {
                     },
                 }],
                 narrative: CharacterNarrativeState::default(),
+                ability_cooldowns: Vec::new(),
             }),
         }
     }

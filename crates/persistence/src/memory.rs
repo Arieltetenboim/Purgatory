@@ -159,6 +159,7 @@ impl MemoryStore {
             character,
             items: Vec::new(),
             narrative: CharacterNarrativeState::default(),
+            ability_cooldowns: Vec::new(),
         }))
     }
 

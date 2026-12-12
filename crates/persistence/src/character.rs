@@ -5,6 +5,18 @@ use crate::error::PersistError;
 
 pub const PERSISTENCE_SCHEMA_VERSION: u32 = 1;
 
+/// One durable ability cooldown keyed by stable character and ability identity.
+///
+/// `ready_at_unix_ms` is an absolute Unix-epoch millisecond deadline. Cooldowns
+/// continue expiring while the character is offline. Expired rows are omitted
+/// on restore.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DurableAbilityCooldown {
+    pub ability_content_id: u32,
+    pub ready_at_unix_ms: u64,
+}
+
 /// Durable character record. No EntityId, ConnectionId, ChannelId, InstanceId,
 /// WorldAddress, or exact coordinates.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -77,6 +89,10 @@ pub struct PersistentCharacterSnapshot {
     pub instance_exit: Option<InstanceExitContext>,
     pub current_health_milli: Option<u32>,
     pub health_revision: u64,
+    /// `None` leaves stored cooldowns unchanged. `Some` replaces the durable
+    /// set for this character when the snapshot restore is applied. Stale
+    /// ignored snapshots must not clear or rewrite cooldown rows.
+    pub ability_cooldowns: Option<Vec<DurableAbilityCooldown>>,
 }
 
 impl PersistentCharacterSnapshot {
@@ -89,6 +105,7 @@ impl PersistentCharacterSnapshot {
             instance_exit: character.instance_exit.clone(),
             current_health_milli: character.current_health_milli,
             health_revision: character.health_revision,
+            ability_cooldowns: None,
         }
     }
 
