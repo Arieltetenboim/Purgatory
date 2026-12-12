@@ -70,3 +70,9 @@ Reveal is not gated by arbitrary sleeps or longer fade duration. Blocking readin
 ## Visual verification still required
 
 Native rendered acceptance for login/settings, transitions, channel switch, Punch animation, HUD, Attributes, and Skills remains owner-local where the automation environment cannot capture the live client safely beside an active Hub session.
+
+## HUD art kit V1
+
+The [HUD art kit](../Graphic/ui/HUD_V1/README.md) contains 34 sprites, a UI V2 manifest fragment, atlas coordinates and editable sources. See the [1280 px preview](../Graphic/ui/HUD_V1/HUD-1280.png) and [1920 px preview](../Graphic/ui/HUD_V1/HUD-1920.png). These are layout examples with sample data.
+
+For future integration, reuse `apps/client/src/player_ui/hud.rs` and `resource_meter.rs`. Preserve the camera safe area, existing HP animation and live data bindings. The kit is staged separately from the active asset catalog. Keep unsupported controls and sample values out of gameplay.

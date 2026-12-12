@@ -1,0 +1,214 @@
+{
+  "texture": "HUD.png",
+  "dimensions_px": [
+    512,
+    256
+  ],
+  "origin": "top-left",
+  "frames": {
+    "hud_dark": {
+      "x": 3,
+      "y": 3,
+      "width": 96,
+      "height": 42
+    },
+    "hud_dark_normal": {
+      "x": 105,
+      "y": 3,
+      "width": 64,
+      "height": 32
+    },
+    "hud_dark_hover": {
+      "x": 175,
+      "y": 3,
+      "width": 64,
+      "height": 32
+    },
+    "hud_dark_pressed": {
+      "x": 245,
+      "y": 3,
+      "width": 64,
+      "height": 32
+    },
+    "hud_dark_disabled": {
+      "x": 315,
+      "y": 3,
+      "width": 64,
+      "height": 32
+    },
+    "hud_cream": {
+      "x": 385,
+      "y": 3,
+      "width": 96,
+      "height": 42
+    },
+    "hud_cream_normal": {
+      "x": 3,
+      "y": 51,
+      "width": 64,
+      "height": 32
+    },
+    "hud_cream_hover": {
+      "x": 73,
+      "y": 51,
+      "width": 64,
+      "height": 32
+    },
+    "hud_cream_pressed": {
+      "x": 143,
+      "y": 51,
+      "width": 64,
+      "height": 32
+    },
+    "hud_cream_disabled": {
+      "x": 213,
+      "y": 51,
+      "width": 64,
+      "height": 32
+    },
+    "hud_rail": {
+      "x": 283,
+      "y": 51,
+      "width": 48,
+      "height": 40
+    },
+    "hud_chat": {
+      "x": 337,
+      "y": 51,
+      "width": 48,
+      "height": 40
+    },
+    "hud_input": {
+      "x": 391,
+      "y": 51,
+      "width": 80,
+      "height": 26
+    },
+    "hud_track": {
+      "x": 3,
+      "y": 97,
+      "width": 104,
+      "height": 18
+    },
+    "hud_hp": {
+      "x": 113,
+      "y": 97,
+      "width": 24,
+      "height": 10
+    },
+    "hud_mp": {
+      "x": 143,
+      "y": 97,
+      "width": 24,
+      "height": 10
+    },
+    "hud_sta": {
+      "x": 173,
+      "y": 97,
+      "width": 24,
+      "height": 10
+    },
+    "hud_exp": {
+      "x": 203,
+      "y": 97,
+      "width": 24,
+      "height": 10
+    },
+    "hud_empty": {
+      "x": 233,
+      "y": 97,
+      "width": 24,
+      "height": 10
+    },
+    "hud_trail": {
+      "x": 263,
+      "y": 97,
+      "width": 24,
+      "height": 10
+    },
+    "hud_down": {
+      "x": 293,
+      "y": 97,
+      "width": 10,
+      "height": 6
+    },
+    "hud_minus": {
+      "x": 309,
+      "y": 97,
+      "width": 10,
+      "height": 6
+    },
+    "hud_log": {
+      "x": 325,
+      "y": 97,
+      "width": 48,
+      "height": 32
+    },
+    "hud_key": {
+      "x": 379,
+      "y": 97,
+      "width": 32,
+      "height": 32
+    },
+    "hud_character_32": {
+      "x": 417,
+      "y": 97,
+      "width": 32,
+      "height": 32
+    },
+    "hud_character_64": {
+      "x": 3,
+      "y": 135,
+      "width": 64,
+      "height": 64
+    },
+    "hud_skills_32": {
+      "x": 73,
+      "y": 135,
+      "width": 32,
+      "height": 32
+    },
+    "hud_skills_64": {
+      "x": 111,
+      "y": 135,
+      "width": 64,
+      "height": 64
+    },
+    "hud_inventory_32": {
+      "x": 181,
+      "y": 135,
+      "width": 32,
+      "height": 32
+    },
+    "hud_inventory_64": {
+      "x": 219,
+      "y": 135,
+      "width": 64,
+      "height": 64
+    },
+    "hud_equipment_32": {
+      "x": 289,
+      "y": 135,
+      "width": 32,
+      "height": 32
+    },
+    "hud_equipment_64": {
+      "x": 327,
+      "y": 135,
+      "width": 64,
+      "height": 64
+    },
+    "hud_settings_32": {
+      "x": 397,
+      "y": 135,
+      "width": 32,
+      "height": 32
+    },
+    "hud_settings_64": {
+      "x": 435,
+      "y": 135,
+      "width": 64,
+      "height": 64
+    }
+  }
+}

@@ -1,0 +1,310 @@
+{
+  "version": 2,
+  "assetCount": 34,
+  "units": "pixels",
+  "sliceOrder": "left,top,right,bottom",
+  "assets": {
+    "hud_dark": {
+      "file": "PNG/hud_dark.png",
+      "width": 96,
+      "height": 42,
+      "sliceLTRB": [
+        9,
+        9,
+        9,
+        9
+      ]
+    },
+    "hud_dark_normal": {
+      "file": "PNG/hud_dark_normal.png",
+      "width": 64,
+      "height": 32,
+      "sliceLTRB": [
+        9,
+        9,
+        9,
+        9
+      ]
+    },
+    "hud_dark_hover": {
+      "file": "PNG/hud_dark_hover.png",
+      "width": 64,
+      "height": 32,
+      "sliceLTRB": [
+        9,
+        9,
+        9,
+        9
+      ]
+    },
+    "hud_dark_pressed": {
+      "file": "PNG/hud_dark_pressed.png",
+      "width": 64,
+      "height": 32,
+      "sliceLTRB": [
+        9,
+        9,
+        9,
+        9
+      ]
+    },
+    "hud_dark_disabled": {
+      "file": "PNG/hud_dark_disabled.png",
+      "width": 64,
+      "height": 32,
+      "sliceLTRB": [
+        9,
+        9,
+        9,
+        9
+      ]
+    },
+    "hud_cream": {
+      "file": "PNG/hud_cream.png",
+      "width": 96,
+      "height": 42,
+      "sliceLTRB": [
+        9,
+        9,
+        9,
+        9
+      ]
+    },
+    "hud_cream_normal": {
+      "file": "PNG/hud_cream_normal.png",
+      "width": 64,
+      "height": 32,
+      "sliceLTRB": [
+        9,
+        9,
+        9,
+        9
+      ]
+    },
+    "hud_cream_hover": {
+      "file": "PNG/hud_cream_hover.png",
+      "width": 64,
+      "height": 32,
+      "sliceLTRB": [
+        9,
+        9,
+        9,
+        9
+      ]
+    },
+    "hud_cream_pressed": {
+      "file": "PNG/hud_cream_pressed.png",
+      "width": 64,
+      "height": 32,
+      "sliceLTRB": [
+        9,
+        9,
+        9,
+        9
+      ]
+    },
+    "hud_cream_disabled": {
+      "file": "PNG/hud_cream_disabled.png",
+      "width": 64,
+      "height": 32,
+      "sliceLTRB": [
+        9,
+        9,
+        9,
+        9
+      ]
+    },
+    "hud_rail": {
+      "file": "PNG/hud_rail.png",
+      "width": 48,
+      "height": 40,
+      "sliceLTRB": [
+        2,
+        4,
+        2,
+        4
+      ]
+    },
+    "hud_chat": {
+      "file": "PNG/hud_chat.png",
+      "width": 48,
+      "height": 40,
+      "sliceLTRB": [
+        2,
+        4,
+        2,
+        4
+      ]
+    },
+    "hud_input": {
+      "file": "PNG/hud_input.png",
+      "width": 80,
+      "height": 26,
+      "sliceLTRB": [
+        5,
+        5,
+        5,
+        5
+      ]
+    },
+    "hud_track": {
+      "file": "PNG/hud_track.png",
+      "width": 104,
+      "height": 18,
+      "sliceLTRB": [
+        6,
+        6,
+        6,
+        6
+      ]
+    },
+    "hud_hp": {
+      "file": "PNG/hud_hp.png",
+      "width": 24,
+      "height": 10,
+      "sliceLTRB": [
+        2,
+        3,
+        2,
+        2
+      ]
+    },
+    "hud_mp": {
+      "file": "PNG/hud_mp.png",
+      "width": 24,
+      "height": 10,
+      "sliceLTRB": [
+        2,
+        3,
+        2,
+        2
+      ]
+    },
+    "hud_sta": {
+      "file": "PNG/hud_sta.png",
+      "width": 24,
+      "height": 10,
+      "sliceLTRB": [
+        2,
+        3,
+        2,
+        2
+      ]
+    },
+    "hud_exp": {
+      "file": "PNG/hud_exp.png",
+      "width": 24,
+      "height": 10,
+      "sliceLTRB": [
+        2,
+        3,
+        2,
+        2
+      ]
+    },
+    "hud_empty": {
+      "file": "PNG/hud_empty.png",
+      "width": 24,
+      "height": 10,
+      "sliceLTRB": [
+        2,
+        3,
+        2,
+        2
+      ]
+    },
+    "hud_trail": {
+      "file": "PNG/hud_trail.png",
+      "width": 24,
+      "height": 10,
+      "sliceLTRB": [
+        2,
+        3,
+        2,
+        2
+      ]
+    },
+    "hud_down": {
+      "file": "PNG/hud_down.png",
+      "width": 10,
+      "height": 6
+    },
+    "hud_minus": {
+      "file": "PNG/hud_minus.png",
+      "width": 10,
+      "height": 6
+    },
+    "hud_log": {
+      "file": "PNG/hud_log.png",
+      "width": 48,
+      "height": 32,
+      "sliceLTRB": [
+        4,
+        4,
+        4,
+        4
+      ]
+    },
+    "hud_key": {
+      "file": "PNG/hud_key.png",
+      "width": 32,
+      "height": 32,
+      "sliceLTRB": [
+        6,
+        6,
+        6,
+        6
+      ]
+    },
+    "hud_character_32": {
+      "file": "PNG/hud_character_32.png",
+      "width": 32,
+      "height": 32
+    },
+    "hud_character_64": {
+      "file": "PNG/hud_character_64.png",
+      "width": 64,
+      "height": 64
+    },
+    "hud_skills_32": {
+      "file": "PNG/hud_skills_32.png",
+      "width": 32,
+      "height": 32
+    },
+    "hud_skills_64": {
+      "file": "PNG/hud_skills_64.png",
+      "width": 64,
+      "height": 64
+    },
+    "hud_inventory_32": {
+      "file": "PNG/hud_inventory_32.png",
+      "width": 32,
+      "height": 32
+    },
+    "hud_inventory_64": {
+      "file": "PNG/hud_inventory_64.png",
+      "width": 64,
+      "height": 64
+    },
+    "hud_equipment_32": {
+      "file": "PNG/hud_equipment_32.png",
+      "width": 32,
+      "height": 32
+    },
+    "hud_equipment_64": {
+      "file": "PNG/hud_equipment_64.png",
+      "width": 64,
+      "height": 64
+    },
+    "hud_settings_32": {
+      "file": "PNG/hud_settings_32.png",
+      "width": 32,
+      "height": 32
+    },
+    "hud_settings_64": {
+      "file": "PNG/hud_settings_64.png",
+      "width": 64,
+      "height": 64
+    }
+  }
+}
