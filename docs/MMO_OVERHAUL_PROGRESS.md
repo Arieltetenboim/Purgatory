@@ -1,9 +1,27 @@
 # MMO Overhaul Progress
 
-Tracks the phases of the MMO overhaul plan (`PURGATORY_MMO_OVERHAUL_PLAN.md`,
-kept outside this repository) on the branch `feat/mmo-overhaul`, cut from
+Tracks the phases of the MMO overhaul plan
+([`PURGATORY_MMO_OVERHAUL_PLAN.md`](PURGATORY_MMO_OVERHAUL_PLAN.md)) on the branch `feat/mmo-overhaul`, cut from
 `DEV` at `9d97763`. Review findings are cited by their number in the
 2026-12-11 review (B = blocker, F = Bugbot finding, M = performance item).
+
+## Summary (2026-12-12)
+
+The owner stopped the overhaul after Phase 3. Phases 0–3 are committed locally on this branch (not pushed, not merged); the plan stays in [`PURGATORY_MMO_OVERHAUL_PLAN.md`](PURGATORY_MMO_OVERHAUL_PLAN.md) with a status note, and the review it builds on is [`PURGATORY_REVIEW_2026-12-11.md`](PURGATORY_REVIEW_2026-12-11.md). Open questions and what Phase 4 should start from are under "Next steps / open questions" at the end of this file.
+
+| Phase | Status | Gate result | Key unverified |
+| --- | --- | --- | --- |
+| 0 Hardening | Done, plus review fixes | `check.sh` green; PostgreSQL suites green | Windows, Linux and CI; Hub-launched DEV_ADMIN token by hand; full F5 reconnect against PostgreSQL |
+| 1 Make one zone scale | Done, plus review fixes | 300 bots on one map, one machine, loopback: tick p99 12.5 / 9.1 ms (target ≤ 25 ms), no observer starved | The plan's gate needs bots on two remote machines over a real network; not run |
+| 2 Accounts, auth, transport security | Done, plus review fixes | `check.sh` green; PostgreSQL suites green; local pentest checklist passed | Login screen not run in a window; shipping start-up refusals only read; Windows and CI |
+| 3 Channel processes and World Director | Done, plus review fixes | 12 min soak: 1831 changes, p95 29.8 ms, 0 items duplicated or lost; chaos kill: 0 duplicated or lost; review-fix soak (3 min) in "Phase 3 review fixes" | **1 h soak not run** (gate asks for 1 h); client channel change not run in a window; account-ticket change not run live |
+| 4 Persistence at world scale | Not started | — | — |
+| 5 Social layer | Not started | — | — |
+| 6 Instances and channels | Not started (Phase 3 delivered player channels; private instances and lockouts remain) | — | — |
+| 7 Progression and economy | Not started | — | — |
+| 8 Operations, GM tools, anti-cheat, client polish | Not started | — | — |
+| 9 Scale proof and closed beta | Not started | — | — |
+| Parallel content track ("Slice Zero") | Not started | — | — |
 
 ## Phase 0: Hardening
 
@@ -566,3 +584,38 @@ macOS (Darwin 27), cargo 1.100.1, PostgreSQL 18 (Homebrew) scratch cluster, 2026
 - The client changes (channel from the connect target, interaction reset) were not run in a game window.
 - The dialogue and dead checks are tested at the owner level; the private-instance check is covered only by reading the code (no test puts a player in a non-default instance).
 - Windows (`scripts/check.ps1`), Linux and CI were not run.
+
+## Next steps / open questions
+
+Collected from every phase above (2026-12-12). Nothing here is decided; each needs the owner or a later phase.
+
+### Owner questions
+
+- **Phase 3 gate length.** Run the 1 h channel soak (`scripts/channel_soak.sh --scratch-database --duration 60m`, about 70 min with set-up and lease waits), or accept the 12 min run plus the chaos kill as the gate?
+- **Channel picker UI.** The in-game picker is a message dialog with up to three other channels (`C`). A designed window, and a channel select screen at login with load per channel (the auth service already returns the Director list), are open.
+- **Screen order.** The owner's order is account → character select → channel select. The client still does login → (first listed channel) → character select, because roster and creation live on the channel connection. Moving them to the auth service or a lobby service is open.
+- **Dedicated auth database role.** The auth service and the game server share one runtime role: a compromised game server can write sessions and refresh tokens and read password hashes (ADR-0079 residual risk). A separate auth role closes this.
+- **Public TLS roots.** The client trusts only `PURGATORY_TLS_CA_FILE`; `webpki-roots` (a new dependency) for publicly issued certificates was deferred to deployment.
+- **Character part lab test data vs test.** The lab's JS test fails on `DEV` (`humanoid_v0` `lower_arm_back.r` is 0, the test expects 0.5) and is kept out of the gate until the owner says whether the data or the test is right.
+- **Shipping client lint.** The `--no-default-features` client has five unused-import / unused-`mut` warnings and one failing test (`ui_panel::tests::settings_v2_assets_resolve_by_logical_name`), both on `DEV`; the gate only builds it. Fix and lint it, or keep building only?
+- **Plan §10 questions** (unanswered): target scale of the first public test (100, 1,000 or 5,000), hosting budget and provider, free-to-play economy scope, who runs operations.
+
+### Not run yet (any phase)
+
+- Windows (`scripts/check.ps1`, Dev Hub), Linux and GitHub Actions CI.
+- Phase 1's gate from two remote machines over a real network.
+- The client in a game window: login screen (Phase 2), channel change, loading dialog and `C` picker (Phase 3).
+- A channel change with an account (session token) login, and the auth service's Director-backed list against a live Director.
+- A Director restart during a soak; `scripts/channel_soak.sh --kill-channel` (the chaos variant of the committed script).
+- Load bots on a shipping-feature server: they still use development logins (a token-based bot mode is needed).
+
+### Phase 4 starting points
+
+- **Renewal lane.** Lease renewal and channel generation renewal share the persistence worker with saves; with N channel processes, a dedicated renewal lane (plan Phase 4) matters more. A starved renewal stops a whole channel.
+- **Item ids.** ID allocation is still the single global `durable_meta.next_item_instance_id` row: each channel reserves ranges of up to 256 under its row lock, and `place_new` advances the same counter. With many channel processes this row is shared by all of them; plan §4.4 (ID block leasing) is where to change it.
+- **Channel-change cost.** Each change is one snapshot save, one Director transaction (row lock on the lease; compare-and-set p50 1.3 ms, p95 2.0 ms, max 58 ms in the chaos run) and one admission transaction.
+- **60 s lockout after a channel crash.** A killed channel's players cannot log in for up to 60 s (their leases are live), and the channel cannot restart before its generation expires. A shorter lease, or an operator "release channel N" command, would shorten recovery.
+- **Auth at scale.** One database connection behind a mutex in `apps/auth`; rate limits and lockout counters for unknown names are per process and in memory.
+- **Director link off loopback.** Plain HTTP with a shared token, loopback only; TLS or mTLS is needed before a Director on another host (ADR-0082).
+- **Phase 5 placement.** Social services should run beside the Director, not inside a channel; presence is already answerable from the lease rows (`GET /v1/presence/{login}`).
+- Open Phase 1 costs: `InterestFanoutIndex::clear_observer` is O(subjects); NPC contact damage is still world-wide; the interest cap is one budget shared by NPCs and players.
