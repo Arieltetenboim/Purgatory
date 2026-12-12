@@ -33,11 +33,18 @@ Unrelated local work (`content/shared/animations/dev/attack_slash_up.anim`) was 
 | Server startup + admission against restored disposable DB | **PASS** | `postgres_12c_c8_server_starts_against_restored_database_and_admits` (logical schema dump/restore, alternate bind) |
 | Representative live-server concurrent persistence workload | **PASS** | Live PostgreSQL-backed server + `purgatory-load` 2-bot walker and 4-bot reconnect churn; tick p95 stayed low; `save` path exercised by process + harness. C6 ladder remains the deeper measured persistence load. |
 | Disconnect during in-flight durable commit + recovery | **PASS** | `unusable_connection_at_the_commit_reply_stays_unknown_until_retry`; `same_worker_reconnects_after_a_lost_commit_reply`; `lost_reply_retry_returns_the_committed_result` (connection death at commit reply → unknown → same-key recovery) |
-| Fastest supported reconnect vs 2 s Dash cooldown | **PASS** | Live churn `harness_connection.json`: `attempt_to_welcome_us` p50 = **202725 µs** (~0.203 s) < 2 000 000 µs Dash cooldown |
+| Fastest supported reconnect vs 2 s Dash cooldown | **PASS** | Live churn `harness_connection.json`: `attempt_to_welcome_us` p50 = **69949 µs** (~0.070 s) on final candidate re-run (earlier evidence sample **202725 µs**); both < 2 000 000 µs Dash cooldown |
 
 ## Quality / PostgreSQL gates on this candidate
 
-Recorded in the C8 closeout commit message / agent report after `./scripts/check.ps1` (or `CARGO_TARGET_DIR=target/c8-evidence` when `target/debug/purgatory-server.exe` is locked by the owner development process) and the disposable PostgreSQL suites on `127.0.0.1:5433`.
+Tip `ef589b2` (plus this status-recording commit), disposable `postgres:18` `purgatory-12c-c8` / `purgatory_12a_test` on `127.0.0.1:5433`, `CARGO_TARGET_DIR=target/c8-evidence` (owner server holds default `target/debug`):
+
+| Gate | Result |
+|---|---|
+| `./scripts/check.ps1` | **PASS** (`PURGATORY quality gate OK`) |
+| `cargo test -p purgatory-persistence --lib postgres_tests -- --ignored --test-threads=1` | **40 passed, 0 failed** in 59.44s |
+| `cargo test -p purgatory-server --bin purgatory-server postgres_12c -- --ignored --test-threads=1` | **29 passed, 0 failed** in 57.72s |
+| `cargo test -p purgatory-server --test postgres_startup --test postgres_c8_live -- --ignored --test-threads=1` | **3 passed, 0 failed** (startup + live 2-bot / 4-bot churn) |
 
 ## Development acceptance vs production readiness
 
