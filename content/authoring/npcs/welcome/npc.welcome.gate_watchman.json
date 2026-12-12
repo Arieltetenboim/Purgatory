@@ -105,6 +105,11 @@
             "actions": [
               {
                 "mark_npc_met": "npc.welcome.gate_watchman"
+              },
+              {
+                "grant_ability": {
+                  "ability": "skill.movment.dash"
+                }
               }
             ]
           }

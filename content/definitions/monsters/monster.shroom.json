@@ -15,5 +15,13 @@
     "kind": "chase_contact",
     "aggro": "when_attacked",
     "home_leash_radius": 3
-  }
+  },
+  "drops": [
+    {
+      "item": 30006,
+      "chance_bps": 5000,
+      "quantity_min": 1,
+      "quantity_max": 1
+    }
+  ]
 }
