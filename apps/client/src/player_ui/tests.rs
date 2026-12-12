@@ -3248,7 +3248,8 @@
             .map(|text| text.content.0.as_str())
             .collect();
         assert!(labels.contains(&"CHARACTER"));
-        assert!(labels.contains(&"Name  Ariel"));
+        assert!(labels.contains(&"Ariel"));
+        assert!(!labels.contains(&"Character"));
         assert!(labels.contains(&"HP  42 / 50"));
         assert!(!labels.iter().any(|label| label.starts_with("Profession")));
         assert!(!labels.iter().any(|label| label.starts_with("STR")));
@@ -3345,6 +3346,47 @@
         );
         assert!(!labels.iter().any(|label| label.starts_with("Skill Points")));
         assert!(!labels.iter().any(|label| label.contains("Upgrade")));
+    }
+
+    #[test]
+    fn skills_window_multiline_description_does_not_overlap_status() {
+        let mut runtime = AssetRuntime::new();
+        let assets = SettingsV2Assets::load(&mut runtime).unwrap();
+        let mut window = SkillsWindow::default();
+        window.open();
+        let live = SkillsLiveData {
+            entries: vec![SkillEntryView {
+                name: "Very Long Skill Name That May Wrap Across The Header".to_owned(),
+                description: "This description is intentionally long enough that it wraps onto multiple lines inside the skills window content column so status text cannot reuse a fixed one-row advance.".to_owned(),
+                source: SkillSourceKind::Equipment,
+                availability: "Usable".to_owned(),
+                cooldown: "—".to_owned(),
+            }],
+        };
+        let frame = window
+            .frame(&assets, &live, None, viewport(), 1.0, None)
+            .unwrap()
+            .unwrap();
+        let description = frame
+            .texts
+            .iter()
+            .find(|text| text.content.0.contains("intentionally long"))
+            .expect("description");
+        let status = frame
+            .texts
+            .iter()
+            .find(|text| text.content.0.contains("Usable"))
+            .expect("status");
+        let description_bottom = description.anchor[1]
+            + super::measure_text(description, 1.0)
+                .map(|metrics| metrics.height)
+                .unwrap_or(15.0);
+        assert!(
+            status.anchor[1] >= description_bottom - 0.5,
+            "status overlapped description: status_y={} description_bottom={}",
+            status.anchor[1],
+            description_bottom
+        );
     }
 
     #[test]

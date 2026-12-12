@@ -17,6 +17,7 @@ use crate::display::{
     DisplaySettings, RESOLUTION_PRESETS, RenderScale, Resolution, UI_SCALE_PRESETS, UiScale,
     WindowMode,
 };
+use crate::renderer::text::measure_text;
 use crate::renderer::{
     PixelViewport, SpriteTextureId, TextAlignment, TextBlock, TextContent, TextStyle,
     UiTexturedQuad, UiTexturedRect,

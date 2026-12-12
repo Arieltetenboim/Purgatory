@@ -1,14 +1,18 @@
 // --- skills window (ui_panel.rs:2539-2881) ---
-const SKILLS_WINDOW_WIDTH_UNITS: f32 = 300.0;
+const SKILLS_WINDOW_WIDTH_UNITS: f32 = 320.0;
 const SKILLS_WINDOW_HEIGHT_UNITS: f32 = 360.0;
 const SKILLS_INITIAL_CENTER_OFFSET_UNITS: [f32; 2] = [-92.0, -20.0];
 const SKILLS_CONTENT_PAD_UNITS: f32 = 10.0;
-const SKILLS_SECTION_GAP_UNITS: f32 = 8.0;
-const SKILLS_ROW_GAP_UNITS: f32 = 2.0;
-const SKILLS_ENTRY_GAP_UNITS: f32 = 8.0;
-const SKILLS_ROW_HEIGHT_UNITS: f32 = 15.0;
+const SKILLS_SECTION_GAP_UNITS: f32 = 10.0;
+const SKILLS_ROW_GAP_UNITS: f32 = 3.0;
+const SKILLS_ENTRY_GAP_UNITS: f32 = 12.0;
+const SKILLS_FALLBACK_ROW_HEIGHT_UNITS: f32 = 15.0;
 const SKILLS_HEADING_HEIGHT_UNITS: f32 = 16.0;
+const SKILLS_NAME_FONT_SIZE_UNITS: f32 = 11.5;
 const SKILLS_BODY_FONT_SIZE_UNITS: f32 = 10.0;
+const SKILLS_STATUS_FONT_SIZE_UNITS: f32 = 9.5;
+const SKILLS_DESC_COLOR: [f32; 4] = [0.22, 0.26, 0.32, 1.0];
+const SKILLS_STATUS_COLOR: [f32; 4] = [0.12, 0.28, 0.22, 1.0];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SkillSourceKind {
@@ -180,11 +184,12 @@ impl SkillsWindow {
         skin_quads.push(compose_stretched_quad(layout.close_button, close_texture)?);
 
         let mut cursor_y = layout.content.min[1];
-        let row_h = SKILLS_ROW_HEIGHT_UNITS * pixels_per_unit;
         let gap = SKILLS_ROW_GAP_UNITS * pixels_per_unit;
         let entry_gap = SKILLS_ENTRY_GAP_UNITS * pixels_per_unit;
         let section_gap = SKILLS_SECTION_GAP_UNITS * pixels_per_unit;
         let heading_h = SKILLS_HEADING_HEIGHT_UNITS * pixels_per_unit;
+        let content_width = layout.content.width();
+        let content_clip = Some(layout.content);
 
         texts.push(settings_heading(
             "Available Skills",
@@ -196,36 +201,57 @@ impl SkillsWindow {
         ));
         cursor_y += heading_h + gap;
         if live.entries.is_empty() {
-            texts.push(skills_row_text(
+            let block = skills_text_block(
                 "No skills available.",
+                SKILLS_BODY_FONT_SIZE_UNITS,
+                SETTINGS_TEXT_COLOR,
                 layout.content.min[0],
                 cursor_y,
-                layout.content.width(),
-            ));
-            cursor_y += row_h + section_gap;
+                content_width,
+                content_clip,
+            );
+            cursor_y += skills_block_height(&block, pixels_per_unit) + section_gap;
+            texts.push(block);
         } else {
             for entry in &live.entries {
-                texts.push(skills_row_text(
+                if cursor_y >= layout.content.max[1] {
+                    break;
+                }
+                let name = skills_text_block(
                     &format!("{}  [{}]", entry.name, entry.source.label()),
+                    SKILLS_NAME_FONT_SIZE_UNITS,
+                    SETTINGS_TEXT_COLOR,
                     layout.content.min[0],
                     cursor_y,
-                    layout.content.width(),
-                ));
-                cursor_y += row_h + gap;
-                texts.push(skills_row_text(
+                    content_width,
+                    content_clip,
+                );
+                cursor_y += skills_block_height(&name, pixels_per_unit) + gap;
+                texts.push(name);
+
+                let description = skills_text_block(
                     &entry.description,
+                    SKILLS_BODY_FONT_SIZE_UNITS,
+                    SKILLS_DESC_COLOR,
                     layout.content.min[0],
                     cursor_y,
-                    layout.content.width(),
-                ));
-                cursor_y += row_h + gap;
-                texts.push(skills_row_text(
+                    content_width,
+                    content_clip,
+                );
+                cursor_y += skills_block_height(&description, pixels_per_unit) + gap;
+                texts.push(description);
+
+                let status = skills_text_block(
                     &format!("{}  |  {}", entry.availability, entry.cooldown),
+                    SKILLS_STATUS_FONT_SIZE_UNITS,
+                    SKILLS_STATUS_COLOR,
                     layout.content.min[0],
                     cursor_y,
-                    layout.content.width(),
-                ));
-                cursor_y += row_h + entry_gap;
+                    content_width,
+                    content_clip,
+                );
+                cursor_y += skills_block_height(&status, pixels_per_unit) + entry_gap;
+                texts.push(status);
             }
             cursor_y += section_gap - entry_gap;
         }
@@ -247,13 +273,17 @@ impl SkillsWindow {
                 format!("Requires  {}", preview.advancement_requirement),
                 "Upgrade  [preview only]".to_owned(),
             ] {
-                texts.push(skills_row_text(
+                let block = skills_text_block(
                     &line,
+                    SKILLS_BODY_FONT_SIZE_UNITS,
+                    SETTINGS_TEXT_COLOR,
                     layout.content.min[0],
                     cursor_y,
-                    layout.content.width(),
-                ));
-                cursor_y += row_h + gap;
+                    content_width,
+                    content_clip,
+                );
+                cursor_y += skills_block_height(&block, pixels_per_unit) + gap;
+                texts.push(block);
             }
             let _ = cursor_y;
         }
@@ -332,14 +362,30 @@ fn skills_title(layout: &SkillsLayout, pixels_per_unit: f32) -> TextBlock {
     }
 }
 
-fn skills_row_text(text: &str, x: f32, y: f32, max_width: f32) -> TextBlock {
-    settings_text(
+fn skills_text_block(
+    text: &str,
+    font_size: f32,
+    color: [f32; 4],
+    x: f32,
+    y: f32,
+    max_width: f32,
+    clip: Option<ScreenRect>,
+) -> TextBlock {
+    let mut block = settings_text(
         text,
-        SKILLS_BODY_FONT_SIZE_UNITS,
-        SETTINGS_TEXT_COLOR,
+        font_size,
+        color,
         [x, y],
         TextAlignment::Left,
         Some(max_width.max(1.0)),
-    )
+    );
+    block.clip = clip.map(|rect| [rect.min[0], rect.min[1], rect.max[0], rect.max[1]]);
+    block
+}
+
+fn skills_block_height(block: &TextBlock, pixels_per_unit: f32) -> f32 {
+    measure_text(block, pixels_per_unit)
+        .map(|metrics| metrics.height.max(1.0))
+        .unwrap_or_else(|| SKILLS_FALLBACK_ROW_HEIGHT_UNITS * pixels_per_unit)
 }
 

@@ -1,13 +1,17 @@
 // --- attributes window (ui_panel.rs:2128-2537) ---
-const ATTRIBUTES_WINDOW_WIDTH_UNITS: f32 = 268.0;
-const ATTRIBUTES_WINDOW_HEIGHT_UNITS: f32 = 392.0;
+const ATTRIBUTES_WINDOW_WIDTH_UNITS: f32 = 280.0;
+const ATTRIBUTES_WINDOW_HEIGHT_LIVE_UNITS: f32 = 220.0;
+const ATTRIBUTES_WINDOW_HEIGHT_PREVIEW_UNITS: f32 = 420.0;
 const ATTRIBUTES_INITIAL_CENTER_OFFSET_UNITS: [f32; 2] = [72.0, -36.0];
-const ATTRIBUTES_CONTENT_PAD_UNITS: f32 = 10.0;
-const ATTRIBUTES_SECTION_GAP_UNITS: f32 = 8.0;
-const ATTRIBUTES_ROW_GAP_UNITS: f32 = 3.0;
-const ATTRIBUTES_ROW_HEIGHT_UNITS: f32 = 16.0;
-const ATTRIBUTES_HEADING_HEIGHT_UNITS: f32 = 16.0;
-const ATTRIBUTES_BODY_FONT_SIZE_UNITS: f32 = 10.0;
+const ATTRIBUTES_CONTENT_PAD_UNITS: f32 = 12.0;
+const ATTRIBUTES_SECTION_GAP_UNITS: f32 = 10.0;
+const ATTRIBUTES_ROW_GAP_UNITS: f32 = 4.0;
+const ATTRIBUTES_ROW_HEIGHT_UNITS: f32 = 18.0;
+const ATTRIBUTES_HEADING_HEIGHT_UNITS: f32 = 18.0;
+const ATTRIBUTES_NAME_FONT_SIZE_UNITS: f32 = 13.0;
+const ATTRIBUTES_BODY_FONT_SIZE_UNITS: f32 = 11.0;
+const ATTRIBUTES_LABEL_COLOR: [f32; 4] = [0.28, 0.32, 0.38, 1.0];
+const ATTRIBUTES_VALUE_COLOR: [f32; 4] = [0.05, 0.07, 0.1, 1.0];
 const ATTRIBUTES_PRIMARY: [&str; 6] = ["STR", "DEX", "AGI", "VIT", "INT", "WIS"];
 const ATTRIBUTES_DERIVED: [&str; 8] = [
     "Physical Attack",
@@ -63,7 +67,7 @@ impl Default for AttributesWindow {
             chrome: ProofPanelWindow::with_size_and_center_offset(
                 [
                     ATTRIBUTES_WINDOW_WIDTH_UNITS,
-                    ATTRIBUTES_WINDOW_HEIGHT_UNITS,
+                    ATTRIBUTES_WINDOW_HEIGHT_LIVE_UNITS,
                 ],
                 ATTRIBUTES_INITIAL_CENTER_OFFSET_UNITS,
             ),
@@ -146,6 +150,13 @@ impl AttributesWindow {
         pixels_per_unit: f32,
         cursor: Option<[f32; 2]>,
     ) -> Result<Option<AttributesWindowFrame>, String> {
+        let height = if preview.is_some() {
+            ATTRIBUTES_WINDOW_HEIGHT_PREVIEW_UNITS
+        } else {
+            ATTRIBUTES_WINDOW_HEIGHT_LIVE_UNITS
+        };
+        self.chrome
+            .set_size_units([ATTRIBUTES_WINDOW_WIDTH_UNITS, height]);
         let Some(layout) = self.layout(viewport, pixels_per_unit)? else {
             return Ok(None);
         };
@@ -178,59 +189,51 @@ impl AttributesWindow {
         let section_gap = ATTRIBUTES_SECTION_GAP_UNITS * pixels_per_unit;
         let heading_h = ATTRIBUTES_HEADING_HEIGHT_UNITS * pixels_per_unit;
 
-        texts.push(settings_heading(
-            "Character",
-            ScreenRect {
-                min: [layout.content.min[0], cursor_y],
-                max: [layout.content.max[0], cursor_y + heading_h],
-            },
-            pixels_per_unit,
-        ));
-        cursor_y += heading_h + gap;
         let name = live.character_name.as_deref().unwrap_or("Adventurer");
         texts.push(attributes_row_text(
-            &format!("Name  {name}"),
+            name,
             layout.content.min[0],
             cursor_y,
             layout.content.width(),
-            pixels_per_unit,
+            ATTRIBUTES_NAME_FONT_SIZE_UNITS,
+            ATTRIBUTES_VALUE_COLOR,
         ));
-        cursor_y += row_h + gap;
+        cursor_y += ATTRIBUTES_NAME_FONT_SIZE_UNITS * pixels_per_unit + gap;
         if let Some(preview) = preview {
-            texts.push(attributes_row_text(
-                &format!("Profession  {}", preview.profession),
+            texts.push(attributes_labeled_row(
+                "Profession",
+                preview.profession,
                 layout.content.min[0],
                 cursor_y,
                 layout.content.width(),
-                pixels_per_unit,
             ));
             cursor_y += row_h + gap;
-            texts.push(attributes_row_text(
-                &format!("Level  {}", preview.level),
+            texts.push(attributes_labeled_row(
+                "Level",
+                &preview.level.to_string(),
                 layout.content.min[0],
                 cursor_y,
                 layout.content.width(),
-                pixels_per_unit,
             ));
             cursor_y += row_h + gap;
-            texts.push(attributes_row_text(
-                &format!("Experience  {} / {}", preview.xp.0, preview.xp.1),
+            texts.push(attributes_labeled_row(
+                "Experience",
+                &format!("{} / {}", preview.xp.0, preview.xp.1),
                 layout.content.min[0],
                 cursor_y,
                 layout.content.width(),
-                pixels_per_unit,
             ));
             cursor_y += row_h + gap;
-            texts.push(attributes_row_text(
-                &format!("Attribute Points  {}", preview.attribute_points),
+            texts.push(attributes_labeled_row(
+                "Attribute Points",
+                &preview.attribute_points.to_string(),
                 layout.content.min[0],
                 cursor_y,
                 layout.content.width(),
-                pixels_per_unit,
             ));
             cursor_y += row_h + section_gap;
         } else {
-            cursor_y += section_gap;
+            cursor_y += section_gap * 0.5;
         }
 
         texts.push(settings_heading(
@@ -251,7 +254,8 @@ impl AttributesWindow {
             layout.content.min[0],
             cursor_y,
             layout.content.width(),
-            pixels_per_unit,
+            ATTRIBUTES_BODY_FONT_SIZE_UNITS,
+            ATTRIBUTES_VALUE_COLOR,
         ));
         cursor_y += row_h + gap;
         if let Some(preview) = preview {
@@ -260,7 +264,8 @@ impl AttributesWindow {
                 layout.content.min[0],
                 cursor_y,
                 layout.content.width(),
-                pixels_per_unit,
+                ATTRIBUTES_BODY_FONT_SIZE_UNITS,
+                ATTRIBUTES_VALUE_COLOR,
             ));
             cursor_y += row_h + gap;
             texts.push(attributes_row_text(
@@ -268,7 +273,8 @@ impl AttributesWindow {
                 layout.content.min[0],
                 cursor_y,
                 layout.content.width(),
-                pixels_per_unit,
+                ATTRIBUTES_BODY_FONT_SIZE_UNITS,
+                ATTRIBUTES_VALUE_COLOR,
             ));
             cursor_y += row_h + section_gap;
 
@@ -282,15 +288,15 @@ impl AttributesWindow {
             ));
             cursor_y += heading_h + gap;
             for (index, label) in ATTRIBUTES_PRIMARY.iter().enumerate() {
-                texts.push(attributes_row_text(
+                texts.push(attributes_labeled_row(
+                    label,
                     &format!(
-                        "{label}  {}  (base {} / eq {:+})",
+                        "{}  (base {} / eq {:+})",
                         preview.primary[index], preview.base[index], preview.equipment[index]
                     ),
                     layout.content.min[0],
                     cursor_y,
                     layout.content.width(),
-                    pixels_per_unit,
                 ));
                 cursor_y += row_h + gap;
             }
@@ -306,12 +312,12 @@ impl AttributesWindow {
             ));
             cursor_y += heading_h + gap;
             for (index, label) in ATTRIBUTES_DERIVED.iter().enumerate() {
-                texts.push(attributes_row_text(
-                    &format!("{label}  {}", preview.derived[index]),
+                texts.push(attributes_labeled_row(
+                    label,
+                    &preview.derived[index].to_string(),
                     layout.content.min[0],
                     cursor_y,
                     layout.content.width(),
-                    pixels_per_unit,
                 ));
                 cursor_y += row_h + gap;
             }
@@ -397,16 +403,33 @@ fn attributes_row_text(
     x: f32,
     y: f32,
     max_width: f32,
-    pixels_per_unit: f32,
+    font_size: f32,
+    color: [f32; 4],
 ) -> TextBlock {
-    let _ = pixels_per_unit;
     settings_text(
         text,
-        ATTRIBUTES_BODY_FONT_SIZE_UNITS,
-        SETTINGS_TEXT_COLOR,
+        font_size,
+        color,
         [x, y],
         TextAlignment::Left,
         Some(max_width.max(1.0)),
+    )
+}
+
+fn attributes_labeled_row(
+    label: &str,
+    value: &str,
+    x: f32,
+    y: f32,
+    max_width: f32,
+) -> TextBlock {
+    attributes_row_text(
+        &format!("{label}  {value}"),
+        x,
+        y,
+        max_width,
+        ATTRIBUTES_BODY_FONT_SIZE_UNITS,
+        ATTRIBUTES_LABEL_COLOR,
     )
 }
 

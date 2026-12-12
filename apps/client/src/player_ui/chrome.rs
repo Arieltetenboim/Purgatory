@@ -1228,6 +1228,12 @@ impl ProofPanelWindow {
         Self::with_size_and_center_offset(size_units, [0.0, 0.0])
     }
 
+    pub(crate) fn set_size_units(&mut self, size_units: [f32; 2]) {
+        if size_units.into_iter().all(finite_positive) {
+            self.size_units = size_units;
+        }
+    }
+
     fn with_size_and_center_offset(
         size_units: [f32; 2],
         initial_center_offset_units: [f32; 2],
