@@ -8138,7 +8138,10 @@ mod tests {
             owner.world().address_of(entity_b).unwrap().channel,
             ChannelId::from_raw(1)
         );
-        assert_eq!(owner.world().transform_of(entity_b).unwrap().position, pose_b);
+        assert_eq!(
+            owner.world().transform_of(entity_b).unwrap().position,
+            pose_b
+        );
         assert_eq!(owner.world().health_of(entity_b).unwrap().current, health_b);
 
         owner.simulate_tick(dt);
