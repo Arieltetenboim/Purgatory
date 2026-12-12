@@ -432,7 +432,7 @@ The owner's decision replaces the plan's zone split: MapleStory-style **channels
 | --- | --- | --- |
 | ADRs | ADR-0081, ADR-0082, ADR-0083. | `docs/DECISIONS.md` |
 | Channel tickets | `typ` = `channel_ticket` in the ADR-0079 envelope, signed by the Director's own Ed25519 key; claims `aud`, `sub`, `login`, `sid`, `chr`, `ch`, `generation`, `jti`, 15 s lifetime. A ticket is not a session token and the other way round. | `crates/auth_token` |
-| Lease epoch | Migration `0006_channel_leases`: `character_leases.holder_channel`. `transfer_lease` (Director: g → g+1 at the target, 10 s arrival window, target generation must be live) and `admit_transfer` (target: g+1 → g+2). Runtime grants extended. | `crates/persistence/{migrations/0006_channel_leases.sql,src/lifecycle.rs,src/postgres.rs,src/service.rs}` |
+| Lease epoch | Migration `0006_channel_leases`: `character_leases.holder_channel`. `move_lease` (Director: g → g+1 at the target, 10 s arrival window, target generation must be live) and `admit_transfer` (target: g+1 → g+2). Runtime grants extended. | `crates/persistence/{migrations/0006_channel_leases.sql,src/lifecycle.rs,src/postgres.rs,src/service.rs}` |
 | Protocol v37 | Client `ChangeChannel` (50), server `TransferTo` (51) and `ChangeChannelRejected` (52), `HelloCredential::TransferTicket` (kind 3, v37 only), `DisconnectReasonCode::TransferFailed` (10). Golden bytes. | `crates/protocol/src/{channel,message,version}.rs`, `crates/protocol/tests/wire_golden.rs` |
 | World Director | `apps/world_director` (axum): heartbeat registry (2 s, down after 6 s), `GET /v1/channels`, `POST /v1/transfer` (lease compare-and-set plus ticket), `GET /v1/presence/{login}`, service token, loopback-only bind. `crates/world_link`: the shared HTTP client and wire types (plain HTTP only to loopback). | `apps/world_director/*`, `crates/world_link/*` |
 | Channel server | `PURGATORY_CHANNEL_ID` (1..=99) claims `channel_generations` row N instead of 0; heartbeats to the Director; `ChangeChannel`: 5 s cooldown, freeze, wait for the pending durable command (up to 5 s), save under the lease, Director move (3 s timeout), `TransferTo`, remove without a second save. An unclear Director answer is settled by one lease renewal. Ticket arrivals are checked for channel, character, single use (account tickets through the account store) and admitted by `admit_transfer`. Shutdown prints `PURGATORY channel stats`. | `apps/server/src/network/{channel,auth,handshake,gameplay,persist,mod}.rs` |
@@ -477,7 +477,7 @@ Checks on the final code (docs edited afterwards):
 ### Persistence Impact
 
 - Data class: character lease rows (`character_leases.generation`, new `holder_channel`), channel generation rows (one per channel id instead of the single id 0), consumed ticket ids for account tickets (same table as session tokens). Character snapshots and items are written exactly as before; no new item path.
-- Owner and commit boundary: the source channel owns the character until the Director's `transfer_lease` commits (one transaction, row lock, compare-and-set on generation, holder channel, expiry and a live target generation). From that commit the target owns it; `admit_transfer` is the target's own compare-and-set. The source saves the snapshot under its lease **before** asking for the move, and removes the character afterwards without a second save.
+- Owner and commit boundary: the source channel owns the character until the Director's `move_lease` commits (one transaction, row lock, compare-and-set on generation, holder channel, expiry and a live target generation). From that commit the target owns it; `admit_transfer` is the target's own compare-and-set. The source saves the snapshot under its lease **before** asking for the move, and removes the character afterwards without a second save.
 - Pending: the source waits up to 5 s for the character's pending durable command before saving; a still-pending command refuses the change (`busy`). Nothing is written behind the move.
 - Stale state and retries: after the move every lease-checked write by the source (save, durable command, renew, release) fails with `LeaseLost`. A ticket is single use (generation g+1 can be admitted once). An unclear Director answer (timeout) is settled by one lease renewal on the source: renewed means nothing moved, `LeaseLost` means it moved and the client is disconnected with `TransferFailed`.
 - Disconnect and restart: a client that never arrives leaves a lease that expires 10 s after the move; the next login anywhere admits the character at the snapshot the source saved. A killed channel leaves its leases and its channel generation to expire (60 s); a restart before that is refused (`channel N generation G is still live`), by design. The Director keeps no durable state; it rebuilds its registry from heartbeats within one interval.
@@ -512,3 +512,57 @@ Checks on the final code (docs edited afterwards):
 - The killed channel's players cannot log in for up to 60 s (their leases are still live); a shorter lease or an operator "release channel N" command would shorten recovery.
 - Phase 5 (social) should run beside the Director, not inside a channel; presence is already answerable from the lease rows (`GET /v1/presence/{login}`).
 - A channel select screen (owner's screen order) can use the Director list the auth service already returns.
+
+## Phase 3 review fixes
+
+Status: committed locally on `feat/mmo-overhaul`, not pushed, not merged. Version `12.4.1` (PATCH). Protocol stays **v37**; no wire change. Amendments to ADR-0081, ADR-0082 and ADR-0083 in `docs/DECISIONS.md`.
+
+| Review item | Fix | Where |
+| --- | --- | --- |
+| MAJOR: a refused or unclear change thawed with stale revisions | The handoff save commits revision r+1 before the Director answers. `complete_transfer_stop` takes the saved revision; a thaw after a committed save adopts it as committed and persistence revision (max, like a save report). Before, the next durable command expected r and failed `StateBlocked`. | `apps/server/src/network/{gameplay,channel}.rs` |
+| MAJOR: heartbeat ignored `channel_live` | The heartbeat loop stops for good once the channel generation is lost, so the Director shows the channel down within 6 s instead of listing a channel that refuses everyone. | `apps/server/src/network/{channel,mod}.rs` |
+| Client channel never set from login | `SessionTarget` carries the channel id (account login: the first listed channel; `TransferTo`: its channel; development login: none). `Connected` and `FrontendSessionReady` carry it; `NetworkView.channel` is set on `Connected` and cleared in `clear_session_local`. | `apps/client/src/network/{runtime,state}.rs` |
+| Director URL without ticket keys | `ChannelRuntime::from_vars` refuses `PURGATORY_DIRECTOR_URL` without `PURGATORY_DIRECTOR_PUBLIC_KEYS`, so the process does not start. | `apps/server/src/network/channel.rs` |
+| `change_channel` branches untested | A loopback fake Director plus scripted persistence: refused → thaw at the saved revision; unclear answer + renewed lease → thaw; unclear answer + lost lease → `Lost`, character out of `World`; granted → `Moved`. | `apps/server/src/network/{channel,persist}.rs` |
+| Transfer left interaction UI state | `reset_session_world` also resets `ui_runtime`, the speech and choice bubble hit areas and the click edges. | `apps/client/src/app.rs` |
+| `Busy` doc vs code | Enforced: `freeze_for_transfer` refuses a dead character, one in a dialogue and one in a private instance (plus the existing pending-command wait). PROTOCOL.md lists the four reasons. | `apps/server/src/network/gameplay.rs`, `docs/PROTOCOL.md`, `crates/protocol/src/channel.rs` (doc already said so) |
+| Docs drift | DECISIONS: `transfer_lease` → `move_lease`, `TransferRefused` → `TransferFailed`; persistence contract and this file: `move_lease`. `check_shipping_markers.py` docstring says what Windows checks. | `docs/*`, `scripts/check_shipping_markers.py` |
+| Gate not reproducible | `scripts/channel_soak.sh`: the soak plus item ledger from the gate, repo-relative (see "Gate result" below). `tools/bot_client/src/channel_soak.rs` already pointed at this path. | `scripts/channel_soak.sh` |
+| Auth Director fallback | A failed or empty Director answer is cached like a list (1 s), so an unreachable Director costs one request per second; the warning is logged at most once a minute with a suppressed count, and recovery is logged once. | `apps/auth/src/api.rs` |
+| `start_world.sh` chmod | Only a run directory the script creates is set to mode 700. | `scripts/start_world.sh` |
+
+### Tests added
+
+- Server (owner): `a_thaw_after_a_committed_transfer_save_adopts_its_revision`, `a_dead_character_or_one_in_a_dialogue_cannot_change_channel`.
+- Server (`change_channel` with a fake Director): `a_refused_change_thaws_at_the_saved_revision`, `an_unclear_answer_with_a_renewed_lease_thaws`, `an_unclear_answer_with_a_lost_lease_leaves_world`, `a_granted_change_moves_the_character_out`, `heartbeats_stop_once_the_channel_generation_is_lost`; `channel_config_defaults_and_bounds` now also refuses a Director URL without keys.
+- Server (PostgreSQL, `--ignored`): `postgres_12c_refused_channel_change_thaws_at_the_saved_revision` (freeze, save under the lease, Director refuses, thaw, equip commits). **Run against the code with the fix removed (thaw without the revision), it fails**: the equip expected revision 2, the database held 3.
+- Client: `the_session_channel_comes_from_the_connect_target_and_is_cleared`.
+- Auth: `a_failed_director_answer_is_cached_like_a_list`.
+
+Apart from the PostgreSQL test above, none of these ran against the code before its change.
+
+### Gate result
+
+macOS (Darwin 27), cargo 1.100.1, PostgreSQL 18 (Homebrew) scratch cluster, 2026-12-12.
+
+- `./scripts/check.sh` on the code changes (before the docs and `VERSION` edits): exit 0, "PURGATORY quality gate OK"; 3332 passed, 0 failed, 119 ignored summed over all cargo test binaries; shipping markers clean for server and client. The first run stopped at `cargo fmt --check` (formatting only) and was rerun after `cargo fmt --all`. Run again on the final code tree (after the `heartbeat_loop` cleanup, the soak-script build fix and `VERSION` 12.4.1; only Markdown docs were edited afterwards): exit 0, "PURGATORY quality gate OK", 3332 passed, 0 failed, 119 ignored, shipping markers clean.
+- PostgreSQL, database `purgatory_p3_test` (not `Purgatory_dev`), `-- --ignored --test-threads=1`: persistence `--lib postgres_tests` 46 passed; server `postgres_12c` 22 passed (the new thaw test included); server `--test postgres_startup` 1 passed; `purgatory-auth postgres` 1 passed. These ran before one later edit, which only removed a redundant block in `heartbeat_loop` (no PostgreSQL path).
+- Channel soak through the new script, database `purgatory_p3_soak` (deployment `p3-soak`), release builds, 3 channels, 18 bots, 3 items each:
+
+  ```sh
+  # PURGATORY_DATABASE_URL (admin role on the scratch database) and PURGATORY_DEPLOYMENT_ID set in the environment
+  scripts/channel_soak.sh --scratch-database --duration 180s
+  ```
+
+  453 channel changes of 453 requests, 0 refused, 0 `TransferFailed`, 0 errors, 2470 equips accepted. Transfer p50 21.2 ms, p95 25.3 ms, p99 55.2 ms, max 90.5 ms. Item ledger: 54 live items before and after, identical (each live item's id, owner, definition and quantity, plus the live, owned, ground and retired counts), 0 leases left: **0 items duplicated or lost**.
+- **The script's first run tested stale binaries.** Its build step was one `cargo build -p purgatory-server -p purgatory-world-director -p purgatory-bot-client --bin purgatory-channel-soak`; the `--bin` filter applies to every package, so only the soak bot was rebuilt and the run used the server and Director built the night before (it passed, but proves nothing about these fixes). The script now builds in two commands. The run above rebuilt all three binaries, and the server binary contains the new heartbeat-stop message.
+
+### Unverified
+
+- The 1 h soak is still not run (this run was 3 min).
+- `scripts/channel_soak.sh --kill-channel` (the chaos variant) was not run; it follows the gate's chaos script step by step.
+- The script's warm-up (character creation) and item-seeding steps did nothing in this run: the scratch database already had 18 soak characters with 3 items each. They reuse the Phase 3 gate harness's SQL, but have not run from a fresh database through this script.
+- The heartbeat stop was tested with a fake Director, not by expiring a live channel's generation and watching the Director mark it down.
+- The client changes (channel from the connect target, interaction reset) were not run in a game window.
+- The dialogue and dead checks are tested at the owner level; the private-instance check is covered only by reading the code (no test puts a player in a non-default instance).
+- Windows (`scripts/check.ps1`), Linux and CI were not run.

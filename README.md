@@ -8,7 +8,7 @@ This README is intentionally small. It is the project entry point, not the proje
 
 ## Current
 
-- **Version:** `12.4.0` (root [`VERSION`](VERSION); see [`docs/VERSIONING.md`](docs/VERSIONING.md))
+- **Version:** `12.4.1` (root [`VERSION`](VERSION); see [`docs/VERSIONING.md`](docs/VERSIONING.md))
 - **Branches:** `DEV` = newest development; `master` = PROD stable cut. `master` trails `DEV`; `git log master..DEV` shows what is not yet promoted.
 - **Phase:** `12.12C` — 12A, 12B, and 12C are accepted; the separate Phase 12 exit remains open
 - **FORGE M:** M4 implementation is merged; GitHub Issue #75 remains open for the recorded manual two-Monster visual smoke and final M4/M5 closeout evidence
@@ -73,7 +73,7 @@ The server listens on `127.0.0.1:5001` by default. Bootstrap the empty database 
 scripts/start_world.sh --channels 3 [--release] [--no-auth]
 ```
 
-Starts the World Director (`127.0.0.1:7790`), channels 1..N (channel N on `127.0.0.1:5001 + 10*(N-1)`) and, when `PURGATORY_AUTH_SIGNING_KEY_FILE` is set, the account service. It needs the same database settings as a single server (database migrated to `0006_channel_leases`). Stop it with Ctrl-C or SIGTERM. In game, `C` opens the channel picker (`PURGATORY_CLIENT_CHANNELS`, default 3). Channel settings: `PURGATORY_CHANNEL_ID`, `PURGATORY_CHANNEL_NAME`, `PURGATORY_CHANNEL_PUBLIC_ADDR`, `PURGATORY_CHANNEL_SERVER_NAME`, `PURGATORY_CHANNEL_CAPACITY`, `PURGATORY_DIRECTOR_URL`, `PURGATORY_DIRECTOR_SERVICE_TOKEN`, `PURGATORY_DIRECTOR_PUBLIC_KEYS`; Director: `PURGATORY_DIRECTOR_BIND`, `PURGATORY_DIRECTOR_SIGNING_KEY_FILE`, `PURGATORY_DIRECTOR_KEY_ID`, `PURGATORY_DIRECTOR_SERVICE_TOKEN`; auth: `PURGATORY_AUTH_DIRECTOR_URL`. See ADR-0081..0083 in [`docs/DECISIONS.md`](docs/DECISIONS.md).
+Starts the World Director (`127.0.0.1:7790`), channels 1..N (channel N on `127.0.0.1:5001 + 10*(N-1)`) and, when `PURGATORY_AUTH_SIGNING_KEY_FILE` is set, the account service. It needs the same database settings as a single server (database migrated to `0006_channel_leases`). Stop it with Ctrl-C or SIGTERM. In game, `C` opens the channel picker (`PURGATORY_CLIENT_CHANNELS`, default 3). Channel settings: `PURGATORY_CHANNEL_ID`, `PURGATORY_CHANNEL_NAME`, `PURGATORY_CHANNEL_PUBLIC_ADDR`, `PURGATORY_CHANNEL_SERVER_NAME`, `PURGATORY_CHANNEL_CAPACITY`, `PURGATORY_DIRECTOR_URL`, `PURGATORY_DIRECTOR_SERVICE_TOKEN`, `PURGATORY_DIRECTOR_PUBLIC_KEYS` (the last two are required with the URL); Director: `PURGATORY_DIRECTOR_BIND`, `PURGATORY_DIRECTOR_SIGNING_KEY_FILE`, `PURGATORY_DIRECTOR_KEY_ID`, `PURGATORY_DIRECTOR_SERVICE_TOKEN`; auth: `PURGATORY_AUTH_DIRECTOR_URL`. See ADR-0081..0083 in [`docs/DECISIONS.md`](docs/DECISIONS.md). `scripts/channel_soak.sh --scratch-database` runs the Phase 3 channel-change soak with its item ledger against a scratch database (see the script header).
 
 To run the current Phase 12 gameplay with the local PostgreSQL database,
 follow [the Windows database runbook](docs/POSTGRESQL_LOCAL_RUN.md). It covers
@@ -152,7 +152,7 @@ Authoritative detail: [`docs/VERSIONING.md`](docs/VERSIONING.md) and ADR-0074.
 - `DEV` is the active development branch. Start feature/fix work from `DEV` and merge back into `DEV`.
 - `master` is PROD: the latest stable cut, advanced only by merging from `DEV` when accepted.
 - `master` trails `DEV` between stable cuts; it is not assumed to match `DEV`.
-- Root `VERSION` is the human-facing `MAJOR.MINOR.PATCH` label (currently `12.4.0`), shared by client and server builds.
+- Root `VERSION` is the human-facing `MAJOR.MINOR.PATCH` label (currently `12.4.1`), shared by client and server builds.
 - Bump `VERSION` for capability merges, contract changes, important observable fixes, and PROD cuts — not for docs-only, formatting-only, or one-line mechanical edits.
 - Feature/fix/salvage branches are temporary. Delete them after useful work is on `DEV` or explicitly rejected.
 - Cargo package `version` fields remain technical SemVer and stay independent of the human-facing label. Wire `PROTOCOL_VERSION` is independent of both.
