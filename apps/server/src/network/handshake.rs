@@ -931,6 +931,19 @@ async fn serve_connection(live: LiveSession) {
                                 stats
                                     .rate_limited
                                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                // Explicit reject so the client clears its pending request
+                                // without weakening the rate limit itself.
+                                if write_server_control(
+                                    &mut send,
+                                    &ServerControl::ChannelChangeRejected(
+                                        purgatory_protocol::ChannelChangeRejectReason::Busy,
+                                    ),
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    break;
+                                }
                             }
                             RateDecision::Allow => {
                                 if let Some(tx) = &gameplay

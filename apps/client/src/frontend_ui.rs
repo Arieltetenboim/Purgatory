@@ -403,7 +403,7 @@ impl FrontendUi {
                 label(&mut frame, "SELECT CHANNEL", 640.0, 220.0, 420.0, 28.0);
                 label(
                     &mut frame,
-                    "Local placeholder channels",
+                    "Select a gameplay channel",
                     640.0,
                     270.0,
                     420.0,

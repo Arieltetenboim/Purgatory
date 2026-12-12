@@ -133,6 +133,7 @@ const NPC_RESPAWN_COLOR: [f32; 4] = [0.25, 0.95, 0.62, 1.0];
 const NPC_STATE_INDICATOR_COLOR: [f32; 4] = [1.0, 0.93, 0.35, 1.0];
 const ITEM_DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(400);
 const TRANSITION_FAIL_DIALOG_ID: u64 = 13_000_500;
+const CHANNEL_CHANGE_PENDING_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ItemClickTarget {
@@ -349,7 +350,7 @@ struct ClientApp {
     inventory_window: InventoryWindow,
     equipment_window: EquipmentWindow,
     settings_window: SettingsWindow,
-    pending_channel_change: Option<u32>,
+    pending_channel_change: Option<(u32, Instant)>,
     pending_basic_attack_seq: Option<u32>,
     pending_transition_failure: bool,
     gameplay_hud: GameplayHud,
@@ -441,6 +442,33 @@ enum NormalWindowKind {
 fn reorder_normal_window(order: &mut Vec<NormalWindowKind>, kind: NormalWindowKind) {
     order.retain(|entry| *entry != kind);
     order.push(kind);
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ChannelPendingOutcome {
+    Unchanged,
+    MatchedMembership,
+    TimedOut,
+}
+
+fn poll_pending_channel_change(
+    pending: &mut Option<(u32, Instant)>,
+    current_channel: u32,
+    now: Instant,
+    timeout: Duration,
+) -> ChannelPendingOutcome {
+    let Some((channel, started)) = *pending else {
+        return ChannelPendingOutcome::Unchanged;
+    };
+    if current_channel == channel {
+        *pending = None;
+        return ChannelPendingOutcome::MatchedMembership;
+    }
+    if now.saturating_duration_since(started) >= timeout {
+        *pending = None;
+        return ChannelPendingOutcome::TimedOut;
+    }
+    ChannelPendingOutcome::Unchanged
 }
 
 fn skill_presentation_for_id(ability_id: ContentId) -> (String, String) {
@@ -1220,7 +1248,7 @@ impl ClientApp {
     fn settings_session_state(&self) -> SettingsSessionState {
         SettingsSessionState {
             current_channel: self.replica.observer_address().1,
-            pending_channel: self.pending_channel_change,
+            pending_channel: self.pending_channel_change.map(|(channel, _)| channel),
             max_channel: purgatory_protocol::DEV_CHANNEL_MAX,
         }
     }
@@ -1380,11 +1408,24 @@ impl ClientApp {
     }
 
     fn poll_channel_change_state(&mut self) {
-        if self
-            .pending_channel_change
-            .is_some_and(|channel| self.replica.observer_address().1 == channel)
-        {
-            self.pending_channel_change = None;
+        match poll_pending_channel_change(
+            &mut self.pending_channel_change,
+            self.replica.observer_address().1,
+            Instant::now(),
+            CHANNEL_CHANGE_PENDING_TIMEOUT,
+        ) {
+            ChannelPendingOutcome::TimedOut => {
+                self.message_dialog.open(MessageDialogRequest {
+                    id: 13_000_303,
+                    title: "Channel Change Timed Out".to_string(),
+                    body: "No channel-change response arrived. You can try again.".to_string(),
+                    buttons: vec![DialogButton::new("OK", DialogAction::Confirm)],
+                    default_action: Some(DialogAction::Confirm),
+                    cancel_action: Some(DialogAction::Confirm),
+                    dismissible: true,
+                });
+            }
+            ChannelPendingOutcome::Unchanged | ChannelPendingOutcome::MatchedMembership => {}
         }
     }
 
@@ -3300,13 +3341,14 @@ impl ClientApp {
                 );
             }
             SettingsAction::ChangeChannel(channel) => {
-                if self.pending_channel_change.is_none()
-                    && let Some(network) = &self.network
+                if self.pending_channel_change.is_some() {
+                    // Keep a single outstanding request; do not spam retries.
+                } else if let Some(network) = &self.network
                     && network.try_send_change_channel(channel)
                 {
-                    self.pending_channel_change = Some(channel);
+                    self.pending_channel_change = Some((channel, Instant::now()));
                     println!("6D_CHANNEL send ChangeChannel channel={channel}");
-                } else if self.pending_channel_change.is_none() {
+                } else {
                     self.message_dialog.open(MessageDialogRequest {
                         id: 13_000_302,
                         title: "Channel Change Unavailable".to_string(),
@@ -8197,5 +8239,79 @@ mod tests {
         assert!(!super::map_transition_camera_synced(
             stale, bounds, local_pose
         ));
+    }
+
+    #[test]
+    fn pending_channel_change_clears_on_membership_or_timeout() {
+        let started = Instant::now();
+        let mut pending = Some((3u32, started));
+        assert_eq!(
+            super::poll_pending_channel_change(
+                &mut pending,
+                3,
+                started,
+                super::CHANNEL_CHANGE_PENDING_TIMEOUT,
+            ),
+            super::ChannelPendingOutcome::MatchedMembership
+        );
+        assert!(pending.is_none());
+
+        pending = Some((2, started));
+        assert_eq!(
+            super::poll_pending_channel_change(
+                &mut pending,
+                0,
+                started + Duration::from_secs(1),
+                super::CHANNEL_CHANGE_PENDING_TIMEOUT,
+            ),
+            super::ChannelPendingOutcome::Unchanged
+        );
+        assert!(pending.is_some());
+
+        assert_eq!(
+            super::poll_pending_channel_change(
+                &mut pending,
+                0,
+                started + super::CHANNEL_CHANGE_PENDING_TIMEOUT,
+                super::CHANNEL_CHANGE_PENDING_TIMEOUT,
+            ),
+            super::ChannelPendingOutcome::TimedOut
+        );
+        assert!(pending.is_none());
+    }
+
+    #[test]
+    fn late_channel_membership_after_timeout_does_not_corrupt_newer_request() {
+        let started = Instant::now();
+        let mut pending = Some((2u32, started));
+        assert_eq!(
+            super::poll_pending_channel_change(
+                &mut pending,
+                0,
+                started + super::CHANNEL_CHANGE_PENDING_TIMEOUT,
+                super::CHANNEL_CHANGE_PENDING_TIMEOUT,
+            ),
+            super::ChannelPendingOutcome::TimedOut
+        );
+        pending = Some((4, Instant::now()));
+        assert_eq!(
+            super::poll_pending_channel_change(
+                &mut pending,
+                2,
+                Instant::now(),
+                super::CHANNEL_CHANGE_PENDING_TIMEOUT,
+            ),
+            super::ChannelPendingOutcome::Unchanged
+        );
+        assert_eq!(pending.map(|(channel, _)| channel), Some(4));
+        assert_eq!(
+            super::poll_pending_channel_change(
+                &mut pending,
+                4,
+                Instant::now(),
+                super::CHANNEL_CHANGE_PENDING_TIMEOUT,
+            ),
+            super::ChannelPendingOutcome::MatchedMembership
+        );
     }
 }
