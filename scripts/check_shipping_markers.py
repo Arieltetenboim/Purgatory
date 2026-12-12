@@ -8,7 +8,11 @@ binaries keep their symbol tables): the self-signed certificate generators
 and the client's skip-verification type, so a path that prints nothing is
 still caught. This builds the server and client with default features (every
 marker must be present, proving the search works) and then with
---no-default-features (every marker must be absent). The server also refuses
+--no-default-features (every marker must be absent). On Windows (MSVC) the
+symbol names live in the PDB, not the .exe, so there the default build is
+checked for the string markers only; the shipping build is still checked for
+every marker, which on Windows proves the strings are gone but not the
+symbol-only code. The server also refuses
 to compile a non-test build without `dev-login` that admits development
 logins (a const assert in apps/server/src/network/abuse.rs). Run from the
 repository root; used by scripts/check.sh and scripts/check.ps1.

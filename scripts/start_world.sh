@@ -49,8 +49,12 @@ echo ">> cargo build ${CARGO_PROFILE[*]:-} ${PACKAGES[*]}"
 cargo build ${CARGO_PROFILE[@]+"${CARGO_PROFILE[@]}"} "${PACKAGES[@]}"
 BIN="$ROOT/target/$PROFILE"
 
-mkdir -p "$RUN_DIR"
-chmod 700 "$RUN_DIR"
+# Lock down a run directory this script creates; leave an existing one's
+# mode alone (it may be shared). The secrets inside are mode 600 either way.
+if [[ ! -d "$RUN_DIR" ]]; then
+  mkdir -p "$RUN_DIR"
+  chmod 700 "$RUN_DIR"
+fi
 KEY="$RUN_DIR/director-ticket-key.pem"
 TOKEN_FILE="$RUN_DIR/director-service-token"
 if [[ ! -f "$KEY" ]]; then
