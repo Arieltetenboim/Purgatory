@@ -400,6 +400,31 @@ fn topmost_normal_window(
     order.iter().rev().copied().find(|kind| hit(*kind))
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EscapeCloseTarget {
+    None,
+    Modal,
+    Window(NormalWindowKind),
+}
+
+fn escape_close_target(
+    modal_active: bool,
+    modal_dismissible: bool,
+    order: &[NormalWindowKind],
+    mut visible: impl FnMut(NormalWindowKind) -> bool,
+) -> EscapeCloseTarget {
+    if modal_active {
+        return if modal_dismissible {
+            EscapeCloseTarget::Modal
+        } else {
+            EscapeCloseTarget::None
+        };
+    }
+    topmost_normal_window(order, |kind| visible(kind))
+        .map(EscapeCloseTarget::Window)
+        .unwrap_or(EscapeCloseTarget::None)
+}
+
 impl ClientApp {
     fn arm_texture(
         &self,
@@ -714,6 +739,15 @@ impl ClientApp {
         self.inventory_window.close();
         self.equipment_window.close();
         self.settings_window.close();
+        self.pointer_window = None;
+    }
+
+    fn close_normal_window(&mut self, kind: NormalWindowKind) {
+        match kind {
+            NormalWindowKind::Inventory => self.inventory_window.close(),
+            NormalWindowKind::Equipment => self.equipment_window.close(),
+            NormalWindowKind::Settings => self.settings_window.close(),
+        }
         self.pointer_window = None;
     }
 
@@ -5577,10 +5611,11 @@ impl ApplicationHandler for ClientApp {
                     if blocked {
                         self.frontend_ui.reset_input();
                     } else if event.state == ElementState::Pressed {
-                        let action = self.frontend_ui.key(
+                        let action = self.frontend_ui.key_with_physical(
                             &mut self.frontend_runtime,
                             &mut self.dev_login,
                             &event.logical_key,
+                            event.physical_key,
                             event.text.as_deref(),
                             event.repeat,
                             UiTextNav {
@@ -5630,10 +5665,15 @@ impl ApplicationHandler for ClientApp {
                     && !event.repeat
                     && event.physical_key == PhysicalKey::Code(KeyCode::Escape)
                 {
-                    if self.message_dialog.is_active() {
-                        self.cancel_active_modal();
-                    } else {
-                        self.close_all_normal_windows();
+                    match escape_close_target(
+                        self.message_dialog.is_active(),
+                        self.message_dialog.is_dismissible(),
+                        &self.normal_window_order,
+                        |kind| self.normal_window_visible(kind),
+                    ) {
+                        EscapeCloseTarget::Modal => self.cancel_active_modal(),
+                        EscapeCloseTarget::Window(kind) => self.close_normal_window(kind),
+                        EscapeCloseTarget::None => {}
                     }
                     window.request_redraw();
                     return;
@@ -7395,6 +7435,37 @@ mod tests {
                 )
             }),
             Some(super::NormalWindowKind::Inventory)
+        );
+    }
+
+    #[test]
+    fn escape_closes_only_the_topmost_visible_window() {
+        let order = vec![
+            super::NormalWindowKind::Inventory,
+            super::NormalWindowKind::Equipment,
+            super::NormalWindowKind::Settings,
+        ];
+        assert_eq!(
+            super::escape_close_target(false, false, &order, |kind| {
+                matches!(
+                    kind,
+                    super::NormalWindowKind::Inventory | super::NormalWindowKind::Settings
+                )
+            }),
+            super::EscapeCloseTarget::Window(super::NormalWindowKind::Settings)
+        );
+    }
+
+    #[test]
+    fn escape_prefers_dismissible_modal_and_ignores_blocking_modal() {
+        let order = vec![super::NormalWindowKind::Settings];
+        assert_eq!(
+            super::escape_close_target(true, true, &order, |_| true),
+            super::EscapeCloseTarget::Modal
+        );
+        assert_eq!(
+            super::escape_close_target(true, false, &order, |_| true),
+            super::EscapeCloseTarget::None
         );
     }
 }
