@@ -513,6 +513,16 @@ async fn activate_owned_character(
         .map_err(|_| R::StorageFailure)?;
     let (owned, authority, deadline) = match admission {
         SessionAdmission::NotOwned => return Err(R::NotOwned),
+        SessionAdmission::Unresolved(row) => {
+            eprintln!(
+                "PURGATORY persist admit refused unresolved continuity character={} continuity={:?} holder={} expired={}",
+                row.character_id.raw(),
+                row.continuity,
+                row.holder_process_id,
+                row.expired
+            );
+            return Err(R::Occupied);
+        }
         SessionAdmission::Held => {
             let stopped = tx
                 .stop_for_reconnect(character_id)
@@ -523,7 +533,10 @@ async fn activate_owned_character(
                 Err(EnterError::Pending | EnterError::Occupied) => return Err(R::Occupied),
                 Err(_) => return Err(R::GameplayEnterFailure),
             };
-            if let Err(err) = worker.save_leased(snapshot, Some(old.clone())).await {
+            if let Err(err) = worker
+                .save_final_character_handoff(old.clone(), snapshot)
+                .await
+            {
                 eprintln!(
                     "PURGATORY persist reconnect save failed; new generation was not taken: {err}"
                 );
@@ -692,15 +705,11 @@ async fn finish_logout(
 ) -> bool {
     match tx.prepare_logout(connection_id).await {
         Ok(Ok(Some((authority, snapshot)))) => {
-            match worker.save_leased(snapshot, Some(authority.clone())).await {
-                Ok(()) => {
-                    if let Err(err) = worker.release_lease(authority).await {
-                        eprintln!("PURGATORY persist lease release failed: {err}");
-                    }
-                }
+            match worker.complete_logout_handoff(authority, snapshot).await {
+                Ok(_) => {}
                 Err(err) => {
                     eprintln!(
-                        "PURGATORY persist logout save failed; lease was not released and the save was not confirmed: {err}"
+                        "PURGATORY persist logout handoff failed; lease was not released and continuity was not confirmed: {err}"
                     );
                 }
             }
@@ -1832,6 +1841,7 @@ mod admission_race {
                 character: PersistentCharacter::new_default(character_id),
                 items: Vec::new(),
                 narrative: CharacterNarrativeState::default(),
+                ability_cooldowns: Vec::new(),
             }),
         }
     }
@@ -2068,6 +2078,7 @@ mod admission_race {
                     },
                 }],
                 narrative: CharacterNarrativeState::default(),
+                ability_cooldowns: Vec::new(),
             }),
         }
     }

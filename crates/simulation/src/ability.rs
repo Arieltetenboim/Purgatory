@@ -398,6 +398,16 @@ impl CooldownTable {
     pub fn drop_owner(&mut self, owner: EntityId) {
         self.ready_at.retain(|(e, _, _)| *e != owner);
     }
+
+    /// Unexpired and expired entries for one owner. Used by session handoff to
+    /// project remaining cooldowns onto durable wall-clock deadlines.
+    #[must_use]
+    pub fn entries_for_owner(&self, owner: EntityId) -> Vec<(AbilityId, SimulationTick)> {
+        self.ready_at
+            .iter()
+            .filter_map(|(entity, ability, ready)| (*entity == owner).then_some((*ability, *ready)))
+            .collect()
+    }
 }
 
 /// Explicit ability grants. Not a skill book. Future sources (progression,

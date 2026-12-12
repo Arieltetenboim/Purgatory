@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use purgatory_common::{CharacterId, CharacterName, DevLogin};
 
-use crate::character::{PersistentCharacter, PersistentCharacterSnapshot};
+use crate::character::{PersistentCharacter, PersistentCharacterSnapshot, SnapshotSaveOutcome};
 use crate::domain::CharacterNarrativeState;
 use crate::error::{CreateCharacterRejection, PersistError};
 use crate::identity::{CharacterRosterEntry, MAX_ROSTER_SIZE};
@@ -89,24 +89,31 @@ impl MemoryStore {
         ))
     }
 
-    pub(crate) fn save_snapshot(
+    pub(crate) fn save_snapshot_outcome(
         &mut self,
         snapshot: PersistentCharacterSnapshot,
-    ) -> Result<(), PersistError> {
+    ) -> Result<SnapshotSaveOutcome, PersistError> {
         if let Some(row) = self.characters.get_mut(&snapshot.character_id.raw()) {
             row.character.persistence_revision = snapshot.persistence_revision;
             row.character.restore = snapshot.restore;
             row.character.instance_exit = snapshot.instance_exit;
+            let mut health_applied = false;
             if snapshot.health_revision > row.character.health_revision
                 && snapshot.current_health_milli.is_some()
             {
                 row.character.current_health_milli = snapshot.current_health_milli;
                 row.character.health_revision = snapshot.health_revision;
+                health_applied = true;
             }
-            return Ok(());
+            return Ok(SnapshotSaveOutcome {
+                applied: true,
+                ignored_stale: false,
+                health_applied,
+            });
         }
         let name = CharacterName::parse("Saved").expect("fixture name");
         self.names.insert(name.as_str().to_string());
+        let health_applied = snapshot.current_health_milli.is_some();
         self.characters.insert(
             snapshot.character_id.raw(),
             FixtureCharacter {
@@ -125,7 +132,11 @@ impl MemoryStore {
                 },
             },
         );
-        Ok(())
+        Ok(SnapshotSaveOutcome {
+            applied: true,
+            ignored_stale: false,
+            health_applied,
+        })
     }
 
     /// `Ok(None)` means the registered user does not own the character.
@@ -148,6 +159,7 @@ impl MemoryStore {
             character,
             items: Vec::new(),
             narrative: CharacterNarrativeState::default(),
+            ability_cooldowns: Vec::new(),
         }))
     }
 

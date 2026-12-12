@@ -431,6 +431,7 @@ fn ownership_is_isolated_and_restore_does_not_erase_items() {
                 instance_exit: None,
                 current_health_milli: None,
                 health_revision: 0,
+                ability_cooldowns: None,
             })
             .unwrap();
         let restored = service
@@ -629,6 +630,7 @@ fn gameplay_save_at_the_command_revision_keeps_its_restore() {
                 instance_exit: None,
                 current_health_milli: None,
                 health_revision: 0,
+                ability_cooldowns: None,
             })
             .unwrap();
         let loaded = service
@@ -649,6 +651,7 @@ fn gameplay_save_at_the_command_revision_keeps_its_restore() {
                 instance_exit: None,
                 current_health_milli: None,
                 health_revision: 0,
+                ability_cooldowns: None,
             })
             .unwrap();
         let loaded = service
@@ -929,6 +932,7 @@ fn later_equal_revision_restore_does_not_replace_the_recorded_one() {
                 instance_exit: None,
                 current_health_milli: None,
                 health_revision: 0,
+                ability_cooldowns: None,
             })
             .unwrap();
         service
@@ -943,6 +947,7 @@ fn later_equal_revision_restore_does_not_replace_the_recorded_one() {
                 instance_exit: None,
                 current_health_milli: None,
                 health_revision: 0,
+                ability_cooldowns: None,
             })
             .unwrap();
         let loaded = service
@@ -963,6 +968,7 @@ fn later_equal_revision_restore_does_not_replace_the_recorded_one() {
                 instance_exit: None,
                 current_health_milli: None,
                 health_revision: 0,
+                ability_cooldowns: None,
             })
             .unwrap();
         let loaded = service
@@ -1151,10 +1157,29 @@ fn one_user_has_one_live_character_across_connections() {
         let (beta_lease, _) = granted(other.admit(&alice, beta.character_id).unwrap());
         assert_eq!(beta_lease.character_id, beta.character_id);
         assert!(beta_lease.generation > alpha_lease.generation);
+        let crashed_holder = other
+            .server_process_id()
+            .expect("postgres process id")
+            .to_string();
         other.expire_lease_for_test(&alice).unwrap();
-        let (after_expiry, _) = granted(holder.admit(&alice, alpha.character_id).unwrap());
-        assert_eq!(after_expiry.character_id, alpha.character_id);
-        assert!(after_expiry.generation > beta_lease.generation);
+        assert!(matches!(
+            holder.admit(&alice, alpha.character_id).unwrap(),
+            SessionAdmission::Unresolved(_)
+        ));
+        // Recover the unresolved beta row first; expiry alone cannot free the login.
+        holder.set_crash_recovery_token_for_test("test-recovery-token");
+        let (recovery, _) = holder
+            .begin_crash_recovery(&crate::CrashRecoveryRequest {
+                login: alice.clone(),
+                character_id: beta.character_id,
+                expected_holder_process_id: crashed_holder,
+                recovery_token: "test-recovery-token".into(),
+            })
+            .unwrap();
+        holder.finish_crash_recovery_settlement(&recovery).unwrap();
+        let (after_recovery, _) = granted(holder.admit(&alice, alpha.character_id).unwrap());
+        assert_eq!(after_recovery.character_id, alpha.character_id);
+        assert!(after_recovery.generation > beta_lease.generation);
     });
 }
 
@@ -1729,7 +1754,26 @@ fn process_exit_leaves_a_committed_lease_until_expiry() {
             survivor.admit(&alice, entry.character_id).unwrap(),
             SessionAdmission::Held
         ));
+        let unresolved = survivor.list_unresolved_leases().unwrap();
+        assert_eq!(unresolved.len(), 1);
+        let holder = unresolved[0].holder_process_id.clone();
         survivor.expire_lease_for_test(&alice).unwrap();
+        assert!(matches!(
+            survivor.admit(&alice, entry.character_id).unwrap(),
+            SessionAdmission::Unresolved(_)
+        ));
+        survivor.set_crash_recovery_token_for_test("test-recovery-token");
+        let (recovery, _) = survivor
+            .begin_crash_recovery(&crate::CrashRecoveryRequest {
+                login: alice.clone(),
+                character_id: entry.character_id,
+                expected_holder_process_id: holder,
+                recovery_token: "test-recovery-token".into(),
+            })
+            .unwrap();
+        survivor
+            .finish_crash_recovery_settlement(&recovery)
+            .unwrap();
         let (lease, _) = granted(survivor.admit(&alice, entry.character_id).unwrap());
         assert!(lease.generation > 1);
     });
@@ -1785,6 +1829,10 @@ fn randomized_lease_steps_keep_one_authority() {
                         }
                         SessionAdmission::Held => {
                             assert!(authority.is_some());
+                        }
+                        SessionAdmission::Unresolved(_) => {
+                            // Expiry without settlement blocks ordinary admit.
+                            authority = None;
                         }
                         SessionAdmission::NotOwned => panic!("owned character was refused"),
                         SessionAdmission::Granted {
@@ -2474,6 +2522,7 @@ fn older_map_or_equipment_write_does_not_raise_stored_health() {
                 instance_exit: None,
                 current_health_milli: Some(15_000),
                 health_revision: 2,
+                ability_cooldowns: None,
             })
             .unwrap();
         service
@@ -2488,6 +2537,7 @@ fn older_map_or_equipment_write_does_not_raise_stored_health() {
                 instance_exit: None,
                 current_health_milli: Some(20_000),
                 health_revision: 1,
+                ability_cooldowns: None,
             })
             .unwrap();
         let loaded = service
@@ -2537,6 +2587,7 @@ fn older_map_or_equipment_write_does_not_raise_stored_health() {
                 instance_exit: None,
                 current_health_milli: Some(4_000),
                 health_revision: 3,
+                ability_cooldowns: None,
             })
             .unwrap();
         let loaded = service
@@ -2546,5 +2597,92 @@ fn older_map_or_equipment_write_does_not_raise_stored_health() {
         assert_eq!(loaded.restore.map_authored, "map.map2");
         assert_eq!(loaded.current_health_milli, Some(4_000));
         assert_eq!(loaded.health_revision, 3);
+    });
+}
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn c0_stale_snapshot_returns_success_without_changing_committed_revision() {
+    with_db(|dir, settings| {
+        let mut service = open(dir, settings);
+        let alice = login("alice");
+        let entry = service.create_character(&alice, "Alice").unwrap();
+        service
+            .commit_durable(&DurableCommand {
+                key: "c0-stale-advance".into(),
+                expected_revisions: vec![(entry.character_id, 1)],
+                place_new: vec![place(entry.character_id, 0)],
+                moves: Vec::new(),
+                retire: Vec::new(),
+                narrative: Vec::new(),
+                learned: Vec::new(),
+                reserved_uses: Vec::new(),
+            })
+            .unwrap();
+        service
+            .save_snapshot(PersistentCharacterSnapshot {
+                character_id: entry.character_id,
+                persistence_revision: 3,
+                restore: RestoreIntent {
+                    map_authored: "map.map2".into(),
+                    point_id: "kept".into(),
+                    checkpoint_id: None,
+                },
+                instance_exit: None,
+                current_health_milli: Some(8_000),
+                health_revision: 1,
+                ability_cooldowns: None,
+            })
+            .unwrap();
+        let before = service
+            .load_owned_character(&alice, entry.character_id)
+            .unwrap()
+            .unwrap();
+        let stale_snapshot = PersistentCharacterSnapshot {
+            character_id: entry.character_id,
+            persistence_revision: 2,
+            restore: RestoreIntent {
+                map_authored: "map.map1".into(),
+                point_id: "stale".into(),
+                checkpoint_id: None,
+            },
+            instance_exit: None,
+            current_health_milli: Some(4_000),
+            health_revision: 2,
+            ability_cooldowns: None,
+        };
+        let stale_outcome = service
+            .save_snapshot_leased_outcome(stale_snapshot.clone(), None)
+            .unwrap();
+        let stale = service.save_snapshot(stale_snapshot);
+        let after = service
+            .load_owned_character(&alice, entry.character_id)
+            .unwrap()
+            .unwrap();
+        eprintln!(
+            "C0_S2_STORE stale_result={stale:?} revision_before={} revision_after={} restore_before={}/{} restore_after={}/{} health_before={:?} health_after={:?} health_revision_before={} health_revision_after={}",
+            before.persistence_revision,
+            after.persistence_revision,
+            before.restore.map_authored,
+            before.restore.point_id,
+            after.restore.map_authored,
+            after.restore.point_id,
+            before.current_health_milli,
+            after.current_health_milli,
+            before.health_revision,
+            after.health_revision
+        );
+        assert!(
+            stale.is_ok(),
+            "stale snapshot did not return success: {stale:?}"
+        );
+        assert!(!stale_outcome.applied);
+        assert!(stale_outcome.ignored_stale);
+        assert!(stale_outcome.health_applied);
+        assert_eq!(after.persistence_revision, before.persistence_revision);
+        assert_eq!(after.restore.point_id, "kept");
+        assert_eq!(after.restore.map_authored, "map.map2");
+        assert_eq!(after.current_health_milli, Some(4_000));
+        assert_eq!(after.health_revision, 2);
     });
 }

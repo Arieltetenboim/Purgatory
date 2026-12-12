@@ -1,6 +1,6 @@
 use purgatory_common::{CharacterId, DevLogin, ItemInstanceId};
 
-use crate::character::{PersistentCharacter, PersistentCharacterSnapshot};
+use crate::character::{PersistentCharacter, PersistentCharacterSnapshot, SnapshotSaveOutcome};
 use crate::domain::{
     CharacterNarrativeState, DurableCommand, DurableCommandResult, DurableContentRules, ItemRecord,
 };
@@ -8,7 +8,10 @@ use crate::error::PersistError;
 use crate::identity::CharacterRosterEntry;
 #[cfg(test)]
 use crate::lifecycle::LeaseBarrier;
-use crate::lifecycle::{Admission, ChannelClaim, LeaseAuthority, OwnedRestore};
+use crate::lifecycle::{
+    Admission, ChannelClaim, CrashRecoveryRequest, LeaseAuthority, OwnedRestore, RecoveryAuthority,
+    UnresolvedLease,
+};
 use crate::memory::MemoryStore;
 use crate::postgres::{PostgresSettings, PostgresStore};
 
@@ -22,6 +25,8 @@ pub enum SessionAdmission {
     },
     Held,
     NotOwned,
+    /// Unresolved continuity blocks ordinary admit. Not crash-recovery authority.
+    Unresolved(UnresolvedLease),
 }
 
 /// Single-threaded owner of development users and character state.
@@ -168,9 +173,23 @@ impl PersistenceService {
         snapshot: PersistentCharacterSnapshot,
         lease: Option<&LeaseAuthority>,
     ) -> Result<(), PersistError> {
+        self.save_snapshot_leased_outcome(snapshot, lease)
+            .map(|_| ())
+    }
+
+    /// Snapshot write result used by the persistence worker.
+    ///
+    /// A successful return distinguishes an applied restore, an ignored stale
+    /// restore, and an independently applied health update. Storage failure
+    /// remains an error, including an unknown commit outcome.
+    pub fn save_snapshot_leased_outcome(
+        &mut self,
+        snapshot: PersistentCharacterSnapshot,
+        lease: Option<&LeaseAuthority>,
+    ) -> Result<SnapshotSaveOutcome, PersistError> {
         match &mut self.backend {
             Backend::Postgres(store) => store.save_restore(snapshot, lease),
-            Backend::Fixture(store) => store.save_snapshot(snapshot),
+            Backend::Fixture(store) => store.save_snapshot_outcome(snapshot),
         }
     }
 
@@ -226,6 +245,7 @@ impl PersistenceService {
                 },
                 Admission::Held => SessionAdmission::Held,
                 Admission::NotOwned => SessionAdmission::NotOwned,
+                Admission::Unresolved(row) => SessionAdmission::Unresolved(row),
             }),
             Backend::Fixture(store) => match store.admit(login, character_id)? {
                 Some(restore) => Ok(SessionAdmission::Granted {
@@ -258,6 +278,80 @@ impl PersistenceService {
         match &mut self.backend {
             Backend::Postgres(store) => store.release_lease(authority),
             Backend::Fixture(_) => Err(fixture_has_no_durable_store("character leases")),
+        }
+    }
+
+    /// Process identity stamped on live/recovering lease rows.
+    pub fn server_process_id(&self) -> Option<&str> {
+        match &self.backend {
+            Backend::Postgres(store) => Some(store.process_id()),
+            Backend::Fixture(_) => None,
+        }
+    }
+
+    /// Outage recovery: extend this process's unresolved live lease after expiry.
+    pub fn reclaim_outage_lease(&mut self, authority: &LeaseAuthority) -> Result<(), PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => store.reclaim_outage_lease(authority),
+            Backend::Fixture(_) => Err(fixture_has_no_durable_store("character leases")),
+        }
+    }
+
+    /// Operator crash recovery. Requires configured recovery token + holder fence.
+    pub fn begin_crash_recovery(
+        &mut self,
+        request: &CrashRecoveryRequest,
+    ) -> Result<(RecoveryAuthority, OwnedRestore), PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => store.begin_crash_recovery(request),
+            Backend::Fixture(_) => Err(fixture_has_no_durable_store("character leases")),
+        }
+    }
+
+    pub fn finish_crash_recovery_settlement(
+        &mut self,
+        authority: &RecoveryAuthority,
+    ) -> Result<(), PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => store.finish_crash_recovery_settlement(authority),
+            Backend::Fixture(_) => Err(fixture_has_no_durable_store("character leases")),
+        }
+    }
+
+    pub fn renew_recovery_lease(
+        &mut self,
+        authority: &RecoveryAuthority,
+    ) -> Result<(), PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => store.renew_recovery_lease(authority),
+            Backend::Fixture(_) => Err(fixture_has_no_durable_store("character leases")),
+        }
+    }
+
+    pub fn list_unresolved_leases(&mut self) -> Result<Vec<UnresolvedLease>, PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => store.list_unresolved_leases(),
+            Backend::Fixture(_) => Ok(Vec::new()),
+        }
+    }
+
+    pub fn replace_ability_cooldowns_recovery(
+        &mut self,
+        character_id: CharacterId,
+        cooldowns: &[crate::character::DurableAbilityCooldown],
+        authority: &RecoveryAuthority,
+    ) -> Result<(), PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => {
+                store.replace_ability_cooldowns_recovery(character_id, cooldowns, authority)
+            }
+            Backend::Fixture(_) => Ok(()),
+        }
+    }
+
+    pub fn set_crash_recovery_token_for_test(&mut self, token: impl Into<String>) {
+        if let Backend::Postgres(store) = &mut self.backend {
+            store.set_crash_recovery_token_for_test(token);
         }
     }
 
@@ -340,10 +434,83 @@ impl PersistenceService {
         }
     }
 
-    #[cfg(test)]
+    /// Test-only: expire a live character lease without releasing through the
+    /// normal logout path. Refuses anything that is not a disposable `p12a_`
+    /// schema. Used to prove handoff continuity across lease expiry without
+    /// waiting on real wall-clock lease duration.
     pub fn expire_lease_for_test(&mut self, login: &DevLogin) -> Result<(), PersistError> {
         match &mut self.backend {
             Backend::Postgres(store) => store.expire_lease_for_test(login),
+            Backend::Fixture(_) => Ok(()),
+        }
+    }
+
+    /// Stage absolute ability cooldown deadlines under the live lease without
+    /// advancing the character restore revision. Used by final logout/reconnect
+    /// handoff before the character snapshot save.
+    pub fn replace_ability_cooldowns_leased(
+        &mut self,
+        character_id: CharacterId,
+        cooldowns: &[crate::character::DurableAbilityCooldown],
+        lease: &LeaseAuthority,
+    ) -> Result<(), PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => {
+                store.replace_ability_cooldowns_leased(character_id, cooldowns, lease)
+            }
+            Backend::Fixture(_) => Ok(()),
+        }
+    }
+
+    /// Stage cooldowns then require an applied character snapshot. Does not
+    /// release the lease. Used by same-process reconnect before supersede, and
+    /// by logout before release. Ignored-stale or failed snapshots leave the
+    /// lease held; successfully staged cooldowns remain durable across expiry.
+    /// Reclaims this process's live lease first so a wall-clock outage that
+    /// spanned expiry can still settle without ordinary admit.
+    pub fn save_final_character_handoff(
+        &mut self,
+        authority: &LeaseAuthority,
+        snapshot: PersistentCharacterSnapshot,
+    ) -> Result<SnapshotSaveOutcome, PersistError> {
+        if authority.character_id != snapshot.character_id {
+            return Err(PersistError::LeaseLost);
+        }
+        self.reclaim_outage_lease(authority)?;
+        if let Some(cooldowns) = snapshot.ability_cooldowns.as_ref() {
+            self.replace_ability_cooldowns_leased(snapshot.character_id, cooldowns, authority)?;
+        }
+        let outcome = self.save_snapshot_leased_outcome(snapshot, Some(authority))?;
+        if !outcome.permits_lease_release() {
+            return Err(PersistError::conflict(
+                "postgresql",
+                "final character snapshot was not applied; lease was not released",
+            ));
+        }
+        Ok(outcome)
+    }
+
+    /// Logout handoff: [`Self::save_final_character_handoff`] then settle+release.
+    pub fn complete_logout_handoff(
+        &mut self,
+        authority: &LeaseAuthority,
+        snapshot: PersistentCharacterSnapshot,
+    ) -> Result<SnapshotSaveOutcome, PersistError> {
+        let outcome = self.save_final_character_handoff(authority, snapshot)?;
+        self.release_lease(authority)?;
+        Ok(outcome)
+    }
+
+    pub fn fail_next_snapshot_save_for_test(&mut self) -> Result<(), PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => store.fail_next_snapshot_save_for_test(),
+            Backend::Fixture(_) => Ok(()),
+        }
+    }
+
+    pub fn fail_next_cooldown_replace_for_test(&mut self) -> Result<(), PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => store.fail_next_cooldown_replace_for_test(),
             Backend::Fixture(_) => Ok(()),
         }
     }

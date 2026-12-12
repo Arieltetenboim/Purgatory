@@ -2452,6 +2452,7 @@ pub(crate) struct InventoryWindowFrameInput<'a> {
     pub(crate) viewport: PixelViewport,
     pub(crate) pixels_per_unit: f32,
     pub(crate) cursor: Option<[f32; 2]>,
+    pub(crate) outcome_label: Option<&'a str>,
 }
 
 pub(crate) struct InventoryWindowFrame {
@@ -2535,6 +2536,7 @@ impl InventoryWindow {
             viewport,
             pixels_per_unit,
             cursor,
+            outcome_label,
         } = input;
         let Some(layout) = self.layout(viewport, pixels_per_unit)? else {
             self.slot_hit_regions.clear();
@@ -2663,6 +2665,22 @@ impl InventoryWindow {
         texts.extend(inventory_tab_labels(&layout.tabs, pixels_per_unit)?);
         texts.extend(self.currency.frame(layout.currency, pixels_per_unit)?);
         texts.extend(item_frame.texts);
+        if let Some(label) = outcome_label {
+            texts.push(TextBlock {
+                content: TextContent(label.to_owned()),
+                style: TextStyle::at_size(
+                    TITLE_FONT_SIZE_UNITS,
+                    [1.0, 1.0, 1.0, 1.0],
+                    TextAlignment::Left,
+                ),
+                anchor: [
+                    layout.footer.min[0] + 4.0 * pixels_per_unit,
+                    layout.footer.min[1] + 2.0 * pixels_per_unit,
+                ],
+                max_width: Some(layout.footer.width().max(1.0)),
+                clip: None,
+            });
+        }
 
         let mut tooltip_quads = Vec::new();
         let mut tooltip_texts = Vec::new();
@@ -4983,6 +5001,7 @@ mod tests {
             viewport: viewport(),
             pixels_per_unit: 1.0,
             cursor,
+            outcome_label: None,
         }
     }
 
@@ -7215,6 +7234,45 @@ mod tests {
     }
 
     #[test]
+    fn inventory_window_renders_owner_failure_label() {
+        let assets = synthetic_inventory_assets();
+        let registry = inventory_registry();
+        let item_icons = placeholder_item_icons(&registry);
+        let mut inventory = InventoryWindow::new(assets.metrics);
+        inventory.apply_key(
+            PhysicalKey::Code(KeyCode::KeyI),
+            ElementState::Pressed,
+            false,
+        );
+        let mut input = inventory_frame_input(&assets, &item_icons, &registry, &[], None);
+        input.outcome_label = Some("Drop rejected: StateBlocked");
+        let frame = inventory.frame(input).unwrap().unwrap();
+        assert!(
+            frame
+                .texts
+                .iter()
+                .any(|text| text.content.0 == "Drop rejected: StateBlocked"),
+            "inventory window must present the owner-visible failure"
+        );
+        let quiet = inventory
+            .frame(inventory_frame_input(
+                &assets,
+                &item_icons,
+                &registry,
+                &[],
+                None,
+            ))
+            .unwrap()
+            .unwrap();
+        assert!(
+            quiet
+                .texts
+                .iter()
+                .all(|text| text.content.0 != "Drop rejected: StateBlocked")
+        );
+    }
+
+    #[test]
     fn inventory_tabbed_content_rails_follow_the_active_tab() {
         let assets = synthetic_inventory_assets();
         let registry = inventory_registry();
@@ -7238,6 +7296,7 @@ mod tests {
                         viewport: viewport(),
                         pixels_per_unit,
                         cursor: None,
+                        outcome_label: None,
                     })
                     .unwrap()
                     .unwrap();

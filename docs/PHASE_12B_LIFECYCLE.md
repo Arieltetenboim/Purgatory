@@ -17,7 +17,9 @@ The durations match. The identifiers do not. A character lease and a channel gen
 
 ## One active character
 
-`admit` inserts a lease or, once `clock_timestamp()` is past `expires_at`, replaces an expired one and advances the generation. It does not replace an unexpired lease, whether the requested character is the same or different. Release expires the row in place. The next admit uses the following generation, so the generation that just released cannot commit again.
+`admit` inserts a lease with `continuity=live` and a `holder_process_id`, or, once `clock_timestamp()` is past `expires_at` **and** `continuity=settled`, replaces that settled row and advances the generation. It does not replace an unexpired lease, whether the requested character is the same or different. An expired row with `continuity=live` or `recovering` returns `Unresolved` and does not grant ordinary gameplay. Release settles continuity (`settled`) and expires the row in place. The next ordinary admit uses the following generation, so the generation that just released cannot commit again.
+
+Outage recovery (same process, matching `holder_process_id`, process-local `PendingHandoff`) may reclaim a live lease after wall-clock expiry and settle. Crash recovery is operator-only (`PURGATORY_CRASH_RECOVERY_TOKEN` + expected holder fence) and mints settlement-only `recovering` authority; ordinary login, ownership, and lease expiry never authorize it. See ADR-0075 and [`PHASE_12_C7R_COOLDOWN_CONTINUITY.md`](PHASE_12_C7R_COOLDOWN_CONTINUITY.md).
 
 Same-process reconnect:
 

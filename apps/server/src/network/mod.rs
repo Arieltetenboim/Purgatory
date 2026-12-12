@@ -13,6 +13,7 @@ mod abuse;
 mod cert;
 mod config;
 mod connection_lifecycle;
+mod cooldown_continuity;
 mod dev_admin;
 mod dialogue;
 mod dialogue_actions;

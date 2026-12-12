@@ -23,8 +23,8 @@ pub use admin::{
     inspect_runtime as inspect_runtime_database, reset as reset_database,
 };
 pub use character::{
-    PERSISTENCE_SCHEMA_VERSION, PersistentCharacter, PersistentCharacterSnapshot,
-    current_from_milli, health_milli,
+    DurableAbilityCooldown, PERSISTENCE_SCHEMA_VERSION, PersistentCharacter,
+    PersistentCharacterSnapshot, SnapshotSaveOutcome, current_from_milli, health_milli,
 };
 pub use domain::{
     CharacterItemLocation, CharacterNarrativeState, DURABLE_INVENTORY_CAPACITY, DurableCommand,
@@ -36,7 +36,8 @@ pub use error::{CreateCharacterRejection, PersistError};
 pub use identity::{CharacterRosterEntry, MAX_ROSTER_SIZE};
 pub use lifecycle::{
     Admission, CHANNEL_GENERATION_EXPIRY, CHANNEL_GENERATION_RENEWAL, CHARACTER_LEASE_EXPIRY,
-    CHARACTER_LEASE_RENEWAL, ChannelClaim, LeaseAuthority, LeaseBarrier, OwnedRestore,
+    CHARACTER_LEASE_RENEWAL, ChannelClaim, ContinuityState, CrashRecoveryRequest, LeaseAuthority,
+    LeaseBarrier, OwnedRestore, RecoveryAuthority, UnresolvedLease, new_server_process_id,
 };
 pub use local_config::{
     LocalDatabaseConfig, LocalDatabaseConfigError, RELATIVE_PATH as LOCAL_DATABASE_FILE,

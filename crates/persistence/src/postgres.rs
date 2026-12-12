@@ -24,7 +24,10 @@ use crate::domain::{
 };
 use crate::error::PersistError;
 use crate::identity::{self, CharacterRosterEntry};
-use crate::lifecycle::{self, Admission, ChannelClaim, LeaseAuthority, LeaseBarrier, OwnedRestore};
+use crate::lifecycle::{
+    self, Admission, ChannelClaim, CrashRecoveryRequest, LeaseAuthority, LeaseBarrier,
+    OwnedRestore, RecoveryAuthority, UnresolvedLease,
+};
 
 const MIGRATIONS: &[(i32, &str)] = &[
     (1, include_str!("../migrations/0001_foundation.sql")),
@@ -34,6 +37,14 @@ const MIGRATIONS: &[(i32, &str)] = &[
         include_str!("../migrations/0003_item_id_reservations.sql"),
     ),
     (4, include_str!("../migrations/0004_current_health.sql")),
+    (
+        5,
+        include_str!("../migrations/0005_character_ability_cooldowns.sql"),
+    ),
+    (
+        6,
+        include_str!("../migrations/0006_character_lease_continuity.sql"),
+    ),
 ];
 const IMPORT_LOCK_KEY: i64 = 0x120A_0001;
 /// Reserved readiness login. It is not inserted into `dev_users` and it is not
@@ -211,6 +222,10 @@ pub(crate) struct PostgresStore {
     runtime_url: String,
     schema: String,
     rules: DurableContentRules,
+    /// Identity of this server process for continuity fencing.
+    process_id: String,
+    /// Operator crash-recovery token. Empty means crash recovery is disabled.
+    crash_recovery_token: String,
     #[cfg(test)]
     hide_commit_reply: bool,
     #[cfg(test)]
@@ -223,6 +238,10 @@ pub(crate) struct PostgresStore {
     channels: std::collections::BTreeMap<i64, u64>,
     #[cfg(test)]
     lease_barrier: Option<LeaseBarrier>,
+    /// Disposable-schema test hook: next character snapshot write fails closed.
+    fail_next_snapshot_save: bool,
+    /// Disposable-schema test hook: next cooldown replace fails closed.
+    fail_next_cooldown_replace: bool,
 }
 
 impl PostgresStore {
@@ -511,9 +530,80 @@ impl PostgresStore {
         &mut self,
         snapshot: PersistentCharacterSnapshot,
         lease: Option<&LeaseAuthority>,
-    ) -> Result<(), PersistError> {
+    ) -> Result<crate::character::SnapshotSaveOutcome, PersistError> {
+        if self.fail_next_snapshot_save {
+            self.fail_next_snapshot_save = false;
+            return Err(PersistError::storage(
+                "injected character snapshot save failure",
+            ));
+        }
         let mut barrier = self.take_barrier();
         save_restore(&mut self.client, snapshot, lease, &mut barrier)
+    }
+
+    /// Stage the final logout/reconnect cooldown set under the live lease.
+    /// Independent of restore revision so a later ignored-stale or failed
+    /// snapshot cannot leave admit with a cooldown reset after lease expiry.
+    pub(crate) fn replace_ability_cooldowns_leased(
+        &mut self,
+        character_id: CharacterId,
+        cooldowns: &[crate::character::DurableAbilityCooldown],
+        lease: &LeaseAuthority,
+    ) -> Result<(), PersistError> {
+        if self.fail_next_cooldown_replace {
+            self.fail_next_cooldown_replace = false;
+            return Err(PersistError::storage(
+                "injected ability cooldown staging failure",
+            ));
+        }
+        let mut barrier = self.take_barrier();
+        let mut tx = self.client.transaction().map_err(map_sql)?;
+        let result = (|| {
+            let raw = id_bytes(character_id.raw());
+            let owner: String = tx
+                .query_one(
+                    "SELECT owner_login FROM characters WHERE character_id = $1 FOR UPDATE",
+                    &[&raw.as_slice()],
+                )
+                .map_err(map_sql)?
+                .get(0);
+            if lease.login.as_str() != owner || lease.character_id != character_id {
+                return Err(PersistError::LeaseLost);
+            }
+            lifecycle::assert_live_lease(&mut tx, lease, &mut barrier)?;
+            lifecycle::replace_ability_cooldowns(&mut tx, &raw, cooldowns)?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                tx.commit().map_err(map_sql)?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = tx.rollback();
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn fail_next_cooldown_replace_for_test(&mut self) -> Result<(), PersistError> {
+        if !self.schema.starts_with("p12a_") {
+            return Err(PersistError::storage(
+                "refusing cooldown staging failure hook outside a disposable p12a_ test schema",
+            ));
+        }
+        self.fail_next_cooldown_replace = true;
+        Ok(())
+    }
+
+    pub(crate) fn fail_next_snapshot_save_for_test(&mut self) -> Result<(), PersistError> {
+        if !self.schema.starts_with("p12a_") {
+            return Err(PersistError::storage(
+                "refusing snapshot failure hook outside a disposable p12a_ test schema",
+            ));
+        }
+        self.fail_next_snapshot_save = true;
+        Ok(())
     }
 
     fn take_barrier(&mut self) -> Option<LeaseBarrier> {
@@ -532,15 +622,24 @@ impl PostgresStore {
         self.lease_barrier = Some(barrier);
     }
 
+    pub(crate) fn process_id(&self) -> &str {
+        &self.process_id
+    }
+
+    pub(crate) fn set_crash_recovery_token_for_test(&mut self, token: impl Into<String>) {
+        self.crash_recovery_token = token.into();
+    }
+
     pub(crate) fn admit(
         &mut self,
         login: &DevLogin,
         character_id: CharacterId,
     ) -> Result<Admission, PersistError> {
+        let process_id = self.process_id.clone();
         for _ in 0..2 {
             let mut barrier = self.take_barrier();
             let mut tx = self.client.transaction().map_err(map_sql)?;
-            match lifecycle::admit(&mut tx, login, character_id, &mut barrier) {
+            match lifecycle::admit(&mut tx, login, character_id, &process_id, &mut barrier) {
                 Ok(admission) => {
                     tx.commit().map_err(|err| ambiguous_commit(map_sql(err)))?;
                     return Ok(admission);
@@ -564,12 +663,119 @@ impl PostgresStore {
         &mut self,
         authority: &LeaseAuthority,
     ) -> Result<(LeaseAuthority, OwnedRestore), PersistError> {
+        let process_id = self.process_id.clone();
         let mut barrier = self.take_barrier();
         let mut tx = self.client.transaction().map_err(map_sql)?;
-        match lifecycle::supersede(&mut tx, authority, &mut barrier) {
+        match lifecycle::supersede(&mut tx, authority, &process_id, &mut barrier) {
             Ok(next) => {
                 tx.commit().map_err(map_sql)?;
                 Ok(next)
+            }
+            Err(err) => {
+                let _ = tx.rollback();
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn reclaim_outage_lease(
+        &mut self,
+        authority: &LeaseAuthority,
+    ) -> Result<(), PersistError> {
+        let process_id = self.process_id.clone();
+        let mut barrier = self.take_barrier();
+        let mut tx = self.client.transaction().map_err(map_sql)?;
+        match lifecycle::reclaim_outage_lease(&mut tx, authority, &process_id, &mut barrier) {
+            Ok(()) => tx.commit().map_err(map_sql),
+            Err(err) => {
+                let _ = tx.rollback();
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn begin_crash_recovery(
+        &mut self,
+        request: &CrashRecoveryRequest,
+    ) -> Result<(RecoveryAuthority, OwnedRestore), PersistError> {
+        let process_id = self.process_id.clone();
+        let token = self.crash_recovery_token.clone();
+        let mut barrier = self.take_barrier();
+        let mut tx = self.client.transaction().map_err(map_sql)?;
+        match lifecycle::begin_crash_recovery(&mut tx, request, &token, &process_id, &mut barrier) {
+            Ok(next) => {
+                tx.commit().map_err(map_sql)?;
+                Ok(next)
+            }
+            Err(err) => {
+                let _ = tx.rollback();
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn finish_crash_recovery_settlement(
+        &mut self,
+        authority: &RecoveryAuthority,
+    ) -> Result<(), PersistError> {
+        let mut barrier = self.take_barrier();
+        let mut tx = self.client.transaction().map_err(map_sql)?;
+        match lifecycle::finish_crash_recovery_settlement(&mut tx, authority, &mut barrier) {
+            Ok(()) => tx.commit().map_err(map_sql),
+            Err(err) => {
+                let _ = tx.rollback();
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn renew_recovery_lease(
+        &mut self,
+        authority: &RecoveryAuthority,
+    ) -> Result<(), PersistError> {
+        let mut barrier = self.take_barrier();
+        let mut tx = self.client.transaction().map_err(map_sql)?;
+        match lifecycle::renew_recovery_lease(&mut tx, authority, &mut barrier) {
+            Ok(()) => tx.commit().map_err(map_sql),
+            Err(err) => {
+                let _ = tx.rollback();
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn list_unresolved_leases(&mut self) -> Result<Vec<UnresolvedLease>, PersistError> {
+        let mut tx = self.client.transaction().map_err(map_sql)?;
+        match lifecycle::list_unresolved_leases(&mut tx) {
+            Ok(rows) => {
+                tx.commit().map_err(map_sql)?;
+                Ok(rows)
+            }
+            Err(err) => {
+                let _ = tx.rollback();
+                Err(err)
+            }
+        }
+    }
+
+    /// Stage absolute cooldowns under recovery authority only.
+    pub(crate) fn replace_ability_cooldowns_recovery(
+        &mut self,
+        character_id: CharacterId,
+        cooldowns: &[crate::character::DurableAbilityCooldown],
+        authority: &RecoveryAuthority,
+    ) -> Result<(), PersistError> {
+        let mut barrier = self.take_barrier();
+        let mut tx = self.client.transaction().map_err(map_sql)?;
+        match lifecycle::assert_recovery_lease(&mut tx, authority, &mut barrier) {
+            Ok(()) => {
+                if authority.character_id != character_id {
+                    let _ = tx.rollback();
+                    return Err(PersistError::LeaseLost);
+                }
+                let raw = character_id.raw().to_be_bytes();
+                lifecycle::replace_ability_cooldowns(&mut tx, &raw, cooldowns)?;
+                tx.commit().map_err(map_sql)
             }
             Err(err) => {
                 let _ = tx.rollback();
@@ -716,8 +922,12 @@ impl PostgresStore {
         self.channels.insert(channel_id, generation);
     }
 
-    #[cfg(test)]
     pub(crate) fn expire_lease_for_test(&mut self, login: &DevLogin) -> Result<(), PersistError> {
+        if !self.schema.starts_with("p12a_") {
+            return Err(PersistError::storage(
+                "refusing lease expiry hook outside a disposable p12a_ test schema",
+            ));
+        }
         self.client
             .execute(
                 "UPDATE character_leases
@@ -844,7 +1054,8 @@ pub(crate) fn count_table(settings: &PostgresSettings, table: &str) -> Result<i6
         | "item_instances"
         | "durable_commands"
         | "character_facts"
-        | "character_learned_abilities" => {}
+        | "character_learned_abilities"
+        | "character_ability_cooldowns" => {}
         _ => return Err(PersistError::storage("unsupported postgresql test count")),
     }
     let mut client = connect_url(&settings.url)?;
@@ -950,6 +1161,7 @@ pub(crate) fn grant_runtime(
          GRANT SELECT, INSERT, UPDATE ON {schema_sql}.durable_meta, {schema_sql}.characters, {schema_sql}.item_instances TO {user_sql};
          GRANT SELECT ON {schema_sql}.dev_users TO {user_sql};
          GRANT SELECT, INSERT ON {schema_sql}.character_npcs_met, {schema_sql}.character_dialogue_heard, {schema_sql}.character_learned_abilities TO {user_sql};
+         GRANT SELECT, INSERT, UPDATE, DELETE ON {schema_sql}.character_ability_cooldowns TO {user_sql};
          GRANT SELECT, INSERT, UPDATE ON {schema_sql}.durable_commands TO {user_sql};
          GRANT SELECT, INSERT, UPDATE, DELETE ON {schema_sql}.character_facts TO {user_sql};
          GRANT SELECT, INSERT, UPDATE, DELETE ON {schema_sql}.character_leases, {schema_sql}.channel_generations TO {user_sql};
@@ -1126,11 +1338,18 @@ fn warn_durability(client: &mut Client) {
 }
 
 fn store_from_client(client: Client, settings: &PostgresSettings) -> PostgresStore {
+    let crash_recovery_token = std::env::var("PURGATORY_CRASH_RECOVERY_TOKEN")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_default();
     PostgresStore {
         client,
         runtime_url: settings.url.clone(),
         schema: settings.schema.clone(),
         rules: DurableContentRules::new(),
+        process_id: lifecycle::new_server_process_id(),
+        crash_recovery_token,
         #[cfg(test)]
         hide_commit_reply: false,
         #[cfg(test)]
@@ -1141,6 +1360,8 @@ fn store_from_client(client: Client, settings: &PostgresSettings) -> PostgresSto
         channels: std::collections::BTreeMap::new(),
         #[cfg(test)]
         lease_barrier: None,
+        fail_next_snapshot_save: false,
+        fail_next_cooldown_replace: false,
     }
 }
 
@@ -2222,7 +2443,7 @@ fn save_restore(
     snapshot: PersistentCharacterSnapshot,
     lease: Option<&LeaseAuthority>,
     barrier: &mut Option<LeaseBarrier>,
-) -> Result<(), PersistError> {
+) -> Result<crate::character::SnapshotSaveOutcome, PersistError> {
     let mut tx = client.transaction().map_err(map_sql)?;
     let result = (|| {
         let raw = id_bytes(snapshot.character_id.raw());
@@ -2259,10 +2480,12 @@ fn save_restore(
         let stored_health_revision = u64::try_from(stored_health_revision).map_err(|_| {
             PersistError::integrity(db_path(), "stored health revision is negative")
         })?;
+        let mut health_applied = false;
         if snapshot.health_revision > stored_health_revision
             && let Some(milli) = snapshot.current_health_milli
         {
             write_health(&mut tx, &raw, milli, snapshot.health_revision)?;
+            health_applied = true;
         }
         let owner: String = tx
             .query_one(
@@ -2302,25 +2525,60 @@ fn save_restore(
         // restore_revision behind. The first snapshot at the new revision
         // records the restore. A different snapshot at that same revision is
         // stale, including one that arrives later.
-        if snapshot.persistence_revision < current {
-            return Ok(());
-        }
-        if snapshot.persistence_revision == current {
-            if recorded == current && same_restore {
-                return Ok(());
+        //
+        // Equal-revision same-restore is an idempotent restore ack. It must not
+        // replace ability cooldowns: a conflicting empty/shorter payload would
+        // otherwise overwrite a newer staged or previously applied set.
+        let mut replace_cooldowns = false;
+        let outcome = if snapshot.persistence_revision < current {
+            crate::character::SnapshotSaveOutcome {
+                applied: false,
+                ignored_stale: true,
+                health_applied,
             }
-            if recorded < current {
+        } else if snapshot.persistence_revision == current {
+            if recorded == current && same_restore {
+                crate::character::SnapshotSaveOutcome {
+                    applied: true,
+                    ignored_stale: false,
+                    health_applied,
+                }
+            } else if recorded < current {
                 let revision = revision_i64(current)?;
                 write_restore(&mut tx, &raw, None, revision, &snapshot)?;
+                replace_cooldowns = true;
+                crate::character::SnapshotSaveOutcome {
+                    applied: true,
+                    ignored_stale: false,
+                    health_applied,
+                }
+            } else {
+                crate::character::SnapshotSaveOutcome {
+                    applied: false,
+                    ignored_stale: true,
+                    health_applied,
+                }
             }
-            return Ok(());
+        } else {
+            let revision = revision_i64(snapshot.persistence_revision)?;
+            write_restore(&mut tx, &raw, Some(revision), revision, &snapshot)?;
+            replace_cooldowns = true;
+            crate::character::SnapshotSaveOutcome {
+                applied: true,
+                ignored_stale: false,
+                health_applied,
+            }
+        };
+        if replace_cooldowns && let Some(cooldowns) = snapshot.ability_cooldowns.as_deref() {
+            lifecycle::replace_ability_cooldowns(&mut tx, &raw, cooldowns)?;
         }
-        let revision = revision_i64(snapshot.persistence_revision)?;
-        write_restore(&mut tx, &raw, Some(revision), revision, &snapshot)?;
-        Ok(())
+        Ok(outcome)
     })();
     match result {
-        Ok(()) => tx.commit().map_err(map_sql),
+        Ok(outcome) => {
+            tx.commit().map_err(map_sql)?;
+            Ok(outcome)
+        }
         Err(err) => {
             let _ = tx.rollback();
             Err(err)

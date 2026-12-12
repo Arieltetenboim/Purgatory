@@ -195,8 +195,29 @@ the durable transaction foundation.
   revisions cannot overwrite a newer respawn). Revival HP stays whatever the
   revival ability applies. Ordinary Respawn preserves ability cooldowns
   (simulation `clear_respawn_restoration_runtime`; see Death/Respawn acceptance
-  checklist). Long cooldowns are still an open policy and still block a full
-  Phase 12 exit claim.
+  checklist). Ability cooldown continuity is implemented in
+  [`PHASE_12_C7R_COOLDOWN_CONTINUITY.md`](PHASE_12_C7R_COOLDOWN_CONTINUITY.md)
+  under the C7 policy
+  ([`PHASE_12_C7_COOLDOWN_CONTINUITY.md`](PHASE_12_C7_COOLDOWN_CONTINUITY.md)):
+  player ability cooldowns use durable absolute `ready_at_unix_ms` across
+  logout, reconnect, character switch, and clean restart, continue expiring
+  offline, and stay live across ordinary respawn and map/channel transitions.
+  Final handoff stages cooldowns under the live lease before the character
+  snapshot and releases only after an applied snapshot that settles continuity.
+  Ability cooldown continuity uses admission-time unresolved markers on
+  `character_leases` (migration `0006`, ADR-0075): ordinary admit sets
+  `continuity=live` with a `holder_process_id` before gameplay authority;
+  clean settlement sets `settled`; natural lease expiry does not clear
+  unresolved continuity and does not authorize ordinary admit. Same-process
+  outage recovery reclaims the live lease and settles process-local
+  `PendingHandoff` absolute deadlines. Crash recovery requires operator
+  `PURGATORY_CRASH_RECOVERY_TOKEN` plus an exact holder fence and yields
+  settlement-only `recovering` authority. Startup lists unresolved sessions
+  and must not auto-clear them. Abrupt process-crash may lose unstaged
+  cooldowns; committed economic state remains protected. See
+  [`PHASE_12_C7R_COOLDOWN_CONTINUITY.md`](PHASE_12_C7R_COOLDOWN_CONTINUITY.md)
+  and [`SERVER_ADMINISTRATION_ROADMAP.md`](SERVER_ADMINISTRATION_ROADMAP.md).
+  This is not by itself a Phase 12 exit.
 - Measure connection limits, transaction latency, restart cleanup and restore
   time on the intended development workload; do not infer international
   production capacity from a local PostgreSQL installation.

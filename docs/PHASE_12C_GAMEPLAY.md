@@ -465,9 +465,11 @@ time of those runs, not its current status.
 
 **Phase 12 remains open.** Its separate exit requires owner-private
 baseline/resync and failure-visibility proof, two-character isolation, a
-database recovery/backup rehearsal, and measured load under the intended
-workload (see the revised continuity contract). A policy for long cooldowns
-across logout/restart is still unresolved. Production authentication, quests,
-trade, currency, and persistent scheduled events are outside the current
-Phase 12 implementation scope. No hardware power-loss or disaster-recovery
-claim follows from the process-crash test.
+database recovery/backup rehearsal, and measured-load review against the exit
+bar (see the revised continuity contract). The long-cooldown continuity
+policy is accepted in
+[`PHASE_12_C7_COOLDOWN_CONTINUITY.md`](PHASE_12_C7_COOLDOWN_CONTINUITY.md);
+current authored abilities do not violate it. Production authentication,
+quests, trade, currency, and persistent scheduled events are outside the
+current Phase 12 implementation scope. No hardware power-loss or
+disaster-recovery claim follows from the process-crash test.

@@ -14,6 +14,14 @@ fn main() {
         }
         return;
     }
+    if let Some(result) = continuity_admin_command() {
+        if let Err(err) = result {
+            let err = purgatory_persistence::redact_connection_text(&err);
+            eprintln!("PURGATORY continuity error: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let _ = (
         purgatory_common::version(),
         purgatory_simulation::version(),
@@ -31,6 +39,84 @@ fn main() {
         eprintln!("PURGATORY server error: {err}");
         std::process::exit(1);
     }
+}
+
+/// Minimum safe continuity recovery CLI. Ordinary player login never reaches
+/// these paths. Future Server Administration tooling owns the operator GUI.
+fn continuity_admin_command() -> Option<Result<(), String>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let flag = args.first().map(String::as_str)?;
+    if !flag.starts_with("--continuity-") {
+        return None;
+    }
+    match flag {
+        "--continuity-list-unresolved" => Some(continuity_list_unresolved()),
+        "--continuity-crash-recover" => Some(continuity_crash_recover(&args)),
+        other => Some(Err(format!("unknown continuity command {other}"))),
+    }
+}
+
+fn continuity_open_service() -> Result<purgatory_persistence::PersistenceService, String> {
+    purgatory_persistence::PersistenceService::open_from_env()
+        .map_err(|err| purgatory_persistence::redact_connection_text(&err.to_string()))
+}
+
+fn continuity_list_unresolved() -> Result<(), String> {
+    let mut service = continuity_open_service()?;
+    let rows = service
+        .list_unresolved_leases()
+        .map_err(|err| purgatory_persistence::redact_connection_text(&err.to_string()))?;
+    println!("PURGATORY continuity unresolved_count={}", rows.len());
+    for row in rows {
+        println!(
+            "character={} generation={} continuity={:?} holder={} expired={}",
+            row.character_id.raw(),
+            row.generation,
+            row.continuity,
+            row.holder_process_id,
+            row.expired
+        );
+    }
+    Ok(())
+}
+
+fn continuity_crash_recover(args: &[String]) -> Result<(), String> {
+    let login = optional_flag(args, "--login").ok_or_else(|| "missing --login".to_string())?;
+    let character = optional_flag(args, "--character")
+        .ok_or_else(|| "missing --character".to_string())?
+        .parse::<u64>()
+        .map_err(|_| "character must be a u64".to_string())?;
+    let expected_holder = optional_flag(args, "--expected-holder")
+        .ok_or_else(|| "missing --expected-holder".to_string())?;
+    let token = std::env::var("PURGATORY_CRASH_RECOVERY_TOKEN")
+        .map_err(|_| "PURGATORY_CRASH_RECOVERY_TOKEN is required".to_string())?;
+    let login = purgatory_common::DevLogin::parse(&login).map_err(|err| format!("{err:?}"))?;
+    let mut service = continuity_open_service()?;
+    let (authority, restore) = service
+        .begin_crash_recovery(&purgatory_persistence::CrashRecoveryRequest {
+            login,
+            character_id: purgatory_common::CharacterId::from_raw(character),
+            expected_holder_process_id: expected_holder,
+            recovery_token: token,
+        })
+        .map_err(|err| purgatory_persistence::redact_connection_text(&err.to_string()))?;
+    // Settlement only: preserve already-durable cooldowns; do not invent state.
+    service
+        .replace_ability_cooldowns_recovery(
+            authority.character_id,
+            &restore.ability_cooldowns,
+            &authority,
+        )
+        .map_err(|err| purgatory_persistence::redact_connection_text(&err.to_string()))?;
+    service
+        .finish_crash_recovery_settlement(&authority)
+        .map_err(|err| purgatory_persistence::redact_connection_text(&err.to_string()))?;
+    println!(
+        "PURGATORY continuity crash recovery settled character={} recovery_generation={}",
+        authority.character_id.raw(),
+        authority.generation
+    );
+    Ok(())
 }
 
 /// Headless local-development database administration. Ordinary startup never
