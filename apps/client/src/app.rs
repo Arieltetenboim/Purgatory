@@ -115,7 +115,9 @@ use crate::ui_panel::{
     GameplayHudAssets, GameplayHudFrame, GameplayHudLiveData, GameplayHudPreviewData,
     InventoryV2Assets, InventoryWindow, InventoryWindowFrame, InventoryWindowFrameInput,
     SettingsAction, SettingsLauncher, SettingsLauncherFrame, SettingsSessionState,
-    SettingsV2Assets, SettingsWindow, SettingsWindowFrame, UiItemIconAssets, resolve_drag,
+    SettingsV2Assets, SettingsWindow, SettingsWindowFrame, SkillEntryView, SkillSourceKind,
+    SkillsLiveData, SkillsPreviewData, SkillsWindow, SkillsWindowFrame, UiItemIconAssets,
+    resolve_drag,
 };
 use crate::ui_runtime::UIRuntimeState;
 
@@ -350,6 +352,7 @@ struct ClientApp {
     pending_basic_attack_seq: Option<u32>,
     gameplay_hud: GameplayHud,
     attributes_window: AttributesWindow,
+    skills_window: SkillsWindow,
     settings_launcher: SettingsLauncher,
     normal_window_order: Vec<NormalWindowKind>,
     pointer_window: Option<NormalWindowKind>,
@@ -430,11 +433,37 @@ enum NormalWindowKind {
     Equipment,
     Settings,
     Attributes,
+    Skills,
 }
 
 fn reorder_normal_window(order: &mut Vec<NormalWindowKind>, kind: NormalWindowKind) {
     order.retain(|entry| *entry != kind);
     order.push(kind);
+}
+
+fn skill_presentation_for_id(ability_id: ContentId) -> (String, String) {
+    match ability_id {
+        purgatory_common::ABILITY_BASIC_STRIKE => (
+            "Basic Punch".to_owned(),
+            "Unarmed melee strike available without a weapon.".to_owned(),
+        ),
+        purgatory_common::ABILITY_PRACTICE_SWORD_STRIKE => (
+            "Practice Sword Strike".to_owned(),
+            "Basic melee attack granted by the equipped practice sword.".to_owned(),
+        ),
+        purgatory_common::ABILITY_MOVEMENT_DASH => (
+            "Dash".to_owned(),
+            "Short grounded burst of movement.".to_owned(),
+        ),
+        other => {
+            let label = purgatory_common::label_for_allocated_id(other)
+                .unwrap_or("Unknown ability");
+            (
+                label.to_owned(),
+                format!("Authoritative ability `{label}`."),
+            )
+        }
+    }
 }
 
 fn topmost_normal_window(
@@ -649,12 +678,14 @@ impl ClientApp {
             pending_basic_attack_seq: None,
             gameplay_hud: GameplayHud::default(),
             attributes_window: AttributesWindow::default(),
+            skills_window: SkillsWindow::default(),
             settings_launcher: SettingsLauncher::default(),
             normal_window_order: vec![
                 NormalWindowKind::Inventory,
                 NormalWindowKind::Equipment,
                 NormalWindowKind::Settings,
                 NormalWindowKind::Attributes,
+                NormalWindowKind::Skills,
             ],
             pointer_window: None,
             message_dialog: MessageDialog::default(),
@@ -781,6 +812,10 @@ impl ClientApp {
                 self.attributes_window
                     .contains_window(cursor, viewport, pixels_per_unit)
             }
+            NormalWindowKind::Skills => {
+                self.skills_window
+                    .contains_window(cursor, viewport, pixels_per_unit)
+            }
         }
     }
 
@@ -790,6 +825,7 @@ impl ClientApp {
             NormalWindowKind::Equipment => self.equipment_window.is_visible(),
             NormalWindowKind::Settings => self.settings_window.is_visible(),
             NormalWindowKind::Attributes => self.attributes_window.is_visible(),
+            NormalWindowKind::Skills => self.skills_window.is_visible(),
         }
     }
 
@@ -798,6 +834,7 @@ impl ClientApp {
         self.equipment_window.close();
         self.settings_window.close();
         self.attributes_window.close();
+        self.skills_window.close();
         self.pointer_window = None;
     }
 
@@ -807,6 +844,7 @@ impl ClientApp {
             NormalWindowKind::Equipment => self.equipment_window.close(),
             NormalWindowKind::Settings => self.settings_window.close(),
             NormalWindowKind::Attributes => self.attributes_window.close(),
+            NormalWindowKind::Skills => self.skills_window.close(),
         }
         self.pointer_window = None;
     }
@@ -853,6 +891,10 @@ impl ClientApp {
                 viewport,
                 pixels_per_unit,
             ),
+            NormalWindowKind::Skills => {
+                self.skills_window
+                    .apply_pointer_button(state, cursor, viewport, pixels_per_unit)
+            }
         }
     }
 
@@ -1095,6 +1137,7 @@ impl ClientApp {
         self.inventory_window.cancel_pointer_interaction();
         self.equipment_window.cancel_pointer_interaction();
         self.attributes_window.cancel_pointer_interaction();
+        self.skills_window.cancel_pointer_interaction();
         self.last_item_click = None;
         self.pending_basic_attack_seq = None;
         if self.lifecycle.screen() != ClientScreen::Game {
@@ -1198,7 +1241,7 @@ impl ClientApp {
                     }
                 }),
             attributes_enabled: true,
-            skills_enabled: false,
+            skills_enabled: true,
         }
     }
 
@@ -1241,6 +1284,93 @@ impl ClientApp {
             derived: [28, 16, 22, 14, 110, 95, 8, 100],
             mp: (34.0, 60.0),
             stamina: (55.0, 80.0),
+        })
+    }
+
+    fn skills_live_data(&self) -> SkillsLiveData {
+        let grants = &self.lifecycle.view().ability_grants;
+        let weapon = self.replica.local_entity().and_then(|entity| {
+            entity
+                .equipment
+                .and_then(|equipment| equipment.get(purgatory_simulation::EquipmentSlot::Weapon as u8))
+        });
+        let weapon_attack = weapon.and_then(purgatory_common::weapon_basic_attack);
+        let client_tick = self.clock.tick().get();
+        let mut entries = Vec::new();
+
+        if weapon_attack.is_none()
+            && grants.contains(&purgatory_common::ABILITY_BASIC_STRIKE)
+        {
+            entries.push(SkillEntryView {
+                name: "Basic Punch".to_owned(),
+                description: "Unarmed melee strike available without a weapon.".to_owned(),
+                source: SkillSourceKind::Innate,
+                availability: "Available".to_owned(),
+                cooldown: "Ready".to_owned(),
+            });
+        }
+
+        if let Some(ability_id) = weapon_attack {
+            let (name, description) = skill_presentation_for_id(ability_id);
+            entries.push(SkillEntryView {
+                name,
+                description,
+                source: SkillSourceKind::Equipment,
+                availability: "Available".to_owned(),
+                cooldown: "Ready".to_owned(),
+            });
+        } else if weapon.is_some() {
+            entries.push(SkillEntryView {
+                name: "Equipped Weapon Attack".to_owned(),
+                description: "Equipped weapon has no valid basic-attack mapping.".to_owned(),
+                source: SkillSourceKind::Equipment,
+                availability: "Unavailable".to_owned(),
+                cooldown: "Blocked".to_owned(),
+            });
+        }
+
+        for ability_id in grants {
+            if *ability_id == purgatory_common::ABILITY_BASIC_STRIKE {
+                continue;
+            }
+            if weapon_attack == Some(*ability_id) {
+                continue;
+            }
+            let (name, description) = skill_presentation_for_id(*ability_id);
+            let (availability, cooldown) =
+                if *ability_id == purgatory_common::ABILITY_MOVEMENT_DASH {
+                    let remaining = self.prediction.dash_cooldown_remaining_ticks(client_tick);
+                    if remaining == 0 {
+                        ("Available".to_owned(), "Ready".to_owned())
+                    } else {
+                        (
+                            "On cooldown".to_owned(),
+                            format!("{remaining} ticks remaining"),
+                        )
+                    }
+                } else {
+                    ("Available".to_owned(), "Ready".to_owned())
+                };
+            entries.push(SkillEntryView {
+                name,
+                description,
+                source: SkillSourceKind::Learned,
+                availability,
+                cooldown,
+            });
+        }
+
+        SkillsLiveData { entries }
+    }
+
+    #[cfg(feature = "dev-diagnostics")]
+    fn skills_preview_data(&self) -> Option<SkillsPreviewData> {
+        self.debug_overlay_visible().then_some(SkillsPreviewData {
+            skill_points: 3,
+            rank: 1,
+            rank_cap: 5,
+            next_rank_effect: "+1 strike damage",
+            advancement_requirement: "Level 15",
         })
     }
 
@@ -3190,7 +3320,10 @@ impl ClientApp {
 
     fn apply_gameplay_hud_action(&mut self, action: GameplayHudAction) {
         match action {
-            GameplayHudAction::OpenSkills => {}
+            GameplayHudAction::OpenSkills => {
+                self.skills_window.open();
+                self.focus_normal_window(NormalWindowKind::Skills);
+            }
             GameplayHudAction::OpenAttributes => {
                 self.attributes_window.open();
                 self.focus_normal_window(NormalWindowKind::Attributes);
@@ -4022,6 +4155,7 @@ impl ClientApp {
         let mut equipment_frame: Option<EquipmentWindowFrame> = None;
         let mut settings_frame: Option<SettingsWindowFrame> = None;
         let mut attributes_frame: Option<AttributesWindowFrame> = None;
+        let mut skills_frame: Option<SkillsWindowFrame> = None;
         let mut gameplay_hud_frame: Option<GameplayHudFrame> = None;
         let mut settings_launcher_frame: Option<SettingsLauncherFrame> = None;
         let mut message_frame: Option<MessageDialogFrame> = None;
@@ -4096,6 +4230,23 @@ impl ClientApp {
                     &self.settings_v2,
                     attributes_live,
                     attributes_preview,
+                    viewport,
+                    pixels_per_unit,
+                    self.cursor_position,
+                )
+                .ok()
+                .flatten();
+            let skills_live = self.skills_live_data();
+            #[cfg(feature = "dev-diagnostics")]
+            let skills_preview = self.skills_preview_data();
+            #[cfg(not(feature = "dev-diagnostics"))]
+            let skills_preview = None;
+            skills_frame = self
+                .skills_window
+                .frame(
+                    &self.settings_v2,
+                    &skills_live,
+                    skills_preview,
                     viewport,
                     pixels_per_unit,
                     self.cursor_position,
@@ -4264,6 +4415,13 @@ impl ClientApp {
                 }
                 NormalWindowKind::Attributes => {
                     if let Some(frame) = attributes_frame.as_ref() {
+                        let mut skins = UiComposition::new(&[], &[], &frame.texts);
+                        skins.textured_quads = &frame.skin_quads;
+                        ui_compositions.push(skins);
+                    }
+                }
+                NormalWindowKind::Skills => {
+                    if let Some(frame) = skills_frame.as_ref() {
                         let mut skins = UiComposition::new(&[], &[], &frame.texts);
                         skins.textured_quads = &frame.skin_quads;
                         ui_compositions.push(skins);
@@ -6124,6 +6282,11 @@ impl ApplicationHandler for ClientApp {
                         event.state,
                         event.repeat,
                     );
+                    let skills_key = self.skills_window.apply_key(
+                        event.physical_key,
+                        event.state,
+                        event.repeat,
+                    );
                     if inventory_key {
                         if self.inventory_window.is_visible() {
                             self.focus_normal_window(NormalWindowKind::Inventory);
@@ -6141,6 +6304,13 @@ impl ApplicationHandler for ClientApp {
                     if attributes_key {
                         if self.attributes_window.is_visible() {
                             self.focus_normal_window(NormalWindowKind::Attributes);
+                        }
+                        window.request_redraw();
+                        return;
+                    }
+                    if skills_key {
+                        if self.skills_window.is_visible() {
+                            self.focus_normal_window(NormalWindowKind::Skills);
                         }
                         window.request_redraw();
                         return;
@@ -6178,6 +6348,7 @@ impl ApplicationHandler for ClientApp {
                     self.equipment_window.cancel_pointer_interaction();
                     self.settings_window.cancel_pointer_interaction();
                     self.attributes_window.cancel_pointer_interaction();
+                    self.skills_window.cancel_pointer_interaction();
                     self.settings_launcher.cancel_pointer_interaction();
                     #[cfg(feature = "dev-diagnostics")]
                     {
@@ -6231,6 +6402,11 @@ impl ApplicationHandler for ClientApp {
                                 pixels_per_unit,
                             )
                             || self.attributes_window.pointer_moved(
+                                cursor,
+                                viewport,
+                                pixels_per_unit,
+                            )
+                            || self.skills_window.pointer_moved(
                                 cursor,
                                 viewport,
                                 pixels_per_unit,
@@ -6307,6 +6483,7 @@ impl ApplicationHandler for ClientApp {
                     self.equipment_window.cancel_pointer_interaction();
                     self.settings_window.cancel_pointer_interaction();
                     self.attributes_window.cancel_pointer_interaction();
+                    self.skills_window.cancel_pointer_interaction();
                     self.settings_launcher.cancel_pointer_interaction();
                     #[cfg(feature = "dev-diagnostics")]
                     {
