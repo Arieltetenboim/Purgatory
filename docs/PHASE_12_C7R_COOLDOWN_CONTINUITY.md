@@ -1,6 +1,8 @@
 # Phase 12 C7R: Character cooldown continuity
 
-Status: **implemented** on an isolated branch that contains the C8 integration candidate. Final handoff correctness gaps from the C7R review are closed. This is **not** a Phase 12 exit and does **not** advance root `PHASE`. Abrupt server-process crash durability is **not** required.
+Status: **implemented** on `phase12/c7r-cooldown-continuity`, including revised
+Option A admission-time continuity (ADR-0075). This is **not** a Phase 12 exit
+and does **not** advance root `PHASE`.
 
 Base: `phase12/c8-final-acceptance` at `bd5ca3640c0c1a9738ce300091811756a5e8961f`.
 Branch: `phase12/c7r-cooldown-continuity`.
@@ -18,55 +20,78 @@ All player ability cooldowns, regardless of duration, survive:
 
 Cooldowns continue expiring while offline.
 
-Abrupt server-process crashes may lose or reset cooldown state. That exception does not weaken item, narrative, or economic durability guarantees.
+Abrupt server-process crashes may lose or reset **unstaged** cooldown state.
+That exception does not weaken item, narrative, or economic durability guarantees.
+
+## Continuity marker (revised Option A)
+
+| Concern | Rule |
+|---|---|
+| Admission | `admit` sets `continuity=live` + `holder_process_id` atomically before gameplay |
+| Clean settlement | Final handoff + release sets `continuity=settled` and expires in place |
+| Lease expiry | Does **not** clear unresolved continuity; ordinary admit returns `Unresolved` |
+| Outage recovery | Same process only: reclaim live lease + settle process-local `PendingHandoff` |
+| Crash recovery | Operator token + expected holder fence → `recovering` settlement-only authority |
+| Startup | Lists unresolved sessions; never auto-clears them |
+
+Migration `0006_character_lease_continuity.sql` requires no live (unexpired)
+leases. Stop all game servers before applying.
 
 ## Implementation
 
 | Concern | Owner | Clock |
 |---|---|---|
 | Live ability ready-at | `World` → `CooldownTable` keyed by `(EntityId, AbilityId)` | Simulation ticks (30 Hz) |
-| Durable ability ready-at | PostgreSQL `character_ability_cooldowns` keyed by `(character_id, ability_content_id)` | Absolute `ready_at_unix_ms` |
+| Durable ability ready-at | PostgreSQL `character_ability_cooldowns` | Absolute `ready_at_unix_ms` |
+| Continuity fence | `character_leases.continuity` + `holder_process_id` | DB `clock_timestamp()` |
+| Pending handoff | Process-local map on the persistence worker | Independent of `EntityId` |
 | Session handoff | Existing async persistence worker + leased snapshot path | Wall-clock only at capture/restore |
 
-- Migration `0005_character_ability_cooldowns.sql` adds the table.
-- `PersistentCharacterSnapshot.ability_cooldowns: Option<Vec<DurableAbilityCooldown>>` — `None` leaves rows unchanged; `Some` replaces them only when a snapshot **advances** restore content (`write_restore` / newer revision). Equal-revision same-restore idempotent acks do **not** replace cooldown rows.
-- Final logout uses `complete_logout_handoff`: stage cooldowns under the live lease in a separate transaction, require an applied character snapshot (`SnapshotSaveOutcome::permits_lease_release`), then release. Same-process reconnect uses `save_final_character_handoff` (stage + applied save, lease kept for supersede).
-- Ignored-stale or failed final snapshots do not release the lease. Successfully staged cooldowns remain durable, so lease expiry cannot observe a cooldown reset.
-- Restore loads only unexpired rows and rehydrates simulation ready-at ticks. Ability identity is preserved even when the ability is later un-granted and re-granted.
-- No PostgreSQL write on every ability activation or simulation tick. No parallel persistence system and no combat redesign.
+- No PostgreSQL write on every ability activation or simulation tick.
+- No parallel persistence subsystem.
+- Minimum operator CLI: `--continuity-list-unresolved`, `--continuity-crash-recover`
+  (requires `PURGATORY_CRASH_RECOVERY_TOKEN`).
 
-## Final handoff guarantees
+## Operational limitation (owner-accepted)
 
-| Case | Guarantee |
-|---|---|
-| Applied final save | Cooldowns staged + snapshot applied; lease released on logout |
-| Injected / real snapshot storage failure after staging | Lease held; staged cooldowns survive; admit after `expire_lease_for_test` restores them |
-| Ignored-stale final handoff | Error; lease held; staged cooldowns survive expiry |
-| Equal-revision empty/conflicting cooldown payload | Idempotent restore ack does not clear durable cooldown rows |
-| Successful retry after failure | Remaining cooldown restored on reconnect |
+Characters with unresolved sessions may temporarily remain unavailable after a
+server crash until authorized recovery completes. Lease expiry is not proof of
+a crash. Committed economic and character progression state remain generation-
+fenced and protected.
 
 ## Evidence commands run
 
 ```text
 cargo test -p purgatory-server --bin purgatory-server postgres_12c_c7r_ -- --ignored --test-threads=1
+cargo test -p purgatory-persistence --lib -- --ignored --test-threads=1
 ./scripts/check.ps1
 ```
 
-Disposable `postgres:18` `purgatory-12c-c8` / `purgatory_12a_test` on `127.0.0.1:5433`, not `Purgatory_dev`: C7R filter **11 passed**.
+Disposable `postgres:18` `purgatory-12c-c8` / `purgatory_12a_test` on
+`127.0.0.1:5433`, not `Purgatory_dev`: `postgres_12c_c7r_*` **15 passed**;
+persistence ignored lib tests **41 passed**.
 
 ## Persistence impact
 
-- **Data class:** durable character ability cooldown deadlines (gameplay state).
-- **Owner / commit boundary:** leased `replace_ability_cooldowns_leased` staging, then leased character snapshot; logout release only after applied snapshot.
-- **Pending:** a queued mid-session snapshot is not a final handoff. Final logout/reconnect awaits the worker outcome.
-- **Stale / concurrent / retries:** ignored-stale final handoff fails closed without release; equal-revision idempotent acks do not rewrite cooldowns; empty `Some(vec![])` clears only on a true restore-advancing apply.
-- **Disconnect / clean stop / restart:** staged absolute deadlines survive failed/stale final snapshot + lease expiry; clean reopen restores unexpired rows. Abrupt process crash before staging may lose unsaved live cooldowns.
-- **Migrations:** database migration `0005` required. No content or protocol migration.
-- **Tests:** `postgres_12c_c7r_*` ignored server tests above, including injected failure and lease-expiry recovery.
+- **Data class:** durable ability cooldown deadlines + lease continuity marker.
+- **Owner / commit boundary:** admission-time `live` marker; leased staging +
+  applied snapshot; settle on logout; crash recovery settlement-only path.
+- **Pending:** process-local `PendingHandoff` retained across staging/DB failures
+  until confirmed settlement; bounded without silent eviction.
+- **Stale / concurrent / retries:** unresolved continuity blocks foreign ordinary
+  admit; expired recovering authority cannot grant gameplay; newer recovery
+  generations reject older settlement.
+- **Disconnect / clean stop / restart:** clean shutdown settles pending handoffs;
+  abrupt crash may lose unstaged cooldowns.
+- **Migrations:** `0005` cooldowns; `0006` continuity (controlled; no live leases).
+- **Tests:** `postgres_12c_c7r_*` including ordinary-login rejection, foreign
+  bypass refusal, expired recovery fencing, and crash-recovery cooldown/economy
+  preservation.
 
 ## Remaining limitations
 
-- Abrupt server-process crash before cooldown staging may lose live cooldown state (owner-approved exception).
-- If cooldown staging itself fails because storage is unavailable, the lease stays held; a storage outage that spans lease expiry without a successful stage remains a residual hole (same class as other leased durable writes that never reached the database).
-- Client-predicted Dash cooldown remains presentation-only; server `CooldownTable` stays authoritative while live.
+- Abrupt server-process crash before cooldown staging may lose live cooldown state.
+- Unresolved characters stay unavailable until outage settlement or authorized
+  crash recovery (accepted availability cost).
+- Client-predicted Dash cooldown remains presentation-only.
 - Phase 12 exit and `PHASE` advance remain owner decisions.

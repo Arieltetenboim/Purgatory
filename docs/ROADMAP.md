@@ -117,9 +117,15 @@ baseline/resync and failure visibility, two-character isolation, database
 recovery/backup rehearsal, and measured-load review against the exit bar.
 Measured load evidence for the existing persistence path is recorded in C6
 and is not a capacity claim. The cooldown continuity policy is accepted in C7
-and implemented for player ability cooldowns in C7R. Live Quests, progression,
-currency, Trade and production authentication remain separately scoped. Do not
-call Phase 12 GREEN yet.
+and implemented for player ability cooldowns in C7R, including admission-time
+continuity fencing (ADR-0075). Closeout requirements and operational risks are
+recorded in [`PHASE_12_CLOSEOUT_REQUIREMENTS.md`](PHASE_12_CLOSEOUT_REQUIREMENTS.md)
+and [`PHASE_12_OPERATIONAL_RISKS.md`](PHASE_12_OPERATIONAL_RISKS.md). Future
+operator tooling lives in
+[`SERVER_ADMINISTRATION_ROADMAP.md`](SERVER_ADMINISTRATION_ROADMAP.md) and is
+not started in Phase 12. Live Quests, progression, currency, Trade and
+production authentication remain separately scoped. Do not call Phase 12 GREEN
+yet.
 C3 keeps owner-private ability grants on the same bounded retry used for
 inventory baselines. A grant baseline that cannot enter a full interact
 channel is retried with the current authoritative grant set.

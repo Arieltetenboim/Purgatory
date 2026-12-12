@@ -36,7 +36,8 @@ pub use error::{CreateCharacterRejection, PersistError};
 pub use identity::{CharacterRosterEntry, MAX_ROSTER_SIZE};
 pub use lifecycle::{
     Admission, CHANNEL_GENERATION_EXPIRY, CHANNEL_GENERATION_RENEWAL, CHARACTER_LEASE_EXPIRY,
-    CHARACTER_LEASE_RENEWAL, ChannelClaim, LeaseAuthority, LeaseBarrier, OwnedRestore,
+    CHARACTER_LEASE_RENEWAL, ChannelClaim, ContinuityState, CrashRecoveryRequest, LeaseAuthority,
+    LeaseBarrier, OwnedRestore, RecoveryAuthority, UnresolvedLease, new_server_process_id,
 };
 pub use local_config::{
     LocalDatabaseConfig, LocalDatabaseConfigError, RELATIVE_PATH as LOCAL_DATABASE_FILE,

@@ -24,7 +24,10 @@ use crate::domain::{
 };
 use crate::error::PersistError;
 use crate::identity::{self, CharacterRosterEntry};
-use crate::lifecycle::{self, Admission, ChannelClaim, LeaseAuthority, LeaseBarrier, OwnedRestore};
+use crate::lifecycle::{
+    self, Admission, ChannelClaim, CrashRecoveryRequest, LeaseAuthority, LeaseBarrier,
+    OwnedRestore, RecoveryAuthority, UnresolvedLease,
+};
 
 const MIGRATIONS: &[(i32, &str)] = &[
     (1, include_str!("../migrations/0001_foundation.sql")),
@@ -37,6 +40,10 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (
         5,
         include_str!("../migrations/0005_character_ability_cooldowns.sql"),
+    ),
+    (
+        6,
+        include_str!("../migrations/0006_character_lease_continuity.sql"),
     ),
 ];
 const IMPORT_LOCK_KEY: i64 = 0x120A_0001;
@@ -215,6 +222,10 @@ pub(crate) struct PostgresStore {
     runtime_url: String,
     schema: String,
     rules: DurableContentRules,
+    /// Identity of this server process for continuity fencing.
+    process_id: String,
+    /// Operator crash-recovery token. Empty means crash recovery is disabled.
+    crash_recovery_token: String,
     #[cfg(test)]
     hide_commit_reply: bool,
     #[cfg(test)]
@@ -229,6 +240,8 @@ pub(crate) struct PostgresStore {
     lease_barrier: Option<LeaseBarrier>,
     /// Disposable-schema test hook: next character snapshot write fails closed.
     fail_next_snapshot_save: bool,
+    /// Disposable-schema test hook: next cooldown replace fails closed.
+    fail_next_cooldown_replace: bool,
 }
 
 impl PostgresStore {
@@ -537,6 +550,12 @@ impl PostgresStore {
         cooldowns: &[crate::character::DurableAbilityCooldown],
         lease: &LeaseAuthority,
     ) -> Result<(), PersistError> {
+        if self.fail_next_cooldown_replace {
+            self.fail_next_cooldown_replace = false;
+            return Err(PersistError::storage(
+                "injected ability cooldown staging failure",
+            ));
+        }
         let mut barrier = self.take_barrier();
         let mut tx = self.client.transaction().map_err(map_sql)?;
         let result = (|| {
@@ -567,6 +586,16 @@ impl PostgresStore {
         }
     }
 
+    pub(crate) fn fail_next_cooldown_replace_for_test(&mut self) -> Result<(), PersistError> {
+        if !self.schema.starts_with("p12a_") {
+            return Err(PersistError::storage(
+                "refusing cooldown staging failure hook outside a disposable p12a_ test schema",
+            ));
+        }
+        self.fail_next_cooldown_replace = true;
+        Ok(())
+    }
+
     pub(crate) fn fail_next_snapshot_save_for_test(&mut self) -> Result<(), PersistError> {
         if !self.schema.starts_with("p12a_") {
             return Err(PersistError::storage(
@@ -593,15 +622,24 @@ impl PostgresStore {
         self.lease_barrier = Some(barrier);
     }
 
+    pub(crate) fn process_id(&self) -> &str {
+        &self.process_id
+    }
+
+    pub(crate) fn set_crash_recovery_token_for_test(&mut self, token: impl Into<String>) {
+        self.crash_recovery_token = token.into();
+    }
+
     pub(crate) fn admit(
         &mut self,
         login: &DevLogin,
         character_id: CharacterId,
     ) -> Result<Admission, PersistError> {
+        let process_id = self.process_id.clone();
         for _ in 0..2 {
             let mut barrier = self.take_barrier();
             let mut tx = self.client.transaction().map_err(map_sql)?;
-            match lifecycle::admit(&mut tx, login, character_id, &mut barrier) {
+            match lifecycle::admit(&mut tx, login, character_id, &process_id, &mut barrier) {
                 Ok(admission) => {
                     tx.commit().map_err(|err| ambiguous_commit(map_sql(err)))?;
                     return Ok(admission);
@@ -625,12 +663,119 @@ impl PostgresStore {
         &mut self,
         authority: &LeaseAuthority,
     ) -> Result<(LeaseAuthority, OwnedRestore), PersistError> {
+        let process_id = self.process_id.clone();
         let mut barrier = self.take_barrier();
         let mut tx = self.client.transaction().map_err(map_sql)?;
-        match lifecycle::supersede(&mut tx, authority, &mut barrier) {
+        match lifecycle::supersede(&mut tx, authority, &process_id, &mut barrier) {
             Ok(next) => {
                 tx.commit().map_err(map_sql)?;
                 Ok(next)
+            }
+            Err(err) => {
+                let _ = tx.rollback();
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn reclaim_outage_lease(
+        &mut self,
+        authority: &LeaseAuthority,
+    ) -> Result<(), PersistError> {
+        let process_id = self.process_id.clone();
+        let mut barrier = self.take_barrier();
+        let mut tx = self.client.transaction().map_err(map_sql)?;
+        match lifecycle::reclaim_outage_lease(&mut tx, authority, &process_id, &mut barrier) {
+            Ok(()) => tx.commit().map_err(map_sql),
+            Err(err) => {
+                let _ = tx.rollback();
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn begin_crash_recovery(
+        &mut self,
+        request: &CrashRecoveryRequest,
+    ) -> Result<(RecoveryAuthority, OwnedRestore), PersistError> {
+        let process_id = self.process_id.clone();
+        let token = self.crash_recovery_token.clone();
+        let mut barrier = self.take_barrier();
+        let mut tx = self.client.transaction().map_err(map_sql)?;
+        match lifecycle::begin_crash_recovery(&mut tx, request, &token, &process_id, &mut barrier) {
+            Ok(next) => {
+                tx.commit().map_err(map_sql)?;
+                Ok(next)
+            }
+            Err(err) => {
+                let _ = tx.rollback();
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn finish_crash_recovery_settlement(
+        &mut self,
+        authority: &RecoveryAuthority,
+    ) -> Result<(), PersistError> {
+        let mut barrier = self.take_barrier();
+        let mut tx = self.client.transaction().map_err(map_sql)?;
+        match lifecycle::finish_crash_recovery_settlement(&mut tx, authority, &mut barrier) {
+            Ok(()) => tx.commit().map_err(map_sql),
+            Err(err) => {
+                let _ = tx.rollback();
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn renew_recovery_lease(
+        &mut self,
+        authority: &RecoveryAuthority,
+    ) -> Result<(), PersistError> {
+        let mut barrier = self.take_barrier();
+        let mut tx = self.client.transaction().map_err(map_sql)?;
+        match lifecycle::renew_recovery_lease(&mut tx, authority, &mut barrier) {
+            Ok(()) => tx.commit().map_err(map_sql),
+            Err(err) => {
+                let _ = tx.rollback();
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn list_unresolved_leases(&mut self) -> Result<Vec<UnresolvedLease>, PersistError> {
+        let mut tx = self.client.transaction().map_err(map_sql)?;
+        match lifecycle::list_unresolved_leases(&mut tx) {
+            Ok(rows) => {
+                tx.commit().map_err(map_sql)?;
+                Ok(rows)
+            }
+            Err(err) => {
+                let _ = tx.rollback();
+                Err(err)
+            }
+        }
+    }
+
+    /// Stage absolute cooldowns under recovery authority only.
+    pub(crate) fn replace_ability_cooldowns_recovery(
+        &mut self,
+        character_id: CharacterId,
+        cooldowns: &[crate::character::DurableAbilityCooldown],
+        authority: &RecoveryAuthority,
+    ) -> Result<(), PersistError> {
+        let mut barrier = self.take_barrier();
+        let mut tx = self.client.transaction().map_err(map_sql)?;
+        match lifecycle::assert_recovery_lease(&mut tx, authority, &mut barrier) {
+            Ok(()) => {
+                if authority.character_id != character_id {
+                    let _ = tx.rollback();
+                    return Err(PersistError::LeaseLost);
+                }
+                let raw = character_id.raw().to_be_bytes();
+                lifecycle::replace_ability_cooldowns(&mut tx, &raw, cooldowns)?;
+                tx.commit().map_err(map_sql)
             }
             Err(err) => {
                 let _ = tx.rollback();
@@ -1193,11 +1338,18 @@ fn warn_durability(client: &mut Client) {
 }
 
 fn store_from_client(client: Client, settings: &PostgresSettings) -> PostgresStore {
+    let crash_recovery_token = std::env::var("PURGATORY_CRASH_RECOVERY_TOKEN")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_default();
     PostgresStore {
         client,
         runtime_url: settings.url.clone(),
         schema: settings.schema.clone(),
         rules: DurableContentRules::new(),
+        process_id: lifecycle::new_server_process_id(),
+        crash_recovery_token,
         #[cfg(test)]
         hide_commit_reply: false,
         #[cfg(test)]
@@ -1209,6 +1361,7 @@ fn store_from_client(client: Client, settings: &PostgresSettings) -> PostgresSto
         #[cfg(test)]
         lease_barrier: None,
         fail_next_snapshot_save: false,
+        fail_next_cooldown_replace: false,
     }
 }
 

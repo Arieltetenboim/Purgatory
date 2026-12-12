@@ -195,6 +195,18 @@ impl PersistenceDiagnostics {
     }
 }
 
+/// Process-local final handoff retained independently of the runtime entity.
+/// Cleared only after confirmed settlement. Never silently evicted for capacity.
+#[derive(Clone, Debug)]
+pub struct PendingHandoff {
+    pub authority: purgatory_persistence::LeaseAuthority,
+    pub snapshot: PersistentCharacterSnapshot,
+}
+
+/// Hard bound so an unbounded disconnect storm cannot grow without bound.
+/// Inserts beyond this refuse rather than dropping another character's state.
+const MAX_PENDING_HANDOFFS: usize = 4096;
+
 #[derive(Default)]
 struct SharedSaveState {
     latest: Mutex<
@@ -206,6 +218,8 @@ struct SharedSaveState {
             ),
         >,
     >,
+    /// Unsettled logout/disconnect handoffs for this process.
+    pending_handoffs: Mutex<HashMap<purgatory_common::CharacterId, PendingHandoff>>,
     diagnostics: PersistenceDiagnostics,
     /// Worker-thread save results. The simulation thread drains them. A push
     /// happens only after `save_snapshot_leased` returns, so queue acceptance
@@ -498,7 +512,7 @@ impl PersistenceHandle {
             .name("purgatory-persist".into())
             .spawn(move || {
                 let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(open));
-                let service = match opened {
+                let mut service = match opened {
                     Ok(Ok(service)) => service,
                     Ok(Err(err)) => {
                         let _ = init_tx.send(Err(format!("persistence open: {err}")));
@@ -510,6 +524,31 @@ impl PersistenceHandle {
                         return;
                     }
                 };
+                // Detect unresolved continuity. Never auto-clear at startup.
+                match service.list_unresolved_leases() {
+                    Ok(rows) if !rows.is_empty() => {
+                        eprintln!(
+                            "PURGATORY continuity: {} unresolved session(s) detected at startup; ordinary admit stays blocked until authorized recovery or same-process outage settlement",
+                            rows.len()
+                        );
+                        for row in rows {
+                            eprintln!(
+                                "PURGATORY continuity unresolved character={} generation={} continuity={:?} holder={} expired={}",
+                                row.character_id.raw(),
+                                row.generation,
+                                row.continuity,
+                                row.holder_process_id,
+                                row.expired
+                            );
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        eprintln!(
+                            "PURGATORY continuity: failed to list unresolved sessions at startup: {err}"
+                        );
+                    }
+                }
                 if init_tx.send(Ok(())).is_err() {
                     return;
                 }
@@ -633,12 +672,22 @@ fn run_worker(
                 snapshot,
                 reply,
             } => {
+                let _ = remember_pending_handoff(
+                    &worker_shared,
+                    PendingHandoff {
+                        authority: authority.clone(),
+                        snapshot: snapshot.clone(),
+                    },
+                );
                 let result = service.save_final_character_handoff(&authority, snapshot);
-                if result.is_err() {
-                    worker_shared
-                        .diagnostics
-                        .save_failures
-                        .fetch_add(1, Ordering::Relaxed);
+                match &result {
+                    Ok(_) => clear_pending_handoff(&worker_shared, authority.character_id),
+                    Err(_) => {
+                        worker_shared
+                            .diagnostics
+                            .save_failures
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 let _ = reply.send(result);
             }
@@ -647,12 +696,22 @@ fn run_worker(
                 snapshot,
                 reply,
             } => {
+                let _ = remember_pending_handoff(
+                    &worker_shared,
+                    PendingHandoff {
+                        authority: authority.clone(),
+                        snapshot: snapshot.clone(),
+                    },
+                );
                 let result = service.complete_logout_handoff(&authority, snapshot);
-                if result.is_err() {
-                    worker_shared
-                        .diagnostics
-                        .save_failures
-                        .fetch_add(1, Ordering::Relaxed);
+                match &result {
+                    Ok(_) => clear_pending_handoff(&worker_shared, authority.character_id),
+                    Err(_) => {
+                        worker_shared
+                            .diagnostics
+                            .save_failures
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 let _ = reply.send(result);
             }
@@ -718,6 +777,9 @@ fn run_worker(
                 }
                 if !worker_shared.stop_writer.load(Ordering::SeqCst) {
                     flush_deferred_latest(&mut service, &worker_shared);
+                }
+                if !worker_shared.stop_writer.load(Ordering::SeqCst) {
+                    settle_pending_handoffs_on_shutdown(&mut service, &worker_shared);
                 }
                 if !worker_shared.stop_writer.load(Ordering::SeqCst) {
                     if let Some((channel_id, generation)) = channel {
@@ -1103,6 +1165,27 @@ impl PersistenceHandle {
         rx.await.map_err(|_| worker_closed())?
     }
 
+    /// Process-local unsettled handoffs. Diagnostic / shutdown aid only.
+    #[allow(dead_code)]
+    pub fn pending_handoff_count(&self) -> usize {
+        self.shared
+            .pending_handoffs
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .len()
+    }
+
+    #[allow(dead_code)]
+    pub fn pending_handoff_character_ids(&self) -> Vec<purgatory_common::CharacterId> {
+        self.shared
+            .pending_handoffs
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .keys()
+            .copied()
+            .collect()
+    }
+
     pub async fn admit(
         &self,
         login: DevLogin,
@@ -1385,6 +1468,65 @@ fn pause_shutdown_save(shared: &SharedSaveState) {
         &shared.shutdown_save_stall,
         &shared.shutdown_save_stall_entered,
     );
+}
+
+fn remember_pending_handoff(
+    shared: &SharedSaveState,
+    pending: PendingHandoff,
+) -> Result<(), PersistError> {
+    let mut map = shared
+        .pending_handoffs
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    let id = pending.authority.character_id;
+    if let std::collections::hash_map::Entry::Occupied(mut entry) = map.entry(id) {
+        entry.insert(pending);
+        return Ok(());
+    }
+    if map.len() >= MAX_PENDING_HANDOFFS {
+        return Err(PersistError::conflict(
+            "postgresql",
+            "pending handoff capacity exhausted; refusing to evict unsaved character state",
+        ));
+    }
+    map.insert(id, pending);
+    Ok(())
+}
+
+fn clear_pending_handoff(shared: &SharedSaveState, character_id: purgatory_common::CharacterId) {
+    shared
+        .pending_handoffs
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .remove(&character_id);
+}
+
+fn settle_pending_handoffs_on_shutdown(service: &mut PersistenceService, shared: &SharedSaveState) {
+    let pending: Vec<PendingHandoff> = shared
+        .pending_handoffs
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .values()
+        .cloned()
+        .collect();
+    for handoff in pending {
+        if shared.stop_writer.load(Ordering::SeqCst) {
+            break;
+        }
+        match service.complete_logout_handoff(&handoff.authority, handoff.snapshot.clone()) {
+            Ok(_) => clear_pending_handoff(shared, handoff.authority.character_id),
+            Err(err) => {
+                shared
+                    .diagnostics
+                    .save_failures
+                    .fetch_add(1, Ordering::Relaxed);
+                eprintln!(
+                    "PURGATORY shutdown pending handoff settlement failed character={}: {err}",
+                    handoff.authority.character_id.raw()
+                );
+            }
+        }
+    }
 }
 
 fn save_snapshot_observed(

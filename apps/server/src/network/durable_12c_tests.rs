@@ -4375,7 +4375,7 @@
             pg.service.fail_next_snapshot_save_for_test().unwrap();
             let err = pg
                 .service
-                .complete_logout_handoff(&authority, snapshot)
+                .complete_logout_handoff(&authority, snapshot.clone())
                 .expect_err("injected snapshot failure must fail the handoff");
             assert!(
                 err.to_string().contains("injected character snapshot save failure")
@@ -4389,9 +4389,19 @@
                 ),
                 "failed handoff must keep the lease"
             );
-            // Lease expiry alone is not cooldown persistence: staged cooldowns
-            // must already be durable before admit is allowed again.
+            // Lease expiry alone is not settlement and not crash proof.
             pg.service.expire_lease_for_test(&pg.login).unwrap();
+            assert!(
+                matches!(
+                    pg.service.admit(&pg.login, character).unwrap(),
+                    SessionAdmission::Unresolved(_)
+                ),
+                "ordinary admit must stay blocked while continuity is unresolved"
+            );
+            // Same-process outage recovery: reclaim + settle pending absolute deadlines.
+            pg.service
+                .complete_logout_handoff(&authority, snapshot)
+                .unwrap();
             let again = restart(pg, character);
             assert!(
                 !pg.owner
@@ -4425,7 +4435,7 @@
                 .unwrap();
             let err = pg
                 .service
-                .complete_logout_handoff(&authority, snapshot)
+                .complete_logout_handoff(&authority, snapshot.clone())
                 .expect_err("ignored-stale final handoff must not release");
             assert!(
                 err.to_string()
@@ -4436,7 +4446,22 @@
                 pg.service.admit(&pg.login, first.character).unwrap(),
                 SessionAdmission::Held
             ));
+            let holder = pg
+                .service
+                .server_process_id()
+                .expect("process id")
+                .to_string();
             pg.service.expire_lease_for_test(&pg.login).unwrap();
+            assert!(matches!(
+                pg.service.admit(&pg.login, first.character).unwrap(),
+                SessionAdmission::Unresolved(_)
+            ));
+            // Outage settlement with a restore-advancing snapshot that keeps staged CDs.
+            let mut settled = snapshot;
+            settled.persistence_revision = settled.persistence_revision.saturating_add(2);
+            pg.service
+                .complete_logout_handoff(&authority, settled)
+                .unwrap();
             let again = restart(pg, first.character);
             assert!(
                 !pg.owner
@@ -4444,6 +4469,7 @@
                     .ability_cooldown_ready(again.actor, dash_id()),
                 "stale final handoff must still leave staged cooldowns durable"
             );
+            let _ = holder;
         });
     }
 
@@ -4631,6 +4657,243 @@
                     .ability_cooldown_ready(again.actor, dash_id()),
                 "re-grant must not clear a durable remaining cooldown"
             );
+        });
+    }
+
+    #[test]
+    #[ignore]
+    fn postgres_12c_c7r_ordinary_login_cannot_authorize_crash_recovery() {
+        with_db(|pg| {
+            let first = pg.enter("Mira");
+            arm_cooldown(&mut pg.owner, first.actor, dash_id(), 200);
+            let character = first.character;
+            let Some((authority, snapshot)) = pg.owner.prepare_logout(first.connection).unwrap()
+            else {
+                panic!("expected leased logout");
+            };
+            pg.service.fail_next_cooldown_replace_for_test().unwrap();
+            assert!(pg
+                .service
+                .complete_logout_handoff(&authority, snapshot)
+                .is_err());
+            let holder = pg
+                .service
+                .server_process_id()
+                .expect("process id")
+                .to_string();
+            pg.service.expire_lease_for_test(&pg.login).unwrap();
+            // Ownership + expiry alone never mint recovery authority.
+            let err = pg
+                .service
+                .begin_crash_recovery(&purgatory_persistence::CrashRecoveryRequest {
+                    login: pg.login.clone(),
+                    character_id: character,
+                    expected_holder_process_id: holder.clone(),
+                    recovery_token: "player-guess".into(),
+                })
+                .expect_err("ordinary login must not authorize crash recovery");
+            assert!(
+                err.to_string().contains("crash recovery token rejected"),
+                "unexpected: {err}"
+            );
+            assert!(matches!(
+                pg.service.admit(&pg.login, character).unwrap(),
+                SessionAdmission::Unresolved(_)
+            ));
+            let _ = holder;
+        });
+    }
+
+    #[test]
+    #[ignore]
+    fn postgres_12c_c7r_foreign_process_cannot_bypass_unresolved_continuity() {
+        with_db(|pg| {
+            let first = pg.enter("Mira");
+            arm_cooldown(&mut pg.owner, first.actor, dash_id(), 240);
+            let character = first.character;
+            let Some((authority, snapshot)) = pg.owner.prepare_logout(first.connection).unwrap()
+            else {
+                panic!("expected leased logout");
+            };
+            pg.service.fail_next_cooldown_replace_for_test().unwrap();
+            assert!(pg
+                .service
+                .complete_logout_handoff(&authority, snapshot.clone())
+                .is_err());
+            pg.service.expire_lease_for_test(&pg.login).unwrap();
+            let settings = pg.settings.clone();
+            let mut foreign = PersistenceService::open_postgresql(&settings).unwrap();
+            foreign.set_durable_content_rules(GameplayOwner::new().durable_content_rules());
+            assert!(
+                matches!(
+                    foreign.admit(&pg.login, character).unwrap(),
+                    SessionAdmission::Unresolved(_)
+                ),
+                "another process must not ordinary-admit unresolved continuity"
+            );
+            assert!(foreign.reclaim_outage_lease(&authority).is_err());
+            // Same process still settles pending absolute deadlines.
+            pg.service
+                .complete_logout_handoff(&authority, snapshot)
+                .unwrap();
+            let again = restart(pg, character);
+            assert!(!pg
+                .owner
+                .world()
+                .ability_cooldown_ready(again.actor, dash_id()));
+        });
+    }
+
+    #[test]
+    #[ignore]
+    fn postgres_12c_c7r_expired_recovery_authority_cannot_grant_gameplay() {
+        with_db(|pg| {
+            let first = pg.enter("Mira");
+            let character = first.character;
+            let holder = pg
+                .service
+                .server_process_id()
+                .expect("process id")
+                .to_string();
+            pg.owner.prepare_logout(first.connection).unwrap();
+            pg.service.expire_lease_for_test(&pg.login).unwrap();
+            pg.service.set_crash_recovery_token_for_test("op-token");
+            let (recovery, _) = pg
+                .service
+                .begin_crash_recovery(&purgatory_persistence::CrashRecoveryRequest {
+                    login: pg.login.clone(),
+                    character_id: character,
+                    expected_holder_process_id: holder,
+                    recovery_token: "op-token".into(),
+                })
+                .unwrap();
+            // Recovery authority is settlement-only: ordinary commit must fail.
+            let mint = DurableCommand {
+                key: "c7r-recovery-must-not-write".into(),
+                expected_revisions: vec![(character, 1)],
+                place_new: vec![PlaceNewItem {
+                    owner: character,
+                    definition_content_id: purgatory_common::ITEM_DEV_SAMPLE_SCRAP,
+                    quantity: 1,
+                    location: CharacterItemLocation::Inventory { slot: 0 },
+                }],
+                moves: Vec::new(),
+                retire: Vec::new(),
+                narrative: Vec::new(),
+                learned: Vec::new(),
+                reserved_uses: Vec::new(),
+            };
+            let as_lease = purgatory_persistence::LeaseAuthority {
+                login: recovery.login.clone(),
+                character_id: recovery.character_id,
+                generation: recovery.generation,
+            };
+            let err = pg
+                .service
+                .commit_durable_leased(&mint, Some(&as_lease))
+                .expect_err("recovering authority must not commit ordinary gameplay");
+            assert!(
+                matches!(err, PersistError::LeaseLost),
+                "expected LeaseLost for recovering gen, got {err}"
+            );
+            pg.service.expire_lease_for_test(&pg.login).unwrap();
+            assert!(matches!(
+                pg.service.admit(&pg.login, character).unwrap(),
+                SessionAdmission::Unresolved(_)
+            ));
+            // Interrupted recovery cannot overwrite a newer recovery generation.
+            let older = recovery.clone();
+            let recovering_holder = pg
+                .service
+                .list_unresolved_leases()
+                .unwrap()
+                .into_iter()
+                .next()
+                .unwrap()
+                .holder_process_id;
+            let (newer, _) = pg
+                .service
+                .begin_crash_recovery(&purgatory_persistence::CrashRecoveryRequest {
+                    login: pg.login.clone(),
+                    character_id: character,
+                    expected_holder_process_id: recovering_holder,
+                    recovery_token: "op-token".into(),
+                })
+                .unwrap();
+            assert!(newer.generation > older.generation);
+            assert!(pg
+                .service
+                .finish_crash_recovery_settlement(&older)
+                .is_err());
+            pg.service
+                .finish_crash_recovery_settlement(&newer)
+                .unwrap();
+            let _ = restart(pg, character);
+        });
+    }
+
+    #[test]
+    #[ignore]
+    fn postgres_12c_c7r_crash_recovery_preserves_durable_cooldowns_and_economy() {
+        with_db(|pg| {
+            let first = pg.enter("Mira");
+            arm_cooldown(&mut pg.owner, first.actor, dash_id(), 300);
+            let character = first.character;
+            let Some((authority, snapshot)) = pg.owner.prepare_logout(first.connection).unwrap()
+            else {
+                panic!("expected leased logout");
+            };
+            // Stage cooldowns, then fail snapshot so continuity stays live.
+            pg.service.fail_next_snapshot_save_for_test().unwrap();
+            assert!(pg
+                .service
+                .complete_logout_handoff(&authority, snapshot)
+                .is_err());
+            let holder = pg
+                .service
+                .server_process_id()
+                .expect("process id")
+                .to_string();
+            let before = owned_item_ids(pg, character);
+            pg.service.expire_lease_for_test(&pg.login).unwrap();
+            // Simulate foreign restart after confirmed process death: open a new
+            // service identity and use operator crash recovery.
+            let settings = pg.settings.clone();
+            let mut survivor = PersistenceService::open_postgresql(&settings).unwrap();
+            survivor.set_durable_content_rules(GameplayOwner::new().durable_content_rules());
+            survivor.set_crash_recovery_token_for_test("op-token");
+            let (recovery, restore) = survivor
+                .begin_crash_recovery(&purgatory_persistence::CrashRecoveryRequest {
+                    login: pg.login.clone(),
+                    character_id: character,
+                    expected_holder_process_id: holder,
+                    recovery_token: "op-token".into(),
+                })
+                .unwrap();
+            assert!(
+                restore
+                    .ability_cooldowns
+                    .iter()
+                    .any(|row| row.ability_content_id == dash_id().raw().unwrap()),
+                "crash recovery must load already-staged durable cooldowns"
+            );
+            survivor
+                .replace_ability_cooldowns_recovery(
+                    character,
+                    &restore.ability_cooldowns,
+                    &recovery,
+                )
+                .unwrap();
+            survivor
+                .finish_crash_recovery_settlement(&recovery)
+                .unwrap();
+            pg.service = survivor;
+            let again = restart(pg, character);
+            assert!(!pg
+                .owner
+                .world()
+                .ability_cooldown_ready(again.actor, dash_id()));
+            assert_eq!(owned_item_ids(pg, character), before);
         });
     }
 

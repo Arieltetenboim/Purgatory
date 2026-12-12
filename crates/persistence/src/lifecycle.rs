@@ -42,6 +42,67 @@ pub struct LeaseAuthority {
     pub generation: u64,
 }
 
+/// Continuity marker on `character_leases`. Distinct from lease expiry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ContinuityState {
+    /// Ordinary gameplay session; unresolved until clean settlement.
+    Live,
+    /// Clean handoff finished. Ordinary admit may replace an expired settled row.
+    Settled,
+    /// Explicit crash-recovery authority. Settlement writes only; not gameplay.
+    Recovering,
+}
+
+impl ContinuityState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Live => "live",
+            Self::Settled => "settled",
+            Self::Recovering => "recovering",
+        }
+    }
+
+    fn parse(raw: &str) -> Result<Self, PersistError> {
+        match raw {
+            "live" => Ok(Self::Live),
+            "settled" => Ok(Self::Settled),
+            "recovering" => Ok(Self::Recovering),
+            _ => Err(PersistError::corrupt(
+                db_path(),
+                format!("unknown character lease continuity {raw}"),
+            )),
+        }
+    }
+}
+
+/// Operator-authorized crash recovery. Ordinary login/ownership/expiry cannot mint this.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CrashRecoveryRequest {
+    pub login: DevLogin,
+    pub character_id: CharacterId,
+    /// Must match the unresolved row's `holder_process_id` (confirmed fence).
+    pub expected_holder_process_id: String,
+    /// Must match the configured `PURGATORY_CRASH_RECOVERY_TOKEN`.
+    pub recovery_token: String,
+}
+
+/// Settlement-only authority under `continuity = recovering`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecoveryAuthority {
+    pub login: DevLogin,
+    pub character_id: CharacterId,
+    pub generation: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UnresolvedLease {
+    pub character_id: CharacterId,
+    pub generation: u64,
+    pub continuity: ContinuityState,
+    pub holder_process_id: String,
+    pub expired: bool,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OwnedRestore {
     pub character: PersistentCharacter,
@@ -61,6 +122,9 @@ pub enum Admission {
     /// An unexpired lease is held and this call did not replace it.
     Held,
     NotOwned,
+    /// Expired (or recovering) unresolved continuity blocks ordinary admit.
+    /// Lease expiry alone is not proof of a crash and does not authorize recovery.
+    Unresolved(UnresolvedLease),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -93,16 +157,18 @@ pub(crate) fn admit(
     tx: &mut Transaction<'_>,
     login: &DevLogin,
     character_id: CharacterId,
+    holder_process_id: &str,
     barrier: &mut Option<LeaseBarrier>,
 ) -> Result<Admission, PersistError> {
+    validate_holder_process_id(holder_process_id)?;
     if !lock_owned(tx, login, character_id)? {
         return Ok(Admission::NotOwned);
     }
     let secs = expiry_secs(CHARACTER_LEASE_EXPIRY)?;
     let existing = lock_lease(tx, login)?;
     pause(barrier);
-    let Some((leased_character, generation)) = existing else {
-        insert_lease(tx, login, character_id, 1, secs)?;
+    let Some(row) = existing else {
+        insert_lease(tx, login, character_id, 1, secs, holder_process_id)?;
         let restore = load_restore(tx, character_id)?;
         return Ok(Admission::Granted {
             authority: LeaseAuthority {
@@ -113,13 +179,26 @@ pub(crate) fn admit(
             restore: Box::new(restore),
         });
     };
-    if !lease_expired(tx, login)? {
+    let expired = lease_expired(tx, login)?;
+    if !expired {
         // Same character or a different one: a live holder is not replaced.
         // Same-process reconnect uses [`supersede`] after World has stopped.
-        let _ = (leased_character, generation);
+        let _ = row.character_id;
         return Ok(Admission::Held);
     }
-    let next = generation.checked_add(1).ok_or_else(|| {
+    match row.continuity {
+        ContinuityState::Live | ContinuityState::Recovering => {
+            return Ok(Admission::Unresolved(UnresolvedLease {
+                character_id: row.character_id,
+                generation: row.generation,
+                continuity: row.continuity,
+                holder_process_id: row.holder_process_id.unwrap_or_default(),
+                expired: true,
+            }));
+        }
+        ContinuityState::Settled => {}
+    }
+    let next = row.generation.checked_add(1).ok_or_else(|| {
         PersistError::integrity(db_path(), "character lease generation exhausted")
     })?;
     let next_i = revision_i64(next)?;
@@ -128,9 +207,19 @@ pub(crate) fn admit(
         .execute(
             "UPDATE character_leases
              SET character_id = $2, generation = $3,
-                 expires_at = clock_timestamp() + make_interval(secs => $4)
-             WHERE owner_login = $1 AND expires_at <= clock_timestamp()",
-            &[&login.as_str(), &raw.as_slice(), &next_i, &secs],
+                 expires_at = clock_timestamp() + make_interval(secs => $4),
+                 continuity = 'live',
+                 holder_process_id = $5
+             WHERE owner_login = $1
+               AND expires_at <= clock_timestamp()
+               AND continuity = 'settled'",
+            &[
+                &login.as_str(),
+                &raw.as_slice(),
+                &next_i,
+                &secs,
+                &holder_process_id,
+            ],
         )
         .map_err(map_sql)?;
     if updated != 1 {
@@ -150,23 +239,28 @@ pub(crate) fn admit(
 pub(crate) fn supersede(
     tx: &mut Transaction<'_>,
     authority: &LeaseAuthority,
+    holder_process_id: &str,
     barrier: &mut Option<LeaseBarrier>,
 ) -> Result<(LeaseAuthority, OwnedRestore), PersistError> {
+    validate_holder_process_id(holder_process_id)?;
     if !lock_owned(tx, &authority.login, authority.character_id)? {
         return Err(PersistError::LeaseLost);
     }
     let existing = lock_lease(tx, &authority.login)?;
     pause(barrier);
-    let Some((character_id, generation)) = existing else {
+    let Some(row) = existing else {
         return Err(PersistError::LeaseLost);
     };
-    if character_id != authority.character_id || generation != authority.generation {
+    if row.character_id != authority.character_id || row.generation != authority.generation {
+        return Err(PersistError::LeaseLost);
+    }
+    if row.continuity != ContinuityState::Live {
         return Err(PersistError::LeaseLost);
     }
     if lease_expired(tx, &authority.login)? {
         return Err(PersistError::LeaseLost);
     }
-    let next = generation.checked_add(1).ok_or_else(|| {
+    let next = row.generation.checked_add(1).ok_or_else(|| {
         PersistError::integrity(db_path(), "character lease generation exhausted")
     })?;
     let secs = expiry_secs(CHARACTER_LEASE_EXPIRY)?;
@@ -175,15 +269,19 @@ pub(crate) fn supersede(
         .execute(
             "UPDATE character_leases
              SET generation = $3,
-                 expires_at = clock_timestamp() + make_interval(secs => $4)
+                 expires_at = clock_timestamp() + make_interval(secs => $4),
+                 continuity = 'live',
+                 holder_process_id = $6
              WHERE owner_login = $1 AND character_id = $2 AND generation = $5
+               AND continuity = 'live'
                AND expires_at > clock_timestamp()",
             &[
                 &authority.login.as_str(),
                 &id_bytes(authority.character_id.raw()).as_slice(),
                 &next_i,
                 &secs,
-                &revision_i64(generation)?,
+                &revision_i64(row.generation)?,
+                &holder_process_id,
             ],
         )
         .map_err(map_sql)?;
@@ -214,6 +312,7 @@ pub(crate) fn renew(
             "UPDATE character_leases
              SET expires_at = clock_timestamp() + make_interval(secs => $4)
              WHERE owner_login = $1 AND character_id = $2 AND generation = $3
+               AND continuity = 'live'
                AND expires_at > clock_timestamp()",
             &[
                 &authority.login.as_str(),
@@ -230,6 +329,43 @@ pub(crate) fn renew(
     }
 }
 
+/// Extend a still-unresolved live lease owned by this process, even after expiry.
+/// Outage recovery only — not crash recovery and not ordinary admit.
+pub(crate) fn reclaim_outage_lease(
+    tx: &mut Transaction<'_>,
+    authority: &LeaseAuthority,
+    holder_process_id: &str,
+    barrier: &mut Option<LeaseBarrier>,
+) -> Result<(), PersistError> {
+    validate_holder_process_id(holder_process_id)?;
+    let _ = lock_lease(tx, &authority.login)?;
+    pause(barrier);
+    let secs = expiry_secs(CHARACTER_LEASE_EXPIRY)?;
+    let updated = tx
+        .execute(
+            "UPDATE character_leases
+             SET expires_at = clock_timestamp() + make_interval(secs => $4)
+             WHERE owner_login = $1 AND character_id = $2 AND generation = $3
+               AND continuity = 'live'
+               AND holder_process_id = $5",
+            &[
+                &authority.login.as_str(),
+                &id_bytes(authority.character_id.raw()).as_slice(),
+                &revision_i64(authority.generation)?,
+                &secs,
+                &holder_process_id,
+            ],
+        )
+        .map_err(map_sql)?;
+    if updated != 1 {
+        Err(PersistError::LeaseLost)
+    } else {
+        Ok(())
+    }
+}
+
+/// Clean settlement: mark settled and expire in place. Holding process only.
+/// Works while unexpired; callers reclaim first when the wall-clock lease lapsed.
 pub(crate) fn release(
     tx: &mut Transaction<'_>,
     authority: &LeaseAuthority,
@@ -242,8 +378,11 @@ pub(crate) fn release(
     let expired = tx
         .execute(
             "UPDATE character_leases
-             SET expires_at = clock_timestamp() - interval '1 second'
+             SET expires_at = clock_timestamp() - interval '1 second',
+                 continuity = 'settled',
+                 holder_process_id = NULL
              WHERE owner_login = $1 AND character_id = $2 AND generation = $3
+               AND continuity = 'live'
                AND expires_at > clock_timestamp()",
             &[
                 &authority.login.as_str(),
@@ -259,8 +398,177 @@ pub(crate) fn release(
     }
 }
 
+/// Operator crash recovery. Requires configured recovery token match and an
+/// exact holder fence. Ordinary ownership/login/expiry cannot authorize this.
+pub(crate) fn begin_crash_recovery(
+    tx: &mut Transaction<'_>,
+    request: &CrashRecoveryRequest,
+    configured_token: &str,
+    recovery_process_id: &str,
+    barrier: &mut Option<LeaseBarrier>,
+) -> Result<(RecoveryAuthority, OwnedRestore), PersistError> {
+    validate_holder_process_id(recovery_process_id)?;
+    validate_holder_process_id(&request.expected_holder_process_id)?;
+    if configured_token.is_empty()
+        || request.recovery_token.is_empty()
+        || configured_token != request.recovery_token
+    {
+        return Err(PersistError::conflict(
+            db_path(),
+            "crash recovery token rejected",
+        ));
+    }
+    if !lock_owned(tx, &request.login, request.character_id)? {
+        return Err(PersistError::conflict(
+            db_path(),
+            "crash recovery character is not owned by login",
+        ));
+    }
+    let existing = lock_lease(tx, &request.login)?;
+    pause(barrier);
+    let Some(row) = existing else {
+        return Err(PersistError::conflict(
+            db_path(),
+            "crash recovery requires an unresolved lease row",
+        ));
+    };
+    if row.character_id != request.character_id {
+        return Err(PersistError::conflict(
+            db_path(),
+            "crash recovery character does not match lease row",
+        ));
+    }
+    let holder = row.holder_process_id.as_deref().unwrap_or("");
+    if holder != request.expected_holder_process_id {
+        return Err(PersistError::conflict(
+            db_path(),
+            "crash recovery holder fence mismatch",
+        ));
+    }
+    let expired = lease_expired(tx, &request.login)?;
+    match row.continuity {
+        ContinuityState::Live if expired => {}
+        ContinuityState::Recovering if expired => {}
+        ContinuityState::Live | ContinuityState::Recovering => {
+            return Err(PersistError::conflict(
+                db_path(),
+                "crash recovery refused while recovery/live lease is still unexpired",
+            ));
+        }
+        ContinuityState::Settled => {
+            return Err(PersistError::conflict(
+                db_path(),
+                "crash recovery refused for settled continuity",
+            ));
+        }
+    }
+    let next = row.generation.checked_add(1).ok_or_else(|| {
+        PersistError::integrity(db_path(), "character lease generation exhausted")
+    })?;
+    let secs = expiry_secs(CHARACTER_LEASE_EXPIRY)?;
+    let next_i = revision_i64(next)?;
+    let updated = tx
+        .execute(
+            "UPDATE character_leases
+             SET generation = $3,
+                 expires_at = clock_timestamp() + make_interval(secs => $4),
+                 continuity = 'recovering',
+                 holder_process_id = $5
+             WHERE owner_login = $1 AND character_id = $2 AND generation = $6
+               AND continuity IN ('live', 'recovering')
+               AND holder_process_id = $7
+               AND expires_at <= clock_timestamp()",
+            &[
+                &request.login.as_str(),
+                &id_bytes(request.character_id.raw()).as_slice(),
+                &next_i,
+                &secs,
+                &recovery_process_id,
+                &revision_i64(row.generation)?,
+                &request.expected_holder_process_id.as_str(),
+            ],
+        )
+        .map_err(map_sql)?;
+    if updated != 1 {
+        return Err(PersistError::LeaseLost);
+    }
+    let restore = load_restore(tx, request.character_id)?;
+    Ok((
+        RecoveryAuthority {
+            login: request.login.clone(),
+            character_id: request.character_id,
+            generation: next,
+        },
+        restore,
+    ))
+}
+
+/// Confirm crash-recovery settlement. Clears unresolved continuity only.
+/// Does not grant ordinary gameplay authority.
+pub(crate) fn finish_crash_recovery_settlement(
+    tx: &mut Transaction<'_>,
+    authority: &RecoveryAuthority,
+    barrier: &mut Option<LeaseBarrier>,
+) -> Result<(), PersistError> {
+    let _ = lock_lease(tx, &authority.login)?;
+    pause(barrier);
+    let updated = tx
+        .execute(
+            "UPDATE character_leases
+             SET expires_at = clock_timestamp() - interval '1 second',
+                 continuity = 'settled',
+                 holder_process_id = NULL
+             WHERE owner_login = $1 AND character_id = $2 AND generation = $3
+               AND continuity = 'recovering'
+               AND expires_at > clock_timestamp()",
+            &[
+                &authority.login.as_str(),
+                &id_bytes(authority.character_id.raw()).as_slice(),
+                &revision_i64(authority.generation)?,
+            ],
+        )
+        .map_err(map_sql)?;
+    if updated != 1 {
+        Err(PersistError::LeaseLost)
+    } else {
+        Ok(())
+    }
+}
+
+/// Renew a recovering lease for settlement retries. Not ordinary gameplay.
+pub(crate) fn renew_recovery_lease(
+    tx: &mut Transaction<'_>,
+    authority: &RecoveryAuthority,
+    barrier: &mut Option<LeaseBarrier>,
+) -> Result<(), PersistError> {
+    let _ = lock_lease(tx, &authority.login)?;
+    pause(barrier);
+    let secs = expiry_secs(CHARACTER_LEASE_EXPIRY)?;
+    let updated = tx
+        .execute(
+            "UPDATE character_leases
+             SET expires_at = clock_timestamp() + make_interval(secs => $4)
+             WHERE owner_login = $1 AND character_id = $2 AND generation = $3
+               AND continuity = 'recovering'
+               AND expires_at > clock_timestamp()",
+            &[
+                &authority.login.as_str(),
+                &id_bytes(authority.character_id.raw()).as_slice(),
+                &revision_i64(authority.generation)?,
+                &secs,
+            ],
+        )
+        .map_err(map_sql)?;
+    if updated != 1 {
+        Err(PersistError::LeaseLost)
+    } else {
+        Ok(())
+    }
+}
+
 /// The lease row is locked by the caller before this check. The comparison
 /// uses `clock_timestamp()` so a lock wait cannot extend an expired lease.
+/// Ordinary gameplay and economic writes require `continuity = live`.
 pub(crate) fn assert_live_lease(
     tx: &mut Transaction<'_>,
     authority: &LeaseAuthority,
@@ -268,10 +576,13 @@ pub(crate) fn assert_live_lease(
 ) -> Result<(), PersistError> {
     let existing = lock_lease(tx, &authority.login)?;
     pause(barrier);
-    let Some((character_id, generation)) = existing else {
+    let Some(row) = existing else {
         return Err(PersistError::LeaseLost);
     };
-    if character_id != authority.character_id || generation != authority.generation {
+    if row.character_id != authority.character_id || row.generation != authority.generation {
+        return Err(PersistError::LeaseLost);
+    }
+    if row.continuity != ContinuityState::Live {
         return Err(PersistError::LeaseLost);
     }
     if lease_expired(tx, &authority.login)? {
@@ -279,6 +590,62 @@ pub(crate) fn assert_live_lease(
     } else {
         Ok(())
     }
+}
+
+/// Settlement-only writes under crash-recovery authority.
+pub(crate) fn assert_recovery_lease(
+    tx: &mut Transaction<'_>,
+    authority: &RecoveryAuthority,
+    barrier: &mut Option<LeaseBarrier>,
+) -> Result<(), PersistError> {
+    let existing = lock_lease(tx, &authority.login)?;
+    pause(barrier);
+    let Some(row) = existing else {
+        return Err(PersistError::LeaseLost);
+    };
+    if row.character_id != authority.character_id || row.generation != authority.generation {
+        return Err(PersistError::LeaseLost);
+    }
+    if row.continuity != ContinuityState::Recovering {
+        return Err(PersistError::LeaseLost);
+    }
+    if lease_expired(tx, &authority.login)? {
+        Err(PersistError::LeaseLost)
+    } else {
+        Ok(())
+    }
+}
+
+pub(crate) fn list_unresolved_leases(
+    tx: &mut Transaction<'_>,
+) -> Result<Vec<UnresolvedLease>, PersistError> {
+    let rows = tx
+        .query(
+            "SELECT character_id, generation, continuity, holder_process_id,
+                    expires_at <= clock_timestamp()
+             FROM character_leases
+             WHERE continuity IN ('live', 'recovering')
+             ORDER BY owner_login",
+            &[],
+        )
+        .map_err(map_sql)?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let bytes: Vec<u8> = row.get(0);
+        let generation: i64 = row.get(1);
+        let continuity: String = row.get(2);
+        let holder: String = row.get(3);
+        let expired: bool = row.get(4);
+        out.push(UnresolvedLease {
+            character_id: CharacterId::from_raw(id_from_bytes(&bytes)?),
+            generation: u64::try_from(generation)
+                .map_err(|_| PersistError::integrity(db_path(), "lease generation is negative"))?,
+            continuity: ContinuityState::parse(&continuity)?,
+            holder_process_id: holder,
+            expired,
+        });
+    }
+    Ok(out)
 }
 
 pub(crate) fn claim_channel(
@@ -512,13 +879,21 @@ fn lock_owned(
     Ok(owner == login.as_str())
 }
 
+struct LeaseRow {
+    character_id: CharacterId,
+    generation: u64,
+    continuity: ContinuityState,
+    holder_process_id: Option<String>,
+}
+
 fn lock_lease(
     tx: &mut Transaction<'_>,
     login: &DevLogin,
-) -> Result<Option<(CharacterId, u64)>, PersistError> {
+) -> Result<Option<LeaseRow>, PersistError> {
     let row = tx
         .query_opt(
-            "SELECT character_id, generation FROM character_leases WHERE owner_login = $1 FOR UPDATE",
+            "SELECT character_id, generation, continuity, holder_process_id
+             FROM character_leases WHERE owner_login = $1 FOR UPDATE",
             &[&login.as_str()],
         )
         .map_err(map_sql)?;
@@ -527,11 +902,15 @@ fn lock_lease(
     };
     let bytes: Vec<u8> = row.get(0);
     let generation: i64 = row.get(1);
-    Ok(Some((
-        CharacterId::from_raw(id_from_bytes(&bytes)?),
-        u64::try_from(generation)
+    let continuity: String = row.get(2);
+    let holder: Option<String> = row.get(3);
+    Ok(Some(LeaseRow {
+        character_id: CharacterId::from_raw(id_from_bytes(&bytes)?),
+        generation: u64::try_from(generation)
             .map_err(|_| PersistError::integrity(db_path(), "lease generation is negative"))?,
-    )))
+        continuity: ContinuityState::parse(&continuity)?,
+        holder_process_id: holder,
+    }))
 }
 
 fn lease_expired(tx: &mut Transaction<'_>, login: &DevLogin) -> Result<bool, PersistError> {
@@ -551,19 +930,48 @@ fn insert_lease(
     character_id: CharacterId,
     generation: i64,
     secs: f64,
+    holder_process_id: &str,
 ) -> Result<(), PersistError> {
     tx.execute(
-        "INSERT INTO character_leases (owner_login, character_id, generation, expires_at)
-         VALUES ($1, $2, $3, clock_timestamp() + make_interval(secs => $4))",
+        "INSERT INTO character_leases
+            (owner_login, character_id, generation, expires_at, continuity, holder_process_id)
+         VALUES ($1, $2, $3, clock_timestamp() + make_interval(secs => $4), 'live', $5)",
         &[
             &login.as_str(),
             &id_bytes(character_id.raw()).as_slice(),
             &generation,
             &secs,
+            &holder_process_id,
         ],
     )
     .map_err(map_sql)?;
     Ok(())
+}
+
+fn validate_holder_process_id(id: &str) -> Result<(), PersistError> {
+    let ok = (1..=128).contains(&id.len())
+        && id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | ':'));
+    if ok {
+        Ok(())
+    } else {
+        Err(PersistError::integrity(
+            db_path(),
+            "holder process id must be 1..=128 ASCII letters, digits, or _-.:",
+        ))
+    }
+}
+
+/// Stable-enough process identity for continuity fencing. Not a secret.
+pub fn new_server_process_id() -> String {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("sp-{}-{}-{}", std::process::id(), millis, n)
 }
 
 pub(crate) fn load_restore(

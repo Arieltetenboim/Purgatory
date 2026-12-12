@@ -513,6 +513,16 @@ async fn activate_owned_character(
         .map_err(|_| R::StorageFailure)?;
     let (owned, authority, deadline) = match admission {
         SessionAdmission::NotOwned => return Err(R::NotOwned),
+        SessionAdmission::Unresolved(row) => {
+            eprintln!(
+                "PURGATORY persist admit refused unresolved continuity character={} continuity={:?} holder={} expired={}",
+                row.character_id.raw(),
+                row.continuity,
+                row.holder_process_id,
+                row.expired
+            );
+            return Err(R::Occupied);
+        }
         SessionAdmission::Held => {
             let stopped = tx
                 .stop_for_reconnect(character_id)

@@ -203,9 +203,20 @@ the durable transaction foundation.
   logout, reconnect, character switch, and clean restart, continue expiring
   offline, and stay live across ordinary respawn and map/channel transitions.
   Final handoff stages cooldowns under the live lease before the character
-  snapshot and releases only after an applied snapshot; lease expiry after a
-  failed or ignored-stale final save must not observe a cooldown reset when
-  staging succeeded. Abrupt process-crash cooldown durability is not required.
+  snapshot and releases only after an applied snapshot that settles continuity.
+  Ability cooldown continuity uses admission-time unresolved markers on
+  `character_leases` (migration `0006`, ADR-0075): ordinary admit sets
+  `continuity=live` with a `holder_process_id` before gameplay authority;
+  clean settlement sets `settled`; natural lease expiry does not clear
+  unresolved continuity and does not authorize ordinary admit. Same-process
+  outage recovery reclaims the live lease and settles process-local
+  `PendingHandoff` absolute deadlines. Crash recovery requires operator
+  `PURGATORY_CRASH_RECOVERY_TOKEN` plus an exact holder fence and yields
+  settlement-only `recovering` authority. Startup lists unresolved sessions
+  and must not auto-clear them. Abrupt process-crash may lose unstaged
+  cooldowns; committed economic state remains protected. See
+  [`PHASE_12_C7R_COOLDOWN_CONTINUITY.md`](PHASE_12_C7R_COOLDOWN_CONTINUITY.md)
+  and [`SERVER_ADMINISTRATION_ROADMAP.md`](SERVER_ADMINISTRATION_ROADMAP.md).
   This is not by itself a Phase 12 exit.
 - Measure connection limits, transaction latency, restart cleanup and restore
   time on the intended development workload; do not infer international

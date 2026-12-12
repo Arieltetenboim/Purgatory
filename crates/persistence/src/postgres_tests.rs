@@ -1157,10 +1157,29 @@ fn one_user_has_one_live_character_across_connections() {
         let (beta_lease, _) = granted(other.admit(&alice, beta.character_id).unwrap());
         assert_eq!(beta_lease.character_id, beta.character_id);
         assert!(beta_lease.generation > alpha_lease.generation);
+        let crashed_holder = other
+            .server_process_id()
+            .expect("postgres process id")
+            .to_string();
         other.expire_lease_for_test(&alice).unwrap();
-        let (after_expiry, _) = granted(holder.admit(&alice, alpha.character_id).unwrap());
-        assert_eq!(after_expiry.character_id, alpha.character_id);
-        assert!(after_expiry.generation > beta_lease.generation);
+        assert!(matches!(
+            holder.admit(&alice, alpha.character_id).unwrap(),
+            SessionAdmission::Unresolved(_)
+        ));
+        // Recover the unresolved beta row first; expiry alone cannot free the login.
+        holder.set_crash_recovery_token_for_test("test-recovery-token");
+        let (recovery, _) = holder
+            .begin_crash_recovery(&crate::CrashRecoveryRequest {
+                login: alice.clone(),
+                character_id: beta.character_id,
+                expected_holder_process_id: crashed_holder,
+                recovery_token: "test-recovery-token".into(),
+            })
+            .unwrap();
+        holder.finish_crash_recovery_settlement(&recovery).unwrap();
+        let (after_recovery, _) = granted(holder.admit(&alice, alpha.character_id).unwrap());
+        assert_eq!(after_recovery.character_id, alpha.character_id);
+        assert!(after_recovery.generation > beta_lease.generation);
     });
 }
 
@@ -1735,7 +1754,26 @@ fn process_exit_leaves_a_committed_lease_until_expiry() {
             survivor.admit(&alice, entry.character_id).unwrap(),
             SessionAdmission::Held
         ));
+        let unresolved = survivor.list_unresolved_leases().unwrap();
+        assert_eq!(unresolved.len(), 1);
+        let holder = unresolved[0].holder_process_id.clone();
         survivor.expire_lease_for_test(&alice).unwrap();
+        assert!(matches!(
+            survivor.admit(&alice, entry.character_id).unwrap(),
+            SessionAdmission::Unresolved(_)
+        ));
+        survivor.set_crash_recovery_token_for_test("test-recovery-token");
+        let (recovery, _) = survivor
+            .begin_crash_recovery(&crate::CrashRecoveryRequest {
+                login: alice.clone(),
+                character_id: entry.character_id,
+                expected_holder_process_id: holder,
+                recovery_token: "test-recovery-token".into(),
+            })
+            .unwrap();
+        survivor
+            .finish_crash_recovery_settlement(&recovery)
+            .unwrap();
         let (lease, _) = granted(survivor.admit(&alice, entry.character_id).unwrap());
         assert!(lease.generation > 1);
     });
@@ -1791,6 +1829,10 @@ fn randomized_lease_steps_keep_one_authority() {
                         }
                         SessionAdmission::Held => {
                             assert!(authority.is_some());
+                        }
+                        SessionAdmission::Unresolved(_) => {
+                            // Expiry without settlement blocks ordinary admit.
+                            authority = None;
                         }
                         SessionAdmission::NotOwned => panic!("owned character was refused"),
                         SessionAdmission::Granted {
