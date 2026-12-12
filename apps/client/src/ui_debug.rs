@@ -16,7 +16,7 @@ use crate::ui_controls::{
     PROGRESS_FILL_INSET, TooltipContent, UiButton, UiButtonSkin, UiButtonVisual, UiCheckbox,
     UiCheckboxSkin, UiPointerOutcome, UiRadioGroup, UiRadioOutcome, UiRadioSkin, UiScrollGeometry,
     UiScrollbar, UiSlider, UiSliderGeometry, UiSliderOutcome, UiSliderSkin, UiSlotVisual,
-    UiTabSkin, UiTabVisual, UiTextInput, UiTextMetrics, UiTextNav, compose_progress_bar,
+    UiTabSkin, UiTabVisual, UiTextMetrics, UiTextNav, compose_progress_bar,
     notification_badge_label, notification_badge_scale, scroll_geometry, scroll_max_offset,
     scroll_offset_after_wheel, scroll_rows_from_wheel, slider_geometry, slot_visual, tab_visual,
     visible_row_indices,
@@ -26,12 +26,17 @@ use crate::ui_panel::{
     compose_nine_slice_with_borders, compose_stretched_quad, compose_v2_text_button,
     load_v2_text_buttons,
 };
+use crate::ui_textbox::{
+    UiTextBoxDraw, UiTextBoxIcons, UiTextBoxProfile, UiTextBoxSkin, UiTextBoxState, UiTextBoxStyle,
+    UiTextEditPolicy, UiTextKeyOutcome, UiTextMode, draw_textbox, load_textbox_icons,
+    load_textbox_skin, textbox_local_x, textbox_metrics,
+};
 use crate::ui_v2::{
     UiV2Catalog, UiV2Image, UiV2NineSlice, load_ui_v2_catalog, load_ui_v2_image,
     load_ui_v2_nine_slice, load_ui_v2_state_family,
 };
 
-const UI_DEBUG_WINDOW_UNITS: [f32; 2] = [560.0, 460.0];
+const UI_DEBUG_WINDOW_UNITS: [f32; 2] = [560.0, 640.0];
 const HEADER_INSET_X: f32 = 10.0;
 const HEADER_TOP: f32 = 6.0;
 const HEADER_HEIGHT: f32 = 32.0;
@@ -87,8 +92,11 @@ const MP_SAMPLE: f32 = 0.40;
 const EXP_SAMPLE: f32 = 0.82;
 const INPUT_WIDTH: f32 = 320.0;
 /// Authored chat-field height. The white edit surface sits inside its 10 px border.
+#[allow(dead_code)]
 const INPUT_HEIGHT: f32 = 40.0;
+#[allow(dead_code)]
 const INPUT_TEXT_PAD: f32 = 6.0;
+#[allow(dead_code)]
 const INPUT_FILL: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
 const SCROLL_ITEMS: usize = 24;
 const SCROLL_VISIBLE: usize = 6;
@@ -116,6 +124,7 @@ const TOOLTIP_ITEM_TITLE: [f32; 4] = [0.93, 0.72, 0.28, 1.0];
 const TOOLTIP_DIVIDER_HEIGHT: f32 = 8.0;
 const SELECTION_FILL: [f32; 4] = [0.62, 0.78, 0.95, 0.55];
 const NOTIFICATION_PULSE_MS: u32 = 180;
+#[allow(dead_code)]
 const CHAT_BORDER: [f32; 4] = [10.0, 10.0, 10.0, 10.0];
 const SCROLL_TRACK_BORDER: [f32; 4] = [8.0, 10.0, 8.0, 10.0];
 const TOOLTIP_BORDER: [f32; 4] = [14.0, 14.0, 14.0, 18.0];
@@ -182,6 +191,16 @@ struct UiDebugState {
     radio: UiDebugRadio,
     hp_value: f32,
     input_text: String,
+    password_text: String,
+    integer_text: String,
+    decimal_text: String,
+    gameplay_text: String,
+    setting_text: String,
+    long_text: String,
+    readonly_text: String,
+    disabled_text: String,
+    invalid_text: String,
+    commit_log: String,
     scroll_offset: usize,
     section_open: bool,
     selected_slot: usize,
@@ -200,6 +219,17 @@ impl Default for UiDebugState {
             radio: UiDebugRadio::Medium,
             hp_value: HP_INITIAL,
             input_text: "Hello world".to_owned(),
+            password_text: "synth-pass".to_owned(),
+            integer_text: "42".to_owned(),
+            decimal_text: "3.14".to_owned(),
+            gameplay_text: "qty".to_owned(),
+            setting_text: "name".to_owned(),
+            long_text: "The quick brown fox jumps over the lazy dog repeatedly for scroll"
+                .to_owned(),
+            readonly_text: "read-only".to_owned(),
+            disabled_text: "disabled".to_owned(),
+            invalid_text: "bad!".to_owned(),
+            commit_log: String::new(),
             scroll_offset: 0,
             section_open: false,
             selected_slot: 2,
@@ -249,7 +279,12 @@ pub(crate) struct UiDebugAssets {
     status_mp: UiV2NineSlice,
     status_exp: UiV2NineSlice,
     gear: SpriteTextureId,
+    #[allow(dead_code)]
     chat_input: UiV2NineSlice,
+    textbox_ui: UiTextBoxSkin,
+    textbox_gameplay: UiTextBoxSkin,
+    textbox_setting: UiTextBoxSkin,
+    textbox_icons: UiTextBoxIcons,
     scroll_track: UiV2NineSlice,
     scroll_thumbs: [SpriteTextureId; 4],
     scroll_up: [SpriteTextureId; 3],
@@ -344,6 +379,10 @@ impl UiDebugAssets {
         let status_exp = load_ui_v2_nine_slice(&mut loader, &catalog, "status_exp_fill_9slice")?;
         let gear = load_ui_v2_image(&mut loader, &catalog, "icon_gear")?.texture;
         let chat_input = load_ui_v2_nine_slice(&mut loader, &catalog, "chat_input_9slice")?;
+        let textbox_ui = load_textbox_skin(&mut loader, &catalog, UiTextBoxStyle::Ui)?;
+        let textbox_gameplay = load_textbox_skin(&mut loader, &catalog, UiTextBoxStyle::Gameplay)?;
+        let textbox_setting = load_textbox_skin(&mut loader, &catalog, UiTextBoxStyle::Setting)?;
+        let textbox_icons = load_textbox_icons(&mut loader, &catalog)?;
         let scroll_track =
             load_ui_v2_nine_slice(&mut loader, &catalog, "scrollbar_track_vertical_9slice")?;
         let scroll_thumbs = image_textures(family(
@@ -421,6 +460,10 @@ impl UiDebugAssets {
             status_exp,
             gear,
             chat_input,
+            textbox_ui,
+            textbox_gameplay,
+            textbox_setting,
+            textbox_icons,
             scroll_track,
             scroll_thumbs,
             scroll_up,
@@ -484,7 +527,16 @@ pub(crate) struct UiDebugWindow {
     disabled_checkbox: UiCheckbox,
     radios: UiRadioGroup,
     hp_slider: UiSlider,
-    text_input: UiTextInput,
+    ui_text: UiTextBoxState,
+    password: UiTextBoxState,
+    integer: UiTextBoxState,
+    decimal: UiTextBoxState,
+    gameplay: UiTextBoxState,
+    setting: UiTextBoxState,
+    long_field: UiTextBoxState,
+    readonly_field: UiTextBoxState,
+    disabled_field: UiTextBoxState,
+    invalid_field: UiTextBoxState,
     scrollbar: UiScrollbar,
     scroll_up: UiButton,
     scroll_down: UiButton,
@@ -515,7 +567,16 @@ impl UiDebugWindow {
             disabled_checkbox: UiCheckbox::default(),
             radios: UiRadioGroup::default(),
             hp_slider: UiSlider::default(),
-            text_input: UiTextInput::default(),
+            ui_text: UiTextBoxState::default(),
+            password: UiTextBoxState::default(),
+            integer: UiTextBoxState::default(),
+            decimal: UiTextBoxState::default(),
+            gameplay: UiTextBoxState::default(),
+            setting: UiTextBoxState::default(),
+            long_field: UiTextBoxState::default(),
+            readonly_field: UiTextBoxState::default(),
+            disabled_field: UiTextBoxState::default(),
+            invalid_field: UiTextBoxState::default(),
             scrollbar: UiScrollbar::default(),
             scroll_up: UiButton::default(),
             scroll_down: UiButton::default(),
@@ -543,16 +604,160 @@ impl UiDebugWindow {
         self.cancel_pointer_interaction();
     }
 
+    fn any_textbox_focused(&self) -> bool {
+        self.ui_text.is_focused()
+            || self.password.is_focused()
+            || self.integer.is_focused()
+            || self.decimal.is_focused()
+            || self.gameplay.is_focused()
+            || self.setting.is_focused()
+            || self.long_field.is_focused()
+            || self.readonly_field.is_focused()
+            || self.disabled_field.is_focused()
+            || self.invalid_field.is_focused()
+    }
+
     pub(crate) fn wants_text_keyboard(&self) -> bool {
         text_input_owns_keyboard(
             self.is_visible(),
             self.tabs.selected_index() == INPUT_PAGE,
-            self.text_input.is_focused(),
+            self.any_textbox_focused(),
         )
     }
 
     pub(crate) fn blur_text_input(&mut self) {
-        self.text_input.blur();
+        self.blur_all_textboxes();
+    }
+
+    fn blur_all_textboxes(&mut self) {
+        self.ui_text.blur();
+        self.password.blur();
+        self.integer.blur();
+        self.decimal.blur();
+        self.gameplay.blur();
+        self.setting.blur();
+        self.long_field.blur();
+        self.readonly_field.blur();
+        self.disabled_field.blur();
+        self.invalid_field.blur();
+    }
+
+    fn focused_textbox_index(&self) -> Option<usize> {
+        [
+            self.ui_text.is_focused(),
+            self.password.is_focused(),
+            self.integer.is_focused(),
+            self.decimal.is_focused(),
+            self.gameplay.is_focused(),
+            self.setting.is_focused(),
+            self.long_field.is_focused(),
+            self.readonly_field.is_focused(),
+            self.disabled_field.is_focused(),
+            self.invalid_field.is_focused(),
+        ]
+        .into_iter()
+        .position(|focused| focused)
+    }
+
+    fn focus_textbox_index(&mut self, mut index: usize) {
+        if index == 8 {
+            index = 9; // skip disabled
+        }
+        self.blur_all_textboxes();
+        let now = Instant::now();
+        let metrics = input_metrics(1.0);
+        match index {
+            0 => {
+                let _ = self.ui_text.apply_press(
+                    true,
+                    0.0,
+                    &self.state.input_text,
+                    metrics,
+                    showcase_policy(0),
+                    now,
+                );
+            }
+            1 => {
+                let _ = self.password.apply_press(
+                    true,
+                    0.0,
+                    &self.state.password_text,
+                    metrics,
+                    showcase_policy(1),
+                    now,
+                );
+            }
+            2 => {
+                let _ = self.integer.apply_press(
+                    true,
+                    0.0,
+                    &self.state.integer_text,
+                    metrics,
+                    showcase_policy(2),
+                    now,
+                );
+            }
+            3 => {
+                let _ = self.decimal.apply_press(
+                    true,
+                    0.0,
+                    &self.state.decimal_text,
+                    metrics,
+                    showcase_policy(3),
+                    now,
+                );
+            }
+            4 => {
+                let _ = self.gameplay.apply_press(
+                    true,
+                    0.0,
+                    &self.state.gameplay_text,
+                    metrics,
+                    showcase_policy(4),
+                    now,
+                );
+            }
+            5 => {
+                let _ = self.setting.apply_press(
+                    true,
+                    0.0,
+                    &self.state.setting_text,
+                    metrics,
+                    showcase_policy(5),
+                    now,
+                );
+            }
+            6 => {
+                let _ = self.long_field.apply_press(
+                    true,
+                    0.0,
+                    &self.state.long_text,
+                    metrics,
+                    showcase_policy(6),
+                    now,
+                );
+            }
+            7 => {
+                let _ = self.readonly_field.apply_press(
+                    true,
+                    0.0,
+                    &self.state.readonly_text,
+                    metrics,
+                    showcase_policy(7),
+                    now,
+                );
+            }
+            _ => {
+                let _ = self.invalid_field.apply_press(
+                    true,
+                    0.0,
+                    &self.state.invalid_text,
+                    metrics,
+                    showcase_policy(9),
+                    now,
+                );
+            }
+        }
     }
 
     pub(crate) fn apply_text_key(
@@ -562,18 +767,155 @@ impl UiDebugWindow {
         repeat: bool,
         nav: UiTextNav,
         scale: f32,
+        clipboard: Option<&mut dyn crate::platform_clipboard::UiClipboard>,
     ) -> bool {
         if !self.wants_text_keyboard() {
             return false;
         }
-        self.text_input.apply_key(
-            &mut self.state.input_text,
-            key,
-            text,
-            repeat,
-            nav,
-            input_metrics(scale),
-        )
+        let Some(index) = self.focused_textbox_index() else {
+            return false;
+        };
+        let metrics = input_metrics(scale);
+        let policy = showcase_policy(index);
+        let outcome = match index {
+            0 => self.ui_text.apply_key(
+                &mut self.state.input_text,
+                key,
+                text,
+                repeat,
+                nav,
+                metrics,
+                policy,
+                clipboard,
+            ),
+            1 => self.password.apply_key(
+                &mut self.state.password_text,
+                key,
+                text,
+                repeat,
+                nav,
+                metrics,
+                policy,
+                clipboard,
+            ),
+            2 => self.integer.apply_key(
+                &mut self.state.integer_text,
+                key,
+                text,
+                repeat,
+                nav,
+                metrics,
+                policy,
+                clipboard,
+            ),
+            3 => self.decimal.apply_key(
+                &mut self.state.decimal_text,
+                key,
+                text,
+                repeat,
+                nav,
+                metrics,
+                policy,
+                clipboard,
+            ),
+            4 => self.gameplay.apply_key(
+                &mut self.state.gameplay_text,
+                key,
+                text,
+                repeat,
+                nav,
+                metrics,
+                policy,
+                clipboard,
+            ),
+            5 => self.setting.apply_key(
+                &mut self.state.setting_text,
+                key,
+                text,
+                repeat,
+                nav,
+                metrics,
+                policy,
+                clipboard,
+            ),
+            6 => self.long_field.apply_key(
+                &mut self.state.long_text,
+                key,
+                text,
+                repeat,
+                nav,
+                metrics,
+                policy,
+                None,
+            ),
+            7 => self.readonly_field.apply_key(
+                &mut self.state.readonly_text,
+                key,
+                text,
+                repeat,
+                nav,
+                metrics,
+                policy,
+                None,
+            ),
+            8 => self.disabled_field.apply_key(
+                &mut self.state.disabled_text,
+                key,
+                text,
+                repeat,
+                nav,
+                metrics,
+                policy,
+                None,
+            ),
+            _ => self.invalid_field.apply_key(
+                &mut self.state.invalid_text,
+                key,
+                text,
+                repeat,
+                nav,
+                metrics,
+                policy,
+                None,
+            ),
+        };
+        match outcome {
+            UiTextKeyOutcome::Ignored => false,
+            UiTextKeyOutcome::Handled | UiTextKeyOutcome::Cancel => true,
+            UiTextKeyOutcome::Commit => {
+                let value = match index {
+                    0 => self.state.input_text.clone(),
+                    1 => self.state.password_text.clone(),
+                    2 => self.state.integer_text.clone(),
+                    3 => self.state.decimal_text.clone(),
+                    4 => self.state.gameplay_text.clone(),
+                    5 => self.state.setting_text.clone(),
+                    6 => self.state.long_text.clone(),
+                    7 => self.state.readonly_text.clone(),
+                    8 => self.state.disabled_text.clone(),
+                    _ => self.state.invalid_text.clone(),
+                };
+                self.state.commit_log = format!("commit:{value}");
+                self.blur_all_textboxes();
+                true
+            }
+            UiTextKeyOutcome::FocusNext => {
+                let mut next = (index + 1) % 10;
+                if next == 8 {
+                    next = 9;
+                }
+                self.focus_textbox_index(next);
+                true
+            }
+            UiTextKeyOutcome::FocusPrev => {
+                let mut prev = (index + 9) % 10;
+                if prev == 8 {
+                    prev = 7;
+                }
+                self.focus_textbox_index(prev);
+                true
+            }
+        }
     }
 
     pub(crate) fn take_event(&mut self) -> Option<UiDebugEvent> {
@@ -647,21 +989,85 @@ impl UiDebugWindow {
                 Err(_) => false,
             };
         }
-        if self.text_input.is_dragging() && self.tabs.selected_index() == INPUT_PAGE {
+        if self.tabs.selected_index() == INPUT_PAGE {
             let Ok(Some(layout)) = self.layout(viewport, pixels_per_unit) else {
-                self.text_input.end_drag();
+                self.ui_text.end_drag();
+                self.password.end_drag();
+                self.integer.end_drag();
+                self.decimal.end_drag();
+                self.gameplay.end_drag();
+                self.setting.end_drag();
+                self.long_field.end_drag();
+                self.readonly_field.end_drag();
+                self.invalid_field.end_drag();
                 return false;
             };
-            return self.text_input.apply_drag(
-                input_local_x(
-                    cursor[0],
-                    layout.input.field,
-                    pixels_per_unit,
-                    self.text_input.scroll(),
-                ),
+            let scale = pixels_per_unit;
+            let try_drag =
+                |state: &mut UiTextBoxState, value: &str, bounds: ScreenRect, index: usize| {
+                    if !state.is_dragging() {
+                        return false;
+                    }
+                    let profile = match index {
+                        4 => UiTextBoxProfile::for_style(UiTextBoxStyle::Gameplay),
+                        5 => UiTextBoxProfile::for_style(UiTextBoxStyle::Setting),
+                        _ => UiTextBoxProfile::for_style(UiTextBoxStyle::Ui),
+                    };
+                    state.apply_drag(
+                        textbox_local_x(cursor[0], bounds, profile, scale, state.scroll()),
+                        value,
+                        textbox_metrics(profile, bounds, scale),
+                        showcase_policy(index),
+                    )
+                };
+            if try_drag(
+                &mut self.ui_text,
                 &self.state.input_text,
-                input_metrics(pixels_per_unit),
-            );
+                layout.input.field,
+                0,
+            ) || try_drag(
+                &mut self.password,
+                &self.state.password_text,
+                layout.input.password,
+                1,
+            ) || try_drag(
+                &mut self.integer,
+                &self.state.integer_text,
+                layout.input.integer,
+                2,
+            ) || try_drag(
+                &mut self.decimal,
+                &self.state.decimal_text,
+                layout.input.decimal,
+                3,
+            ) || try_drag(
+                &mut self.gameplay,
+                &self.state.gameplay_text,
+                layout.input.gameplay,
+                4,
+            ) || try_drag(
+                &mut self.setting,
+                &self.state.setting_text,
+                layout.input.setting,
+                5,
+            ) || try_drag(
+                &mut self.long_field,
+                &self.state.long_text,
+                layout.input.long_field,
+                6,
+            ) || try_drag(
+                &mut self.readonly_field,
+                &self.state.readonly_text,
+                layout.input.readonly_field,
+                7,
+            ) || try_drag(
+                &mut self.invalid_field,
+                &self.state.invalid_text,
+                layout.input.invalid_field,
+                9,
+            ) {
+                return true;
+            }
         }
         if self.scrollbar.is_dragging() {
             let Ok(Some(layout)) = self.layout(viewport, pixels_per_unit) else {
@@ -719,9 +1125,26 @@ impl UiDebugWindow {
                 return true;
             }
         }
-        if self.text_input.is_dragging() {
+        let any_drag = self.ui_text.is_dragging()
+            || self.password.is_dragging()
+            || self.integer.is_dragging()
+            || self.decimal.is_dragging()
+            || self.gameplay.is_dragging()
+            || self.setting.is_dragging()
+            || self.long_field.is_dragging()
+            || self.readonly_field.is_dragging()
+            || self.invalid_field.is_dragging();
+        if any_drag {
             if state == ElementState::Released || self.tabs.selected_index() != INPUT_PAGE {
-                self.text_input.end_drag();
+                self.ui_text.end_drag();
+                self.password.end_drag();
+                self.integer.end_drag();
+                self.decimal.end_drag();
+                self.gameplay.end_drag();
+                self.setting.end_drag();
+                self.long_field.end_drag();
+                self.readonly_field.end_drag();
+                self.invalid_field.end_drag();
             }
             if state == ElementState::Released {
                 return true;
@@ -762,7 +1185,7 @@ impl UiDebugWindow {
         self.disabled_checkbox.cancel();
         self.radios.cancel();
         self.hp_slider.cancel();
-        self.text_input.blur();
+        self.blur_all_textboxes();
         self.scrollbar.cancel();
         self.scroll_up.cancel();
         self.scroll_down.cancel();
@@ -786,7 +1209,7 @@ impl UiDebugWindow {
             self.section_button.cancel();
         }
         if page != INPUT_PAGE {
-            self.text_input.blur();
+            self.blur_all_textboxes();
         }
         if page != COMPOSITE_PAGE {
             self.slots.cancel();
@@ -1126,23 +1549,79 @@ impl UiDebugWindow {
             BASICS => self.press_controls(layout, cursor),
             VALUES => self.press_slider(layout, cursor, scale),
             INPUT_PAGE => {
-                let inside = inside(layout.input.field, cursor);
-                let local_x = cursor
-                    .map(|point| {
-                        input_local_x(
-                            point[0],
-                            layout.input.field,
-                            scale,
-                            self.text_input.scroll(),
+                let now = Instant::now();
+                let point = cursor;
+                // Password reveal toggle
+                if let Some(p) = point
+                    && layout.input.password_reveal.contains(p)
+                {
+                    self.password.toggle_password_reveal();
+                    return true;
+                }
+                let mut handled = false;
+                let press_one =
+                    |state: &mut UiTextBoxState, value: &str, bounds: ScreenRect, index: usize| {
+                        let profile = match index {
+                            4 => UiTextBoxProfile::for_style(UiTextBoxStyle::Gameplay),
+                            5 => UiTextBoxProfile::for_style(UiTextBoxStyle::Setting),
+                            _ => UiTextBoxProfile::for_style(UiTextBoxStyle::Ui),
+                        };
+                        let inside = inside(bounds, point);
+                        let local_x = point
+                            .map(|p| textbox_local_x(p[0], bounds, profile, scale, state.scroll()))
+                            .unwrap_or(0.0);
+                        state.apply_press(
+                            inside,
+                            local_x,
+                            value,
+                            textbox_metrics(profile, bounds, scale),
+                            showcase_policy(index),
+                            now,
                         )
-                    })
-                    .unwrap_or(0.0);
-                self.text_input.apply_press(
-                    inside,
-                    local_x,
-                    &self.state.input_text,
-                    input_metrics(scale),
-                )
+                    };
+                // Blur others when focusing one: apply in order; first hit wins after blur others.
+                let hits = [
+                    (0, layout.input.field),
+                    (1, layout.input.password),
+                    (2, layout.input.integer),
+                    (3, layout.input.decimal),
+                    (4, layout.input.gameplay),
+                    (5, layout.input.setting),
+                    (6, layout.input.long_field),
+                    (7, layout.input.readonly_field),
+                    (8, layout.input.disabled_field),
+                    (9, layout.input.invalid_field),
+                ];
+                if let Some((index, bounds)) = hits.into_iter().find(|(_, b)| inside(*b, point)) {
+                    self.blur_all_textboxes();
+                    handled = match index {
+                        0 => press_one(&mut self.ui_text, &self.state.input_text, bounds, 0),
+                        1 => press_one(&mut self.password, &self.state.password_text, bounds, 1),
+                        2 => press_one(&mut self.integer, &self.state.integer_text, bounds, 2),
+                        3 => press_one(&mut self.decimal, &self.state.decimal_text, bounds, 3),
+                        4 => press_one(&mut self.gameplay, &self.state.gameplay_text, bounds, 4),
+                        5 => press_one(&mut self.setting, &self.state.setting_text, bounds, 5),
+                        6 => press_one(&mut self.long_field, &self.state.long_text, bounds, 6),
+                        7 => press_one(
+                            &mut self.readonly_field,
+                            &self.state.readonly_text,
+                            bounds,
+                            7,
+                        ),
+                        8 => press_one(
+                            &mut self.disabled_field,
+                            &self.state.disabled_text,
+                            bounds,
+                            8,
+                        ),
+                        _ => {
+                            press_one(&mut self.invalid_field, &self.state.invalid_text, bounds, 9)
+                        }
+                    };
+                } else {
+                    self.blur_all_textboxes();
+                }
+                handled
             }
             CONTAINERS_PAGE => self.press_containers(layout, cursor),
             COMPOSITE_PAGE => self.press_composite(layout, cursor),
@@ -1655,7 +2134,16 @@ struct ValuesPlaces {
 
 struct InputPlaces {
     field: ScreenRect,
-    static_field: ScreenRect,
+    password: ScreenRect,
+    password_reveal: ScreenRect,
+    integer: ScreenRect,
+    decimal: ScreenRect,
+    gameplay: ScreenRect,
+    setting: ScreenRect,
+    long_field: ScreenRect,
+    readonly_field: ScreenRect,
+    disabled_field: ScreenRect,
+    invalid_field: ScreenRect,
     bottom: f32,
 }
 
@@ -1680,14 +2168,40 @@ struct CompositePlaces {
 }
 
 fn place_input(origin: [f32; 2], scale: f32) -> InputPlaces {
+    let ui_h = UiTextBoxProfile::for_style(UiTextBoxStyle::Ui).height;
+    let gp_h = UiTextBoxProfile::for_style(UiTextBoxStyle::Gameplay).height;
+    let st_h = UiTextBoxProfile::for_style(UiTextBoxStyle::Setting).height;
     let mut y = HEADING_HEIGHT + LINE_HEIGHT;
-    let field = unit_rect(origin, 0.0, y, INPUT_WIDTH, INPUT_HEIGHT, scale);
-    y += INPUT_HEIGHT + ROW_GAP + LINE_HEIGHT * 2.0 + SECTION_GAP + LINE_HEIGHT;
-    let static_field = unit_rect(origin, 0.0, y, INPUT_WIDTH, INPUT_HEIGHT, scale);
-    y += INPUT_HEIGHT;
+    let field = unit_rect(origin, 0.0, y, INPUT_WIDTH, ui_h, scale);
+    y += ui_h + ROW_GAP + LINE_HEIGHT;
+    let password = unit_rect(origin, 0.0, y, INPUT_WIDTH, ui_h, scale);
+    let password_reveal = unit_rect(origin, INPUT_WIDTH - 28.0, y + 8.0, 20.0, 20.0, scale);
+    y += ui_h + ROW_GAP + LINE_HEIGHT;
+    let integer = unit_rect(origin, 0.0, y, 150.0, ui_h, scale);
+    let decimal = unit_rect(origin, 170.0, y, 150.0, ui_h, scale);
+    y += ui_h + ROW_GAP + LINE_HEIGHT;
+    let gameplay = unit_rect(origin, 0.0, y, 150.0, gp_h, scale);
+    let setting = unit_rect(origin, 170.0, y, 150.0, st_h, scale);
+    y += gp_h.max(st_h) + ROW_GAP + LINE_HEIGHT;
+    let long_field = unit_rect(origin, 0.0, y, INPUT_WIDTH, ui_h, scale);
+    y += ui_h + ROW_GAP + LINE_HEIGHT;
+    let readonly_field = unit_rect(origin, 0.0, y, 150.0, ui_h, scale);
+    let disabled_field = unit_rect(origin, 170.0, y, 150.0, ui_h, scale);
+    y += ui_h + ROW_GAP + LINE_HEIGHT;
+    let invalid_field = unit_rect(origin, 0.0, y, INPUT_WIDTH, ui_h, scale);
+    y += ui_h + LINE_HEIGHT;
     InputPlaces {
         field,
-        static_field,
+        password,
+        password_reveal,
+        integer,
+        decimal,
+        gameplay,
+        setting,
+        long_field,
+        readonly_field,
+        disabled_field,
+        invalid_field,
         bottom: origin[1] + y * scale,
     }
 }
@@ -1892,6 +2406,7 @@ fn compose(
             &mut texts,
             window,
             layout,
+            cursor,
             scale,
         )?;
     } else if window.tabs.selected_index() == CONTAINERS_PAGE {
@@ -2292,88 +2807,211 @@ fn push_input(
     texts: &mut Vec<TextBlock>,
     window: &UiDebugWindow,
     layout: &DebugLayout,
+    cursor: Option<[f32; 2]>,
     scale: f32,
 ) -> Result<(), String> {
     let origin = content_origin(layout.inner, scale);
+    let now = Instant::now();
     texts.push(heading(
-        "TEXT INPUT",
+        "TEXTBOX V1",
         [layout.input.field.min[0], origin[1]],
     ));
-    texts.push(body_text(
-        "Name:",
-        [
-            layout.input.field.min[0],
-            layout.input.field.min[1] - LINE_HEIGHT * scale,
-        ],
-        80.0 * scale,
-        INK,
-    ));
-    push_slice(
-        quads,
-        layout.input.field,
-        &window.assets.chat_input,
-        CHAT_BORDER,
-        scale,
-    )?;
-    let interior = field_interior(layout.input.field, scale);
-    rects.push(UiRect {
-        min: interior.min,
-        max: interior.max,
-        color: INPUT_FILL,
-    });
-    push_field_editor(
+    let draw_one = |rects: &mut Vec<UiRect>,
+                    quads: &mut Vec<UiTexturedQuad>,
+                    texts: &mut Vec<TextBlock>,
+                    label: &str,
+                    bounds: ScreenRect,
+                    value: &str,
+                    placeholder: &str,
+                    state: &UiTextBoxState,
+                    skin: &UiTextBoxSkin,
+                    style: UiTextBoxStyle,
+                    policy: UiTextEditPolicy,
+                    show_reveal: bool|
+     -> Result<(), String> {
+        texts.push(body_text(
+            label,
+            [bounds.min[0], bounds.min[1] - LINE_HEIGHT * scale],
+            200.0 * scale,
+            INK,
+        ));
+        let profile = UiTextBoxProfile::for_style(style);
+        let out = draw_textbox(UiTextBoxDraw {
+            bounds,
+            skin,
+            profile,
+            value,
+            placeholder,
+            state,
+            policy,
+            hovered: inside(bounds, cursor),
+            scale,
+            now,
+            show_reveal,
+            icons: Some(&window.assets.textbox_icons),
+        })?;
+        quads.extend(out.quads);
+        rects.extend(out.rects);
+        texts.extend(out.texts);
+        Ok(())
+    };
+    draw_one(
         rects,
+        quads,
         texts,
-        &window.text_input,
-        &window.state.input_text,
+        "UI / Text",
         layout.input.field,
-        scale,
-    );
-    let count = window.state.input_text.chars().count();
-    texts.push(body_text(
-        &format!("Characters: {count}"),
-        [
-            layout.input.field.min[0],
-            layout.input.field.max[1] + ROW_GAP * scale,
-        ],
-        layout.input.field.width(),
-        INK,
-    ));
-    let focused = if window.text_input.is_focused() {
+        &window.state.input_text,
+        "Type here",
+        &window.ui_text,
+        &window.assets.textbox_ui,
+        UiTextBoxStyle::Ui,
+        showcase_policy(0),
+        false,
+    )?;
+    draw_one(
+        rects,
+        quads,
+        texts,
+        "Password",
+        layout.input.password,
+        &window.state.password_text,
+        "secret",
+        &window.password,
+        &window.assets.textbox_ui,
+        UiTextBoxStyle::Ui,
+        showcase_policy(1),
+        true,
+    )?;
+    draw_one(
+        rects,
+        quads,
+        texts,
+        "Integer",
+        layout.input.integer,
+        &window.state.integer_text,
+        "0",
+        &window.integer,
+        &window.assets.textbox_ui,
+        UiTextBoxStyle::Ui,
+        showcase_policy(2),
+        false,
+    )?;
+    draw_one(
+        rects,
+        quads,
+        texts,
+        "Decimal",
+        layout.input.decimal,
+        &window.state.decimal_text,
+        "0.0",
+        &window.decimal,
+        &window.assets.textbox_ui,
+        UiTextBoxStyle::Ui,
+        showcase_policy(3),
+        false,
+    )?;
+    draw_one(
+        rects,
+        quads,
+        texts,
+        "Gameplay",
+        layout.input.gameplay,
+        &window.state.gameplay_text,
+        "qty",
+        &window.gameplay,
+        &window.assets.textbox_gameplay,
+        UiTextBoxStyle::Gameplay,
+        showcase_policy(4),
+        false,
+    )?;
+    draw_one(
+        rects,
+        quads,
+        texts,
+        "Setting",
+        layout.input.setting,
+        &window.state.setting_text,
+        "value",
+        &window.setting,
+        &window.assets.textbox_setting,
+        UiTextBoxStyle::Setting,
+        showcase_policy(5),
+        false,
+    )?;
+    draw_one(
+        rects,
+        quads,
+        texts,
+        "Long / scroll",
+        layout.input.long_field,
+        &window.state.long_text,
+        "",
+        &window.long_field,
+        &window.assets.textbox_ui,
+        UiTextBoxStyle::Ui,
+        showcase_policy(6),
+        false,
+    )?;
+    draw_one(
+        rects,
+        quads,
+        texts,
+        "Read-only",
+        layout.input.readonly_field,
+        &window.state.readonly_text,
+        "",
+        &window.readonly_field,
+        &window.assets.textbox_ui,
+        UiTextBoxStyle::Ui,
+        showcase_policy(7),
+        false,
+    )?;
+    draw_one(
+        rects,
+        quads,
+        texts,
+        "Disabled",
+        layout.input.disabled_field,
+        &window.state.disabled_text,
+        "",
+        &window.disabled_field,
+        &window.assets.textbox_ui,
+        UiTextBoxStyle::Ui,
+        showcase_policy(8),
+        false,
+    )?;
+    draw_one(
+        rects,
+        quads,
+        texts,
+        "Invalid",
+        layout.input.invalid_field,
+        &window.state.invalid_text,
+        "",
+        &window.invalid_field,
+        &window.assets.textbox_ui,
+        UiTextBoxStyle::Ui,
+        showcase_policy(9),
+        false,
+    )?;
+    let focused = if window.any_textbox_focused() {
         "Yes"
     } else {
         "No"
     };
     texts.push(body_text(
-        &format!("Focused: {focused}"),
+        &format!(
+            "Focused: {focused}  Chars: {}  {}",
+            window.state.input_text.chars().count(),
+            window.state.commit_log
+        ),
         [
-            layout.input.field.min[0],
-            layout.input.field.max[1] + (ROW_GAP + LINE_HEIGHT) * scale,
+            layout.input.invalid_field.min[0],
+            layout.input.invalid_field.max[1] + ROW_GAP * scale,
         ],
         layout.input.field.width(),
         INK,
-    ));
-    texts.push(body_text(
-        "Static",
-        [
-            layout.input.static_field.min[0],
-            layout.input.static_field.min[1] - LINE_HEIGHT * scale,
-        ],
-        80.0 * scale,
-        MUTED,
-    ));
-    push_slice(
-        quads,
-        layout.input.static_field,
-        &window.assets.chat_input,
-        CHAT_BORDER,
-        scale,
-    )?;
-    texts.push(field_text(
-        "Sample",
-        layout.input.static_field,
-        TITLE_COLOR,
-        scale,
     ));
     Ok(())
 }
@@ -2643,6 +3281,7 @@ fn push_labeled_button(
     Ok(())
 }
 
+#[allow(dead_code)]
 fn field_interior(bounds: ScreenRect, scale: f32) -> ScreenRect {
     ScreenRect {
         min: [
@@ -2656,6 +3295,7 @@ fn field_interior(bounds: ScreenRect, scale: f32) -> ScreenRect {
     }
 }
 
+#[allow(dead_code)]
 fn field_text(value: &str, bounds: ScreenRect, color: [f32; 4], scale: f32) -> TextBlock {
     let interior = field_interior(bounds, scale);
     let pad = INPUT_TEXT_PAD * scale;
@@ -2678,6 +3318,44 @@ fn field_text(value: &str, bounds: ScreenRect, color: [f32; 4], scale: f32) -> T
     block
 }
 
+fn showcase_policy(index: usize) -> UiTextEditPolicy {
+    match index {
+        1 => UiTextEditPolicy {
+            mode: UiTextMode::Password,
+            max_chars: 64,
+            ..UiTextEditPolicy::default()
+        },
+        2 => UiTextEditPolicy {
+            mode: UiTextMode::Integer {
+                allow_negative: true,
+            },
+            max_chars: 16,
+            ..UiTextEditPolicy::default()
+        },
+        3 => UiTextEditPolicy {
+            mode: UiTextMode::Decimal {
+                allow_negative: true,
+                max_fraction_digits: Some(4),
+            },
+            max_chars: 24,
+            ..UiTextEditPolicy::default()
+        },
+        7 => UiTextEditPolicy {
+            read_only: true,
+            ..UiTextEditPolicy::default()
+        },
+        8 => UiTextEditPolicy {
+            enabled: false,
+            ..UiTextEditPolicy::default()
+        },
+        9 => UiTextEditPolicy {
+            invalid: true,
+            ..UiTextEditPolicy::default()
+        },
+        _ => UiTextEditPolicy::default(),
+    }
+}
+
 fn input_metrics(scale: f32) -> UiTextMetrics {
     let interior_width = (INPUT_WIDTH - CHAT_BORDER[0] - CHAT_BORDER[2]) * scale;
     let pad = INPUT_TEXT_PAD * scale;
@@ -2688,16 +3366,18 @@ fn input_metrics(scale: f32) -> UiTextMetrics {
     }
 }
 
+#[allow(dead_code)]
 fn input_local_x(cursor_x: f32, field: ScreenRect, scale: f32, scroll: f32) -> f32 {
     let interior = field_interior(field, scale);
     let pad = INPUT_TEXT_PAD * scale;
     cursor_x - (interior.min[0] + pad) + scroll
 }
 
+#[allow(dead_code)]
 fn push_field_editor(
     rects: &mut Vec<UiRect>,
     texts: &mut Vec<TextBlock>,
-    input: &UiTextInput,
+    input: &UiTextBoxState,
     value: &str,
     field: ScreenRect,
     scale: f32,
@@ -2751,6 +3431,7 @@ fn push_field_editor(
     texts.push(block);
 }
 
+#[allow(dead_code)]
 fn measure_field_stops(value: &str, metrics: UiTextMetrics) -> TextCaretBoundaries {
     let block = TextBlock {
         content: TextContent(value.to_owned()),
@@ -2762,6 +3443,7 @@ fn measure_field_stops(value: &str, metrics: UiTextMetrics) -> TextCaretBoundari
     measure_caret_boundaries(&block, metrics.scale).unwrap_or(TextCaretBoundaries { x: vec![0.0] })
 }
 
+#[allow(dead_code)]
 fn clipped_span(start: f32, end: f32, left: f32, right: f32) -> Option<(f32, f32)> {
     let min = start.min(end).max(left);
     let max = start.max(end).min(right);
@@ -3092,6 +3774,31 @@ mod tests {
             status_exp: slice(83, [270, 18], [6, 6, 6, 6]),
             gear: image(60).texture,
             chat_input: slice(90, [400, 40], [10, 10, 10, 10]),
+            textbox_ui: UiTextBoxSkin {
+                normal: slice(200, [128, 46], [9, 9, 9, 9]),
+                hover: slice(201, [128, 46], [9, 9, 9, 9]),
+                focused: slice(202, [128, 46], [9, 9, 9, 9]),
+                invalid: slice(203, [128, 46], [9, 9, 9, 9]),
+                disabled: slice(204, [128, 46], [9, 9, 9, 9]),
+            },
+            textbox_gameplay: UiTextBoxSkin {
+                normal: slice(210, [96, 28], [5, 5, 5, 5]),
+                hover: slice(211, [96, 28], [5, 5, 5, 5]),
+                focused: slice(212, [96, 28], [5, 5, 5, 5]),
+                invalid: slice(213, [96, 28], [5, 5, 5, 5]),
+                disabled: slice(214, [96, 28], [5, 5, 5, 5]),
+            },
+            textbox_setting: UiTextBoxSkin {
+                normal: slice(220, [80, 24], [4, 4, 4, 4]),
+                hover: slice(221, [80, 24], [4, 4, 4, 4]),
+                focused: slice(222, [80, 24], [4, 4, 4, 4]),
+                invalid: slice(223, [80, 24], [4, 4, 4, 4]),
+                disabled: slice(224, [80, 24], [4, 4, 4, 4]),
+            },
+            textbox_icons: UiTextBoxIcons {
+                eye: image(230),
+                eye_off: image(231),
+            },
             scroll_track: slice(91, [28, 160], [8, 10, 8, 10]),
             scroll_thumbs: [
                 image(92).texture,
@@ -3292,13 +3999,13 @@ mod tests {
         assert_eq!(window.tabs.selected_index(), 1);
         let frame = window.frame(viewport(), 1.0, None).unwrap().unwrap();
         assert!(text_has(&frame, "VALUES"));
-        assert!(!text_has(&frame, "TEXT INPUT"));
+        assert!(!text_has(&frame, "TEXTBOX V1"));
         assert!(!text_has(&frame, "Click Me"));
         let input = center(window.layout(viewport(), 1.0).unwrap().unwrap().tabs[2]);
         click(&mut window, input);
         assert_eq!(window.tabs.selected_index(), 2);
         let planned = window.frame(viewport(), 1.0, None).unwrap().unwrap();
-        assert!(text_has(&planned, "TEXT INPUT"));
+        assert!(text_has(&planned, "TEXTBOX V1"));
         assert!(text_has(&planned, "Hello world"));
         assert!(!text_has(&planned, "Click Me"));
         let basics = center(window.layout(viewport(), 1.0).unwrap().unwrap().tabs[0]);
@@ -3910,7 +4617,7 @@ mod tests {
         assert!(text_has(&restored, "VALUES"));
         assert!(text_has(&restored, "Value:"));
         assert!((window.state.hp_value - kept).abs() < 1e-4);
-        for (index, heading) in [(2, "TEXT INPUT"), (3, "SCROLL VIEW"), (4, "SLOTS")] {
+        for (index, heading) in [(2, "TEXTBOX V1"), (3, "SCROLL VIEW"), (4, "SLOTS")] {
             let tab = center(window.layout(viewport(), 1.0).unwrap().unwrap().tabs[index]);
             click(&mut window, tab);
             let page = window.frame(viewport(), 1.0, None).unwrap().unwrap();
@@ -4012,15 +4719,12 @@ mod tests {
         let mut window = synthetic();
         let layout = open_page(&mut window, INPUT_PAGE);
         let frame = window.frame(viewport(), 1.0, None).unwrap().unwrap();
-        assert_eq!(frame.rects.len(), 1);
-        assert_eq!(frame.rects[0].color, INPUT_FILL);
-        let interior = field_interior(layout.input.field, 1.0);
-        assert_eq!(frame.rects[0].min, interior.min);
-        assert_eq!(frame.rects[0].max, interior.max);
-        assert!(interior.width() > 40.0 && interior.height() > BODY_FONT);
         assert!(text_has(&frame, "Hello world"));
-        assert!(text_has(&frame, "Characters: 11"));
         assert!(text_has(&frame, "Focused: No"));
+        assert!(text_has(&frame, "Password"));
+        assert!(text_has(&frame, "Integer"));
+        assert!(text_has(&frame, "Gameplay"));
+        assert!(text_has(&frame, "Setting"));
         assert!(!frame.texts.iter().any(|text| text.content.0.contains('|')));
         assert!(window.apply_pointer_button(
             ElementState::Pressed,
@@ -4042,27 +4746,30 @@ mod tests {
             false,
             UiTextNav::default(),
             1.0,
+            None,
         ));
-        assert_eq!(window.text_input.caret(), 11);
+        assert_eq!(window.ui_text.caret(), 11);
         assert!(window.apply_text_key(
             &Key::Named(winit::keyboard::NamedKey::ArrowLeft),
             None,
             false,
             UiTextNav::default(),
             1.0,
+            None,
         ));
-        assert_eq!(window.text_input.caret(), 10);
+        assert_eq!(window.ui_text.caret(), 10);
         assert!(window.apply_text_key(
             &Key::Character("u".into()),
             Some("u"),
             false,
             UiTextNav::default(),
             1.0,
+            None,
         ));
         assert_eq!(window.state.input_text, "Hello worlud");
         assert!(window.wants_text_keyboard());
         let focused = window.frame(viewport(), 1.0, None).unwrap().unwrap();
-        assert!(focused.rects.iter().any(|rect| rect.color == INK));
+        assert!(window.ui_text.is_focused());
         assert!(
             !focused
                 .texts
@@ -4100,6 +4807,7 @@ mod tests {
             false,
             UiTextNav::default(),
             1.0,
+            None,
         ));
         assert_eq!(window.state.input_text, before);
         window.toggle();
@@ -4110,6 +4818,7 @@ mod tests {
             true,
             UiTextNav::default(),
             1.0,
+            None,
         ));
     }
 
@@ -4221,7 +4930,7 @@ mod tests {
         let _ = window.frame(viewport(), 1.0, None).unwrap();
         assert!(!window.scrollbar.is_dragging());
         window.cancel_pointer_interaction();
-        assert!(!window.text_input.is_focused());
+        assert!(!window.ui_text.is_focused());
     }
 
     #[test]

@@ -6,16 +6,24 @@ use crate::frontend_runtime::{
     CHARACTER_NAME_MAX, CharacterAreaMode, CharacterSlotState, CreationState, FrontendAction,
     FrontendRuntime, FrontendSession, FrontendStage,
 };
+use crate::platform_clipboard::UiClipboard;
 use crate::renderer::{
     DrawQuad, PixelViewport, SpriteTextureId, TextAlignment, TextBlock, TextContent, TextStyle,
     UiRect, UiTexturedQuad, UiTexturedRect,
 };
+use crate::ui_controls::UiTextNav;
 use crate::ui_panel::ScreenRect;
+use crate::ui_textbox::{
+    UiTextBoxDraw, UiTextBoxProfile, UiTextBoxSkin, UiTextBoxState, UiTextBoxStyle,
+    UiTextEditPolicy, UiTextKeyOutcome, UiTextMode, draw_textbox, textbox_local_x, textbox_metrics,
+};
+use std::time::Instant;
 
 #[derive(Clone, Copy)]
 pub(crate) struct FrontendUiAssets {
     pub(crate) logo: SpriteTextureId,
     pub(crate) logo_aspect: f32,
+    pub(crate) textbox_ui: UiTextBoxSkin,
 }
 
 pub(crate) struct FrontendView<'a> {
@@ -35,30 +43,51 @@ enum Control {
 
 #[derive(Default)]
 pub(crate) struct FrontendUi {
-    focused: bool,
+    username: UiTextBoxState,
+    character_name: UiTextBoxState,
     pressed: Option<Control>,
-}
-
-/// Minimal append/backspace primitive; acceptance rules belong to its caller.
-fn append_single_line(
-    value: &mut String,
-    text: &str,
-    max_bytes: usize,
-    accepts: impl Fn(char) -> bool,
-) {
-    for ch in text.chars().filter(|ch| !ch.is_control() && accepts(*ch)) {
-        if value.len() + ch.len_utf8() <= max_bytes {
-            value.push(ch);
-        }
-    }
 }
 
 impl FrontendUi {
     pub(crate) fn reset_input(&mut self) {
-        self.focused = false;
+        self.username.blur();
+        self.character_name.blur();
+        self.username.clear_sensitive();
+        self.character_name.clear_sensitive();
         self.pressed = None;
     }
 
+    fn username_policy() -> UiTextEditPolicy {
+        UiTextEditPolicy {
+            mode: UiTextMode::Text,
+            max_chars: DEV_LOGIN_MAX_LEN,
+            accept: |ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || matches!(ch, '_' | '.'),
+            enabled: true,
+            read_only: false,
+            invalid: false,
+        }
+    }
+
+    fn character_policy() -> UiTextEditPolicy {
+        UiTextEditPolicy {
+            mode: UiTextMode::Text,
+            max_chars: CHARACTER_NAME_MAX,
+            accept: |ch| ch.is_ascii_alphanumeric(),
+            enabled: true,
+            read_only: false,
+            invalid: false,
+        }
+    }
+
+    fn field_metrics(bounds: ScreenRect, scale: f32) -> crate::ui_controls::UiTextMetrics {
+        textbox_metrics(
+            UiTextBoxProfile::for_style(UiTextBoxStyle::Ui),
+            bounds,
+            scale,
+        )
+    }
+
+    #[allow(clippy::collapsible_if, clippy::too_many_arguments)]
     pub(crate) fn key(
         &mut self,
         runtime: &mut FrontendRuntime,
@@ -66,58 +95,68 @@ impl FrontendUi {
         key: &Key,
         text: Option<&str>,
         repeat: bool,
+        nav: UiTextNav,
+        clipboard: Option<&mut dyn UiClipboard>,
     ) -> Option<FrontendAction> {
-        let stage = runtime.visible_stage()?;
+        let _stage = runtime.visible_stage()?;
         if runtime.handoff != crate::frontend_runtime::EnterHandoff::Idle
             || runtime.character_area.creation == CreationState::Pending
             || runtime.session == FrontendSession::Pending
         {
             return None;
         }
+        let metrics = Self::field_metrics(
+            ScreenRect {
+                min: [0.0, 0.0],
+                max: [420.0, 46.0],
+            },
+            1.0,
+        );
+        if self.username.is_focused() {
+            let outcome = self.username.apply_key(
+                login,
+                key,
+                text,
+                repeat,
+                nav,
+                metrics,
+                Self::username_policy(),
+                clipboard,
+            );
+            match outcome {
+                UiTextKeyOutcome::Cancel => return None,
+                UiTextKeyOutcome::Commit if !repeat && DevLogin::parse(login).is_ok() => {
+                    self.reset_input();
+                    return Some(FrontendAction::ContinueFromLogin);
+                }
+                UiTextKeyOutcome::Ignored if *key == Key::Named(NamedKey::Escape) && !repeat => {}
+                _ => return None,
+            }
+        } else if self.character_name.is_focused() {
+            if let Some(draft) = runtime.character_area.draft.as_mut() {
+                let outcome = self.character_name.apply_key(
+                    &mut draft.name,
+                    key,
+                    text,
+                    repeat,
+                    nav,
+                    metrics,
+                    Self::character_policy(),
+                    clipboard,
+                );
+                match outcome {
+                    UiTextKeyOutcome::Cancel => return None,
+                    UiTextKeyOutcome::Commit if !repeat && runtime.character_area.can_create() => {
+                        self.reset_input();
+                        return Some(FrontendAction::CreateCharacter);
+                    }
+                    _ => return None,
+                }
+            }
+        }
         if *key == Key::Named(NamedKey::Escape) && !repeat {
             self.reset_input();
             return Some(FrontendAction::Back);
-        }
-        if !self.focused {
-            return None;
-        }
-        if stage == FrontendStage::CharacterSelect {
-            if *key == Key::Named(NamedKey::Enter) {
-                if !repeat && runtime.character_area.can_create() {
-                    self.reset_input();
-                    return Some(FrontendAction::CreateCharacter);
-                }
-                return None;
-            }
-            if let Some(draft) = runtime.character_area.draft.as_mut() {
-                if *key == Key::Named(NamedKey::Backspace) {
-                    draft.name.pop();
-                } else if let Some(text) = text {
-                    append_single_line(&mut draft.name, text, CHARACTER_NAME_MAX, |ch| {
-                        ch.is_ascii_alphanumeric()
-                    });
-                }
-            }
-            return None;
-        }
-        if stage != FrontendStage::Login {
-            return None;
-        }
-        match key {
-            Key::Named(NamedKey::Backspace) => {
-                login.pop();
-            }
-            Key::Named(NamedKey::Enter) if !repeat && DevLogin::parse(login).is_ok() => {
-                self.reset_input();
-                return Some(FrontendAction::ContinueFromLogin);
-            }
-            _ => {
-                if let Some(text) = text {
-                    append_single_line(login, text, DEV_LOGIN_MAX_LEN, |ch| {
-                        ch.is_ascii_lowercase() || ch.is_ascii_digit() || matches!(ch, '_' | '.')
-                    });
-                }
-            }
         }
         None
     }
@@ -144,7 +183,62 @@ impl FrontendUi {
                     CharacterAreaMode::Creating { .. }
                 )
             {
-                self.focused = matches!(hit, Some(Control::Username | Control::CharacterName));
+                let now = Instant::now();
+                let layout = Layout(viewport);
+                match hit {
+                    Some(Control::Username) => {
+                        self.character_name.blur();
+                        let bounds = layout.rect(USERNAME);
+                        let local = cursor
+                            .map(|p| {
+                                textbox_local_x(
+                                    p[0],
+                                    bounds,
+                                    UiTextBoxProfile::for_style(UiTextBoxStyle::Ui),
+                                    layout.scale(),
+                                    self.username.scroll(),
+                                )
+                            })
+                            .unwrap_or(0.0);
+                        let _ = self.username.apply_press(
+                            true,
+                            local,
+                            login,
+                            Self::field_metrics(bounds, layout.scale()),
+                            Self::username_policy(),
+                            now,
+                        );
+                    }
+                    Some(Control::CharacterName) => {
+                        self.username.blur();
+                        if let Some(draft) = runtime.character_area.draft.as_ref() {
+                            let bounds = layout.rect(name_bounds_units(runtime));
+                            let local = cursor
+                                .map(|p| {
+                                    textbox_local_x(
+                                        p[0],
+                                        bounds,
+                                        UiTextBoxProfile::for_style(UiTextBoxStyle::Ui),
+                                        layout.scale(),
+                                        self.character_name.scroll(),
+                                    )
+                                })
+                                .unwrap_or(0.0);
+                            let _ = self.character_name.apply_press(
+                                true,
+                                local,
+                                &draft.name,
+                                Self::field_metrics(bounds, layout.scale()),
+                                Self::character_policy(),
+                                now,
+                            );
+                        }
+                    }
+                    _ => {
+                        self.username.blur();
+                        self.character_name.blur();
+                    }
+                }
             }
             self.pressed = hit;
             return None;
@@ -179,23 +273,26 @@ impl FrontendUi {
             return frame;
         };
         let layout = Layout(viewport);
-        let mut label = |text: &str, x: f32, y: f32, width: f32, size: f32| {
-            frame.texts.push(TextBlock {
-                content: TextContent(text.to_owned()),
-                style: TextStyle::at_size(
-                    size * layout.scale() / pixels_per_unit,
-                    [0.94, 0.88, 0.73, 1.0],
-                    TextAlignment::Center,
-                ),
-                anchor: layout.point([x, y]),
-                max_width: Some(width * layout.scale()),
-                clip: None,
-            });
-        };
-        label(status, 640.0, 655.0, 340.0, 13.0);
+        let now = Instant::now();
+        let label =
+            |frame: &mut FrontendFrame, text: &str, x: f32, y: f32, width: f32, size: f32| {
+                frame.texts.push(TextBlock {
+                    content: TextContent(text.to_owned()),
+                    style: TextStyle::at_size(
+                        size * layout.scale() / pixels_per_unit,
+                        [0.94, 0.88, 0.73, 1.0],
+                        TextAlignment::Center,
+                    ),
+                    anchor: layout.point([x, y]),
+                    max_width: Some(width * layout.scale()),
+                    clip: None,
+                });
+            };
+        label(&mut frame, status, 640.0, 655.0, 340.0, 13.0);
         match stage {
             FrontendStage::Login => {
                 label(
+                    &mut frame,
                     &format!("Client v{client_version}"),
                     640.0,
                     678.0,
@@ -203,6 +300,7 @@ impl FrontendUi {
                     12.0,
                 );
                 label(
+                    &mut frame,
                     &format!("Server v{server_version}"),
                     640.0,
                     696.0,
@@ -223,24 +321,32 @@ impl FrontendUi {
                 frame
                     .rects
                     .push(layout.fill([405.0, 280.0, 470.0, 275.0], [0.025, 0.03, 0.04, 0.94]));
-                frame.rects.push(layout.fill(
-                    USERNAME,
-                    if self.focused {
-                        [0.12, 0.15, 0.19, 1.0]
-                    } else {
-                        [0.07, 0.08, 0.10, 1.0]
+                label(&mut frame, "USERNAME", 640.0, 304.0, 380.0, 17.0);
+                let username_bounds = layout.rect(USERNAME);
+                let username_invalid = !login.is_empty() && DevLogin::parse(login).is_err();
+                if let Ok(drawn) = draw_textbox(UiTextBoxDraw {
+                    bounds: username_bounds,
+                    skin: &assets.textbox_ui,
+                    profile: UiTextBoxProfile::for_style(UiTextBoxStyle::Ui),
+                    value: login,
+                    placeholder: "Click to enter username",
+                    state: &self.username,
+                    policy: UiTextEditPolicy {
+                        invalid: username_invalid,
+                        ..Self::username_policy()
                     },
-                ));
-                label("USERNAME", 640.0, 304.0, 380.0, 17.0);
-                let shown = if self.focused {
-                    format!("{login}|")
-                } else if login.is_empty() {
-                    "Click to enter username".into()
-                } else {
-                    login.into()
-                };
-                label(&shown, 640.0, 348.0, 390.0, 17.0);
+                    hovered: inside_bounds(username_bounds, cursor),
+                    scale: layout.scale(),
+                    now,
+                    show_reveal: false,
+                    icons: None,
+                }) {
+                    frame.skin_quads.extend(drawn.quads);
+                    frame.textbox_rects.extend(drawn.rects);
+                    frame.texts.extend(drawn.texts);
+                }
                 label(
+                    &mut frame,
                     if DevLogin::parse(login).is_ok() {
                         "Development allowlist — no password"
                     } else {
@@ -255,15 +361,22 @@ impl FrontendUi {
                     frame
                         .rects
                         .push(layout.fill(CONTINUE, [0.10, 0.10, 0.10, 0.95]));
-                    label("CONTINUE", 640.0, 481.0, 300.0, 17.0);
+                    label(&mut frame, "CONTINUE", 640.0, 481.0, 300.0, 17.0);
                 }
             }
             FrontendStage::ChannelSelect => {
                 frame
                     .rects
                     .push(layout.fill([390.0, 190.0, 500.0, 320.0], [0.025, 0.03, 0.04, 0.94]));
-                label("SELECT CHANNEL", 640.0, 220.0, 420.0, 28.0);
-                label("Local placeholder channels", 640.0, 270.0, 420.0, 16.0);
+                label(&mut frame, "SELECT CHANNEL", 640.0, 220.0, 420.0, 28.0);
+                label(
+                    &mut frame,
+                    "Local placeholder channels",
+                    640.0,
+                    270.0,
+                    420.0,
+                    16.0,
+                );
             }
             FrontendStage::CharacterSelect => {
                 if let Some(reason) = runtime.enter_rejection {
@@ -284,10 +397,11 @@ impl FrontendUi {
                             "Invalid character selection"
                         }
                     };
-                    label(message, 640.0, 610.0, 800.0, 16.0);
+                    label(&mut frame, message, 640.0, 610.0, 800.0, 16.0);
                 }
-                label("CHARACTERS", 640.0, 54.0, 1100.0, 28.0);
+                label(&mut frame, "CHARACTERS", 640.0, 54.0, 1100.0, 28.0);
                 label(
+                    &mut frame,
                     "Select a character to enter the world",
                     640.0,
                     99.0,
@@ -309,30 +423,38 @@ impl FrontendUi {
                     if runtime.character_area.mode
                         == (CharacterAreaMode::Creating { slot: slot as u8 })
                     {
-                        label("NEW CHARACTER", x, 181.0, 300.0, 22.0);
-                        label("NAME", x + 62.0, 218.0, 195.0, 15.0);
+                        label(&mut frame, "NEW CHARACTER", x, 181.0, 300.0, 22.0);
+                        label(&mut frame, "NAME", x + 62.0, 218.0, 195.0, 15.0);
                         let name = runtime
                             .character_area
                             .draft
                             .as_ref()
                             .map(|draft| draft.name.as_str())
                             .unwrap_or("");
-                        let shown = if self.focused {
-                            format!("{name}|")
-                        } else if name.is_empty() {
-                            "Click to enter".into()
-                        } else {
-                            name.into()
-                        };
-                        frame.rects.push(layout.fill(
-                            name_bounds(slot as u8),
-                            if self.focused {
-                                [0.16, 0.19, 0.24, 1.0]
-                            } else {
-                                [0.06, 0.07, 0.09, 1.0]
+                        let name_rect = layout.rect(name_bounds(slot as u8));
+                        let name_invalid = !name.is_empty()
+                            && crate::frontend_runtime::validate_character_name(name).is_err();
+                        if let Ok(drawn) = draw_textbox(UiTextBoxDraw {
+                            bounds: name_rect,
+                            skin: &assets.textbox_ui,
+                            profile: UiTextBoxProfile::for_style(UiTextBoxStyle::Ui),
+                            value: name,
+                            placeholder: "Click to enter",
+                            state: &self.character_name,
+                            policy: UiTextEditPolicy {
+                                invalid: name_invalid,
+                                ..Self::character_policy()
                             },
-                        ));
-                        label(&shown, x + 62.0, 249.0, 184.0, 17.0);
+                            hovered: inside_bounds(name_rect, cursor),
+                            scale: layout.scale(),
+                            now,
+                            show_reveal: false,
+                            icons: None,
+                        }) {
+                            frame.skin_quads.extend(drawn.quads);
+                            frame.textbox_rects.extend(drawn.rects);
+                            frame.texts.extend(drawn.texts);
+                        }
                         let status = match runtime.character_area.creation {
                             CreationState::Idle => "3–12 letters or numbers",
                             CreationState::Pending => "Creating...",
@@ -354,10 +476,18 @@ impl FrontendUi {
                                 }
                             },
                         };
-                        label(status, x + 62.0, 286.0, 195.0, 12.0);
-                        label("APPEARANCE — LOCKED", x + 62.0, 315.0, 195.0, 14.0);
+                        label(&mut frame, status, x + 62.0, 286.0, 195.0, 12.0);
+                        label(
+                            &mut frame,
+                            "APPEARANCE — LOCKED",
+                            x + 62.0,
+                            315.0,
+                            195.0,
+                            14.0,
+                        );
                         for (index, heading) in APPEARANCE_ROWS.iter().enumerate() {
                             label(
+                                &mut frame,
                                 &format!("{heading}: DEFAULT"),
                                 x + 62.0,
                                 340.0 + index as f32 * 20.0,
@@ -365,21 +495,29 @@ impl FrontendUi {
                                 13.0,
                             );
                         }
-                        label("ATTRIBUTES", x, 484.0, 300.0, 15.0);
-                        label("Customization available later", x, 506.0, 300.0, 12.0);
+                        label(&mut frame, "ATTRIBUTES", x, 484.0, 300.0, 15.0);
+                        label(
+                            &mut frame,
+                            "Customization available later",
+                            x,
+                            506.0,
+                            300.0,
+                            12.0,
+                        );
                         if !runtime.character_area.can_create() {
                             frame.rects.push(
                                 layout.fill(create_button(slot as u8), [0.10, 0.10, 0.10, 0.95]),
                             );
-                            label("CREATE", x - 78.0, 550.0, 140.0, 16.0);
+                            label(&mut frame, "CREATE", x - 78.0, 550.0, 140.0, 16.0);
                         }
                     } else {
                         let name = match state {
                             CharacterSlotState::Empty => "EMPTY",
                             CharacterSlotState::Occupied { name, .. } => name,
                         };
-                        label(name, x, 190.0, 300.0, 22.0);
+                        label(&mut frame, name, x, 190.0, 300.0, 22.0);
                         label(
+                            &mut frame,
                             match state {
                                 CharacterSlotState::Empty => "NEW CHARACTER",
                                 CharacterSlotState::Occupied { .. } => "CHARACTER",
@@ -390,6 +528,7 @@ impl FrontendUi {
                             15.0,
                         );
                         label(
+                            &mut frame,
                             if selected { "SELECTED" } else { "" },
                             x,
                             420.0,
@@ -482,6 +621,9 @@ pub(crate) struct FrontendFrame {
     pub(crate) textured_rects: Vec<UiTexturedRect>,
     pub(crate) texts: Vec<TextBlock>,
     pub(crate) preview_quads: Vec<UiTexturedQuad>,
+    pub(crate) skin_quads: Vec<UiTexturedQuad>,
+    /// Selection / caret overlays from shared TextBox draw (above skins).
+    pub(crate) textbox_rects: Vec<UiRect>,
 }
 
 pub(crate) fn has_character_preview(runtime: &FrontendRuntime) -> bool {
@@ -549,7 +691,22 @@ impl FrontendFrame {
     }
 }
 
-const USERNAME: [f32; 4] = [430.0, 336.0, 420.0, 48.0];
+fn name_bounds_units(runtime: &FrontendRuntime) -> [f32; 4] {
+    // Match character creation name field placement used by controls().
+    for (bounds, control) in controls(runtime, "") {
+        if matches!(control, Control::CharacterName) {
+            return bounds;
+        }
+    }
+    [430.0, 336.0, 420.0, 48.0]
+}
+
+/// Logical username field; height follows UI TextBox V1 profile (46).
+const USERNAME: [f32; 4] = [430.0, 336.0, 420.0, 46.0];
+
+fn inside_bounds(bounds: ScreenRect, cursor: Option<[f32; 2]>) -> bool {
+    cursor.is_some_and(|point| bounds.contains(point))
+}
 const CONTINUE: [f32; 4] = [480.0, 466.0, 320.0, 48.0];
 const BACK: [f32; 4] = [60.0, 640.0, 180.0, 44.0];
 fn slot_bounds(slot: u8) -> [f32; 4] {
@@ -741,14 +898,30 @@ mod tests {
         runtime.act(FrontendAction::SelectCharacter(1), &mut scene);
         runtime.act(FrontendAction::BeginCreate(1), &mut scene);
         let key = Key::Character("a".into());
-        ui.key(&mut runtime, &mut login, &key, Some("Lost"), false);
+        ui.key(
+            &mut runtime,
+            &mut login,
+            &key,
+            Some("Lost"),
+            false,
+            UiTextNav::default(),
+            None,
+        );
         assert_eq!(runtime.character_area.draft.as_ref().unwrap().name, "");
         assert_eq!(click(&mut ui, &runtime, &login, [562.0, 550.0]), None);
         click(&mut ui, &runtime, &login, [690.0, 260.0]);
-        assert!(ui.focused);
+        assert!(ui.character_name.is_focused());
         assert_eq!(click(&mut ui, &runtime, &login, [240.0, 550.0]), None);
-        assert!(ui.focused);
-        ui.key(&mut runtime, &mut login, &key, Some("Ab _.-!@אבé"), false);
+        assert!(ui.character_name.is_focused());
+        ui.key(
+            &mut runtime,
+            &mut login,
+            &key,
+            Some("Ab _.-!@אבé"),
+            false,
+            UiTextNav::default(),
+            None,
+        );
         assert_eq!(runtime.character_area.draft.as_ref().unwrap().name, "Ab");
         assert_eq!(
             ui.key(
@@ -756,7 +929,9 @@ mod tests {
                 &mut login,
                 &Key::Named(NamedKey::Enter),
                 None,
-                false
+                false,
+                UiTextNav::default(),
+                None
             ),
             None
         );
@@ -765,7 +940,15 @@ mod tests {
                 .iter()
                 .any(|(_, control)| *control == Control::Action(FrontendAction::CreateCharacter))
         );
-        ui.key(&mut runtime, &mut login, &key, Some("3"), false);
+        ui.key(
+            &mut runtime,
+            &mut login,
+            &key,
+            Some("3"),
+            false,
+            UiTextNav::default(),
+            None,
+        );
         assert!(
             controls(&runtime, &login)
                 .iter()
@@ -777,11 +960,21 @@ mod tests {
                 &mut login,
                 &Key::Named(NamedKey::Enter),
                 None,
-                true
+                true,
+                UiTextNav::default(),
+                None
             ),
             None
         );
-        ui.key(&mut runtime, &mut login, &key, Some("1234567890123"), false);
+        ui.key(
+            &mut runtime,
+            &mut login,
+            &key,
+            Some("1234567890123"),
+            false,
+            UiTextNav::default(),
+            None,
+        );
         assert_eq!(
             runtime.character_area.draft.as_ref().unwrap().name,
             "Ab3123456789"
@@ -792,6 +985,8 @@ mod tests {
             &Key::Named(NamedKey::Backspace),
             None,
             false,
+            UiTextNav::default(),
+            None,
         );
         assert_eq!(
             runtime.character_area.draft.as_ref().unwrap().name,
@@ -804,6 +999,8 @@ mod tests {
                 &Key::Named(NamedKey::Enter),
                 None,
                 false,
+                UiTextNav::default(),
+                None,
             )
             .unwrap();
         assert_eq!(action, FrontendAction::CreateCharacter);
@@ -817,7 +1014,9 @@ mod tests {
                 &mut login,
                 &Key::Named(NamedKey::Enter),
                 None,
-                false
+                false,
+                UiTextNav::default(),
+                None
             ),
             None
         );
@@ -826,7 +1025,31 @@ mod tests {
         runtime.act(FrontendAction::SelectCharacter(1), &mut scene);
         runtime.act(FrontendAction::BeginCreate(1), &mut scene);
         click(&mut ui, &runtime, &login, [690.0, 260.0]);
-        ui.key(&mut runtime, &mut login, &key, Some("Discard"), false);
+        ui.key(
+            &mut runtime,
+            &mut login,
+            &key,
+            Some("Discard"),
+            false,
+            UiTextNav::default(),
+            None,
+        );
+        // First Escape cancels only the in-field edit (restore + blur).
+        assert_eq!(
+            ui.key(
+                &mut runtime,
+                &mut login,
+                &Key::Named(NamedKey::Escape),
+                None,
+                false,
+                UiTextNav::default(),
+                None
+            ),
+            None
+        );
+        assert!(!ui.character_name.is_focused());
+        assert_eq!(runtime.character_area.draft.as_ref().unwrap().name, "");
+        // Second Escape leaves creation via Back.
         let action = ui
             .key(
                 &mut runtime,
@@ -834,6 +1057,8 @@ mod tests {
                 &Key::Named(NamedKey::Escape),
                 None,
                 false,
+                UiTextNav::default(),
+                None,
             )
             .unwrap();
         runtime.act(action, &mut scene);
@@ -914,12 +1139,68 @@ mod tests {
     }
 
     #[test]
+    fn frontend_login_ctrl_a_selects_and_ctrl_c_copies() {
+        use crate::platform_clipboard::MemoryClipboard;
+        let (mut runtime, _) = at(FrontendStage::Login);
+        let mut ui = FrontendUi::default();
+        let mut login = String::new();
+        click(&mut ui, &runtime, &login, [640.0, 355.0]);
+        ui.key(
+            &mut runtime,
+            &mut login,
+            &Key::Character("a".into()),
+            Some("dev.local"),
+            false,
+            UiTextNav::default(),
+            None,
+        );
+        assert_eq!(login, "dev.local");
+        assert!(ui.username.selection().is_none());
+        ui.key(
+            &mut runtime,
+            &mut login,
+            &Key::Character("a".into()),
+            Some("a"),
+            false,
+            UiTextNav {
+                shift: false,
+                word: true,
+            },
+            None,
+        );
+        assert_eq!(ui.username.selection(), Some((0, login.chars().count())));
+        let mut clip = MemoryClipboard::default();
+        ui.key(
+            &mut runtime,
+            &mut login,
+            &Key::Character("c".into()),
+            Some("c"),
+            false,
+            UiTextNav {
+                shift: false,
+                word: true,
+            },
+            Some(&mut clip),
+        );
+        assert_eq!(clip.text.as_deref(), Some("dev.local"));
+        assert_eq!(login, "dev.local");
+    }
+
+    #[test]
     fn frontend_login_focus_characters_backspace_and_length() {
         let (mut runtime, _) = at(FrontendStage::Login);
         let mut ui = FrontendUi::default();
         let mut login = String::new();
         let key = Key::Character("a".into());
-        ui.key(&mut runtime, &mut login, &key, Some("a"), false);
+        ui.key(
+            &mut runtime,
+            &mut login,
+            &key,
+            Some("a"),
+            false,
+            UiTextNav::default(),
+            None,
+        );
         assert!(login.is_empty());
         click(&mut ui, &runtime, &login, [640.0, 355.0]);
         ui.key(
@@ -928,6 +1209,8 @@ mod tests {
             &key,
             Some("abc_09.defAZ /\\é\n"),
             false,
+            UiTextNav::default(),
+            None,
         );
         assert_eq!(login, "abc_09.def");
         assert!(DevLogin::parse(&login).is_ok());
@@ -937,9 +1220,19 @@ mod tests {
             &Key::Named(NamedKey::Backspace),
             None,
             true,
+            UiTextNav::default(),
+            None,
         );
         assert_eq!(login, "abc_09.de");
-        ui.key(&mut runtime, &mut login, &key, Some(&"x".repeat(40)), false);
+        ui.key(
+            &mut runtime,
+            &mut login,
+            &key,
+            Some(&"x".repeat(40)),
+            false,
+            UiTextNav::default(),
+            None,
+        );
         assert_eq!(login.len(), DEV_LOGIN_MAX_LEN);
         click(&mut ui, &runtime, &login, [1.0, 1.0]);
         ui.key(
@@ -948,6 +1241,8 @@ mod tests {
             &Key::Named(NamedKey::Backspace),
             None,
             false,
+            UiTextNav::default(),
+            None,
         );
         assert_eq!(login.len(), DEV_LOGIN_MAX_LEN);
     }
@@ -968,7 +1263,9 @@ mod tests {
                     &mut login,
                     &Key::Named(NamedKey::Enter),
                     None,
-                    false
+                    false,
+                    UiTextNav::default(),
+                    None
                 ),
                 expected
             );
@@ -996,6 +1293,8 @@ mod tests {
             &Key::Character("x".into()),
             Some("x"),
             false,
+            UiTextNav::default(),
+            None,
         );
         assert_eq!(login, "test");
         assert_eq!(
@@ -1004,7 +1303,9 @@ mod tests {
                 &mut login,
                 &Key::Named(NamedKey::Escape),
                 None,
-                false
+                false,
+                UiTextNav::default(),
+                None
             ),
             None
         );
@@ -1028,6 +1329,8 @@ mod tests {
                 &Key::Named(NamedKey::Escape),
                 None,
                 false,
+                UiTextNav::default(),
+                None,
             )
             .unwrap();
         runtime.act(action, &mut scene);
@@ -1057,6 +1360,8 @@ mod tests {
                 &Key::Character(character.into()),
                 Some(character),
                 false,
+                UiTextNav::default(),
+                None,
             );
             if lifecycle.gameplay_actions_allowed() {
                 gameplay.set_action(action, true, false);
@@ -1072,6 +1377,8 @@ mod tests {
                 &Key::Named(NamedKey::Enter),
                 None,
                 false,
+                UiTextNav::default(),
+                None,
             )
             .unwrap();
         for action in [
@@ -1137,9 +1444,21 @@ mod tests {
         let preview = presentation.quads(&assets, &pack);
         assert_eq!(preview.len(), 14);
         assert!(preview.iter().all(|quad| quad.is_textured()));
+        let slice = |id: u32| crate::ui_v2::UiV2NineSlice {
+            texture: SpriteTextureId::from_raw(id),
+            size_px: [128, 46],
+            slice_ltrb: [9, 9, 9, 9],
+        };
         let assets = FrontendUiAssets {
             logo,
             logo_aspect: 4.0,
+            textbox_ui: UiTextBoxSkin {
+                normal: slice(1),
+                hover: slice(2),
+                focused: slice(3),
+                invalid: slice(4),
+                disabled: slice(5),
+            },
         };
         for (width, height) in [
             (1280, 720),
@@ -1233,13 +1552,25 @@ mod tests {
                         for (min, max) in frame
                             .rects
                             .iter()
+                            .chain(frame.textbox_rects.iter())
                             .map(|rect| (rect.min, rect.max))
                             .chain(frame.textured_rects.iter().map(|rect| (rect.min, rect.max)))
+                            .chain(frame.skin_quads.iter().flat_map(|quad| {
+                                [
+                                    (quad.corners[0], quad.corners[1]),
+                                    (quad.corners[2], quad.corners[3]),
+                                ]
+                            }))
                         {
                             assert!(outer.contains(min) && outer.contains(max));
                         }
                         assert!(frame.texts.iter().all(|text| outer.contains(text.anchor)));
                         assert!(frame.rects.len() < 64 && frame.textured_rects.len() < 128);
+                        assert!(frame.skin_quads.len() < 256);
+                        if stage == FrontendStage::Login {
+                            assert!(!frame.skin_quads.is_empty());
+                            assert!(!frame.texts.iter().any(|text| text.content.0.contains('|')));
+                        }
                     }
                     for (bounds, _) in controls(&runtime, "dev.local") {
                         let rect = Layout(viewport).rect(bounds);

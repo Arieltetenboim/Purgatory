@@ -1,6 +1,6 @@
 {
   "version": 2,
-  "assetCount": 110,
+  "assetCount": 127,
   "units": "pixels",
   "sliceOrder": "left,top,right,bottom",
   "panelAssembly": {
@@ -886,6 +886,181 @@
       "width": 20,
       "height": 20,
       "vectorLayers": 3
+    },
+    "textbox_ui_normal_9slice": {
+      "file": "PNG/textbox_ui_normal_9slice.png",
+      "width": 128,
+      "height": 46,
+      "sliceLTRB": [
+        9,
+        9,
+        9,
+        9
+      ]
+    },
+    "textbox_ui_hover_9slice": {
+      "file": "PNG/textbox_ui_hover_9slice.png",
+      "width": 128,
+      "height": 46,
+      "sliceLTRB": [
+        9,
+        9,
+        9,
+        9
+      ]
+    },
+    "textbox_ui_focused_9slice": {
+      "file": "PNG/textbox_ui_focused_9slice.png",
+      "width": 128,
+      "height": 46,
+      "sliceLTRB": [
+        9,
+        9,
+        9,
+        9
+      ]
+    },
+    "textbox_ui_invalid_9slice": {
+      "file": "PNG/textbox_ui_invalid_9slice.png",
+      "width": 128,
+      "height": 46,
+      "sliceLTRB": [
+        9,
+        9,
+        9,
+        9
+      ]
+    },
+    "textbox_ui_disabled_9slice": {
+      "file": "PNG/textbox_ui_disabled_9slice.png",
+      "width": 128,
+      "height": 46,
+      "sliceLTRB": [
+        9,
+        9,
+        9,
+        9
+      ]
+    },
+    "textbox_gameplay_normal_9slice": {
+      "file": "PNG/textbox_gameplay_normal_9slice.png",
+      "width": 96,
+      "height": 28,
+      "sliceLTRB": [
+        5,
+        5,
+        5,
+        5
+      ]
+    },
+    "textbox_gameplay_hover_9slice": {
+      "file": "PNG/textbox_gameplay_hover_9slice.png",
+      "width": 96,
+      "height": 28,
+      "sliceLTRB": [
+        5,
+        5,
+        5,
+        5
+      ]
+    },
+    "textbox_gameplay_focused_9slice": {
+      "file": "PNG/textbox_gameplay_focused_9slice.png",
+      "width": 96,
+      "height": 28,
+      "sliceLTRB": [
+        5,
+        5,
+        5,
+        5
+      ]
+    },
+    "textbox_gameplay_invalid_9slice": {
+      "file": "PNG/textbox_gameplay_invalid_9slice.png",
+      "width": 96,
+      "height": 28,
+      "sliceLTRB": [
+        5,
+        5,
+        5,
+        5
+      ]
+    },
+    "textbox_gameplay_disabled_9slice": {
+      "file": "PNG/textbox_gameplay_disabled_9slice.png",
+      "width": 96,
+      "height": 28,
+      "sliceLTRB": [
+        5,
+        5,
+        5,
+        5
+      ]
+    },
+    "textbox_setting_normal_9slice": {
+      "file": "PNG/textbox_setting_normal_9slice.png",
+      "width": 80,
+      "height": 24,
+      "sliceLTRB": [
+        4,
+        4,
+        4,
+        4
+      ]
+    },
+    "textbox_setting_hover_9slice": {
+      "file": "PNG/textbox_setting_hover_9slice.png",
+      "width": 80,
+      "height": 24,
+      "sliceLTRB": [
+        4,
+        4,
+        4,
+        4
+      ]
+    },
+    "textbox_setting_focused_9slice": {
+      "file": "PNG/textbox_setting_focused_9slice.png",
+      "width": 80,
+      "height": 24,
+      "sliceLTRB": [
+        4,
+        4,
+        4,
+        4
+      ]
+    },
+    "textbox_setting_invalid_9slice": {
+      "file": "PNG/textbox_setting_invalid_9slice.png",
+      "width": 80,
+      "height": 24,
+      "sliceLTRB": [
+        4,
+        4,
+        4,
+        4
+      ]
+    },
+    "textbox_setting_disabled_9slice": {
+      "file": "PNG/textbox_setting_disabled_9slice.png",
+      "width": 80,
+      "height": 24,
+      "sliceLTRB": [
+        4,
+        4,
+        4,
+        4
+      ]
+    },
+    "textbox_icon_eye": {
+      "file": "PNG/textbox_icon_eye.png",
+      "width": 24,
+      "height": 24
+    },
+    "textbox_icon_eye_off": {
+      "file": "PNG/textbox_icon_eye_off.png",
+      "width": 24,
+      "height": 24
     }
   }
 }

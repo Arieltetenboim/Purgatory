@@ -708,6 +708,7 @@ impl UiRadioGroup {
 }
 
 /// Single-line text field. The caller owns the string. The control owns focus, caret, and selection.
+#[allow(dead_code)]
 pub(crate) const UI_TEXT_INPUT_LIMIT: usize = 32;
 
 /// Shift extends the selection. Word movement is Ctrl+Left / Ctrl+Right.
@@ -815,6 +816,66 @@ impl UiTextInput {
         self.dragging = false;
     }
 
+    pub(crate) fn clamp_to(&mut self, value: &str) {
+        self.clamp_carets(value);
+    }
+
+    pub(crate) fn select_all(&mut self, value: &str) {
+        self.anchor = 0;
+        self.caret = value.chars().count();
+    }
+
+    pub(crate) fn set_selection(&mut self, start: usize, end: usize) {
+        self.anchor = start;
+        self.caret = end;
+    }
+
+    pub(crate) fn set_caret_at(&mut self, index: usize, extend: bool) {
+        self.set_caret(index, extend);
+    }
+
+    pub(crate) fn move_by(&mut self, value: &str, direction: i32, nav: UiTextNav) {
+        self.move_caret(value, direction, nav);
+    }
+
+    pub(crate) fn follow(&mut self, value: &str, metrics: UiTextMetrics) {
+        self.follow_caret(value, metrics);
+    }
+
+    pub(crate) fn delete_sel(&mut self, value: &mut String) -> bool {
+        delete_selection(value, &mut self.caret, &mut self.anchor)
+    }
+
+    pub(crate) fn delete_backward(&mut self, value: &mut String) -> bool {
+        if delete_selection(value, &mut self.caret, &mut self.anchor) {
+            return true;
+        }
+        let before = self.caret;
+        delete_before(value, &mut self.caret);
+        self.anchor = self.caret;
+        before != self.caret
+    }
+
+    pub(crate) fn delete_forward(&mut self, value: &mut String) -> bool {
+        if delete_selection(value, &mut self.caret, &mut self.anchor) {
+            return true;
+        }
+        if self.caret >= value.chars().count() {
+            return false;
+        }
+        delete_after(value, &mut self.caret);
+        self.anchor = self.caret;
+        true
+    }
+
+    pub(crate) fn sync_anchor(&mut self) {
+        self.anchor = self.caret;
+    }
+
+    pub(crate) fn caret_mut(&mut self) -> &mut usize {
+        &mut self.caret
+    }
+
     /// Press inside focuses the field and moves the caret to the nearest glyph edge.
     /// Press outside blurs it and does not capture.
     pub(crate) fn apply_press(
@@ -847,6 +908,7 @@ impl UiTextInput {
         true
     }
 
+    #[allow(dead_code)]
     pub(crate) fn apply_key(
         &mut self,
         value: &mut String,
@@ -1329,6 +1391,7 @@ fn word_left(value: &str, index: usize) -> usize {
     index
 }
 
+#[allow(dead_code)]
 fn insert_text(value: &mut String, caret: &mut usize, text: &str, limit: usize) {
     let incoming: String = text.chars().filter(|ch| !ch.is_control()).collect();
     if incoming.is_empty() {
