@@ -227,6 +227,8 @@ pub(crate) struct PostgresStore {
     channels: std::collections::BTreeMap<i64, u64>,
     #[cfg(test)]
     lease_barrier: Option<LeaseBarrier>,
+    /// Disposable-schema test hook: next character snapshot write fails closed.
+    fail_next_snapshot_save: bool,
 }
 
 impl PostgresStore {
@@ -516,8 +518,63 @@ impl PostgresStore {
         snapshot: PersistentCharacterSnapshot,
         lease: Option<&LeaseAuthority>,
     ) -> Result<crate::character::SnapshotSaveOutcome, PersistError> {
+        if self.fail_next_snapshot_save {
+            self.fail_next_snapshot_save = false;
+            return Err(PersistError::storage(
+                "injected character snapshot save failure",
+            ));
+        }
         let mut barrier = self.take_barrier();
         save_restore(&mut self.client, snapshot, lease, &mut barrier)
+    }
+
+    /// Stage the final logout/reconnect cooldown set under the live lease.
+    /// Independent of restore revision so a later ignored-stale or failed
+    /// snapshot cannot leave admit with a cooldown reset after lease expiry.
+    pub(crate) fn replace_ability_cooldowns_leased(
+        &mut self,
+        character_id: CharacterId,
+        cooldowns: &[crate::character::DurableAbilityCooldown],
+        lease: &LeaseAuthority,
+    ) -> Result<(), PersistError> {
+        let mut barrier = self.take_barrier();
+        let mut tx = self.client.transaction().map_err(map_sql)?;
+        let result = (|| {
+            let raw = id_bytes(character_id.raw());
+            let owner: String = tx
+                .query_one(
+                    "SELECT owner_login FROM characters WHERE character_id = $1 FOR UPDATE",
+                    &[&raw.as_slice()],
+                )
+                .map_err(map_sql)?
+                .get(0);
+            if lease.login.as_str() != owner || lease.character_id != character_id {
+                return Err(PersistError::LeaseLost);
+            }
+            lifecycle::assert_live_lease(&mut tx, lease, &mut barrier)?;
+            lifecycle::replace_ability_cooldowns(&mut tx, &raw, cooldowns)?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                tx.commit().map_err(map_sql)?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = tx.rollback();
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn fail_next_snapshot_save_for_test(&mut self) -> Result<(), PersistError> {
+        if !self.schema.starts_with("p12a_") {
+            return Err(PersistError::storage(
+                "refusing snapshot failure hook outside a disposable p12a_ test schema",
+            ));
+        }
+        self.fail_next_snapshot_save = true;
+        Ok(())
     }
 
     fn take_barrier(&mut self) -> Option<LeaseBarrier> {
@@ -720,8 +777,12 @@ impl PostgresStore {
         self.channels.insert(channel_id, generation);
     }
 
-    #[cfg(test)]
     pub(crate) fn expire_lease_for_test(&mut self, login: &DevLogin) -> Result<(), PersistError> {
+        if !self.schema.starts_with("p12a_") {
+            return Err(PersistError::storage(
+                "refusing lease expiry hook outside a disposable p12a_ test schema",
+            ));
+        }
         self.client
             .execute(
                 "UPDATE character_leases
@@ -1147,6 +1208,7 @@ fn store_from_client(client: Client, settings: &PostgresSettings) -> PostgresSto
         channels: std::collections::BTreeMap::new(),
         #[cfg(test)]
         lease_barrier: None,
+        fail_next_snapshot_save: false,
     }
 }
 
@@ -2310,6 +2372,11 @@ fn save_restore(
         // restore_revision behind. The first snapshot at the new revision
         // records the restore. A different snapshot at that same revision is
         // stale, including one that arrives later.
+        //
+        // Equal-revision same-restore is an idempotent restore ack. It must not
+        // replace ability cooldowns: a conflicting empty/shorter payload would
+        // otherwise overwrite a newer staged or previously applied set.
+        let mut replace_cooldowns = false;
         let outcome = if snapshot.persistence_revision < current {
             crate::character::SnapshotSaveOutcome {
                 applied: false,
@@ -2326,6 +2393,7 @@ fn save_restore(
             } else if recorded < current {
                 let revision = revision_i64(current)?;
                 write_restore(&mut tx, &raw, None, revision, &snapshot)?;
+                replace_cooldowns = true;
                 crate::character::SnapshotSaveOutcome {
                     applied: true,
                     ignored_stale: false,
@@ -2341,15 +2409,14 @@ fn save_restore(
         } else {
             let revision = revision_i64(snapshot.persistence_revision)?;
             write_restore(&mut tx, &raw, Some(revision), revision, &snapshot)?;
+            replace_cooldowns = true;
             crate::character::SnapshotSaveOutcome {
                 applied: true,
                 ignored_stale: false,
                 health_applied,
             }
         };
-        if outcome.applied
-            && let Some(cooldowns) = snapshot.ability_cooldowns.as_deref()
-        {
+        if replace_cooldowns && let Some(cooldowns) = snapshot.ability_cooldowns.as_deref() {
             lifecycle::replace_ability_cooldowns(&mut tx, &raw, cooldowns)?;
         }
         Ok(outcome)

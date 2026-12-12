@@ -202,8 +202,11 @@ the durable transaction foundation.
   player ability cooldowns use durable absolute `ready_at_unix_ms` across
   logout, reconnect, character switch, and clean restart, continue expiring
   offline, and stay live across ordinary respawn and map/channel transitions.
-  Abrupt process-crash cooldown durability is not required. This is not by
-  itself a Phase 12 exit.
+  Final handoff stages cooldowns under the live lease before the character
+  snapshot and releases only after an applied snapshot; lease expiry after a
+  failed or ignored-stale final save must not observe a cooldown reset when
+  staging succeeded. Abrupt process-crash cooldown durability is not required.
+  This is not by itself a Phase 12 exit.
 - Measure connection limits, transaction latency, restart cleanup and restore
   time on the intended development workload; do not infer international
   production capacity from a local PostgreSQL installation.

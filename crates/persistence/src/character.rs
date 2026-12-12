@@ -72,11 +72,23 @@ impl PersistentCharacter {
 /// was older, or because a different restore was already recorded at the same
 /// revision. `health_applied` means a newer health revision was stored
 /// independently of the restore result.
+///
+/// Final logout/reconnect handoff must not treat `ignored_stale` as a successful
+/// character save. Ability cooldowns for that handoff are staged separately so
+/// lease expiry cannot observe a cooldown reset after an unapplied snapshot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SnapshotSaveOutcome {
     pub applied: bool,
     pub ignored_stale: bool,
     pub health_applied: bool,
+}
+
+impl SnapshotSaveOutcome {
+    /// True only when the character restore/revision write was applied.
+    #[must_use]
+    pub fn permits_lease_release(self) -> bool {
+        self.applied && !self.ignored_stale
+    }
 }
 
 /// Owned projection produced on the simulation thread. The persistence worker

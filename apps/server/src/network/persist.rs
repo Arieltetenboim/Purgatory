@@ -81,10 +81,19 @@ enum PersistCmd {
         snapshot: PersistentCharacterSnapshot,
         lease: Option<purgatory_persistence::LeaseAuthority>,
     },
-    SaveAwaited {
+    SaveFinalCharacterHandoff {
+        authority: purgatory_persistence::LeaseAuthority,
         snapshot: PersistentCharacterSnapshot,
-        lease: Option<purgatory_persistence::LeaseAuthority>,
-        reply: tokio::sync::oneshot::Sender<Result<(), PersistError>>,
+        reply: tokio::sync::oneshot::Sender<
+            Result<purgatory_persistence::SnapshotSaveOutcome, PersistError>,
+        >,
+    },
+    CompleteLogoutHandoff {
+        authority: purgatory_persistence::LeaseAuthority,
+        snapshot: PersistentCharacterSnapshot,
+        reply: tokio::sync::oneshot::Sender<
+            Result<purgatory_persistence::SnapshotSaveOutcome, PersistError>,
+        >,
     },
     Admit {
         login: DevLogin,
@@ -619,12 +628,26 @@ fn run_worker(
                 );
                 save_snapshot_observed(&mut service, &worker_shared, snapshot, lease);
             }
-            PersistCmd::SaveAwaited {
+            PersistCmd::SaveFinalCharacterHandoff {
+                authority,
                 snapshot,
-                lease,
                 reply,
             } => {
-                let result = service.save_snapshot_leased(snapshot, lease.as_ref());
+                let result = service.save_final_character_handoff(&authority, snapshot);
+                if result.is_err() {
+                    worker_shared
+                        .diagnostics
+                        .save_failures
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                let _ = reply.send(result);
+            }
+            PersistCmd::CompleteLogoutHandoff {
+                authority,
+                snapshot,
+                reply,
+            } => {
+                let result = service.complete_logout_handoff(&authority, snapshot);
                 if result.is_err() {
                     worker_shared
                         .diagnostics
@@ -1046,16 +1069,33 @@ impl PersistenceHandle {
             .map(|(snapshot, _)| snapshot.clone())
     }
 
-    pub async fn save_leased(
+    pub async fn save_final_character_handoff(
         &self,
+        authority: purgatory_persistence::LeaseAuthority,
         snapshot: PersistentCharacterSnapshot,
-        lease: Option<purgatory_persistence::LeaseAuthority>,
-    ) -> Result<(), PersistError> {
+    ) -> Result<purgatory_persistence::SnapshotSaveOutcome, PersistError> {
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.tx
-            .send(PersistCmd::SaveAwaited {
+            .send(PersistCmd::SaveFinalCharacterHandoff {
+                authority,
                 snapshot,
-                lease,
+                reply,
+            })
+            .await
+            .map_err(|_| worker_closed())?;
+        rx.await.map_err(|_| worker_closed())?
+    }
+
+    pub async fn complete_logout_handoff(
+        &self,
+        authority: purgatory_persistence::LeaseAuthority,
+        snapshot: PersistentCharacterSnapshot,
+    ) -> Result<purgatory_persistence::SnapshotSaveOutcome, PersistError> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(PersistCmd::CompleteLogoutHandoff {
+                authority,
+                snapshot,
                 reply,
             })
             .await

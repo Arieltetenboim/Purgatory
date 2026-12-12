@@ -523,7 +523,10 @@ async fn activate_owned_character(
                 Err(EnterError::Pending | EnterError::Occupied) => return Err(R::Occupied),
                 Err(_) => return Err(R::GameplayEnterFailure),
             };
-            if let Err(err) = worker.save_leased(snapshot, Some(old.clone())).await {
+            if let Err(err) = worker
+                .save_final_character_handoff(old.clone(), snapshot)
+                .await
+            {
                 eprintln!(
                     "PURGATORY persist reconnect save failed; new generation was not taken: {err}"
                 );
@@ -692,15 +695,11 @@ async fn finish_logout(
 ) -> bool {
     match tx.prepare_logout(connection_id).await {
         Ok(Ok(Some((authority, snapshot)))) => {
-            match worker.save_leased(snapshot, Some(authority.clone())).await {
-                Ok(()) => {
-                    if let Err(err) = worker.release_lease(authority).await {
-                        eprintln!("PURGATORY persist lease release failed: {err}");
-                    }
-                }
+            match worker.complete_logout_handoff(authority, snapshot).await {
+                Ok(_) => {}
                 Err(err) => {
                     eprintln!(
-                        "PURGATORY persist logout save failed; lease was not released and the save was not confirmed: {err}"
+                        "PURGATORY persist logout handoff failed; lease was not released and continuity was not confirmed: {err}"
                     );
                 }
             }

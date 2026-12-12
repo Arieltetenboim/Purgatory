@@ -3529,9 +3529,8 @@
             panic!("expected a leased logout snapshot");
         };
         pg.service
-            .save_snapshot_leased(snapshot, Some(&authority))
+            .complete_logout_handoff(&authority, snapshot)
             .unwrap();
-        pg.service.release_lease(&entered.lease).unwrap();
     }
 
     fn restart(pg: &mut Pg, character: CharacterId) -> Entered {
@@ -4364,6 +4363,153 @@
 
     #[test]
     #[ignore]
+    fn postgres_12c_c7r_injected_final_save_failure_keeps_cooldowns_after_lease_expiry() {
+        with_db(|pg| {
+            let first = pg.enter("Mira");
+            arm_cooldown(&mut pg.owner, first.actor, dash_id(), 600);
+            let character = first.character;
+            let Some((authority, snapshot)) = pg.owner.prepare_logout(first.connection).unwrap()
+            else {
+                panic!("expected leased logout");
+            };
+            pg.service.fail_next_snapshot_save_for_test().unwrap();
+            let err = pg
+                .service
+                .complete_logout_handoff(&authority, snapshot)
+                .expect_err("injected snapshot failure must fail the handoff");
+            assert!(
+                err.to_string().contains("injected character snapshot save failure")
+                    || err.to_string().contains("final character snapshot was not applied"),
+                "unexpected handoff error: {err}"
+            );
+            assert!(
+                matches!(
+                    pg.service.admit(&pg.login, character).unwrap(),
+                    SessionAdmission::Held
+                ),
+                "failed handoff must keep the lease"
+            );
+            // Lease expiry alone is not cooldown persistence: staged cooldowns
+            // must already be durable before admit is allowed again.
+            pg.service.expire_lease_for_test(&pg.login).unwrap();
+            let again = restart(pg, character);
+            assert!(
+                !pg.owner
+                    .world()
+                    .ability_cooldown_ready(again.actor, dash_id()),
+                "staged cooldowns must survive lease expiry after a failed final snapshot"
+            );
+            let remaining = remaining_cooldown_ticks(&pg.owner, again.actor, dash_id());
+            assert!(
+                (500..=600).contains(&remaining),
+                "remaining cooldown after recovery: {remaining}"
+            );
+        });
+    }
+
+    #[test]
+    #[ignore]
+    fn postgres_12c_c7r_ignored_stale_final_handoff_does_not_release_lease() {
+        with_db(|pg| {
+            let first = pg.enter("Mira");
+            arm_cooldown(&mut pg.owner, first.actor, dash_id(), 450);
+            let Some((authority, snapshot)) = pg.owner.prepare_logout(first.connection).unwrap()
+            else {
+                panic!("expected leased logout");
+            };
+            // Commit a newer revision first so the logout snapshot becomes stale.
+            let mut newer = snapshot.clone();
+            newer.persistence_revision = newer.persistence_revision.saturating_add(1);
+            pg.service
+                .save_snapshot_leased_outcome(newer, Some(&authority))
+                .unwrap();
+            let err = pg
+                .service
+                .complete_logout_handoff(&authority, snapshot)
+                .expect_err("ignored-stale final handoff must not release");
+            assert!(
+                err.to_string()
+                    .contains("final character snapshot was not applied"),
+                "unexpected handoff error: {err}"
+            );
+            assert!(matches!(
+                pg.service.admit(&pg.login, first.character).unwrap(),
+                SessionAdmission::Held
+            ));
+            pg.service.expire_lease_for_test(&pg.login).unwrap();
+            let again = restart(pg, first.character);
+            assert!(
+                !pg.owner
+                    .world()
+                    .ability_cooldown_ready(again.actor, dash_id()),
+                "stale final handoff must still leave staged cooldowns durable"
+            );
+        });
+    }
+
+    #[test]
+    #[ignore]
+    fn postgres_12c_c7r_equal_revision_conflicting_cooldown_snapshot_does_not_clear() {
+        with_db(|pg| {
+            let first = pg.enter("Mira");
+            arm_cooldown(&mut pg.owner, first.actor, dash_id(), 600);
+            let Some((authority, snapshot)) = pg.owner.prepare_logout(first.connection).unwrap()
+            else {
+                panic!("expected leased logout");
+            };
+            pg.service
+                .save_final_character_handoff(&authority, snapshot.clone())
+                .unwrap();
+            let mut conflicting = snapshot.clone();
+            conflicting.ability_cooldowns = Some(Vec::new());
+            let outcome = pg
+                .service
+                .save_snapshot_leased_outcome(conflicting, Some(&authority))
+                .unwrap();
+            assert!(outcome.applied, "equal-revision same restore stays applied");
+            assert!(!outcome.ignored_stale);
+            pg.service.release_lease(&authority).unwrap();
+            let restored = restart(pg, first.character);
+            assert!(
+                !pg.owner
+                    .world()
+                    .ability_cooldown_ready(restored.actor, dash_id()),
+                "equal-revision empty cooldown payload must not clear durable state"
+            );
+        });
+    }
+
+    #[test]
+    #[ignore]
+    fn postgres_12c_c7r_retry_after_injected_failure_restores_remaining_cooldown() {
+        with_db(|pg| {
+            let first = pg.enter("Mira");
+            arm_cooldown(&mut pg.owner, first.actor, dash_id(), 540);
+            let character = first.character;
+            let Some((authority, snapshot)) = pg.owner.prepare_logout(first.connection).unwrap()
+            else {
+                panic!("expected leased logout");
+            };
+            pg.service.fail_next_snapshot_save_for_test().unwrap();
+            assert!(pg
+                .service
+                .complete_logout_handoff(&authority, snapshot.clone())
+                .is_err());
+            // Successful retry of the same final handoff.
+            pg.service
+                .complete_logout_handoff(&authority, snapshot)
+                .unwrap();
+            let again = restart(pg, character);
+            let remaining = remaining_cooldown_ticks(&pg.owner, again.actor, dash_id());
+            assert!(
+                (500..=540).contains(&remaining),
+                "successful retry must restore remaining cooldown: {remaining}"
+            );
+        });
+    }
+
+    #[test]
+    #[ignore]
     fn postgres_12c_c7r_failed_and_stale_cooldown_saves_block_reset_exploit() {
         with_db(|pg| {
             let first = pg.enter("Mira");
@@ -4379,34 +4525,46 @@
                     .is_some_and(|rows| !rows.is_empty()),
                 "logout snapshot must capture cooldowns before handoff"
             );
-            // Failed save: lease stays held so re-entry cannot observe a reset.
+            pg.service.fail_next_snapshot_save_for_test().unwrap();
+            assert!(pg
+                .service
+                .complete_logout_handoff(&authority, snapshot.clone())
+                .is_err());
             let held = pg.service.admit(&pg.login, first.character).unwrap();
             assert!(
                 matches!(held, SessionAdmission::Held),
                 "failed logout save must keep the lease and block re-entry"
             );
 
-            pg.service
-                .save_snapshot_leased(snapshot.clone(), Some(&authority))
-                .unwrap();
-            // Stale empty rewrite at an older revision must not clear durable cooldowns.
-            let mut stale = snapshot.clone();
-            stale.persistence_revision = stale.persistence_revision.saturating_sub(1);
-            stale.ability_cooldowns = Some(Vec::new());
+            // Conflicting empty rewrite while the lease is still held must not
+            // clear cooldowns staged by the failed handoff attempt. After the
+            // injected failure the character revision was not advanced, so an
+            // older-or-equal empty payload is either ignored or an idempotent
+            // restore ack that no longer replaces cooldown rows.
+            let mut conflicting = snapshot.clone();
+            conflicting.persistence_revision =
+                conflicting.persistence_revision.saturating_sub(1);
+            conflicting.ability_cooldowns = Some(Vec::new());
             let outcome = pg
                 .service
-                .save_snapshot_leased_outcome(stale, Some(&authority))
+                .save_snapshot_leased_outcome(conflicting, Some(&authority))
                 .unwrap();
-            assert!(outcome.ignored_stale);
-            assert!(!outcome.applied);
-            pg.service.release_lease(&authority).unwrap();
+            assert!(
+                outcome.ignored_stale || outcome.applied,
+                "conflicting empty save must commit without storage failure"
+            );
+
+            // Successful completion after the injected failure.
+            pg.service
+                .complete_logout_handoff(&authority, snapshot)
+                .unwrap();
 
             let again = restart(pg, first.character);
             assert!(
                 !pg.owner
                     .world()
                     .ability_cooldown_ready(again.actor, dash_id()),
-                "stale empty cooldown save must not reset the committed cooldown"
+                "conflicting empty cooldown save must not reset the committed cooldown"
             );
         });
     }

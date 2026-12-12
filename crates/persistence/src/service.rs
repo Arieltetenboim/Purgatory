@@ -354,10 +354,73 @@ impl PersistenceService {
         }
     }
 
-    #[cfg(test)]
+    /// Test-only: expire a live character lease without releasing through the
+    /// normal logout path. Refuses anything that is not a disposable `p12a_`
+    /// schema. Used to prove handoff continuity across lease expiry without
+    /// waiting on real wall-clock lease duration.
     pub fn expire_lease_for_test(&mut self, login: &DevLogin) -> Result<(), PersistError> {
         match &mut self.backend {
             Backend::Postgres(store) => store.expire_lease_for_test(login),
+            Backend::Fixture(_) => Ok(()),
+        }
+    }
+
+    /// Stage absolute ability cooldown deadlines under the live lease without
+    /// advancing the character restore revision. Used by final logout/reconnect
+    /// handoff before the character snapshot save.
+    pub fn replace_ability_cooldowns_leased(
+        &mut self,
+        character_id: CharacterId,
+        cooldowns: &[crate::character::DurableAbilityCooldown],
+        lease: &LeaseAuthority,
+    ) -> Result<(), PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => {
+                store.replace_ability_cooldowns_leased(character_id, cooldowns, lease)
+            }
+            Backend::Fixture(_) => Ok(()),
+        }
+    }
+
+    /// Stage cooldowns then require an applied character snapshot. Does not
+    /// release the lease. Used by same-process reconnect before supersede, and
+    /// by logout before release. Ignored-stale or failed snapshots leave the
+    /// lease held; successfully staged cooldowns remain durable across expiry.
+    pub fn save_final_character_handoff(
+        &mut self,
+        authority: &LeaseAuthority,
+        snapshot: PersistentCharacterSnapshot,
+    ) -> Result<SnapshotSaveOutcome, PersistError> {
+        if authority.character_id != snapshot.character_id {
+            return Err(PersistError::LeaseLost);
+        }
+        if let Some(cooldowns) = snapshot.ability_cooldowns.as_ref() {
+            self.replace_ability_cooldowns_leased(snapshot.character_id, cooldowns, authority)?;
+        }
+        let outcome = self.save_snapshot_leased_outcome(snapshot, Some(authority))?;
+        if !outcome.permits_lease_release() {
+            return Err(PersistError::conflict(
+                "postgresql",
+                "final character snapshot was not applied; lease was not released",
+            ));
+        }
+        Ok(outcome)
+    }
+
+    /// Logout handoff: [`Self::save_final_character_handoff`] then release.
+    pub fn complete_logout_handoff(
+        &mut self,
+        authority: &LeaseAuthority,
+        snapshot: PersistentCharacterSnapshot,
+    ) -> Result<SnapshotSaveOutcome, PersistError> {
+        let outcome = self.save_final_character_handoff(authority, snapshot)?;
+        self.release_lease(authority)?;
+        Ok(outcome)
+    }
+
+    pub fn fail_next_snapshot_save_for_test(&mut self) -> Result<(), PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => store.fail_next_snapshot_save_for_test(),
             Backend::Fixture(_) => Ok(()),
         }
     }
