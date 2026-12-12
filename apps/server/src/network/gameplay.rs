@@ -8107,6 +8107,152 @@ mod tests {
     }
 
     #[test]
+    fn production_change_channel_isolates_then_rejoins_and_preserves_pose() {
+        let mut owner = GameplayOwner::new();
+        let a = ConnectionId::from_raw(1);
+        let b = ConnectionId::from_raw(2);
+        owner.attach(a);
+        owner.attach(b);
+        let pipe_a = bind_pipe(&mut owner, a);
+        let pipe_b = bind_pipe(&mut owner, b);
+        assert!(owner.set_player_x(a, -8.0));
+        assert!(owner.set_player_x(b, -8.0));
+        let dt = purgatory_simulation::TICK_DURATION.as_secs_f32();
+        owner.simulate_tick(dt);
+        let mut view_a = ReplicaView::new();
+        let mut view_b = ReplicaView::new();
+        drain(&pipe_a, &mut view_a);
+        drain(&pipe_b, &mut view_b);
+        assert_eq!(view_a.player_count(), 2);
+        assert_eq!(view_b.player_count(), 2);
+
+        let entity_a = owner.entity_of(a).unwrap();
+        let entity_b = owner.entity_of(b).unwrap();
+        let pose_b = owner.world().transform_of(entity_b).unwrap().position;
+        let health_b = owner.world().health_of(entity_b).unwrap().current;
+        owner.apply_input(InputUpdate::ChangeChannel {
+            connection_id: b,
+            channel: 1,
+        });
+        assert_eq!(
+            owner.world().address_of(entity_b).unwrap().channel,
+            ChannelId::from_raw(1)
+        );
+        assert_eq!(owner.world().transform_of(entity_b).unwrap().position, pose_b);
+        assert_eq!(owner.world().health_of(entity_b).unwrap().current, health_b);
+
+        owner.simulate_tick(dt);
+        drain(&pipe_a, &mut view_a);
+        drain(&pipe_b, &mut view_b);
+        assert_eq!(view_a.player_count(), 1);
+        assert_eq!(view_b.player_count(), 1);
+        assert_eq!(view_a.local_channel, 0);
+        assert_eq!(view_b.local_channel, 1);
+
+        let membership_ticks =
+            purgatory_simulation::membership_transition_input_lock_ticks().saturating_add(1);
+        for _ in 0..membership_ticks {
+            owner.simulate_tick(dt);
+            drain(&pipe_a, &mut view_a);
+            drain(&pipe_b, &mut view_b);
+        }
+        owner.apply_input(InputUpdate::ChangeChannel {
+            connection_id: a,
+            channel: 1,
+        });
+        owner.simulate_tick(dt);
+        drain(&pipe_a, &mut view_a);
+        drain(&pipe_b, &mut view_b);
+        assert_eq!(view_a.player_count(), 2);
+        assert_eq!(view_b.player_count(), 2);
+        assert_eq!(view_a.local_channel, 1);
+        assert_eq!(view_b.local_channel, 1);
+        assert_eq!(owner.entity_of(a), Some(entity_a));
+        assert_eq!(owner.entity_of(b), Some(entity_b));
+    }
+
+    #[test]
+    fn production_change_channel_rejects_invalid_busy_and_preserves_membership() {
+        let mut owner = GameplayOwner::new();
+        let id = ConnectionId::from_raw(1);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        owner.attach(id);
+        owner.bindings.get_mut(&id).unwrap().interact = Some(tx);
+        let actor = owner.entity_of(id).unwrap();
+        let addr = owner.world().address_of(actor).unwrap();
+        let epoch = owner.bindings.get(&id).unwrap().interest.epoch;
+
+        owner.apply_input(InputUpdate::ChangeChannel {
+            connection_id: id,
+            channel: 99,
+        });
+        assert_eq!(owner.world().address_of(actor), Some(addr));
+        assert_eq!(owner.bindings.get(&id).unwrap().interest.epoch, epoch);
+        match rx.try_recv().expect("invalid reject") {
+            ServerControl::ChannelChangeRejected(
+                purgatory_protocol::ChannelChangeRejectReason::InvalidSelection,
+            ) => {}
+            other => panic!("expected InvalidSelection, got {other:?}"),
+        }
+
+        owner.apply_input(InputUpdate::ChangeChannel {
+            connection_id: id,
+            channel: 1,
+        });
+        assert_eq!(
+            owner.world().address_of(actor).unwrap().channel,
+            ChannelId::from_raw(1)
+        );
+        assert!(owner.bindings.get(&id).unwrap().input.input_gated());
+        owner.apply_input(InputUpdate::ChangeChannel {
+            connection_id: id,
+            channel: 0,
+        });
+        assert_eq!(
+            owner.world().address_of(actor).unwrap().channel,
+            ChannelId::from_raw(1),
+            "busy reject must preserve current membership"
+        );
+        match rx.try_recv().expect("busy reject") {
+            ServerControl::ChannelChangeRejected(
+                purgatory_protocol::ChannelChangeRejectReason::Busy,
+            ) => {}
+            other => panic!("expected Busy, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn enter_restored_honors_requested_runtime_channel() {
+        let mut owner = GameplayOwner::new();
+        let character = PersistentCharacter::new_default(CharacterId::from_raw(42));
+        let restore_map = character.restore.map_authored.clone();
+        let connection = ConnectionId::from_raw(9);
+        let (pipe, _wake) = ReplicationPipe::new();
+        owner
+            .enter_restored(
+                connection,
+                owned_restore(character),
+                ChannelId::from_raw(2),
+                None,
+                Some(pipe),
+                None,
+                None,
+            )
+            .expect("enter restored");
+        let actor = owner.entity_of(connection).expect("spawned");
+        let address = owner.world().address_of(actor).expect("address");
+        assert_eq!(address.channel, ChannelId::from_raw(2));
+        assert_eq!(
+            owner
+                .registry
+                .map_by_map_id(address.map)
+                .map(|map| map.authored_id.as_str()),
+            Some(restore_map.as_str()),
+            "runtime channel must not rewrite durable restore map"
+        );
+    }
+
+    #[test]
     fn channel_transition_closes_world_interaction_session() {
         let mut owner = GameplayOwner::new();
         let id = ConnectionId::from_raw(1);
