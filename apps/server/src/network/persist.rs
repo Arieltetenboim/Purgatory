@@ -427,8 +427,34 @@ pub struct ScriptedDurableCalls {
     rx: tokio::sync::mpsc::Receiver<PersistCmd>,
 }
 
+/// A scripted call of a channel change (save, lease renewal).
+#[cfg(test)]
+pub enum ScriptedLinkCall {
+    Save {
+        revision: u64,
+        reply: tokio::sync::oneshot::Sender<Result<(), PersistError>>,
+    },
+    Renew {
+        reply: tokio::sync::oneshot::Sender<Result<(), PersistError>>,
+    },
+}
+
 #[cfg(test)]
 impl ScriptedDurableCalls {
+    /// The next awaited save or lease renewal.
+    pub async fn recv_link(&mut self) -> ScriptedLinkCall {
+        match self.rx.recv().await.expect("persistence call") {
+            PersistCmd::SaveAwaited {
+                snapshot, reply, ..
+            } => ScriptedLinkCall::Save {
+                revision: snapshot.persistence_revision,
+                reply,
+            },
+            PersistCmd::RenewLease { reply, .. } => ScriptedLinkCall::Renew { reply },
+            _ => panic!("unexpected persistence command"),
+        }
+    }
+
     pub async fn recv(
         &mut self,
     ) -> (

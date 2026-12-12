@@ -267,9 +267,10 @@ async fn run(config: ServerEndpointConfig) -> Result<(), String> {
     let (stop_channel_tx, stop_channel_rx) = tokio::sync::watch::channel(false);
     if let Some((_, generation, _)) = &held_channel {
         channel.set_generation(*generation);
-        channel::spawn_heartbeat(
+        let _ = channel::spawn_heartbeat(
             channel.clone(),
             bound.sessions.clone(),
+            channel_live.clone(),
             stop_channel_rx.clone(),
         );
     }

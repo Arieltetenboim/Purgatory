@@ -3778,6 +3778,62 @@
         }
     }
 
+    /// Phase 3 review: a channel change saves under the lease, then the
+    /// Director refuses. The thawed character's next durable command must
+    /// expect the saved revision and commit (it was `StateBlocked` before).
+    #[test]
+    #[ignore]
+    fn postgres_12c_refused_channel_change_thaws_at_the_saved_revision() {
+        with_db(|pg| {
+            let hero = pg.enter("Mira");
+            let weapon = pg.seed_item(&hero, sword(), 0);
+            let (authority, snapshot) = pg.owner.freeze_for_transfer(hero.connection).unwrap();
+            let saved = snapshot.persistence_revision;
+            pg.service
+                .save_snapshot_leased(snapshot, Some(&authority))
+                .expect("handoff save under the lease");
+            // The Director refuses (channel full); nothing moved.
+            pg.owner
+                .complete_transfer_stop(hero.connection, false, Some(saved))
+                .unwrap();
+            let stored = pg
+                .service
+                .load_owned_character(&pg.login, hero.character)
+                .unwrap()
+                .unwrap()
+                .persistence_revision;
+            assert_eq!(stored, saved);
+
+            pg.owner.apply_input(InputUpdate::Equip {
+                connection_id: hero.connection,
+                request: EquipRequest {
+                    seq: 1,
+                    slot: purgatory_simulation::EquipmentSlot::Weapon as u8,
+                    item_instance_id: weapon,
+                },
+            });
+            let staged = pg.owner.take_durable_commits();
+            assert_eq!(staged.len(), 1, "equip is staged after the thaw");
+            assert_eq!(
+                staged[0].command.expected_revisions,
+                vec![(hero.character, saved)],
+                "equip expects the revision the handoff save committed"
+            );
+            let equipped = pg
+                .service
+                .commit_durable_leased(&staged[0].command, staged[0].lease.as_ref())
+                .expect("equip after a refused channel change");
+            pg.owner.settle_durable(staged[0].token, Ok(equipped));
+            assert_eq!(
+                pg.owner.world().equipped_instance(
+                    hero.actor,
+                    purgatory_simulation::EquipmentSlot::Weapon,
+                ),
+                Some(weapon)
+            );
+        });
+    }
+
     /// Damage, then a portal save, each followed by a durable command in the
     /// same session. Reconnecting is not part of this test.
     #[test]

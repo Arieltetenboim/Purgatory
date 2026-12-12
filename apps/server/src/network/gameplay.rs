@@ -863,6 +863,7 @@ pub enum LifecycleCmd {
     CompleteTransferStop {
         connection_id: ConnectionId,
         moved: bool,
+        saved_revision: Option<u64>,
         reply: tokio::sync::oneshot::Sender<Result<(), EnterError>>,
     },
     PrepareLogout {
@@ -1252,17 +1253,20 @@ impl GameplayTx {
     }
 
     /// Channel change, second half: remove the character without a save
-    /// (`moved`) or thaw it.
+    /// (`moved`) or thaw it, adopting `saved_revision` when the handoff save
+    /// committed.
     pub async fn complete_transfer_stop(
         &self,
         connection_id: ConnectionId,
         moved: bool,
+        saved_revision: Option<u64>,
     ) -> Result<Result<(), EnterError>, ()> {
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.lifecycle
             .send(LifecycleCmd::CompleteTransferStop {
                 connection_id,
                 moved,
+                saved_revision,
                 reply,
             })
             .await
@@ -2141,6 +2145,14 @@ impl GameplayOwner {
         }
     }
 
+    /// The revision the next durable command of this connection expects.
+    #[cfg(test)]
+    pub(crate) fn committed_revision_of(&self, connection_id: ConnectionId) -> Option<u64> {
+        self.bindings
+            .get(&connection_id)
+            .map(|binding| binding.committed_revision)
+    }
+
     pub fn begin_durable(&mut self, connection_id: ConnectionId) -> bool {
         if Self::deadline_expired(self.channel_deadline) {
             return false;
@@ -2280,6 +2292,9 @@ impl GameplayOwner {
     /// World Director to move the lease, then calls
     /// [`Self::complete_transfer_stop`]. A frozen character takes no player
     /// actions and starts no durable command.
+    ///
+    /// A dead character, one in a dialogue and one in a private instance
+    /// cannot change channel (`Occupied`, sent as `Busy`).
     pub fn freeze_for_transfer(
         &mut self,
         connection_id: ConnectionId,
@@ -2303,6 +2318,18 @@ impl GameplayOwner {
                 || binding.commit_uncertain
                 || binding.detach_when_idle
             {
+                return Err(EnterError::Occupied);
+            }
+            let actor = binding.entity;
+            let dead = self
+                .world
+                .health_of(actor)
+                .is_some_and(|health| health.is_dead());
+            let in_dialogue = self.dialogues.active(actor).is_some();
+            let in_instance = self.world.address_of(actor).is_some_and(|address| {
+                address.instance != purgatory_simulation::InstanceId::DEFAULT
+            });
+            if dead || in_dialogue || in_instance {
                 return Err(EnterError::Occupied);
             }
         }
@@ -2330,10 +2357,16 @@ impl GameplayOwner {
     /// the target channel, so the character leaves `World` without a second
     /// save (any write would fail with `LeaseLost` anyway). Otherwise the
     /// character thaws and keeps playing here.
+    ///
+    /// `saved_revision` is the revision the caller's handoff save committed
+    /// (the snapshot from [`Self::freeze_for_transfer`]), or `None` when it
+    /// did not commit. A thaw after a committed save adopts it like a save
+    /// report, so the next durable command expects the stored revision.
     pub fn complete_transfer_stop(
         &mut self,
         connection_id: ConnectionId,
         moved: bool,
+        saved_revision: Option<u64>,
     ) -> Result<(), EnterError> {
         let Some(binding) = self.bindings.get_mut(&connection_id) else {
             return Err(EnterError::Occupied);
@@ -2348,6 +2381,14 @@ impl GameplayOwner {
             return Ok(());
         }
         binding.reconnect_frozen = false;
+        if let Some(revision) = saved_revision {
+            if revision > binding.committed_revision {
+                binding.committed_revision = revision;
+            }
+            if revision > binding.persistence_revision {
+                binding.persistence_revision = revision;
+            }
+        }
         if binding.detach_when_idle {
             self.unlink(connection_id, true);
         }
@@ -3181,9 +3222,14 @@ impl GameplayOwner {
                 LifecycleCmd::CompleteTransferStop {
                     connection_id,
                     moved,
+                    saved_revision,
                     reply,
                 } => {
-                    let _ = reply.send(self.complete_transfer_stop(connection_id, moved));
+                    let _ = reply.send(self.complete_transfer_stop(
+                        connection_id,
+                        moved,
+                        saved_revision,
+                    ));
                 }
                 LifecycleCmd::PrepareLogout {
                     connection_id,
@@ -6976,13 +7022,17 @@ mod tests {
             "a reconnect cannot take a character that is changing channel"
         );
 
-        owner.complete_transfer_stop(connection, false).unwrap();
+        owner
+            .complete_transfer_stop(connection, false, None)
+            .unwrap();
         assert!(owner.contains_entity(entity), "a refused change thaws");
         assert!(owner.begin_durable(connection));
         owner.finish_durable(connection, 3);
 
         owner.freeze_for_transfer(connection).unwrap();
-        owner.complete_transfer_stop(connection, true).unwrap();
+        owner
+            .complete_transfer_stop(connection, true, None)
+            .unwrap();
         assert!(!owner.contains_entity(entity));
         assert!(!owner.occupancy.contains_key(&character.character_id));
         assert!(
@@ -6996,8 +7046,97 @@ mod tests {
             );
         }
         assert_eq!(
-            owner.complete_transfer_stop(connection, true).unwrap_err(),
+            owner
+                .complete_transfer_stop(connection, true, None)
+                .unwrap_err(),
             EnterError::Occupied
+        );
+    }
+
+    #[test]
+    fn a_thaw_after_a_committed_transfer_save_adopts_its_revision() {
+        // Phase 3 review: the handoff save commits revision r+1 before the
+        // Director answers. A refused or settled-as-not-moved change thaws;
+        // the next durable command must expect r+1, not r (StateBlocked).
+        let mut owner = GameplayOwner::new();
+        let character = PersistentCharacter::new_default(CharacterId::from_raw(9));
+        let connection = ConnectionId::from_raw(3);
+        owner
+            .enter(connection, character.clone(), None, None)
+            .unwrap();
+        owner.set_authority(connection, test_lease(character.character_id, 4));
+        assert!(owner.begin_durable(connection));
+        owner.finish_durable(connection, 2);
+
+        let (_, snapshot) = owner.freeze_for_transfer(connection).unwrap();
+        assert_eq!(snapshot.persistence_revision, 3);
+        owner
+            .complete_transfer_stop(connection, false, Some(snapshot.persistence_revision))
+            .unwrap();
+        let binding = &owner.bindings[&connection];
+        assert_eq!(
+            binding.committed_revision, 3,
+            "the saved revision is adopted"
+        );
+        assert_eq!(binding.persistence_revision, 3);
+        assert_eq!(
+            owner.durable_context(connection).unwrap().2,
+            3,
+            "the next durable command expects the stored revision"
+        );
+        let (_, next) = owner.freeze_for_transfer(connection).unwrap();
+        assert_eq!(next.persistence_revision, 4, "the next save follows it");
+
+        // A thaw after a failed save adopts nothing.
+        owner
+            .complete_transfer_stop(connection, false, None)
+            .unwrap();
+        assert_eq!(owner.bindings[&connection].committed_revision, 3);
+        // An older revision never lowers the committed one.
+        owner.freeze_for_transfer(connection).unwrap();
+        owner
+            .complete_transfer_stop(connection, false, Some(1))
+            .unwrap();
+        assert_eq!(owner.bindings[&connection].committed_revision, 3);
+    }
+
+    #[test]
+    fn a_dead_character_or_one_in_a_dialogue_cannot_change_channel() {
+        let mut owner = GameplayOwner::new();
+        let character = PersistentCharacter::new_default(CharacterId::from_raw(10));
+        let connection = ConnectionId::from_raw(4);
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        owner
+            .enter(connection, character.clone(), None, Some(tx))
+            .unwrap();
+        owner.set_authority(connection, test_lease(character.character_id, 1));
+        let actor = owner.entity_of(connection).unwrap();
+
+        move_player_to_content(&mut owner, connection, "npc.welcome.traveler_stayed");
+        let traveler = find_content(&owner, "npc.welcome.traveler_stayed");
+        owner.apply_input(InputUpdate::InteractOpen {
+            connection_id: connection,
+            target: wire_id(traveler),
+        });
+        assert!(owner.dialogues.active(actor).is_some(), "dialogue opened");
+        assert_eq!(
+            owner.freeze_for_transfer(connection).unwrap_err(),
+            EnterError::Occupied,
+            "a dialogue blocks a channel change"
+        );
+        owner.dialogues.forget_actor(actor);
+        let (_, _) = owner.freeze_for_transfer(connection).unwrap();
+        owner
+            .complete_transfer_stop(connection, false, None)
+            .unwrap();
+
+        let max = owner.world().health_of(actor).unwrap().max;
+        assert!(owner.world_mut().apply_damage(actor, max * 2.0));
+        assert!(owner.world().health_of(actor).unwrap().is_dead());
+        assert_eq!(
+            owner.freeze_for_transfer(connection).unwrap_err(),
+            EnterError::Occupied,
+            "a dead character cannot change channel"
         );
     }
 
@@ -7016,7 +7155,9 @@ mod tests {
         );
         owner.set_authority(connection, test_lease(character.character_id, 1));
         assert_eq!(
-            owner.complete_transfer_stop(connection, true).unwrap_err(),
+            owner
+                .complete_transfer_stop(connection, true, None)
+                .unwrap_err(),
             EnterError::Occupied,
             "only a frozen binding can be moved"
         );
