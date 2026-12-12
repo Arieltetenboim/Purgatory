@@ -4,6 +4,7 @@ Status: **implemented** on an isolated branch that contains the C8 integration c
 
 Base: `phase12/c8-final-acceptance` at `bd5ca3640c0c1a9738ce300091811756a5e8961f`.
 Branch: `phase12/c7r-cooldown-continuity`.
+Implementation tip: `290f852a76831472105813c3ff338204908d2928`.
 
 ## Owner-approved contract
 
@@ -44,6 +45,7 @@ cargo test -p purgatory-server --bin purgatory-server respawn_preserves_ability_
 ```
 
 Disposable `postgres:18` `purgatory-12c-c8` / `purgatory_12a_test` on `127.0.0.1:5433`, not `Purgatory_dev`: C7R filter **7 passed**.
+`./scripts/check.ps1` **PASS** (`PURGATORY quality gate OK`).
 
 ## Persistence impact
 
