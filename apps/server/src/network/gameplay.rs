@@ -823,6 +823,24 @@ pub enum LifecycleCmd {
             >,
         >,
     },
+    /// Capture leased logout state without removing the runtime entity.
+    StageLogoutHandoff {
+        connection_id: ConnectionId,
+        reply: tokio::sync::oneshot::Sender<
+            Result<
+                Option<(
+                    purgatory_persistence::LeaseAuthority,
+                    PersistentCharacterSnapshot,
+                )>,
+                EnterError,
+            >,
+        >,
+    },
+    /// Remove a previously staged logout character after pending handoff reserve.
+    ConfirmStagedLogout {
+        connection_id: ConnectionId,
+        reply: tokio::sync::oneshot::Sender<Result<(), EnterError>>,
+    },
     EnterRestored {
         connection_id: ConnectionId,
         owned: purgatory_persistence::OwnedRestore,
@@ -1146,6 +1164,45 @@ impl GameplayTx {
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.lifecycle
             .send(LifecycleCmd::PrepareLogout {
+                connection_id,
+                reply,
+            })
+            .await
+            .map_err(|_| ())?;
+        rx.await.map_err(|_| ())
+    }
+
+    pub async fn stage_logout_handoff(
+        &self,
+        connection_id: ConnectionId,
+    ) -> Result<
+        Result<
+            Option<(
+                purgatory_persistence::LeaseAuthority,
+                PersistentCharacterSnapshot,
+            )>,
+            EnterError,
+        >,
+        (),
+    > {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.lifecycle
+            .send(LifecycleCmd::StageLogoutHandoff {
+                connection_id,
+                reply,
+            })
+            .await
+            .map_err(|_| ())?;
+        rx.await.map_err(|_| ())
+    }
+
+    pub async fn confirm_staged_logout(
+        &self,
+        connection_id: ConnectionId,
+    ) -> Result<Result<(), EnterError>, ()> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.lifecycle
+            .send(LifecycleCmd::ConfirmStagedLogout {
                 connection_id,
                 reply,
             })
@@ -2506,37 +2563,52 @@ impl GameplayOwner {
         ),
         EnterError,
     > {
+        let handoff = self.stage_reconnect_handoff(character_id)?;
         let Some(connection_id) = self.occupancy.get(&character_id).copied() else {
             return Err(EnterError::Occupied);
-        };
-        let handoff = {
-            let Some(binding) = self.bindings.get(&connection_id) else {
-                return Err(EnterError::Occupied);
-            };
-            if binding.pending_durable > 0 {
-                return Err(EnterError::Pending);
-            }
-            if binding.authority_lost {
-                return Err(EnterError::Occupied);
-            }
-            let Some(authority) = binding.authority.clone() else {
-                return Err(EnterError::Occupied);
-            };
-            let cooldowns = super::cooldown_continuity::capture_ability_cooldowns(
-                &self.world,
-                binding.entity,
-                super::cooldown_continuity::unix_now_ms(),
-            );
-            let Some(snapshot) = logout_snapshot(binding, Some(cooldowns)) else {
-                return Err(EnterError::Occupied);
-            };
-            (authority, snapshot)
         };
         self.unlink(connection_id, false);
         if self.occupancy.contains_key(&character_id) {
             return Err(EnterError::Occupied);
         }
         Ok(handoff)
+    }
+
+    /// Capture reconnect handoff without removing the runtime entity.
+    pub fn stage_reconnect_handoff(
+        &mut self,
+        character_id: CharacterId,
+    ) -> Result<
+        (
+            purgatory_persistence::LeaseAuthority,
+            PersistentCharacterSnapshot,
+        ),
+        EnterError,
+    > {
+        let Some(connection_id) = self.occupancy.get(&character_id).copied() else {
+            return Err(EnterError::Occupied);
+        };
+        let Some(binding) = self.bindings.get(&connection_id) else {
+            return Err(EnterError::Occupied);
+        };
+        if binding.pending_durable > 0 {
+            return Err(EnterError::Pending);
+        }
+        if binding.authority_lost {
+            return Err(EnterError::Occupied);
+        }
+        let Some(authority) = binding.authority.clone() else {
+            return Err(EnterError::Occupied);
+        };
+        let cooldowns = super::cooldown_continuity::capture_ability_cooldowns(
+            &self.world,
+            binding.entity,
+            super::cooldown_continuity::unix_now_ms(),
+        );
+        let Some(snapshot) = logout_snapshot(binding, Some(cooldowns)) else {
+            return Err(EnterError::Occupied);
+        };
+        Ok((authority, snapshot))
     }
 
     /// Stop the session in `World`. A leased character returns its snapshot so
@@ -2552,56 +2624,72 @@ impl GameplayOwner {
         )>,
         EnterError,
     > {
-        enum LogoutKind {
-            Lost,
-            File,
-            Leased(
-                purgatory_persistence::LeaseAuthority,
-                PersistentCharacterSnapshot,
-            ),
-        }
-        self.sync_live_health(connection_id);
-        let kind = {
-            let Some(binding) = self.bindings.get(&connection_id) else {
-                return Ok(None);
-            };
-            if binding.pending_durable > 0 {
-                None
-            } else if binding.authority_lost {
-                Some(LogoutKind::Lost)
-            } else if let Some(authority) = binding.authority.clone() {
-                let cooldowns = super::cooldown_continuity::capture_ability_cooldowns(
-                    &self.world,
-                    binding.entity,
-                    super::cooldown_continuity::unix_now_ms(),
-                );
-                let snapshot =
-                    logout_snapshot(binding, Some(cooldowns)).ok_or(EnterError::RestoreFailed)?;
-                Some(LogoutKind::Leased(authority, snapshot))
-            } else {
-                Some(LogoutKind::File)
+        match self.stage_logout_handoff(connection_id)? {
+            Some(pair) => {
+                self.unlink(connection_id, false);
+                Ok(Some(pair))
             }
+            None => {
+                // File / no-lease path: queue ordinary save when still allowed.
+                if self.bindings.contains_key(&connection_id) {
+                    self.unlink(connection_id, true);
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    /// Capture leased logout state without removing the runtime entity.
+    /// Used so pending-handoff capacity can be reserved before ownership is
+    /// surrendered. Authority loss still returns the retained lease identity
+    /// for same-process outage settlement; it does not authorize a foreign write.
+    pub fn stage_logout_handoff(
+        &mut self,
+        connection_id: ConnectionId,
+    ) -> Result<
+        Option<(
+            purgatory_persistence::LeaseAuthority,
+            PersistentCharacterSnapshot,
+        )>,
+        EnterError,
+    > {
+        self.sync_live_health(connection_id);
+        let Some(binding) = self.bindings.get(&connection_id) else {
+            return Ok(None);
         };
-        let Some(kind) = kind else {
+        if binding.pending_durable > 0 {
             if let Some(binding) = self.bindings.get_mut(&connection_id) {
                 binding.detach_when_idle = true;
             }
             return Err(EnterError::Pending);
-        };
-        match kind {
-            LogoutKind::Lost => {
-                self.unlink(connection_id, false);
-                Ok(None)
-            }
-            LogoutKind::Leased(authority, snapshot) => {
-                self.unlink(connection_id, false);
-                Ok(Some((authority, snapshot)))
-            }
-            LogoutKind::File => {
-                self.unlink(connection_id, true);
-                Ok(None)
-            }
         }
+        let Some(authority) = binding.authority.clone() else {
+            return Ok(None);
+        };
+        let cooldowns = super::cooldown_continuity::capture_ability_cooldowns(
+            &self.world,
+            binding.entity,
+            super::cooldown_continuity::unix_now_ms(),
+        );
+        let snapshot =
+            logout_snapshot(binding, Some(cooldowns)).ok_or(EnterError::RestoreFailed)?;
+        Ok(Some((authority, snapshot)))
+    }
+
+    /// Remove a character after pending handoff capacity was reserved.
+    pub fn confirm_staged_logout(&mut self, connection_id: ConnectionId) -> Result<(), EnterError> {
+        if !self.bindings.contains_key(&connection_id) {
+            return Ok(());
+        }
+        if self
+            .bindings
+            .get(&connection_id)
+            .is_some_and(|binding| binding.pending_durable > 0)
+        {
+            return Err(EnterError::Pending);
+        }
+        self.unlink(connection_id, false);
+        Ok(())
     }
 
     pub fn enter_restored(
@@ -2785,13 +2873,11 @@ impl GameplayOwner {
                     health_revision: binding.health_revision,
                     ability_cooldowns: Some(cooldowns),
                 };
-                if !save || binding.authority_lost {
-                    if binding.authority_lost {
-                        eprintln!(
-                            "PURGATORY persist save refused: lease authority lost character={character_id}"
-                        );
-                    }
-                } else {
+                if save && binding.authority_lost {
+                    eprintln!(
+                        "PURGATORY persist save refused: lease authority lost character={character_id}"
+                    );
+                } else if save {
                     self.emit_save(&snapshot, binding.authority.clone());
                 }
             }
@@ -3353,6 +3439,18 @@ impl GameplayOwner {
                     reply,
                 } => {
                     let _ = reply.send(self.prepare_logout(connection_id));
+                }
+                LifecycleCmd::StageLogoutHandoff {
+                    connection_id,
+                    reply,
+                } => {
+                    let _ = reply.send(self.stage_logout_handoff(connection_id));
+                }
+                LifecycleCmd::ConfirmStagedLogout {
+                    connection_id,
+                    reply,
+                } => {
+                    let _ = reply.send(self.confirm_staged_logout(connection_id));
                 }
                 LifecycleCmd::EnterRestored {
                     connection_id,

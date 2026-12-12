@@ -403,15 +403,29 @@ async fn finish_shutdown(
     let _ = stop_channel_tx.send(true);
     let status = persist.clone().shutdown(timeout, held_channel).await;
     match status {
-        persist::PersistenceShutdown::Drained { save_failures } => {
-            println!(
-                "PURGATORY persistence shutdown drained pid={} save_failures={save_failures}",
-                std::process::id()
-            );
+        persist::PersistenceShutdown::Drained {
+            save_failures,
+            pending_handoffs_remaining,
+            channel_release_failed,
+        } => {
+            if pending_handoffs_remaining > 0 || channel_release_failed || save_failures > 0 {
+                eprintln!(
+                    "PURGATORY persistence shutdown drained with unresolved work pid={} save_failures={save_failures} pending_handoffs_remaining={pending_handoffs_remaining} channel_release_failed={channel_release_failed}",
+                    std::process::id()
+                );
+            } else {
+                println!(
+                    "PURGATORY persistence shutdown drained pid={} save_failures={save_failures} pending_handoffs_remaining={pending_handoffs_remaining} channel_release_failed={channel_release_failed}",
+                    std::process::id()
+                );
+            }
         }
-        persist::PersistenceShutdown::TimedOut { save_failures } => {
+        persist::PersistenceShutdown::TimedOut {
+            save_failures,
+            pending_handoffs_remaining,
+        } => {
             eprintln!(
-                "PURGATORY persistence shutdown timed out pid={} save_failures={save_failures}",
+                "PURGATORY persistence shutdown timed out pid={} save_failures={save_failures} pending_handoffs_remaining={pending_handoffs_remaining}",
                 std::process::id()
             );
         }

@@ -8,15 +8,15 @@ This README is intentionally small. It is the project entry point, not the proje
 
 ## Current
 
-- **Version:** `12.1.21` (root [`VERSION`](VERSION); see [`docs/VERSIONING.md`](docs/VERSIONING.md))
-- **Branches:** `DEV` = newest development; `master` = PROD stable cut (currently same tip as `DEV`)
-- **Phase:** `12.12C` — 12A, 12B, and 12C are accepted; the separate Phase 12 exit remains open
+- **Version:** `12.1.24` (root [`VERSION`](VERSION); see [`docs/VERSIONING.md`](docs/VERSIONING.md))
+- **Branches:** `DEV` = newest development; `master` = PROD stable cut (see [`VERSIONING.md`](docs/VERSIONING.md))
+- **Phase:** `12.closeout` — Phase 12 formally closed for engineering development; not production-certified; Phase 13 not started
 - **FORGE M:** M4 implementation is merged; GitHub Issue #75 remains open for the recorded manual two-Monster visual smoke and final M4/M5 closeout evidence
 - **FORGE N:** NPC authoring/runtime N10a-N10f complete and merged
 - **Character Lab:** Hub launch, Humanoid v0 contract export, Template V1 (2048×2048) import/validation/conversion, and the current visual-pack/atlas path are present
 - **Character presentation:** Master V1 + Animation Lab editor `0.4.2` (Timeline Authoring + icon toolbar) integrated on `DEV`
 - **Production client UI:** Inventory foundation, player-facing Settings, and the Glyphon production-text foundation are merged
-- **Main gameplay:** Phase 12 — Character Continuity; accepted [lifecycle](docs/PHASE_12B_LIFECYCLE.md) and [gameplay commands](docs/PHASE_12C_GAMEPLAY.md), under the [PostgreSQL contract](docs/PHASE_12_POSTGRESQL_CONTINUITY_CONTRACT.md). Continuity, isolation, recovery, and measured-load exit gates remain open.
+- **Main gameplay:** Phase 12 Character Continuity engineering-closed ([final closeout](docs/PHASE_12_FINAL_CLOSEOUT.md)); [lifecycle](docs/PHASE_12B_LIFECYCLE.md), [gameplay](docs/PHASE_12C_GAMEPLAY.md), [PostgreSQL contract](docs/PHASE_12_POSTGRESQL_CONTINUITY_CONTRACT.md). Native dual-GUI isolation and production ops remain deferred.
 - **Item Lab V1:** merged with Mob Lab drop authoring and runtime loot. The owner's practice-sword smoke works after icon import. PR #127 isolated the editable-content test fixtures; both the canonical Quality and PostgreSQL CI jobs passed on the repair. Full Item Lab acceptance remains open only for the remaining recorded manual smoke/chooser evidence. See [the current audit](docs/ITEM_LAB_CLOSEOUT_2026-10-03.md).
 - **Dash / learned ability:** authoritative Dash + NPC `GrantAbility` integration restored; Shift activates Dash after it has been granted
 - **Protocol:** v34

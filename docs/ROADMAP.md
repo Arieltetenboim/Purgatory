@@ -7,15 +7,15 @@ The root [`PHASE`](../PHASE) file is the exact gameplay-phase marker. Parallel t
 ## Current
 
 - **ERA II — Combat & First Playable Loop**
-- **Phase 12 — Character Continuity: 12A–12C accepted; Phase 12 exit open**
-- **Root `PHASE`: `12.12C`**
-- **Version:** `12.1.19` on `DEV` (root [`VERSION`](../VERSION)); `master` is the separate PROD checkpoint — see [`VERSIONING.md`](VERSIONING.md).
+- **Phase 12 — Character Continuity: formally closed for engineering development**
+- **Root `PHASE`: `12.closeout`** (Phase 13 not started; not production-certified)
+- **Version:** `12.1.24` on `DEV` (root [`VERSION`](../VERSION)); `master` is the separate PROD checkpoint — see [`VERSIONING.md`](VERSIONING.md).
 - **FORGE M:** M4 implementation merged; #75 remains open for manual two-Monster visual/runtime acceptance evidence before final M4/M5 closeout
 - **Character Lab:** current Hub-launched Template V1 / visual-pack authoring path is integrated
 - **Character presentation:** smooth arm + full-body V1 owner-art path on `DEV`
 - **Production client UI:** Inventory foundation + player-facing Settings + production Glyphon text foundation are merged
 - **Item Lab / loot:** Item Lab V1, Mob Lab drop authoring, and runtime monster loot are integrated; PR #127 isolates two CI fixtures that had coupled runtime tests to editable sword/drop content. The dated Item Lab closeout audit owns the remaining acceptance evidence.
-- **Main gameplay:** 12A–12C are accepted; PR #121 merged at `19f19c2`; Phase 12 exit remains open; the superseded file-writer PR #116 is archived and unmerged
+- **Main gameplay:** Phase 12 engineering closed ([`PHASE_12_FINAL_CLOSEOUT.md`](PHASE_12_FINAL_CLOSEOUT.md)); native dual-GUI isolation and production ops remain deferred
 - **Dash / learned abilities:** authoritative Dash + NPC `GrantAbility` restored; presentation polish continues on `DEV`
 - **Protocol: v34**
 
@@ -85,7 +85,7 @@ Inventory window without reopening Phase 11 or starting Phase 12. Currency
 authority, item interaction, bags/capacity policy, and persistence remain
 deferred.
 
-## 12 — Character Continuity — 12A–12C accepted, exit open
+## 12 — Character Continuity — formally closed (engineering)
 
 Phase 11 remains closed. Issue #10 accepted the original file-backed design,
 preserved in [`PHASE_12_DURABILITY_CONTRACT.md`](PHASE_12_DURABILITY_CONTRACT.md).
@@ -96,18 +96,21 @@ recipe is superseded by the revised
 and ADR-0069. Draft PR #116 implements the older rule and must not merge
 unchanged. The PostgreSQL 12A writer is accepted in
 [`PHASE_12A_POSTGRESQL.md`](PHASE_12A_POSTGRESQL.md). 12B lifecycle is accepted in
-[`PHASE_12B_LIFECYCLE.md`](PHASE_12B_LIFECYCLE.md) and ADR-0071
-and is not a Phase 12 exit. 12C is accepted in
-[`PHASE_12C_GAMEPLAY.md`](PHASE_12C_GAMEPLAY.md): existing NPC facts, learned
-grants and item rewards use one atomic commit. This does not close Phase 12.
-See [`PHASE_12_ENTRY.md`](PHASE_12_ENTRY.md).
+[`PHASE_12B_LIFECYCLE.md`](PHASE_12B_LIFECYCLE.md) and ADR-0071.
+12C is accepted in [`PHASE_12C_GAMEPLAY.md`](PHASE_12C_GAMEPLAY.md): existing
+NPC facts, learned grants and item rewards use one atomic commit. See
+[`PHASE_12_ENTRY.md`](PHASE_12_ENTRY.md).
+
+Owner-accepted engineering closure 2026-12-12:
+[`PHASE_12_FINAL_CLOSEOUT.md`](PHASE_12_FINAL_CLOSEOUT.md). Root `PHASE` is
+`12.closeout`. **Not** production-certified. Phase 13 has not started.
 
 | Slice | Name | Status |
 |---|---|---|
-| 12A | PostgreSQL durable foundation | accepted 2026-09-29; not a Phase 12 exit |
-| 12B | Save / Load and lifecycle | accepted 2026-09-30; not a Phase 12 exit |
-| 12C | Existing item and NPC-earned state integration | accepted 2026-10-01; not a Phase 12 exit |
-| Phase 12 exit | Continuity, isolation, recovery and measured-load proof | open; partial normal-client proof recorded |
+| 12A | PostgreSQL durable foundation | accepted 2026-09-29 |
+| 12B | Save / Load and lifecycle | accepted 2026-09-30 |
+| 12C | Existing item and NPC-earned state integration | accepted 2026-10-01 |
+| Phase 12 exit | Continuity, isolation, recovery and measured-load proof | **closed for engineering** 2026-12-12; native dual-GUI isolation + production ops **deferred** |
 
 12A is the accepted storage foundation, 12B the accepted save/load lifecycle,
 and 12C the accepted existing-gameplay integration. Normal-client reconnect,
@@ -168,8 +171,9 @@ live PostgreSQL-backed two-client and reconnect-churn workloads, commit
 disconnect recovery, inventory failure visibility, overflow session stop,
 and measured reconnect timing versus the 2 s Dash cooldown. See
 [`PHASE_12_C8_FINAL_ACCEPTANCE.md`](PHASE_12_C8_FINAL_ACCEPTANCE.md).
-This is not a Phase 12 exit and not production readiness. `PHASE` stays
-`12.12C` until an explicit owner exit review.
+C8 was not itself a Phase 12 exit. Engineering exit later closed under owner
+acceptance in [`PHASE_12_FINAL_CLOSEOUT.md`](PHASE_12_FINAL_CLOSEOUT.md)
+(`PHASE` = `12.closeout`). Production readiness remains unverified.
 
 The owner-private outcome queue stays capped at 32. Queued outcomes are not
 dropped to make room. The next outcome that cannot be queued is held in one

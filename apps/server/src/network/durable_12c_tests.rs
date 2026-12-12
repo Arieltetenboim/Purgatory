@@ -4897,6 +4897,206 @@
         });
     }
 
+    #[test]
+    #[ignore]
+    fn postgres_12c_c9_pending_handoff_retries_without_new_commands() {
+        with_db(|pg| {
+            // Worker must own the lease holder identity; a second PersistenceService
+            // process id cannot reclaim this process's pending handoff.
+            let handle =
+                super::super::persist::PersistenceHandle::spawn_postgresql_for_test(&pg.settings)
+                    .expect("worker");
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let login = pg.login.clone();
+            pg.service.provision_dev_user(&login).unwrap();
+            let created = pg.service.create_character(&login, "Mira").unwrap();
+            let character = created.character_id;
+            let admission = runtime
+                .block_on(handle.admit(login.clone(), character))
+                .expect("worker admit");
+            let SessionAdmission::Granted {
+                authority: Some(lease),
+                restore,
+            } = admission
+            else {
+                panic!("expected worker-granted lease: {admission:?}");
+            };
+            let connection = ConnectionId::from_raw(pg.next_connection);
+            pg.next_connection += 1;
+            pg.owner
+                .enter_restored(connection, *restore, Some(lease.clone()), None, None, None)
+                .unwrap();
+            let actor = pg.owner.entity_of(connection).unwrap();
+            arm_cooldown(&mut pg.owner, actor, dash_id(), 420);
+            let Some((authority, snapshot)) = pg.owner.prepare_logout(connection).unwrap() else {
+                panic!("expected leased logout");
+            };
+            handle
+                .remember_pending_handoff(authority.clone(), snapshot.clone())
+                .expect("reserve pending");
+            assert_eq!(handle.pending_handoff_count(), 1);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            while handle.pending_handoff_count() > 0 && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            assert_eq!(
+                handle.pending_handoff_count(),
+                0,
+                "idle worker must settle pending handoffs without new commands"
+            );
+            assert!(
+                handle.diagnostics().pending_retry_attempts > 0,
+                "normal-operation retry must be observed"
+            );
+            // Re-open admission through the test service after worker settlement.
+            pg.service = PersistenceService::open_postgresql(&pg.settings).unwrap();
+            pg.service
+                .set_durable_content_rules(GameplayOwner::new().durable_content_rules());
+            let again = restart(pg, character);
+            assert!(
+                !pg.owner
+                    .world()
+                    .ability_cooldown_ready(again.actor, dash_id()),
+                "settled pending handoff must restore cooldowns"
+            );
+            runtime.block_on(handle.shutdown(std::time::Duration::from_secs(2), None));
+        });
+    }
+
+    #[test]
+    #[ignore]
+    fn postgres_12c_c9_settlement_boundaries_keep_unresolved_until_release() {
+        with_db(|pg| {
+            let first = pg.enter("Mira");
+            arm_cooldown(&mut pg.owner, first.actor, dash_id(), 360);
+            let character = first.character;
+            let Some((authority, snapshot)) = pg.owner.prepare_logout(first.connection).unwrap()
+            else {
+                panic!("expected leased logout");
+            };
+            // Boundary 1→2: cooldowns committed, snapshot not yet applied.
+            if let Some(cooldowns) = snapshot.ability_cooldowns.as_ref() {
+                pg.service
+                    .replace_ability_cooldowns_leased(character, cooldowns, &authority)
+                    .unwrap();
+            }
+            assert!(
+                matches!(
+                    pg.service.admit(&pg.login, character).unwrap(),
+                    SessionAdmission::Held
+                ),
+                "cooldown-only stage must not settle continuity"
+            );
+            // Boundary 2→3: snapshot applied, lease not released.
+            let outcome = pg
+                .service
+                .save_snapshot_leased_outcome(snapshot.clone(), Some(&authority))
+                .unwrap();
+            assert!(outcome.permits_lease_release());
+            assert!(
+                matches!(
+                    pg.service.admit(&pg.login, character).unwrap(),
+                    SessionAdmission::Held
+                ),
+                "applied snapshot without release must keep continuity live"
+            );
+            // Boundary 3→4: release settles.
+            pg.service.release_lease(&authority).unwrap();
+            let again = restart(pg, character);
+            assert!(!pg
+                .owner
+                .world()
+                .ability_cooldown_ready(again.actor, dash_id()));
+            // Repeated settlement with the old authority must not corrupt.
+            assert!(pg
+                .service
+                .complete_logout_handoff(&authority, snapshot)
+                .is_err());
+        });
+    }
+
+    #[test]
+    #[ignore]
+    fn postgres_12c_c9_authority_loss_still_returns_recoverable_handoff() {
+        with_db(|pg| {
+            let first = pg.enter("Mira");
+            arm_cooldown(&mut pg.owner, first.actor, dash_id(), 300);
+            let character = first.character;
+            pg.owner.lose_authority(first.connection);
+            let Some((authority, snapshot)) = pg.owner.prepare_logout(first.connection).unwrap()
+            else {
+                panic!("authority loss must still return leased handoff for same-process reclaim");
+            };
+            assert!(
+                snapshot
+                    .ability_cooldowns
+                    .as_ref()
+                    .is_some_and(|rows| !rows.is_empty()),
+                "authority-loss logout must capture cooldowns"
+            );
+            pg.service
+                .complete_logout_handoff(&authority, snapshot)
+                .unwrap();
+            let again = restart(pg, character);
+            assert!(!pg
+                .owner
+                .world()
+                .ability_cooldown_ready(again.actor, dash_id()));
+        });
+    }
+
+    #[test]
+    #[ignore]
+    fn postgres_12c_c9_pending_capacity_replace_at_limit() {
+        with_db(|pg| {
+            let handle =
+                super::super::persist::PersistenceHandle::spawn_postgresql_for_test(&pg.settings)
+                    .expect("worker");
+            handle.set_max_pending_handoffs_for_test(1);
+            let mira = pg.enter("Mira");
+            let Some((a1, s1)) = pg.owner.prepare_logout(mira.connection).unwrap() else {
+                panic!("expected mira handoff");
+            };
+            handle
+                .remember_pending_handoff(a1.clone(), s1.clone())
+                .unwrap();
+            let other_id = CharacterId::from_raw(u64::MAX - 7);
+            let mut other_character =
+                purgatory_persistence::PersistentCharacter::new_default(other_id);
+            other_character.persistence_revision = 1;
+            let other_authority = purgatory_persistence::LeaseAuthority {
+                login: pg.login.clone(),
+                character_id: other_id,
+                generation: 1,
+            };
+            let other_snapshot =
+                purgatory_persistence::PersistentCharacterSnapshot::from_character(
+                    &other_character,
+                );
+            let err = handle
+                .remember_pending_handoff(other_authority, other_snapshot)
+                .expect_err("second character must be refused at capacity");
+            assert!(err.to_string().contains("capacity exhausted"), "{err}");
+            let mut newer = s1.clone();
+            newer.persistence_revision = newer.persistence_revision.saturating_add(1);
+            handle
+                .remember_pending_handoff(a1.clone(), newer)
+                .unwrap();
+            assert_eq!(handle.pending_handoff_count(), 1);
+            pg.service
+                .complete_logout_handoff(&a1, s1)
+                .expect("settle mira with matching holder");
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(handle.shutdown(std::time::Duration::from_secs(2), None));
+        });
+    }
+
     fn stored_character(
         pg: &mut Pg,
         character: CharacterId,

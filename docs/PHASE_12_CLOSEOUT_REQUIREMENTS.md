@@ -1,29 +1,28 @@
 # Phase 12 closeout requirements
 
-Status: **open**. This is the checklist for a future Phase 12 exit. It does not
-authorize advancing root `PHASE` or calling Phase 12 GREEN.
+Status: **satisfied for engineering closure** (owner-accepted 2026-12-12).
+Root `PHASE` is `12.closeout`. This is **not** production-readiness
+certification. See [`PHASE_12_FINAL_CLOSEOUT.md`](PHASE_12_FINAL_CLOSEOUT.md).
 
-## Already recorded (not exit)
+## Already recorded (engineering)
 
-- 12A–12C accepted; C4–C8 evidence recorded; C7R cooldown continuity implemented
-  with admission-time continuity (ADR-0075).
+- 12A–12C accepted; C4–C8 evidence recorded; C7R cooldown continuity with
+  admission-time continuity (ADR-0075); C9 settlement/recovery repairs.
 - Measured load (C6) is not a capacity claim.
 - Abrupt process-crash unstaged cooldown loss remains an accepted exception.
 
-## Required before Phase 12 exit
+## Original exit checklist — disposition
 
-1. Owner-private baseline/resync and failure visibility proof.
-2. Two-character isolation proof under the live client path.
-3. Database recovery/backup rehearsal against the exit bar (beyond C5 development evidence).
-4. Measured-load review against the exit bar (beyond C6 development evidence).
-5. Continuity operations readiness:
-   - Graceful shutdown settles unresolved sessions.
-   - Operators can list unresolved sessions without auto-clear.
-   - Authorized crash recovery after confirmed process termination/fencing.
-   - Audit trail for recovery actions (future Server Administration).
-6. Explicit owner decision to advance `PHASE` / cut PROD.
+| Requirement | Disposition |
+|---|---|
+| Owner-private baseline/resync and failure visibility | **Accepted** (C2/C8 + harness isolation) |
+| Two-character isolation under the live client path | **Accepted** for harness/PG/live-bot evidence; **native dual-GUI deferred** (not PASS) |
+| Database recovery/backup against exit bar | **Accepted** C5 development evidence for engineering closure |
+| Measured-load review against exit bar | **Accepted** C6/C8 as development baselines; not capacity certification |
+| Continuity ops (shutdown settle, list unresolved, crash recover, no auto-clear) | **Accepted**; audit **GUI** deferred to Server Administration |
+| Explicit owner decision to advance `PHASE` | **Accepted** → `12.closeout` |
 
-## Continuity operational gate (C7R revised Option A)
+## Continuity operational gate (still green)
 
 | Requirement | Gate |
 |---|---|
@@ -35,6 +34,12 @@ authorize advancing root `PHASE` or calling Phase 12 GREEN.
 | Committed economic state protected under recovering | Automated |
 | Startup never auto-clears unresolved markers | Contract + startup log |
 
-See [`PHASE_12_C7R_COOLDOWN_CONTINUITY.md`](PHASE_12_C7R_COOLDOWN_CONTINUITY.md),
+## Deferred (future gates — not PASS)
+
+- Native dual-GUI-client owner-private payload proof
+- Production operational readiness / capacity certification
+- Server Administration GUI and recovery audit UX
+
+See [`SERVER_ADMINISTRATION_ROADMAP.md`](SERVER_ADMINISTRATION_ROADMAP.md),
 [`PHASE_12_OPERATIONAL_RISKS.md`](PHASE_12_OPERATIONAL_RISKS.md), and
-[`SERVER_ADMINISTRATION_ROADMAP.md`](SERVER_ADMINISTRATION_ROADMAP.md).
+[`PHASE_12_C7R_COOLDOWN_CONTINUITY.md`](PHASE_12_C7R_COOLDOWN_CONTINUITY.md).
