@@ -54,7 +54,7 @@ pub struct DebugUiState {
     pub verbose_collision_trace: bool,
     pub network_connect: bool,
     pub network_disconnect: bool,
-    /// DEV overlay Channel request. Sent as server-authoritative DevSetChannel.
+    /// DEV overlay Channel request. Sent as ChangeChannel (channel process id).
     pub request_channel: Option<u32>,
     /// Selected stable NPC definition for the separate DEV spawn command.
     pub selected_debug_npc: Option<ContentId>,

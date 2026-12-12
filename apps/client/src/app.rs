@@ -885,7 +885,27 @@ impl ClientApp {
                         self.frontend_runtime.create_result(&result)
                     }
                     NetworkEvent::Disconnected { .. } | NetworkEvent::Rejected { .. } => {
+                        self.close_channel_transfer_dialog();
                         self.frontend_runtime.disconnected(&mut self.frontend_scene)
+                    }
+                    NetworkEvent::ChannelTransferStarted { channel, .. } => {
+                        // The old channel's world is gone; open windows stay.
+                        self.reset_session_world();
+                        if self.message_dialog.is_active() {
+                            self.message_dialog.close();
+                        }
+                        let _ = self
+                            .message_dialog
+                            .open(crate::channel_ui::transfer_dialog(channel));
+                    }
+                    NetworkEvent::ChannelChanged { channel, .. } => {
+                        self.close_channel_transfer_dialog();
+                        println!("PURGATORY channel changed to {channel}");
+                    }
+                    NetworkEvent::ChannelChangeRejected { reason, .. } => {
+                        let _ = self
+                            .message_dialog
+                            .open(crate::channel_ui::refused_dialog(reason));
                     }
                     _ => {}
                 }
@@ -922,6 +942,39 @@ impl ClientApp {
         self.last_item_click = None;
         if self.lifecycle.screen() != ClientScreen::Game {
             self.close_all_normal_windows();
+            self.reset_session_world();
+        }
+        rebase_wall_clock(&mut self.last_instant, Instant::now());
+    }
+
+    fn close_channel_transfer_dialog(&mut self) {
+        if self.message_dialog.active_id() == Some(crate::channel_ui::CHANNEL_TRANSFER_DIALOG_ID) {
+            self.message_dialog.close();
+        }
+    }
+
+    /// Open the channel picker (`C` in game).
+    fn open_channel_picker(&mut self) {
+        if self.message_dialog.is_active() {
+            return;
+        }
+        let current = self.lifecycle.view().channel;
+        if let Some(request) =
+            crate::channel_ui::picker_dialog(current, crate::channel_ui::channel_count_from_env())
+        {
+            let _ = self.message_dialog.open(request);
+        }
+    }
+
+    /// Drop everything that belongs to the current server session's world
+    /// (replica, prediction, presentation, request sequences). Windows stay:
+    /// a channel change keeps them, leaving the game screen closes them.
+    fn reset_session_world(&mut self) {
+        self.actions.clear();
+        self.last_input = PlayerInput::idle();
+        self.intent.reset();
+        self.dialogue_runtime.clear();
+        {
             if let Some(network) = &mut self.network {
                 let _ = network.poll_frames();
             }
@@ -952,7 +1005,6 @@ impl ClientApp {
             self.trace_malformed = false;
             self.last_replica_interactables = 0;
         }
-        rebase_wall_clock(&mut self.last_instant, Instant::now());
     }
 
     fn replica_matches_local_map(&self) -> bool {
@@ -1259,6 +1311,15 @@ impl ClientApp {
         let Some(result) = self.message_dialog.take_result() else {
             return;
         };
+        if crate::channel_ui::owns(result) {
+            if let Some(channel) = crate::channel_ui::picked_channel(result)
+                && let Some(network) = &self.network
+                && !network.try_send_change_channel(channel)
+            {
+                eprintln!("PURGATORY channel change send failed (input channel full or closed)");
+            }
+            return;
+        }
         #[cfg(feature = "dev-diagnostics")]
         if result.id == UI_DEBUG_MESSAGE_DIALOG_ID {
             return;
@@ -4443,8 +4504,8 @@ impl ClientApp {
                 DebugCommand::Disconnect => self.request_disconnect(),
                 DebugCommand::SetChannel(channel) => {
                     if let Some(network) = &self.network {
-                        println!("6D_CHANNEL send DevSetChannel channel={channel}");
-                        if !network.try_send_dev_set_channel(channel) {
+                        println!("6D_CHANNEL send ChangeChannel channel={channel}");
+                        if !network.try_send_change_channel(channel) {
                             eprintln!("6D_CHANNEL send failed (input channel full or closed)");
                         }
                     }
@@ -5634,6 +5695,14 @@ impl ApplicationHandler for ClientApp {
                     {
                         self.ui_debug.toggle();
                         self.ui_debug_pointer = false;
+                        window.request_redraw();
+                        return;
+                    }
+                    if event.state == ElementState::Pressed
+                        && !event.repeat
+                        && event.physical_key == PhysicalKey::Code(KeyCode::KeyC)
+                    {
+                        self.open_channel_picker();
                         window.request_redraw();
                         return;
                     }

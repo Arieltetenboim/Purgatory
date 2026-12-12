@@ -680,12 +680,14 @@ fn draw_center_toast(ctx: &Context, ui_state: &DebugUiState) {
         });
 }
 
-fn draw_channel_buttons(ui: &mut egui::Ui, frame: &DiagnosticsFrame, ui_state: &mut DebugUiState) {
-    for ch in 0..=purgatory_protocol::DEV_CHANNEL_MAX {
-        let selected = frame.world.observer_channel == ch;
+/// Channel processes 1..=N (ADR-0081): a click sends `ChangeChannel`, the
+/// same request as the in-game picker (`C`). The in-process DevSetChannel
+/// is no longer sent by the client.
+fn draw_channel_buttons(ui: &mut egui::Ui, _frame: &DiagnosticsFrame, ui_state: &mut DebugUiState) {
+    for ch in 1..=crate::channel_ui::channel_count_from_env().min(9) {
         if ui
-            .selectable_label(selected, format!("[{ch}]"))
-            .on_hover_text("DEV: request server-authoritative Channel change (DevSetChannel)")
+            .selectable_label(false, format!("[{ch}]"))
+            .on_hover_text("DEV: move to channel process (ChangeChannel)")
             .clicked()
         {
             ui_state.request_channel = Some(ch);
@@ -3020,7 +3022,7 @@ fn draw_network_tab(ui: &mut egui::Ui, frame: &DiagnosticsFrame, ui_state: &mut 
             ui.label(format!("EWMA: {}", format_rtt_ms(net.rtt_ewma)));
             ui.small("Measured Ping/Pong RTT. Unimpaired. Not artificial delay.");
             ui.small("DEV ONLY: self-signed cert + skip-verify. Authoritative snapshots; remotes interpolated; local predicted.");
-            ui.small("Channel [0]/[1]: compact chrome beside Map / Channel / Instance. Same DevSetChannel path.");
+            ui.small("Channel [1]..[N]: compact chrome beside Map / Channel / Instance. Sends ChangeChannel (same as C in game).");
             ui.horizontal(|ui| {
                 if net.client_screen != "Connection" {
                     ui.add_enabled_ui(net.can_connect, |ui| {

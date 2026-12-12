@@ -207,6 +207,26 @@ impl ClientLifecycle {
             NetworkEvent::AbilityGrants { event, .. } => {
                 self.emit_log(&format!("AbilityGrants {event:?}"));
             }
+            NetworkEvent::ChannelTransferStarted {
+                attempt_id,
+                channel,
+            } => {
+                self.emit_log(&format!(
+                    "attempt={attempt_id} ChannelTransfer to={channel}"
+                ));
+            }
+            NetworkEvent::ChannelChanged {
+                attempt_id,
+                channel,
+                connection_id,
+            } => {
+                self.emit_log(&format!(
+                    "attempt={attempt_id} ChannelChanged channel={channel} connection_id={connection_id}"
+                ));
+            }
+            NetworkEvent::ChannelChangeRejected { reason, .. } => {
+                self.emit_log(&format!("ChannelChangeRejected {}", reason.as_str()));
+            }
         }
     }
 
@@ -253,7 +273,10 @@ impl ClientLifecycle {
             | NetworkEvent::Inventory { .. }
             | NetworkEvent::PresentationOneShot { .. }
             | NetworkEvent::Ability { .. }
-            | NetworkEvent::AbilityGrants { .. } => {
+            | NetworkEvent::AbilityGrants { .. }
+            | NetworkEvent::ChannelTransferStarted { .. }
+            | NetworkEvent::ChannelChanged { .. }
+            | NetworkEvent::ChannelChangeRejected { .. } => {
                 matches!(state, ConnectionState::Connected)
             }
         }
@@ -436,6 +459,53 @@ mod tests {
         assert_eq!(life.view().state, ConnectionState::Handshaking);
         assert_eq!(life.view().active_attempt, b);
         assert!(life.view().connection_id.is_none());
+    }
+
+    #[test]
+    fn a_channel_change_stays_in_game_and_a_failed_one_returns_to_the_frontend() {
+        let mut life = ClientLifecycle::new(SERVER);
+        let id = start_handshaking(&mut life);
+        life.apply(welcome(id.get(), 7));
+        life.apply(NetworkEvent::GameplayReady { attempt_id: id });
+        assert_eq!(life.screen(), ClientScreen::Game);
+        assert!(life.apply(NetworkEvent::ChannelTransferStarted {
+            attempt_id: id,
+            channel: 2,
+        }));
+        assert_eq!(life.screen(), ClientScreen::Game, "the game screen stays");
+        assert_eq!(life.view().transferring_to, Some(2));
+        assert!(life.apply(NetworkEvent::ChannelChanged {
+            attempt_id: id,
+            channel: 2,
+            connection_id: ConnectionId::from_raw(9),
+        }));
+        assert_eq!(life.screen(), ClientScreen::Game);
+        assert_eq!(life.view().channel, Some(2));
+        assert_eq!(life.view().connection_id, Some(ConnectionId::from_raw(9)));
+        assert!(life.view().transferring_to.is_none());
+        assert!(life.apply(NetworkEvent::ChannelChangeRejected {
+            attempt_id: id,
+            reason: purgatory_protocol::ChangeChannelRejection::Cooldown,
+        }));
+        assert_eq!(life.screen(), ClientScreen::Game);
+
+        life.apply(NetworkEvent::ChannelTransferStarted {
+            attempt_id: id,
+            channel: 3,
+        });
+        life.apply(disconnected(id.get(), NetworkFailureKind::TransferFailed));
+        assert_eq!(life.screen(), ClientScreen::Connection);
+        assert!(life.view().transferring_to.is_none());
+        assert_eq!(
+            life.view().last_failure,
+            Some(NetworkFailureKind::TransferFailed)
+        );
+        // A stale attempt's channel events change nothing.
+        assert!(!life.apply(NetworkEvent::ChannelChanged {
+            attempt_id: id,
+            channel: 3,
+            connection_id: ConnectionId::from_raw(10),
+        }));
     }
 
     #[test]

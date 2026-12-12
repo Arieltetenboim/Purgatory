@@ -92,7 +92,9 @@ enum ClientGameplayMsg {
     DialogueAdvance(u32),
     DialogueChoose(purgatory_protocol::DialogueChoose),
     PortalActivate(purgatory_protocol::WireEntityId),
-    DevSetChannel(u32),
+    /// Move to another channel process (protocol v37). Replaces the
+    /// in-process DevSetChannel the client used to send.
+    ChangeChannel(u32),
     DevSetSpeed(Option<u16>),
     DevSetJump(Option<u16>),
     DevSpawnNpc(purgatory_common::ContentId),
@@ -256,6 +258,29 @@ impl EventSink {
                 }
                 NetworkEvent::AbilityGrants { attempt_id, event } => {
                     self.trace(&format!("attempt={attempt_id} AbilityGrants {event:?}"));
+                }
+                NetworkEvent::ChannelTransferStarted {
+                    attempt_id,
+                    channel,
+                } => {
+                    self.trace(&format!(
+                        "attempt={attempt_id} ChannelTransfer to={channel}"
+                    ));
+                }
+                NetworkEvent::ChannelChanged {
+                    attempt_id,
+                    channel,
+                    connection_id,
+                } => {
+                    self.trace(&format!(
+                        "attempt={attempt_id} ChannelChanged channel={channel} connection_id={connection_id}"
+                    ));
+                }
+                NetworkEvent::ChannelChangeRejected { attempt_id, reason } => {
+                    self.trace(&format!(
+                        "attempt={attempt_id} ChannelChangeRejected {}",
+                        reason.as_str()
+                    ));
                 }
             }
         }
@@ -499,8 +524,8 @@ impl NetworkHandle {
         try_enqueue_gameplay(&self.input, ClientGameplayMsg::PortalActivate(target))
     }
 
-    pub fn try_send_dev_set_channel(&self, channel: u32) -> bool {
-        try_enqueue_gameplay(&self.input, ClientGameplayMsg::DevSetChannel(channel))
+    pub fn try_send_change_channel(&self, channel: u32) -> bool {
+        try_enqueue_gameplay(&self.input, ClientGameplayMsg::ChangeChannel(channel))
     }
 
     pub fn try_send_dev_set_speed(&self, speed: Option<u16>) -> bool {
@@ -671,7 +696,28 @@ async fn wait_shutdown(control: &watch::Receiver<Control>) {
 enum AfterSession {
     Idle,
     Shutdown,
+    /// The server sent `TransferTo`: reconnect with the ticket (ADR-0081).
+    Transfer(Box<TransferPlan>),
 }
+
+/// Where a channel change goes and what to enter there.
+struct TransferPlan {
+    channel: u32,
+    target: SessionTarget,
+    character_id: purgatory_common::CharacterId,
+}
+
+/// A session that continues a channel change: no frontend screens, the
+/// same character is entered at once, and any failure is `TransferFailed`.
+#[derive(Clone, Copy)]
+struct TransferMode {
+    channel: u32,
+    character_id: purgatory_common::CharacterId,
+}
+
+/// How long the target channel has to admit the ticket and enter the
+/// character (ADR-0083: the moved lease waits 10 s for its arrival).
+const TRANSFER_ENTRY_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn session_cut(control: &watch::Receiver<Control>, epoch: u64) -> Option<AfterSession> {
     let snapshot = *control.borrow();
@@ -754,7 +800,7 @@ async fn network_loop(
                                 continue;
                             }
                         };
-                        let end = run_session(
+                        let mut end = run_session(
                             &endpoint,
                             trust,
                             config.idle_timeout,
@@ -766,8 +812,33 @@ async fn network_loop(
                             &events,
                             &mut control,
                             &mut impairment,
+                            None,
                         )
                         .await;
+                        // A channel change reconnects inside the same attempt.
+                        while let AfterSession::Transfer(plan) = end {
+                            drain_inputs(&mut inputs);
+                            impairment.harness.clear_queues();
+                            let plan = *plan;
+                            end = run_session(
+                                &endpoint,
+                                trust,
+                                config.idle_timeout,
+                                &plan.target,
+                                attempt_id,
+                                epoch,
+                                &mut commands,
+                                &mut inputs,
+                                &events,
+                                &mut control,
+                                &mut impairment,
+                                Some(TransferMode {
+                                    channel: plan.channel,
+                                    character_id: plan.character_id,
+                                }),
+                            )
+                            .await;
+                        }
                         drain_inputs(&mut inputs);
                         impairment.harness.clear_queues();
                         impairment.publish_metrics();
@@ -823,10 +894,22 @@ async fn run_session(
     events: &EventSink,
     control: &mut watch::Receiver<Control>,
     impairment: &mut ImpairmentNet,
+    transfer: Option<TransferMode>,
 ) -> AfterSession {
-    events
-        .emit(NetworkEvent::Connecting { attempt_id }, control)
-        .await;
+    // During a channel change the session is already Connected: only
+    // Disconnected is a legal failure, and it says the change failed.
+    let fail = |kind: NetworkFailureKind| {
+        if transfer.is_some() {
+            NetworkFailureKind::TransferFailed
+        } else {
+            kind
+        }
+    };
+    if transfer.is_none() {
+        events
+            .emit(NetworkEvent::Connecting { attempt_id }, control)
+            .await;
+    }
     if let Some(end) = session_cut(control, epoch) {
         return emit_closed(attempt_id, events, control, end).await;
     }
@@ -839,7 +922,13 @@ async fn run_session(
                 target.address
             ));
             events
-                .emit(NetworkEvent::Disconnected { attempt_id, kind }, control)
+                .emit(
+                    NetworkEvent::Disconnected {
+                        attempt_id,
+                        kind: fail(kind),
+                    },
+                    control,
+                )
                 .await;
             return AfterSession::Idle;
         }
@@ -854,7 +943,13 @@ async fn run_session(
                 kind.debug_label()
             ));
             events
-                .emit(NetworkEvent::Disconnected { attempt_id, kind }, control)
+                .emit(
+                    NetworkEvent::Disconnected {
+                        attempt_id,
+                        kind: fail(kind),
+                    },
+                    control,
+                )
                 .await;
             return AfterSession::Idle;
         }
@@ -874,7 +969,7 @@ async fn run_session(
                     events.emit(
                         NetworkEvent::Disconnected {
                             attempt_id,
-                            kind,
+                            kind: fail(kind),
                         },
                         control,
                     ).await;
@@ -913,9 +1008,11 @@ async fn run_session(
         }
     };
 
-    events
-        .emit(NetworkEvent::Handshaking { attempt_id }, control)
-        .await;
+    if transfer.is_none() {
+        events
+            .emit(NetworkEvent::Handshaking { attempt_id }, control)
+            .await;
+    }
 
     match handshake_and_live(
         connection,
@@ -927,12 +1024,42 @@ async fn run_session(
         events,
         control,
         impairment,
+        transfer,
     )
     .await
     {
-        Ok(AfterSession::Shutdown) => AfterSession::Shutdown,
-        Ok(AfterSession::Idle) => AfterSession::Idle,
+        Ok(end) => end,
         Err(outcome) => {
+            let outcome = match (transfer, outcome) {
+                (None, outcome) => outcome,
+                (Some(_), NetworkEvent::Rejected { reason, .. }) => {
+                    events.trace(&format!(
+                        "attempt={attempt_id} TransferFailed refused={}",
+                        reason.code
+                    ));
+                    NetworkEvent::Disconnected {
+                        attempt_id,
+                        kind: NetworkFailureKind::TransferFailed,
+                    }
+                }
+                (Some(_), NetworkEvent::Disconnected { kind, .. })
+                    if !matches!(
+                        kind,
+                        NetworkFailureKind::ClientRequestedDisconnect
+                            | NetworkFailureKind::LocalShutdown
+                    ) =>
+                {
+                    events.trace(&format!(
+                        "attempt={attempt_id} TransferFailed cause={}",
+                        kind.debug_label()
+                    ));
+                    NetworkEvent::Disconnected {
+                        attempt_id,
+                        kind: NetworkFailureKind::TransferFailed,
+                    }
+                }
+                (Some(_), outcome) => outcome,
+            };
             events.emit(outcome, control).await;
             AfterSession::Idle
         }
@@ -951,7 +1078,9 @@ async fn emit_closed(
                 attempt_id,
                 kind: match end {
                     AfterSession::Shutdown => NetworkFailureKind::LocalShutdown,
-                    AfterSession::Idle => NetworkFailureKind::ClientRequestedDisconnect,
+                    AfterSession::Idle | AfterSession::Transfer(_) => {
+                        NetworkFailureKind::ClientRequestedDisconnect
+                    }
                 },
             },
             control,
@@ -971,6 +1100,7 @@ async fn handshake_and_live(
     events: &EventSink,
     control: &mut watch::Receiver<Control>,
     impairment: &mut ImpairmentNet,
+    transfer: Option<TransferMode>,
 ) -> Result<AfterSession, NetworkEvent> {
     let (mut send, recv) = {
         let open_bi = connection.open_bi();
@@ -1078,7 +1208,17 @@ async fn handshake_and_live(
         _ => None,
     };
     let gameplay_ready = matches!(&control_msg, Ok(ServerControl::Welcome(_)));
+    if transfer.is_some() && gameplay_ready {
+        // A ticket always lands on character select first.
+        connection.close(0u32.into(), b"handshake");
+        return Err(NetworkEvent::Disconnected {
+            attempt_id,
+            kind: NetworkFailureKind::UnexpectedMessage,
+        });
+    }
     match control_msg {
+        // A channel change enters its character without the frontend.
+        Ok(ServerControl::FrontendSessionReady(_)) if transfer.is_some() => {}
         Ok(ServerControl::FrontendSessionReady(ready)) => {
             events
                 .emit(
@@ -1199,6 +1339,7 @@ async fn handshake_and_live(
         impairment,
         gameplay_ready,
         session_id.expect("accepted session identity"),
+        transfer,
     )
     .await
 }
@@ -1226,8 +1367,8 @@ fn controls_for_msg(msg: ClientGameplayMsg) -> (ClientControl, Option<ClientCont
         ClientGameplayMsg::PortalActivate(target) => {
             ClientControl::PortalActivate(purgatory_protocol::PortalActivate { target })
         }
-        ClientGameplayMsg::DevSetChannel(channel) => {
-            ClientControl::DevSetChannel(purgatory_protocol::DevSetChannel { channel })
+        ClientGameplayMsg::ChangeChannel(channel) => {
+            ClientControl::ChangeChannel(purgatory_protocol::ChangeChannel { channel })
         }
         ClientGameplayMsg::DevSetSpeed(speed) => {
             ClientControl::DevSetSpeed(purgatory_protocol::DevSetSpeed { speed })
@@ -1313,6 +1454,7 @@ async fn live_loop(
     impairment: &mut ImpairmentNet,
     mut gameplay_ready: bool,
     session_id: purgatory_protocol::ConnectionId,
+    transfer: Option<TransferMode>,
 ) -> Result<AfterSession, NetworkEvent> {
     let mut ping = tokio::time::interval(PING_INTERVAL);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1321,6 +1463,23 @@ async fn live_loop(
     let mut snap_reader: Option<ReplicationReader> = None;
     let mut uni_accepted = false;
     let mut entering = false;
+    // The character this session entered, for a later channel change.
+    let mut entered: Option<purgatory_common::CharacterId> = None;
+    // A channel change enters at once and must finish in time.
+    let mut transfer_deadline = None;
+    if let Some(mode) = transfer {
+        write_client_control(
+            &mut send,
+            &ClientControl::EnterCharacter {
+                character_id: mode.character_id,
+            },
+        )
+        .await
+        .map_err(|kind| NetworkEvent::Disconnected { attempt_id, kind })?;
+        entering = true;
+        entered = Some(mode.character_id);
+        transfer_deadline = Some(tokio::time::Instant::now() + TRANSFER_ENTRY_TIMEOUT);
+    }
 
     loop {
         impairment.sync_control();
@@ -1349,6 +1508,7 @@ async fn live_loop(
                             write_client_control(&mut send, &ClientControl::EnterCharacter { character_id }).await
                                 .map_err(|kind| NetworkEvent::Disconnected { attempt_id, kind })?;
                             entering = true;
+                            entered = Some(character_id);
                         }
                     }
                     Some(RuntimeCommand::CreateCharacter { attempt_id: owner, name }) => {
@@ -1448,7 +1608,54 @@ async fn live_loop(
                         && welcome.connection_id == session_id && welcome.protocol_version == PROTOCOL_VERSION => {
                         entering = false;
                         gameplay_ready = true;
-                        events.emit(NetworkEvent::GameplayReady { attempt_id }, control).await;
+                        match transfer {
+                            Some(mode) => {
+                                transfer_deadline = None;
+                                events.emit(NetworkEvent::ChannelChanged {
+                                    attempt_id,
+                                    channel: mode.channel,
+                                    connection_id: welcome.connection_id,
+                                }, control).await;
+                            }
+                            None => {
+                                events.emit(NetworkEvent::GameplayReady { attempt_id }, control).await;
+                            }
+                        }
+                    }
+                    Ok(ServerControl::TransferTo(to)) if gameplay_ready => {
+                        let Some(character_id) = entered else {
+                            return Err(NetworkEvent::Disconnected {
+                                attempt_id,
+                                kind: NetworkFailureKind::UnexpectedMessage,
+                            });
+                        };
+                        connection.close(0u32.into(), b"transfer");
+                        let address = tokio::net::lookup_host(to.address.as_str())
+                            .await
+                            .ok()
+                            .and_then(|mut found| found.next());
+                        let Some(address) = address else {
+                            events.trace(&format!(
+                                "attempt={attempt_id} TransferFailed unresolved channel address"
+                            ));
+                            return Err(NetworkEvent::Disconnected {
+                                attempt_id,
+                                kind: NetworkFailureKind::TransferFailed,
+                            });
+                        };
+                        events.emit(NetworkEvent::ChannelTransferStarted { attempt_id, channel: to.channel }, control).await;
+                        return Ok(AfterSession::Transfer(Box::new(TransferPlan {
+                            channel: to.channel,
+                            target: SessionTarget {
+                                address,
+                                server_name: to.server_name,
+                                credential: HelloCredential::TransferTicket(to.ticket),
+                            },
+                            character_id,
+                        })));
+                    }
+                    Ok(ServerControl::ChangeChannelRejected(reason)) if gameplay_ready => {
+                        events.emit(NetworkEvent::ChannelChangeRejected { attempt_id, reason }, control).await;
                     }
                     Ok(ServerControl::EnterCharacterRejected(reason)) if entering && !gameplay_ready => {
                         entering = false;
@@ -1534,6 +1741,18 @@ async fn live_loop(
                         });
                     }
                 }
+            }
+            _ = async {
+                match transfer_deadline {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                connection.close(0u32.into(), b"transfer timeout");
+                return Err(NetworkEvent::Disconnected {
+                    attempt_id,
+                    kind: NetworkFailureKind::TransferFailed,
+                });
             }
             _ = ping.tick() => {
                 let id = nonce;

@@ -196,6 +196,24 @@ pub enum NetworkEvent {
         attempt_id: ConnectionAttemptId,
         event: purgatory_protocol::ServerAbilityGrants,
     },
+    /// The server moved this character's lease to `channel` (protocol v37):
+    /// the runtime is reconnecting there with the ticket. Gameplay state of
+    /// the old channel is gone; UI state stays.
+    ChannelTransferStarted {
+        attempt_id: ConnectionAttemptId,
+        channel: u32,
+    },
+    /// The target channel admitted the ticket and entered the character.
+    ChannelChanged {
+        attempt_id: ConnectionAttemptId,
+        channel: u32,
+        connection_id: ConnectionId,
+    },
+    /// The server refused a channel change; the character stays.
+    ChannelChangeRejected {
+        attempt_id: ConnectionAttemptId,
+        reason: purgatory_protocol::ChangeChannelRejection,
+    },
 }
 
 impl NetworkEvent {
@@ -220,7 +238,10 @@ impl NetworkEvent {
             | Self::Inventory { attempt_id, .. }
             | Self::PresentationOneShot { attempt_id, .. }
             | Self::Ability { attempt_id, .. }
-            | Self::AbilityGrants { attempt_id, .. } => attempt_id,
+            | Self::AbilityGrants { attempt_id, .. }
+            | Self::ChannelTransferStarted { attempt_id, .. }
+            | Self::ChannelChanged { attempt_id, .. }
+            | Self::ChannelChangeRejected { attempt_id, .. } => attempt_id,
         }
     }
 
@@ -255,6 +276,10 @@ pub struct NetworkView {
     pub inventory: Vec<purgatory_protocol::InventoryEntry>,
     /// Owner-private authoritative ability grants. Empty until the baseline arrives.
     pub ability_grants: Vec<purgatory_common::ContentId>,
+    /// Channel of the current session, when known (after a channel change).
+    pub channel: Option<u32>,
+    /// Set while the runtime reconnects to another channel.
+    pub transferring_to: Option<u32>,
     next_attempt: u64,
 }
 
@@ -279,6 +304,8 @@ impl NetworkView {
             history: NetworkHistory::new(),
             inventory: Vec::new(),
             ability_grants: Vec::new(),
+            channel: None,
+            transferring_to: None,
             next_attempt: 0,
         }
     }
@@ -378,6 +405,7 @@ impl NetworkView {
         self.connected_since = None;
         self.inventory.clear();
         self.ability_grants.clear();
+        self.transferring_to = None;
     }
 
     pub fn apply_trusted(&mut self, event: NetworkEvent) {
@@ -483,6 +511,30 @@ impl NetworkView {
             NetworkEvent::Ability { .. } => {}
             NetworkEvent::AbilityGrants { event, .. } => {
                 self.ability_grants = event.abilities;
+                self.messages_rx = self.messages_rx.saturating_add(1);
+            }
+            NetworkEvent::ChannelTransferStarted { channel, .. } => {
+                // The old channel's owner state is gone; the target sends
+                // its own baselines after entry.
+                self.transferring_to = Some(channel);
+                self.inventory.clear();
+                self.ability_grants.clear();
+                self.rtt = None;
+                self.rtt_stats.reset();
+                self.counters.lifecycle_events = self.counters.lifecycle_events.saturating_add(1);
+            }
+            NetworkEvent::ChannelChanged {
+                channel,
+                connection_id,
+                ..
+            } => {
+                self.transferring_to = None;
+                self.channel = Some(channel);
+                self.connection_id = Some(connection_id);
+                self.connected_since = Some(Instant::now());
+                self.counters.lifecycle_events = self.counters.lifecycle_events.saturating_add(1);
+            }
+            NetworkEvent::ChannelChangeRejected { .. } => {
                 self.messages_rx = self.messages_rx.saturating_add(1);
             }
         }
