@@ -90,7 +90,7 @@ use crate::renderer::rf_diag::{RfVertexProof, rf_probe_proof, rf_scene_quads};
 use crate::renderer::{
     Camera, DrawQuad, FOOTNOTE_LOGICAL_HEIGHT, FrameStatus, MAX_QUADS, PixelViewport, Renderer,
     TextAlignment, TextBlock, TextContent, TextStyle, UiComposition, UiRect,
-    constrained_pixel_viewport, parallax_quads,
+    clamp_camera_center, constrained_pixel_viewport, parallax_quads,
 };
 #[cfg(feature = "dev-diagnostics")]
 use crate::renderer::{PARALLAX_FAR, PARALLAX_MID, PARALLAX_NEAR, parallax_debug_quads};
@@ -234,6 +234,41 @@ struct FrozenPresentation {
     portal_quads: Vec<DrawQuad>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RenderedTransitionFrame {
+    observer: (u32, u32, u32),
+    epoch: u32,
+    local_pose: [f32; 2],
+    visuals_ready: bool,
+    camera_ready: bool,
+    local_character_ready: bool,
+}
+
+impl RenderedTransitionFrame {
+    fn matches(self, observer: (u32, u32, u32), epoch: u32, local_pose: [f32; 2]) -> bool {
+        self.observer == observer
+            && self.epoch == epoch
+            && pose_stable(self.local_pose, local_pose)
+            && self.visuals_ready
+            && self.camera_ready
+            && self.local_character_ready
+    }
+}
+
+fn map_transition_camera_synced(
+    camera: Camera,
+    bounds: purgatory_simulation::WorldBounds,
+    local_pose: [f32; 2],
+) -> bool {
+    let expected = clamp_camera_center(
+        local_pose,
+        camera.viewport_width,
+        camera.viewport_height,
+        bounds,
+    );
+    pose_stable(expected, camera.position)
+}
+
 pub fn run() -> Result<(), String> {
     let content_root = default_content_root();
     let registry = load_registry(&content_root, LoadMode::Shared)
@@ -338,6 +373,7 @@ struct ClientApp {
     last_observer: Option<(u32, u32, u32)>,
     map_fade: MapFade,
     frozen_presentation: Option<FrozenPresentation>,
+    last_rendered_transition_frame: Option<RenderedTransitionFrame>,
     camera_follow: CameraFollow,
     pending_camera_commit: Option<CameraCommit>,
     pending_center_on_player: bool,
@@ -632,6 +668,7 @@ impl ClientApp {
             last_observer: None,
             map_fade: MapFade::default(),
             frozen_presentation: None,
+            last_rendered_transition_frame: None,
             camera_follow: CameraFollow::default(),
             pending_camera_commit: None,
             pending_center_on_player: false,
@@ -990,6 +1027,7 @@ impl ClientApp {
             self.frame_local = FrameLocalPose::default();
             self.last_observer = None;
             self.frozen_presentation = None;
+            self.last_rendered_transition_frame = None;
             self.pending_camera_commit = None;
             if before > 0 {
                 println!(
@@ -1038,6 +1076,64 @@ impl ClientApp {
             &self.replica,
             self.replica_matches_local_map(),
         )
+    }
+
+    fn camera_ready_for_transition(
+        &self,
+        kind: TransitionKind,
+        local_pose: Option<[f32; 2]>,
+    ) -> bool {
+        let Some(renderer) = self.renderer.as_ref() else {
+            return true;
+        };
+        if kind != TransitionKind::Map {
+            return true;
+        }
+        let Some(local_pose) = local_pose else {
+            return false;
+        };
+        map_transition_camera_synced(renderer.camera(), self.world.bounds(), local_pose)
+    }
+
+    fn current_transition_frame_matches(&self, local_pose: Option<[f32; 2]>) -> bool {
+        let Some(local_pose) = local_pose else {
+            return false;
+        };
+        self.last_rendered_transition_frame
+            .is_some_and(|frame| {
+                frame.matches(
+                    self.replica.observer_address(),
+                    self.replica.observer_epoch(),
+                    local_pose,
+                )
+            })
+    }
+
+    fn rendered_transition_frame(
+        &self,
+        visuals_ready: bool,
+        local_pose: Option<[f32; 2]>,
+    ) -> Option<RenderedTransitionFrame> {
+        if self.lifecycle.screen() != ClientScreen::Game || self.map_fade.is_idle() {
+            return None;
+        }
+        let local_pose = local_pose?;
+        let local_character_ready = self.replica.local_player().is_some_and(|id| {
+            self.characters
+                .get(PresentationEntityKey {
+                    index: id.index,
+                    generation: id.generation,
+                })
+                .is_some()
+        });
+        Some(RenderedTransitionFrame {
+            observer: self.replica.observer_address(),
+            epoch: self.replica.observer_epoch(),
+            local_pose,
+            visuals_ready,
+            camera_ready: self.camera_ready_for_transition(self.map_fade.kind(), Some(local_pose)),
+            local_character_ready,
+        })
     }
 
     fn refresh_character_presentation(&mut self, frame_dt: f32) {
@@ -1793,11 +1889,19 @@ impl ClientApp {
         );
         let dest = self.map_fade.dest_address();
         let dest_set = dest != (0, 0, 0);
+        let transition_active = !self.map_fade.is_idle();
         let observer_accepted = !dest_set || observer == dest;
         let presentation_matches = self.last_observer == Some(observer);
         let self_entity = self.replica.local_entity();
         let local_pose = self.presented_local_pose();
         let auth_pose = self_entity.map(|e| e.position);
+        let visuals_ready = self
+            .last_observer
+            .map(|observer| {
+                self.map_presentations
+                    .presentation_loaded(MapId::from_raw(observer.0), &self.registry)
+            })
+            .unwrap_or(false);
         let pose_ok = match (
             self.map_fade.kind(),
             self.map_fade.pose_at_start(),
@@ -1813,12 +1917,16 @@ impl ClientApp {
             observer_accepted,
             epoch_applied: self.replica.last_sequence().is_some() && observer_accepted,
             geometry_ready: presentation_matches && self.world.map_instantiated(observer_address),
+            visuals_ready,
             self_baseline: self_entity.is_some(),
             local_seeded: pose_ok,
             prediction_synced: presentation_matches,
-            camera_ready: presentation_matches || self.renderer.is_none(),
+            camera_ready: !transition_active
+                || (presentation_matches
+                    && self.camera_ready_for_transition(self.map_fade.kind(), local_pose)),
             old_replicas_cleared: presentation_matches || self.interp.poses().is_empty(),
             presentation_matches,
+            frame_ready: !transition_active || self.current_transition_frame_matches(local_pose),
             session_closed: world_interaction_cleared_for_membership(self.ui_runtime.kind().name()),
         }
     }
@@ -3116,15 +3224,14 @@ impl ClientApp {
 
         let mut quads = Vec::new();
         let mut mesh_splices: Vec<crate::renderer::MeshSplice> = Vec::new();
+        let mut canonical_map_visuals = false;
         if !on_connection {
             self.interp.sample(Instant::now());
             self.refresh_character_presentation(frame_dt);
             let local_pose = self.frame_local.presented;
             let predicted_pose = self.frame_local.predicted;
-            let active_map = self
-                .last_observer
-                .map(|observer| MapId::from_raw(observer.0));
-            let canonical_map_visuals = match active_map {
+            let active_map = self.last_observer.map(|observer| MapId::from_raw(observer.0));
+            canonical_map_visuals = match active_map {
                 Some(map_id) => {
                     match self
                         .map_presentations
@@ -3573,6 +3680,8 @@ impl ClientApp {
             #[cfg(feature = "dev-diagnostics")]
             self.append_rf_scene(&mut quads, &camera, frame_dt);
         }
+        let rendered_transition_frame =
+            self.rendered_transition_frame(canonical_map_visuals, self.frame_local.presented);
         let ready = self.lifecycle.screen() == ClientScreen::Game
             && self.readiness_flags().map_complete()
             && self.replica.local_player().is_some_and(|id| {
@@ -3990,8 +4099,12 @@ impl ClientApp {
         self.flush_display_requests();
 
         match status {
-            FrameStatus::Drawn | FrameStatus::Skipped => {}
+            FrameStatus::Drawn => {
+                self.last_rendered_transition_frame = rendered_transition_frame;
+            }
+            FrameStatus::Skipped => {}
             FrameStatus::NeedsReconfigure => {
+                self.last_rendered_transition_frame = None;
                 if let Some(renderer) = self.renderer.as_mut() {
                     renderer.reconfigure();
                 }
@@ -7467,5 +7580,47 @@ mod tests {
             super::escape_close_target(true, false, &order, |_| true),
             super::EscapeCloseTarget::None
         );
+    }
+
+    #[test]
+    fn rendered_transition_frame_must_match_current_epoch_address_and_pose() {
+        let frame = super::RenderedTransitionFrame {
+            observer: (2, 1, 0),
+            epoch: 9,
+            local_pose: [10.0, -2.3],
+            visuals_ready: true,
+            camera_ready: true,
+            local_character_ready: true,
+        };
+        assert!(frame.matches((2, 1, 0), 9, [10.02, -2.28]));
+        assert!(!frame.matches((1, 1, 0), 9, [10.0, -2.3]));
+        assert!(!frame.matches((2, 1, 0), 8, [10.0, -2.3]));
+        assert!(!frame.matches((2, 1, 0), 9, [10.3, -2.3]));
+    }
+
+    #[test]
+    fn map_transition_camera_sync_requires_destination_snap() {
+        let bounds = purgatory_simulation::WorldBounds {
+            min_x: -40.0,
+            max_x: 40.0,
+            min_y: -20.0,
+            max_y: 20.0,
+        };
+        let local_pose = [14.0, -2.3];
+        let snapped = super::Camera {
+            position: super::clamp_camera_center(local_pose, 16.0, 9.0, bounds),
+            viewport_width: 16.0,
+            viewport_height: 9.0,
+        };
+        let stale = super::Camera {
+            position: [0.0, 0.0],
+            ..snapped
+        };
+        assert!(super::map_transition_camera_synced(
+            snapped, bounds, local_pose
+        ));
+        assert!(!super::map_transition_camera_synced(
+            stale, bounds, local_pose
+        ));
     }
 }

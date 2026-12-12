@@ -64,12 +64,14 @@ pub struct ReadinessFlags {
     pub observer_accepted: bool,
     pub epoch_applied: bool,
     pub geometry_ready: bool,
+    pub visuals_ready: bool,
     pub self_baseline: bool,
     pub local_seeded: bool,
     pub prediction_synced: bool,
     pub camera_ready: bool,
     pub old_replicas_cleared: bool,
     pub presentation_matches: bool,
+    pub frame_ready: bool,
     pub session_closed: bool,
 }
 
@@ -79,22 +81,26 @@ impl ReadinessFlags {
         self.observer_accepted
             && self.epoch_applied
             && self.geometry_ready
+            && self.visuals_ready
             && self.self_baseline
             && self.local_seeded
             && self.prediction_synced
             && self.camera_ready
             && self.old_replicas_cleared
             && self.presentation_matches
+            && self.frame_ready
     }
 
     #[must_use]
     pub fn membership_complete(self) -> bool {
         self.observer_accepted
             && self.epoch_applied
+            && self.visuals_ready
             && self.self_baseline
             && self.local_seeded
             && self.old_replicas_cleared
             && self.presentation_matches
+            && self.frame_ready
             && self.session_closed
     }
 
@@ -105,20 +111,24 @@ impl ReadinessFlags {
                 ("observer_accepted", self.observer_accepted),
                 ("epoch_applied", self.epoch_applied),
                 ("geometry_ready", self.geometry_ready),
+                ("visuals_ready", self.visuals_ready),
                 ("self_baseline", self.self_baseline),
                 ("local_seeded", self.local_seeded),
                 ("prediction_synced", self.prediction_synced),
                 ("camera_ready", self.camera_ready),
                 ("old_replicas_cleared", self.old_replicas_cleared),
                 ("presentation_matches", self.presentation_matches),
+                ("frame_ready", self.frame_ready),
             ],
             TransitionKind::Membership => &[
                 ("observer_accepted", self.observer_accepted),
                 ("epoch_applied", self.epoch_applied),
+                ("visuals_ready", self.visuals_ready),
                 ("self_baseline", self.self_baseline),
                 ("local_seeded", self.local_seeded),
                 ("old_replicas_cleared", self.old_replicas_cleared),
                 ("presentation_matches", self.presentation_matches),
+                ("frame_ready", self.frame_ready),
                 ("session_closed", self.session_closed),
             ],
         };
@@ -648,6 +658,35 @@ mod tests {
     }
 
     #[test]
+    fn readiness_contract_requires_visuals_and_rendered_hidden_frame() {
+        let mut flags = ReadinessFlags {
+            observer_accepted: true,
+            epoch_applied: true,
+            geometry_ready: true,
+            visuals_ready: true,
+            self_baseline: true,
+            local_seeded: true,
+            prediction_synced: true,
+            camera_ready: true,
+            old_replicas_cleared: true,
+            presentation_matches: true,
+            frame_ready: false,
+            session_closed: true,
+        };
+        assert!(
+            !flags.map_complete(),
+            "logical readiness alone must not reveal before a hidden destination frame exists"
+        );
+        flags.frame_ready = true;
+        assert!(flags.map_complete());
+        flags.visuals_ready = false;
+        assert!(
+            !flags.membership_complete(),
+            "membership reveal still needs active destination visuals"
+        );
+    }
+
+    #[test]
     fn idle_has_no_overlay_until_authoritative_begin_out() {
         let fade = MapFade::default();
         assert!(fade.is_idle());
@@ -670,10 +709,12 @@ mod tests {
         let mut flags = ReadinessFlags {
             observer_accepted: true,
             epoch_applied: true,
+            visuals_ready: true,
             self_baseline: true,
             local_seeded: true,
             old_replicas_cleared: true,
             presentation_matches: true,
+            frame_ready: true,
             session_closed: false,
             ..ReadinessFlags::default()
         };
@@ -693,12 +734,14 @@ mod tests {
             observer_accepted: true,
             epoch_applied: true,
             geometry_ready: true,
+            visuals_ready: true,
             self_baseline: true,
             local_seeded: true,
             prediction_synced: true,
             camera_ready: true,
             old_replicas_cleared: true,
             presentation_matches: true,
+            frame_ready: true,
             session_closed: false,
         };
         assert!(flags.map_complete());

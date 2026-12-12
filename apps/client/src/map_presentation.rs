@@ -223,6 +223,14 @@ impl RuntimeMapPresentationCatalog {
             None => Err(missing_presentation_error(content_id, map_id, registry)),
         }
     }
+
+    #[must_use]
+    pub(crate) fn presentation_loaded(&self, map_id: MapId, registry: &ContentRegistry) -> bool {
+        let Some(content_id) = registry.map_content_id(map_id) else {
+            return false;
+        };
+        self.by_content.contains_key(&content_id)
+    }
 }
 
 fn load_runtime_presentation(
