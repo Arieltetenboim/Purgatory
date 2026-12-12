@@ -3211,7 +3211,27 @@ impl ClientApp {
                 if snap {
                     self.camera_follow.snap(&mut camera, player_pos, bounds);
                 } else {
-                    self.camera_follow.step(&mut camera, player_pos, bounds, dt);
+                    let (_, surface_h) = renderer.surface_size();
+                    let pixels_per_unit = effective_pixels_per_point(
+                        self.window
+                            .as_ref()
+                            .map(|window| window.scale_factor() as f32)
+                            .unwrap_or(1.0),
+                        self.display.settings().ui_scale,
+                    );
+                    let bottom_safe = crate::player_ui::gameplay_hud_bottom_safe_world(
+                        camera.viewport_height,
+                        surface_h,
+                        pixels_per_unit,
+                        false,
+                    );
+                    self.camera_follow.step_with_bottom_safe(
+                        &mut camera,
+                        player_pos,
+                        bounds,
+                        dt,
+                        bottom_safe,
+                    );
                 }
                 Some(self.camera_follow.desired)
             } else {

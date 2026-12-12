@@ -3143,7 +3143,7 @@
             .map(|text| text.content.0.as_str())
             .collect();
         assert!(labels.contains(&"Ariel"));
-        assert!(labels.contains(&"Channel 3  |  map.dev.start"));
+        assert!(labels.contains(&"Ch 3 · map.dev.start"));
         assert!(labels.contains(&"HP  42 / 50"));
         assert!(!labels.iter().any(|label| label.starts_with("Lv.")));
         assert!(!labels.iter().any(|label| label.starts_with("MP ")));
@@ -3206,6 +3206,16 @@
         assert!(preview.min[1] < live.min[1]);
         assert!((live.min[0] - preview.min[0]).abs() < 0.01);
         assert!((live.max[0] - preview.max[0]).abs() < 0.01);
+        assert!(live.height() <= 64.0);
+        assert!((live.max[1] - (viewport().y + viewport().height) as f32).abs() < 0.01);
+    }
+
+    #[test]
+    fn gameplay_hud_bottom_safe_world_scales_with_surface() {
+        let tall = gameplay_hud_bottom_safe_world(9.0, 720, 1.0, false);
+        let short = gameplay_hud_bottom_safe_world(9.0, 360, 1.0, false);
+        assert!(tall > 0.0);
+        assert!(short > tall);
     }
 
     #[test]

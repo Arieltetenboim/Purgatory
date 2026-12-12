@@ -134,7 +134,22 @@ impl CameraFollow {
 
     /// Contain the player in the Dead Zone; damp toward that target. No recenter.
     pub fn step(&mut self, camera: &mut Camera, player: [f32; 2], bounds: WorldBounds, dt: f32) {
-        let (desired_unclamped, following_x, following_y) = contain_dead_zone(
+        self.step_with_bottom_safe(camera, player, bounds, dt, 0.0);
+    }
+
+    /// Same as [`Self::step`], with a bottom HUD safe band in world units.
+    ///
+    /// Keeps the local player above the persistent HUD strip when the camera can
+    /// still move. World-bound clamping still wins at the absolute map edge.
+    pub fn step_with_bottom_safe(
+        &mut self,
+        camera: &mut Camera,
+        player: [f32; 2],
+        bounds: WorldBounds,
+        dt: f32,
+        bottom_safe_world: f32,
+    ) {
+        let (mut desired_unclamped, following_x, following_y) = contain_dead_zone(
             camera.position,
             player,
             self.config.half_x,
@@ -142,6 +157,8 @@ impl CameraFollow {
         );
         self.following_x = following_x;
         self.following_y = following_y;
+        desired_unclamped[1] =
+            apply_bottom_hud_safe_area(desired_unclamped[1], player[1], camera.viewport_height, bottom_safe_world);
         let desired = clamp_camera_center(
             desired_unclamped,
             camera.viewport_width,
@@ -170,6 +187,30 @@ impl CameraFollow {
             bounds,
         );
     }
+}
+
+/// Cap camera Y so `player` stays above a bottom HUD band on screen.
+///
+/// Lowering camera Y moves the player upward in the frame. Non-finite or
+/// non-positive safe heights are ignored.
+#[must_use]
+pub fn apply_bottom_hud_safe_area(
+    camera_y: f32,
+    player_y: f32,
+    viewport_height: f32,
+    bottom_safe_world: f32,
+) -> f32 {
+    if !camera_y.is_finite()
+        || !player_y.is_finite()
+        || !viewport_height.is_finite()
+        || viewport_height <= 0.0
+        || !bottom_safe_world.is_finite()
+        || bottom_safe_world <= 0.0
+    {
+        return camera_y;
+    }
+    let max_camera_y = player_y + viewport_height * 0.5 - bottom_safe_world;
+    camera_y.min(max_camera_y)
 }
 
 #[cfg(test)]
@@ -390,6 +431,15 @@ mod tests {
             "monotonic motion must not chatter follow_x ({flips})"
         );
         assert!(follow.following_x);
+    }
+
+    #[test]
+    fn bottom_hud_safe_area_lowers_camera_when_player_in_hud_band() {
+        let capped = apply_bottom_hud_safe_area(5.0, 0.0, 9.0, 1.0);
+        assert!((capped - 3.5).abs() < 1e-4);
+        assert_eq!(apply_bottom_hud_safe_area(1.0, 0.0, 9.0, 1.0), 1.0);
+        assert_eq!(apply_bottom_hud_safe_area(1.0, 0.0, 9.0, 0.0), 1.0);
+        assert_eq!(apply_bottom_hud_safe_area(1.0, 0.0, 9.0, -2.0), 1.0);
     }
 
     #[test]

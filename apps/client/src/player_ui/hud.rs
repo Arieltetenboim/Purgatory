@@ -1,4 +1,4 @@
-// --- gameplay HUD (ui_panel.rs:1650-2126) ---
+// --- gameplay HUD ---
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[allow(clippy::enum_variant_names)]
 pub(crate) enum GameplayHudAction {
@@ -116,72 +116,92 @@ impl GameplayHud {
                 bounds.max[1] - HUD_TOP_PAD_UNITS * pixels_per_unit,
             ],
         };
-        let preview_extra = if preview.is_some() {
-            HUD_PREVIEW_EXTRA_HEIGHT_UNITS * pixels_per_unit
-        } else {
-            0.0
-        };
-        let buttons_height = HUD_BUTTON_HEIGHT_UNITS * pixels_per_unit;
-        let buttons_top = content.max[1] - buttons_height;
-        let info_bounds = ScreenRect {
+
+        let identity_width = content.width() * HUD_IDENTITY_FRACTION;
+        let meter_width = content.width() * HUD_METER_FRACTION;
+        let buttons_width = (content.width()
+            - identity_width
+            - meter_width
+            - HUD_SECTION_GAP_UNITS * pixels_per_unit * 2.0)
+            .max(HUD_BUTTON_MIN_WIDTH_UNITS * pixels_per_unit);
+
+        let identity = ScreenRect {
             min: content.min,
+            max: [content.min[0] + identity_width, content.max[1]],
+        };
+        let meters = ScreenRect {
+            min: [
+                identity.max[0] + HUD_SECTION_GAP_UNITS * pixels_per_unit,
+                content.min[1],
+            ],
             max: [
-                content.max[0],
-                (buttons_top - HUD_SECTION_GAP_UNITS * pixels_per_unit).max(content.min[1]),
+                identity.max[0] + HUD_SECTION_GAP_UNITS * pixels_per_unit + meter_width,
+                content.max[1],
             ],
         };
+        let buttons_bounds = ScreenRect {
+            min: [
+                meters.max[0] + HUD_SECTION_GAP_UNITS * pixels_per_unit,
+                content.min[1],
+            ],
+            max: [
+                meters.max[0] + HUD_SECTION_GAP_UNITS * pixels_per_unit + buttons_width,
+                content.max[1],
+            ],
+        };
+
         let live_name = live.character_name.unwrap_or("Adventurer");
         texts.push(hud_text(
             live_name,
             HUD_TITLE_FONT_SIZE_UNITS,
-            SETTINGS_TEXT_COLOR,
-            info_bounds.min,
+            HUD_TEXT_COLOR,
+            [
+                identity.min[0],
+                identity.min[1]
+                    + ((identity.height() * 0.5 - HUD_TITLE_FONT_SIZE_UNITS * pixels_per_unit)
+                        .max(0.0)),
+            ],
             TextAlignment::Left,
-            Some(info_bounds.width() * 0.5),
+            Some(identity.width().max(1.0)),
         ));
         let world_text = match live.map_name {
-            Some(map) => format!("Channel {}  |  {map}", live.channel + 1),
-            None => format!("Channel {}", live.channel + 1),
+            Some(map) => format!("Ch {} · {map}", live.channel + 1),
+            None => format!("Ch {}", live.channel + 1),
         };
         texts.push(hud_text(
             &world_text,
             HUD_BODY_FONT_SIZE_UNITS,
-            SETTINGS_TEXT_COLOR,
+            HUD_MUTED_TEXT_COLOR,
             [
-                info_bounds.min[0],
-                info_bounds.min[1]
-                    + (HUD_TITLE_FONT_SIZE_UNITS + HUD_BAR_GAP_UNITS) * pixels_per_unit,
+                identity.min[0],
+                identity.min[1]
+                    + identity.height() * 0.5
+                    + HUD_BAR_GAP_UNITS * 0.25 * pixels_per_unit,
             ],
             TextAlignment::Left,
-            Some(info_bounds.width() * 0.5),
+            Some(identity.width().max(1.0)),
         ));
         if let Some(preview) = preview {
-            let right_x = info_bounds.max[0] - info_bounds.width() * 0.36;
             texts.push(hud_text(
-                &format!("Lv. {}  {}", preview.level, preview.profession),
+                &format!("Lv.{} {}", preview.level, preview.profession),
                 HUD_BODY_FONT_SIZE_UNITS,
-                SETTINGS_TEXT_COLOR,
-                [right_x, info_bounds.min[1]],
+                HUD_MUTED_TEXT_COLOR,
+                [
+                    identity.min[0],
+                    identity.max[1] - HUD_BODY_FONT_SIZE_UNITS * pixels_per_unit,
+                ],
                 TextAlignment::Left,
-                Some((info_bounds.max[0] - right_x).max(1.0)),
+                Some(identity.width().max(1.0)),
             ));
         }
-        let bars_top = info_bounds.min[1]
-            + ((HUD_TITLE_FONT_SIZE_UNITS + HUD_BODY_FONT_SIZE_UNITS) * 1.2) * pixels_per_unit
-            + preview_extra * 0.15;
-        let bars_bounds = ScreenRect {
-            min: [info_bounds.min[0], bars_top],
-            max: [info_bounds.max[0], info_bounds.max[1]],
-        };
+
         let live_bar_height = HUD_BAR_HEIGHT_UNITS * pixels_per_unit;
-        let meter_rows: usize = if preview.is_some() { 4 } else { 1 };
+        let meter_rows: usize = if preview.is_some() { 3 } else { 1 };
         let meter_gap = HUD_BAR_GAP_UNITS * pixels_per_unit;
         let meter_total_height =
             live_bar_height * meter_rows as f32 + meter_gap * (meter_rows.saturating_sub(1)) as f32;
-        let start_y = (bars_bounds.min[1]
-            + (bars_bounds.height() - meter_total_height).max(0.0) * 0.5)
-            .max(bars_bounds.min[1]);
-        let mut meter_y = start_y;
+        let mut meter_y = (meters.min[1] + (meters.height() - meter_total_height).max(0.0) * 0.5)
+            .max(meters.min[1]);
         if let Some((current, max)) = live.health {
             hud_meter(
                 &mut skin_quads,
@@ -192,9 +212,9 @@ impl GameplayHud {
                 "HP",
                 current,
                 max,
-                bars_bounds.min[0],
+                meters.min[0],
                 meter_y,
-                bars_bounds.width(),
+                meters.width(),
                 live_bar_height,
                 pixels_per_unit,
             )?;
@@ -210,25 +230,9 @@ impl GameplayHud {
                 "MP",
                 preview.mp.0,
                 preview.mp.1,
-                bars_bounds.min[0],
+                meters.min[0],
                 meter_y,
-                bars_bounds.width(),
-                live_bar_height,
-                pixels_per_unit,
-            )?;
-            meter_y += live_bar_height + meter_gap;
-            hud_meter(
-                &mut skin_quads,
-                &mut texts,
-                &assets.status_track,
-                &assets.status_hp,
-                Some([0.53, 0.77, 0.33, 1.0]),
-                "STA",
-                preview.stamina.0,
-                preview.stamina.1,
-                bars_bounds.min[0],
-                meter_y,
-                bars_bounds.width(),
+                meters.width(),
                 live_bar_height,
                 pixels_per_unit,
             )?;
@@ -242,55 +246,59 @@ impl GameplayHud {
                 "XP",
                 preview.xp.0 as f32,
                 preview.xp.1 as f32,
-                bars_bounds.min[0],
+                meters.min[0],
                 meter_y,
-                bars_bounds.width(),
+                meters.width(),
                 live_bar_height,
                 pixels_per_unit,
             )?;
         }
 
-        // Live production omits unavailable launchers; preview shows the full future row.
         let mut buttons = Vec::new();
         if live.attributes_enabled || preview.is_some() {
             buttons.push((
                 GameplayHudAction::OpenAttributes,
-                "Attributes",
+                "Attrs",
                 live.attributes_enabled,
             ));
         }
         if live.skills_enabled || preview.is_some() {
             buttons.push((GameplayHudAction::OpenSkills, "Skills", live.skills_enabled));
         }
-        buttons.push((GameplayHudAction::OpenInventory, "Inventory", true));
-        buttons.push((GameplayHudAction::OpenEquipment, "Equipment", true));
-        buttons.push((GameplayHudAction::OpenSettings, "Settings", true));
-        let row_width = content.width();
+        buttons.push((GameplayHudAction::OpenInventory, "Items", true));
+        buttons.push((GameplayHudAction::OpenEquipment, "Gear", true));
+        buttons.push((GameplayHudAction::OpenSettings, "Menu", true));
+
+        let buttons_height = HUD_BUTTON_HEIGHT_UNITS * pixels_per_unit;
+        let buttons_top = buttons_bounds.min[1]
+            + ((buttons_bounds.height() - buttons_height).max(0.0) * 0.5);
         let gap_count = buttons.len().saturating_sub(1) as f32;
-        let button_width = ((row_width - HUD_BUTTON_GAP_UNITS * pixels_per_unit * gap_count)
+        let button_width = ((buttons_bounds.width()
+            - HUD_BUTTON_GAP_UNITS * pixels_per_unit * gap_count)
             / buttons.len() as f32)
-            .max(HUD_BUTTON_MIN_WIDTH_UNITS * pixels_per_unit);
+            .max(HUD_BUTTON_MIN_WIDTH_UNITS * pixels_per_unit * 0.75);
         let total_width = button_width * buttons.len() as f32
             + HUD_BUTTON_GAP_UNITS * pixels_per_unit * gap_count;
-        let mut button_x = content.min[0] + ((row_width - total_width).max(0.0) * 0.5);
+        let mut button_x =
+            buttons_bounds.min[0] + ((buttons_bounds.width() - total_width).max(0.0) * 0.5);
         for (action, label, enabled) in buttons {
-            let bounds = ScreenRect {
+            let hit = ScreenRect {
                 min: [button_x, buttons_top],
                 max: [button_x + button_width, buttons_top + buttons_height],
             };
-            let hovered = cursor.is_some_and(|cursor| bounds.contains(cursor));
+            let hovered = cursor.is_some_and(|cursor| hit.contains(cursor));
             let pressed = self.pressed == Some(action) && hovered;
             skin_quads.extend(compose_v2_text_button(
-                bounds,
+                hit,
                 settings_v2_button(&assets.buttons, enabled, hovered, pressed),
                 pixels_per_unit,
             )?);
             let color = if enabled {
-                SETTINGS_TEXT_COLOR
+                HUD_BUTTON_TEXT_COLOR
             } else {
-                SETTINGS_DISABLED_TEXT_COLOR
+                HUD_DISABLED_TEXT_COLOR
             };
-            let content_bounds = button_content_bounds(bounds, pixels_per_unit);
+            let content_bounds = button_content_bounds(hit, pixels_per_unit);
             texts.push(settings_text(
                 label,
                 HUD_SMALL_FONT_SIZE_UNITS,
@@ -305,7 +313,7 @@ impl GameplayHud {
                 TextAlignment::Center,
                 Some(content_bounds.width().max(1.0)),
             ));
-            button_hits.push((action, bounds, enabled));
+            button_hits.push((action, hit, enabled));
             button_x += button_width + HUD_BUTTON_GAP_UNITS * pixels_per_unit;
         }
 
@@ -348,23 +356,47 @@ impl GameplayHud {
     }
 }
 
+/// Logical HUD height used for layout and camera bottom safe-area.
+#[must_use]
+pub(crate) fn gameplay_hud_height_units(preview: bool) -> f32 {
+    HUD_HEIGHT_UNITS
+        + if preview {
+            HUD_PREVIEW_EXTRA_HEIGHT_UNITS
+        } else {
+            0.0
+        }
+}
+
+/// Convert the persistent HUD strip into world units for camera containment.
+#[must_use]
+pub(crate) fn gameplay_hud_bottom_safe_world(
+    viewport_height_world: f32,
+    surface_height_px: u32,
+    pixels_per_unit: f32,
+    preview: bool,
+) -> f32 {
+    if surface_height_px == 0
+        || !viewport_height_world.is_finite()
+        || viewport_height_world <= 0.0
+        || !pixels_per_unit.is_finite()
+        || pixels_per_unit <= 0.0
+    {
+        return 0.0;
+    }
+    let hud_px = gameplay_hud_height_units(preview) * pixels_per_unit;
+    hud_px * viewport_height_world / surface_height_px as f32
+}
+
 fn gameplay_hud_bounds(
     viewport: PixelViewport,
     pixels_per_unit: f32,
     preview: bool,
 ) -> Result<ScreenRect, String> {
     validate_pixels_per_unit(pixels_per_unit)?;
-    let width = (viewport.width as f32 - 32.0)
-        .min(HUD_MAX_WIDTH_UNITS * pixels_per_unit)
-        .max(HUD_MIN_WIDTH_UNITS * pixels_per_unit);
-    let height = (HUD_HEIGHT_UNITS
-        + if preview {
-            HUD_PREVIEW_EXTRA_HEIGHT_UNITS
-        } else {
-            0.0
-        })
-        * pixels_per_unit;
-    let min_x = viewport.x as f32 + ((viewport.width as f32 - width) * 0.5).max(0.0);
+    let side = HUD_SIDE_INSET_UNITS * pixels_per_unit;
+    let width = (viewport.width as f32 - side * 2.0).max(1.0);
+    let height = gameplay_hud_height_units(preview) * pixels_per_unit;
+    let min_x = viewport.x as f32 + side;
     let max_y =
         viewport.y as f32 + viewport.height as f32 - HUD_BOTTOM_INSET_UNITS * pixels_per_unit;
     Ok(ScreenRect {
@@ -440,7 +472,7 @@ fn hud_meter(
     texts.push(settings_text(
         &value,
         HUD_SMALL_FONT_SIZE_UNITS,
-        INVENTORY_TOOLTIP_TITLE_COLOR,
+        HUD_METER_TEXT_COLOR,
         [
             track_bounds.min[0] + 8.0 * pixels_per_unit,
             track_bounds.min[1]
@@ -476,4 +508,3 @@ fn hud_meter_value_text(label: &str, current: f32, max: f32) -> String {
     }
     format!("{label}  {:.0} / {:.0}", current.max(0.0), max.max(0.0))
 }
-
