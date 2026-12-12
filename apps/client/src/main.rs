@@ -30,6 +30,7 @@ mod network;
 mod npc_presentation;
 mod platform;
 mod platform_clipboard;
+mod player_ui;
 mod practice_sword;
 mod prediction;
 mod renderer;
@@ -40,7 +41,6 @@ mod ui_controls;
 #[cfg(feature = "dev-diagnostics")]
 mod ui_debug;
 mod ui_dialog;
-mod player_ui;
 mod ui_panel;
 mod ui_runtime;
 mod ui_textbox;

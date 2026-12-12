@@ -212,8 +212,7 @@ impl DebugOverlay {
         pass: OverlayPass<'_>,
         frame: &DiagnosticsFrame,
     ) -> (Vec<wgpu::CommandBuffer>, Vec<DebugCommand>) {
-        if !self.visible && !has_persistent_dev_warnings(&self.ui) && !self.ui.center_toast_live()
-        {
+        if !self.visible && !has_persistent_dev_warnings(&self.ui) && !self.ui.center_toast_live() {
             return (Vec::new(), Vec::new());
         }
 

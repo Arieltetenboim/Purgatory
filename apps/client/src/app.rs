@@ -84,6 +84,17 @@ use crate::npc_presentation::{
     OverheadSheet, SpriteAnimationPlayer, SpriteSheet, base_activity, clip_name,
 };
 use crate::platform::{diagnostic_title, window_attributes};
+use crate::player_ui::{
+    AttributesLiveData, AttributesPreviewData, AttributesWindow, AttributesWindowFrame,
+    DragDestination, DragResolution, DragSource, EquipmentV2Assets, EquipmentWindow,
+    EquipmentWindowFrame, EquipmentWindowFrameInput, GameplayHud, GameplayHudAction,
+    GameplayHudAssets, GameplayHudFrame, GameplayHudLiveData, GameplayHudPreviewData,
+    InventoryV2Assets, InventoryWindow, InventoryWindowFrame, InventoryWindowFrameInput,
+    SettingsAction, SettingsLauncher, SettingsLauncherFrame, SettingsSessionState,
+    SettingsV2Assets, SettingsWindow, SettingsWindowFrame, SkillEntryView, SkillSourceKind,
+    SkillsLiveData, SkillsPreviewData, SkillsWindow, SkillsWindowFrame, UiItemIconAssets,
+    resolve_drag,
+};
 use crate::prediction::{LocalPrediction, local_presentation_pose};
 #[cfg(feature = "dev-diagnostics")]
 use crate::renderer::rf_diag::{RfVertexProof, rf_probe_proof, rf_scene_quads};
@@ -107,17 +118,6 @@ use crate::ui_debug::{
 use crate::ui_dialog::{
     DialogAction, DialogButton, MessageDialog, MessageDialogFrame, MessageDialogRequest,
     MessageDialogV2Assets,
-};
-use crate::player_ui::{
-    AttributesLiveData, AttributesPreviewData, AttributesWindow, AttributesWindowFrame,
-    DragDestination, DragResolution, DragSource, EquipmentV2Assets, EquipmentWindow,
-    EquipmentWindowFrame, EquipmentWindowFrameInput, GameplayHud, GameplayHudAction,
-    GameplayHudAssets, GameplayHudFrame, GameplayHudLiveData, GameplayHudPreviewData,
-    InventoryV2Assets, InventoryWindow, InventoryWindowFrame, InventoryWindowFrameInput,
-    SettingsAction, SettingsLauncher, SettingsLauncherFrame, SettingsSessionState,
-    SettingsV2Assets, SettingsWindow, SettingsWindowFrame, SkillEntryView, SkillSourceKind,
-    SkillsLiveData, SkillsPreviewData, SkillsWindow, SkillsWindowFrame, UiItemIconAssets,
-    resolve_drag,
 };
 use crate::ui_runtime::UIRuntimeState;
 
@@ -3425,10 +3425,7 @@ impl ClientApp {
             id: TRANSITION_FAIL_DIALOG_ID,
             title: "World Transition Failed".to_owned(),
             body,
-            buttons: vec![DialogButton::new(
-                "Return to Login",
-                DialogAction::Confirm,
-            )],
+            buttons: vec![DialogButton::new("Return to Login", DialogAction::Confirm)],
             default_action: Some(DialogAction::Confirm),
             cancel_action: Some(DialogAction::Confirm),
             dismissible: false,
@@ -6871,8 +6868,8 @@ fn ui_stack_order() -> &'static [UiStackLayer] {
 #[cfg(test)]
 mod tests {
     use crate::platform::{DEV_WINDOW_HEIGHT, DEV_WINDOW_WIDTH};
-    use crate::renderer::{Camera, DEFAULT_LOGICAL_HEIGHT, is_usable_surface};
     use crate::player_ui::{DragDestination, DragResolution, DragSource, SkillSourceKind};
+    use crate::renderer::{Camera, DEFAULT_LOGICAL_HEIGHT, is_usable_surface};
     use purgatory_common::{ContentId, ItemInstanceId};
     use purgatory_simulation::{
         FootnoteConfig, PlayerInput, SimulationClock, TICK_DURATION, World,
@@ -8332,9 +8329,7 @@ mod tests {
             Duration::from_millis(50),
         );
         assert!(
-            live.entries
-                .iter()
-                .all(|entry| entry.name != "Basic Punch"),
+            live.entries.iter().all(|entry| entry.name != "Basic Punch"),
             "invalid weapon mapping must not advertise Punch"
         );
         assert!(live.entries.iter().any(|entry| {
@@ -8350,12 +8345,8 @@ mod tests {
             purgatory_common::ABILITY_BASIC_STRIKE,
             purgatory_common::ABILITY_MOVEMENT_DASH,
         ];
-        let cooling = super::build_skills_live_data(
-            &grants,
-            None,
-            Some(20),
-            Duration::from_millis(50),
-        );
+        let cooling =
+            super::build_skills_live_data(&grants, None, Some(20), Duration::from_millis(50));
         let dash = cooling
             .entries
             .iter()
@@ -8365,12 +8356,7 @@ mod tests {
         assert!(dash.cooldown.contains('s'));
         assert!(!dash.cooldown.contains("Ready"));
 
-        let idle = super::build_skills_live_data(
-            &grants,
-            None,
-            Some(0),
-            Duration::from_millis(50),
-        );
+        let idle = super::build_skills_live_data(&grants, None, Some(0), Duration::from_millis(50));
         let dash = idle
             .entries
             .iter()

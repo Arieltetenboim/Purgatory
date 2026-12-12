@@ -67,9 +67,25 @@ Reveal is not gated by arbitrary sleeps or longer fade duration. Blocking readin
 | 13D | none new; uses existing grants/equipment | server ability authorization | attribute/combat formulas deferred | invalid weapon mapping rejects | reconnect restores grants/equipment | none |
 | 13E–13G | presentation only | client UI consumes replica/frontend/grants | progression systems deferred | character switch / screen change cancels pointer and refreshes from live sources | reconnect uses authoritative grants/HP/equipment | none |
 
+## Corrective pass (branch, post-13A–13G)
+
+Correctness repairs F1–F4 landed first, then player-UI modularization and presentation fixes. Root `PHASE` stays `12.closeout`.
+
+| Item | Result |
+|---|---|
+| F1 late transition readiness | Stall recovers when matching membership arrives before fail timeout; terminal Hold + login dialog on hard fail |
+| F2 pending channel lifecycle | Drop → Busy reject; client pending timeout; wording “Select a gameplay channel” |
+| F3 production channel tests | Admission + ChangeChannel paths covered without DevSetChannel |
+| F4 Skills authority | No Punch while weapon equipped (including invalid mapping → Unavailable/Blocked); Dash cooldown Unknown / ~seconds, never invented Ready |
+| `player_ui/` modularization | Production windows owned under `apps/client/src/player_ui/` (`include!` split + `ui_panel` facade) |
+| Debug Health HUD | Removed from ordinary gameplay; production HUD is the HP surface |
+| Compact HUD + safe area | Full-width ~56u bottom bar, light HUD text, camera bottom safe band |
+| HP meter animation V1 | Auth numeric immediate; fill ~140ms; damage trail ~320ms; resets on character identity change |
+| Skills / Attributes typography | Skills rows advance by `measure_text` height; Attributes live layout compact without duplicate Character heading |
+
 ## Visual verification still required
 
-Native rendered acceptance for login/settings, transitions, channel switch, Punch animation, HUD, Attributes, and Skills remains owner-local where the automation environment cannot capture the live client safely beside an active Hub session.
+Native rendered acceptance for login/settings, transitions, channel switch, Punch animation, compact HUD (no top-left Health), Attributes, and Skills remains owner-local. Confirm with diagnostics closed: no obsolete Health HUD, player feet above the bottom bar at ordinary ground poses, Skills status not overlapping wrapped descriptions.
 
 ## HUD art kit V1
 

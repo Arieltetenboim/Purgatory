@@ -393,11 +393,11 @@ fn renderer_repeated_text_visual_specimen() {
 #[ignore = "GPU typography calibration: exports direct-consumer geometry with neutral panel fills"]
 fn renderer_repeated_text_consumer_calibration() {
     use crate::asset_runtime::AssetRuntime;
+    use crate::player_ui::{SettingsV2Assets, SettingsWindow};
     use crate::renderer::{Camera, PixelViewport};
     use crate::ui_dialog::{
         DialogAction, DialogButton, MessageDialog, MessageDialogRequest, MessageDialogV2Assets,
     };
-    use crate::player_ui::{SettingsV2Assets, SettingsWindow};
     let Some(directory) = std::env::var_os("PURGATORY_TEXT_SPECIMEN_DIR") else {
         return;
     };

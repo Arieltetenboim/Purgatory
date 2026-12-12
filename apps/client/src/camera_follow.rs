@@ -133,6 +133,7 @@ impl CameraFollow {
     }
 
     /// Contain the player in the Dead Zone; damp toward that target. No recenter.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn step(&mut self, camera: &mut Camera, player: [f32; 2], bounds: WorldBounds, dt: f32) {
         self.step_with_bottom_safe(camera, player, bounds, dt, 0.0);
     }
@@ -157,8 +158,12 @@ impl CameraFollow {
         );
         self.following_x = following_x;
         self.following_y = following_y;
-        desired_unclamped[1] =
-            apply_bottom_hud_safe_area(desired_unclamped[1], player[1], camera.viewport_height, bottom_safe_world);
+        desired_unclamped[1] = apply_bottom_hud_safe_area(
+            desired_unclamped[1],
+            player[1],
+            camera.viewport_height,
+            bottom_safe_world,
+        );
         let desired = clamp_camera_center(
             desired_unclamped,
             camera.viewport_width,

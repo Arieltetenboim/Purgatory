@@ -209,6 +209,7 @@ impl MapFade {
     }
 
     #[must_use]
+    #[allow(clippy::wrong_self_convention)]
     pub fn from_address(&self) -> (u32, u32, u32) {
         self.from
     }
@@ -229,6 +230,7 @@ impl MapFade {
     }
 
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn failed(&self) -> bool {
         self.failed
     }
@@ -298,7 +300,9 @@ impl MapFade {
     }
 
     pub fn notify_membership_ready(&mut self, ready: MembershipReady) {
-        if matches!(self.phase, Phase::Idle) || self.kind != TransitionKind::Membership || self.failed
+        if matches!(self.phase, Phase::Idle)
+            || self.kind != TransitionKind::Membership
+            || self.failed
         {
             return;
         }
@@ -311,6 +315,7 @@ impl MapFade {
 
     /// Abort a permanently failed Hold without restoring a previous map client-side.
     /// Leaves the overlay fully black until the caller recovers the session.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn mark_terminal_failure_hold(&mut self) {
         if matches!(self.phase, Phase::Idle | Phase::In { .. }) {
             return;
@@ -714,16 +719,16 @@ mod tests {
         let stalled = fade.tick(READY_STALL_SEC + 0.01);
         assert!(fade.is_hold());
         assert!(fade.stalled());
-        assert!(matches!(
-            stalled,
-            Some(TransitionTickEvent::Stalled { .. })
-        ));
+        assert!(matches!(stalled, Some(TransitionTickEvent::Stalled { .. })));
         fade.notify_membership_ready(MembershipReady {
             epoch: 1,
             address: (1, 1, 0),
         });
         let recovered = fade.tick(0.0);
-        assert!(fade.is_in(), "matching late readiness must recover after stall");
+        assert!(
+            fade.is_in(),
+            "matching late readiness must recover after stall"
+        );
         assert!(!fade.stalled());
         assert!(!fade.failed());
         assert!(matches!(
