@@ -1,6 +1,8 @@
 # Phase 12 known operational risks
 
-Status: living list for Phase 12 continuity operations. Not a Phase 12 exit.
+Status: living list for Phase 12 continuity operations. Phase 12 is
+engineering-closed (`PHASE` = `12.closeout`); production ops remain unverified.
+See [`PHASE_12_FINAL_CLOSEOUT.md`](PHASE_12_FINAL_CLOSEOUT.md).
 
 ## Accepted / mitigated in C7R revised Option A
 
