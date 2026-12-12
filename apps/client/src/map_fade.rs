@@ -20,8 +20,18 @@ pub const MEMBERSHIP_FADE_HOLD_SEC: f32 = 0.050;
 /// Membership FadeIn after [`MembershipReady`].
 pub const MEMBERSHIP_FADE_IN_SEC: f32 = 0.250;
 
-/// DEV: stay black and warn if readiness never arrives. Not production recovery.
+/// Diagnostic warning threshold while waiting under full black.
 pub const READY_STALL_SEC: f32 = 5.0;
+/// Terminal failure if readiness still never arrives after the stall warning.
+pub const READY_FAIL_SEC: f32 = 15.0;
+
+/// Tick side-effects that the app may log or surface.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TransitionTickEvent {
+    Stalled { missing: String, waited: f32 },
+    RecoveredFromStall { waited: f32 },
+    Failed { missing: String, waited: f32 },
+}
 
 const POSE_STABLE_EPS: f32 = 0.05;
 
@@ -183,6 +193,8 @@ pub struct MapFade {
     flags: ReadinessFlags,
     stalled: bool,
     stall_logged: bool,
+    failed: bool,
+    fail_logged: bool,
 }
 
 impl MapFade {
@@ -194,6 +206,11 @@ impl MapFade {
     #[must_use]
     pub fn kind(&self) -> TransitionKind {
         self.kind
+    }
+
+    #[must_use]
+    pub fn from_address(&self) -> (u32, u32, u32) {
+        self.from
     }
 
     #[must_use]
@@ -209,6 +226,11 @@ impl MapFade {
     #[must_use]
     pub fn stalled(&self) -> bool {
         self.stalled
+    }
+
+    #[must_use]
+    pub fn failed(&self) -> bool {
+        self.failed
     }
 
     #[must_use]
@@ -252,6 +274,8 @@ impl MapFade {
         self.flags = ReadinessFlags::default();
         self.stalled = false;
         self.stall_logged = false;
+        self.failed = false;
+        self.fail_logged = false;
         true
     }
 
@@ -266,7 +290,7 @@ impl MapFade {
 
     /// Geometry, new-epoch self baseline, prediction, and camera share `local_pose`.
     pub fn notify_destination_ready(&mut self, ready: DestinationReady) {
-        if matches!(self.phase, Phase::Idle) || self.kind != TransitionKind::Map {
+        if matches!(self.phase, Phase::Idle) || self.kind != TransitionKind::Map || self.failed {
             return;
         }
         self.destination_ready = Some(ready);
@@ -274,11 +298,32 @@ impl MapFade {
     }
 
     pub fn notify_membership_ready(&mut self, ready: MembershipReady) {
-        if matches!(self.phase, Phase::Idle) || self.kind != TransitionKind::Membership {
+        if matches!(self.phase, Phase::Idle) || self.kind != TransitionKind::Membership || self.failed
+        {
+            return;
+        }
+        if ready.address != self.to {
             return;
         }
         self.membership_ready = Some(ready);
         self.map_ready = true;
+    }
+
+    /// Abort a permanently failed Hold without restoring a previous map client-side.
+    /// Leaves the overlay fully black until the caller recovers the session.
+    pub fn mark_terminal_failure_hold(&mut self) {
+        if matches!(self.phase, Phase::Idle | Phase::In { .. }) {
+            return;
+        }
+        self.failed = true;
+        self.stalled = true;
+        self.phase = Phase::Hold {
+            t: READY_FAIL_SEC,
+            waited: READY_FAIL_SEC,
+        };
+        self.destination_ready = None;
+        self.membership_ready = None;
+        self.map_ready = false;
     }
 
     #[must_use]
@@ -329,7 +374,9 @@ impl MapFade {
             Phase::In { .. } => "FadeIn",
         };
         let mut text = format!("{label} · {step}");
-        if self.stalled {
+        if self.failed {
+            text.push_str(" · FAILED");
+        } else if self.stalled {
             text.push_str(" · STALLED");
         }
         Some(text)
@@ -397,10 +444,10 @@ impl MapFade {
         }
     }
 
-    pub fn tick(&mut self, dt: f32) -> Option<String> {
+    pub fn tick(&mut self, dt: f32) -> Option<TransitionTickEvent> {
         let dt = dt.max(0.0);
         let (out_sec, hold_sec, in_sec) = self.timings();
-        let mut stall_log = None;
+        let mut event = None;
         match self.phase {
             Phase::Idle => {}
             Phase::Out { t } => {
@@ -417,21 +464,37 @@ impl MapFade {
             Phase::Hold { t, waited } => {
                 let t = t + dt;
                 let waited = waited + dt;
-                if waited >= READY_STALL_SEC && !self.presentation_ready() {
+                if self.failed {
+                    self.phase = Phase::Hold { t, waited };
+                } else if t >= hold_sec && self.presentation_ready() {
+                    let recovered = self.stalled;
+                    self.stalled = false;
+                    self.stall_logged = false;
+                    self.phase = Phase::In { t: 0.0 };
+                    if recovered {
+                        event = Some(TransitionTickEvent::RecoveredFromStall { waited });
+                    }
+                } else if waited >= READY_FAIL_SEC && !self.presentation_ready() {
+                    self.failed = true;
                     self.stalled = true;
+                    self.phase = Phase::Hold { t, waited };
+                    if !self.fail_logged {
+                        self.fail_logged = true;
+                        event = Some(TransitionTickEvent::Failed {
+                            missing: self.flags.missing_csv(self.kind),
+                            waited,
+                        });
+                    }
+                } else if waited >= READY_STALL_SEC && !self.presentation_ready() {
+                    self.stalled = true;
+                    self.phase = Phase::Hold { t, waited };
                     if !self.stall_logged {
                         self.stall_logged = true;
-                        stall_log = Some(format!(
-                            "6D_TRANSITION stalled kind={:?} from={:?} to={:?} missing={} waited={waited:.3}",
-                            self.kind,
-                            self.from,
-                            self.to,
-                            self.flags.missing_csv(self.kind)
-                        ));
+                        event = Some(TransitionTickEvent::Stalled {
+                            missing: self.flags.missing_csv(self.kind),
+                            waited,
+                        });
                     }
-                }
-                if t >= hold_sec && self.presentation_ready() && !self.stalled {
-                    self.phase = Phase::In { t: 0.0 };
                 } else {
                     self.phase = Phase::Hold { t, waited };
                 }
@@ -445,12 +508,14 @@ impl MapFade {
                     self.membership_ready = None;
                     self.stalled = false;
                     self.stall_logged = false;
+                    self.failed = false;
+                    self.fail_logged = false;
                 } else {
                     self.phase = Phase::In { t };
                 }
             }
         }
-        stall_log
+        event
     }
 
     #[must_use]
@@ -627,14 +692,88 @@ mod tests {
     }
 
     #[test]
-    fn stall_stays_black_and_does_not_fake_ready() {
+    fn readiness_before_stall_threshold_fades_in() {
         let mut fade = MapFade::default();
         fade.begin_transition(TransitionKind::Membership, (1, 0, 0), (1, 1, 0), None);
         fade.tick(MEMBERSHIP_FADE_OUT_SEC + 0.01);
-        let log = fade.tick(READY_STALL_SEC + 0.01);
+        fade.notify_membership_ready(MembershipReady {
+            epoch: 1,
+            address: (1, 1, 0),
+        });
+        fade.tick(MEMBERSHIP_FADE_HOLD_SEC + 0.01);
+        assert!(fade.is_in());
+        assert!(!fade.stalled());
+        assert!(!fade.failed());
+    }
+
+    #[test]
+    fn late_readiness_after_stall_recovers_into_fade_in() {
+        let mut fade = MapFade::default();
+        fade.begin_transition(TransitionKind::Membership, (1, 0, 0), (1, 1, 0), None);
+        fade.tick(MEMBERSHIP_FADE_OUT_SEC + 0.01);
+        let stalled = fade.tick(READY_STALL_SEC + 0.01);
         assert!(fade.is_hold());
         assert!(fade.stalled());
-        assert!(log.is_some_and(|s| s.contains("stalled") && s.contains("Membership")));
+        assert!(matches!(
+            stalled,
+            Some(TransitionTickEvent::Stalled { .. })
+        ));
+        fade.notify_membership_ready(MembershipReady {
+            epoch: 1,
+            address: (1, 1, 0),
+        });
+        let recovered = fade.tick(0.0);
+        assert!(fade.is_in(), "matching late readiness must recover after stall");
+        assert!(!fade.stalled());
+        assert!(!fade.failed());
+        assert!(matches!(
+            recovered,
+            Some(TransitionTickEvent::RecoveredFromStall { .. })
+        ));
+    }
+
+    #[test]
+    fn stale_late_readiness_is_ignored() {
+        let mut fade = MapFade::default();
+        fade.begin_transition(TransitionKind::Membership, (1, 0, 0), (1, 1, 0), None);
+        fade.tick(MEMBERSHIP_FADE_OUT_SEC + 0.01);
+        fade.tick(READY_STALL_SEC + 0.01);
+        fade.notify_membership_ready(MembershipReady {
+            epoch: 1,
+            address: (1, 2, 0),
+        });
+        fade.tick(0.0);
+        assert!(fade.is_hold());
+        assert!(fade.membership_ready().is_none());
+        assert!(fade.stalled());
+    }
+
+    #[test]
+    fn disconnect_during_stalled_transition_keeps_black_and_clears_ready() {
+        let mut fade = MapFade::default();
+        fade.begin_transition(TransitionKind::Map, (1, 0, 0), (2, 0, 0), Some([1.0, 2.0]));
+        fade.tick(MAP_FADE_OUT_SEC + 0.01);
+        fade.tick(READY_STALL_SEC + 0.01);
+        assert!(fade.stalled());
+        fade.mark_terminal_failure_hold();
+        assert!(fade.failed());
+        assert!(fade.is_hold());
+        assert!(fade.alpha() >= 0.999);
+        assert!(fade.destination_ready().is_none());
+        assert!(fade.gameplay_input_locked());
+    }
+
+    #[test]
+    fn permanent_missing_readiness_fails_without_revealing() {
+        let mut fade = MapFade::default();
+        fade.begin_transition(TransitionKind::Membership, (1, 0, 0), (1, 1, 0), None);
+        fade.tick(MEMBERSHIP_FADE_OUT_SEC + 0.01);
+        fade.tick(READY_STALL_SEC + 0.01);
+        let failed = fade.tick(READY_FAIL_SEC - READY_STALL_SEC + 0.01);
+        assert!(fade.is_hold());
+        assert!(fade.failed());
+        assert!(fade.alpha() >= 0.999);
+        assert!(matches!(failed, Some(TransitionTickEvent::Failed { .. })));
         fade.notify_membership_ready(MembershipReady {
             epoch: 1,
             address: (1, 1, 0),
@@ -642,9 +781,9 @@ mod tests {
         fade.tick(0.0);
         assert!(
             fade.is_hold(),
-            "stalled gate must not FadeIn even if a late ready arrives"
+            "terminal failure must not reveal after permanent missing readiness"
         );
-        assert!(fade.debug_banner().unwrap().contains("STALLED"));
+        assert!(fade.membership_ready().is_none());
     }
 
     #[test]

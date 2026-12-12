@@ -74,8 +74,8 @@ use crate::local_presentation::{
     FrameLocalPose, LocalPresentation, compose_local_render_pose, remainder_alpha,
 };
 use crate::map_fade::{
-    DestinationReady, MapFade, MembershipReady, ReadinessFlags, TransitionKind, pose_stable,
-    world_interaction_cleared_for_membership,
+    DestinationReady, MapFade, MembershipReady, ReadinessFlags, TransitionKind,
+    TransitionTickEvent, pose_stable, world_interaction_cleared_for_membership,
 };
 #[cfg(feature = "dev-diagnostics")]
 use crate::network::NetworkImpairmentConfig;
@@ -132,6 +132,7 @@ const NPC_DEAD_COLOR: [f32; 4] = [0.38, 0.16, 0.18, 1.0];
 const NPC_RESPAWN_COLOR: [f32; 4] = [0.25, 0.95, 0.62, 1.0];
 const NPC_STATE_INDICATOR_COLOR: [f32; 4] = [1.0, 0.93, 0.35, 1.0];
 const ITEM_DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(400);
+const TRANSITION_FAIL_DIALOG_ID: u64 = 13_000_500;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ItemClickTarget {
@@ -350,6 +351,7 @@ struct ClientApp {
     settings_window: SettingsWindow,
     pending_channel_change: Option<u32>,
     pending_basic_attack_seq: Option<u32>,
+    pending_transition_failure: bool,
     gameplay_hud: GameplayHud,
     attributes_window: AttributesWindow,
     skills_window: SkillsWindow,
@@ -675,6 +677,7 @@ impl ClientApp {
             equipment_window: EquipmentWindow::default(),
             settings_window: SettingsWindow::default(),
             pending_channel_change: None,
+            pending_transition_failure: false,
             pending_basic_attack_seq: None,
             gameplay_hud: GameplayHud::default(),
             attributes_window: AttributesWindow::default(),
@@ -1140,8 +1143,10 @@ impl ClientApp {
         self.skills_window.cancel_pointer_interaction();
         self.last_item_click = None;
         self.pending_basic_attack_seq = None;
+        self.pending_transition_failure = false;
         if self.lifecycle.screen() != ClientScreen::Game {
             self.pending_channel_change = None;
+            self.map_fade = MapFade::default();
             self.close_all_normal_windows();
             if let Some(network) = &mut self.network {
                 let _ = network.poll_frames();
@@ -1713,13 +1718,20 @@ impl ClientApp {
         if result.id == UI_DEBUG_MESSAGE_DIALOG_ID {
             return;
         }
+        let dialog_id = result.id;
         let action = result.action;
         match crate::death_respawn_ui::DeathRespawnUi::interpret_result(
             result,
             self.death_respawn_ui.respawn_pending(),
         ) {
             crate::death_respawn_ui::DeathRespawnConfirm::NotDeathDialog => {
-                if let Some(item_instance_id) = resolve_pending_drop(&mut self.pending_drop, action)
+                if dialog_id == TRANSITION_FAIL_DIALOG_ID {
+                    self.pending_transition_failure = false;
+                    if matches!(action, DialogAction::Confirm | DialogAction::Ok) {
+                        self.request_disconnect();
+                    }
+                } else if let Some(item_instance_id) =
+                    resolve_pending_drop(&mut self.pending_drop, action)
                 {
                     self.send_drop(item_instance_id);
                 }
@@ -3318,6 +3330,35 @@ impl ClientApp {
         false
     }
 
+    fn open_transition_failure_dialog(&mut self, missing: &str) {
+        if self.pending_transition_failure {
+            return;
+        }
+        let body = if missing.is_empty() {
+            "The destination never became ready. Return to login and re-enter to recover safely."
+                .to_owned()
+        } else {
+            format!(
+                "The destination never became ready ({missing}). Return to login and re-enter to recover safely."
+            )
+        };
+        let opened = self.message_dialog.open(MessageDialogRequest {
+            id: TRANSITION_FAIL_DIALOG_ID,
+            title: "World Transition Failed".to_owned(),
+            body,
+            buttons: vec![DialogButton::new(
+                "Return to Login",
+                DialogAction::Confirm,
+            )],
+            default_action: Some(DialogAction::Confirm),
+            cancel_action: Some(DialogAction::Confirm),
+            dismissible: false,
+        });
+        if opened {
+            self.pending_transition_failure = true;
+        }
+    }
+
     fn apply_gameplay_hud_action(&mut self, action: GameplayHudAction) {
         match action {
             GameplayHudAction::OpenSkills => {
@@ -3534,8 +3575,32 @@ impl ClientApp {
             self.fps = if seconds > 0.0 { 1.0 / seconds } else { 0.0 };
         }
         let fade_before = self.map_fade.debug_phase();
-        if let Some(stall) = self.map_fade.tick(fade_dt) {
-            println!("{stall}");
+        if let Some(event) = self.map_fade.tick(fade_dt) {
+            match &event {
+                TransitionTickEvent::Stalled { missing, waited } => {
+                    println!(
+                        "6D_TRANSITION stalled kind={:?} from={:?} to={:?} missing={missing} waited={waited:.3}",
+                        self.map_fade.kind(),
+                        self.map_fade.from_address(),
+                        self.map_fade.dest_address()
+                    );
+                }
+                TransitionTickEvent::RecoveredFromStall { waited } => {
+                    println!(
+                        "6D_TRANSITION recovered_from_stall kind={:?} to={:?} waited={waited:.3}",
+                        self.map_fade.kind(),
+                        self.map_fade.dest_address()
+                    );
+                }
+                TransitionTickEvent::Failed { missing, waited } => {
+                    println!(
+                        "6D_TRANSITION failed kind={:?} to={:?} missing={missing} waited={waited:.3}",
+                        self.map_fade.kind(),
+                        self.map_fade.dest_address()
+                    );
+                    self.open_transition_failure_dialog(missing);
+                }
+            }
         }
         if let Err(err) = self.apply_observer_baseline_if_due() {
             eprintln!("{err}");
