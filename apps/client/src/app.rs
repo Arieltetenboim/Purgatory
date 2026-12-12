@@ -110,6 +110,7 @@ use crate::ui_dialog::{
 };
 use crate::ui_panel::{
     DragDestination, DragResolution, DragSource, EquipmentV2Assets, EquipmentWindow,
+    AttributesLiveData, AttributesPreviewData, AttributesWindow, AttributesWindowFrame,
     EquipmentWindowFrame, EquipmentWindowFrameInput, GameplayHud, GameplayHudAction,
     GameplayHudAssets, GameplayHudFrame, GameplayHudLiveData, GameplayHudPreviewData,
     InventoryV2Assets, InventoryWindow, InventoryWindowFrame, InventoryWindowFrameInput,
@@ -348,6 +349,7 @@ struct ClientApp {
     pending_channel_change: Option<u32>,
     pending_basic_attack_seq: Option<u32>,
     gameplay_hud: GameplayHud,
+    attributes_window: AttributesWindow,
     settings_launcher: SettingsLauncher,
     normal_window_order: Vec<NormalWindowKind>,
     pointer_window: Option<NormalWindowKind>,
@@ -427,6 +429,7 @@ enum NormalWindowKind {
     Inventory,
     Equipment,
     Settings,
+    Attributes,
 }
 
 fn reorder_normal_window(order: &mut Vec<NormalWindowKind>, kind: NormalWindowKind) {
@@ -645,11 +648,13 @@ impl ClientApp {
             pending_channel_change: None,
             pending_basic_attack_seq: None,
             gameplay_hud: GameplayHud::default(),
+            attributes_window: AttributesWindow::default(),
             settings_launcher: SettingsLauncher::default(),
             normal_window_order: vec![
                 NormalWindowKind::Inventory,
                 NormalWindowKind::Equipment,
                 NormalWindowKind::Settings,
+                NormalWindowKind::Attributes,
             ],
             pointer_window: None,
             message_dialog: MessageDialog::default(),
@@ -772,6 +777,10 @@ impl ClientApp {
                 self.settings_window
                     .contains_window(cursor, viewport, pixels_per_unit)
             }
+            NormalWindowKind::Attributes => {
+                self.attributes_window
+                    .contains_window(cursor, viewport, pixels_per_unit)
+            }
         }
     }
 
@@ -780,6 +789,7 @@ impl ClientApp {
             NormalWindowKind::Inventory => self.inventory_window.is_visible(),
             NormalWindowKind::Equipment => self.equipment_window.is_visible(),
             NormalWindowKind::Settings => self.settings_window.is_visible(),
+            NormalWindowKind::Attributes => self.attributes_window.is_visible(),
         }
     }
 
@@ -787,6 +797,7 @@ impl ClientApp {
         self.inventory_window.close();
         self.equipment_window.close();
         self.settings_window.close();
+        self.attributes_window.close();
         self.pointer_window = None;
     }
 
@@ -795,6 +806,7 @@ impl ClientApp {
             NormalWindowKind::Inventory => self.inventory_window.close(),
             NormalWindowKind::Equipment => self.equipment_window.close(),
             NormalWindowKind::Settings => self.settings_window.close(),
+            NormalWindowKind::Attributes => self.attributes_window.close(),
         }
         self.pointer_window = None;
     }
@@ -834,6 +846,12 @@ impl ClientApp {
                 pixels_per_unit,
                 self.display.settings(),
                 self.settings_session_state(),
+            ),
+            NormalWindowKind::Attributes => self.attributes_window.apply_pointer_button(
+                state,
+                cursor,
+                viewport,
+                pixels_per_unit,
             ),
         }
     }
@@ -1076,6 +1094,7 @@ impl ClientApp {
         self.last_interact_result.clear();
         self.inventory_window.cancel_pointer_interaction();
         self.equipment_window.cancel_pointer_interaction();
+        self.attributes_window.cancel_pointer_interaction();
         self.last_item_click = None;
         self.pending_basic_attack_seq = None;
         if self.lifecycle.screen() != ClientScreen::Game {
@@ -1178,8 +1197,22 @@ impl ClientApp {
                         map.debug_name.as_str()
                     }
                 }),
-            attributes_enabled: false,
+            attributes_enabled: true,
             skills_enabled: false,
+        }
+    }
+
+    fn attributes_live_data(&self) -> AttributesLiveData {
+        AttributesLiveData {
+            character_name: self
+                .frontend_runtime
+                .selected_character_name()
+                .map(str::to_owned),
+            health: self
+                .replica
+                .local_entity()
+                .and_then(|entity| entity.health)
+                .map(|health| (health.current, health.max)),
         }
     }
 
@@ -1192,6 +1225,22 @@ impl ClientApp {
             mp: (34.0, 60.0),
             stamina: (55.0, 80.0),
             xp: (1_280, 2_000),
+        })
+    }
+
+    #[cfg(feature = "dev-diagnostics")]
+    fn attributes_preview_data(&self) -> Option<AttributesPreviewData> {
+        self.debug_overlay_visible().then_some(AttributesPreviewData {
+            profession: "Beginner",
+            level: 12,
+            xp: (1_280, 2_000),
+            attribute_points: 5,
+            primary: [14, 12, 13, 15, 10, 11],
+            base: [12, 12, 12, 12, 10, 10],
+            equipment: [2, 0, 1, 3, 0, 1],
+            derived: [28, 16, 22, 14, 110, 95, 8, 100],
+            mp: (34.0, 60.0),
+            stamina: (55.0, 80.0),
         })
     }
 
@@ -3141,7 +3190,11 @@ impl ClientApp {
 
     fn apply_gameplay_hud_action(&mut self, action: GameplayHudAction) {
         match action {
-            GameplayHudAction::OpenAttributes | GameplayHudAction::OpenSkills => {}
+            GameplayHudAction::OpenSkills => {}
+            GameplayHudAction::OpenAttributes => {
+                self.attributes_window.open();
+                self.focus_normal_window(NormalWindowKind::Attributes);
+            }
             GameplayHudAction::OpenInventory => {
                 self.inventory_window.open();
                 self.focus_normal_window(NormalWindowKind::Inventory);
@@ -3968,6 +4021,7 @@ impl ClientApp {
         let mut inventory_frame: Option<InventoryWindowFrame> = None;
         let mut equipment_frame: Option<EquipmentWindowFrame> = None;
         let mut settings_frame: Option<SettingsWindowFrame> = None;
+        let mut attributes_frame: Option<AttributesWindowFrame> = None;
         let mut gameplay_hud_frame: Option<GameplayHudFrame> = None;
         let mut settings_launcher_frame: Option<SettingsLauncherFrame> = None;
         let mut message_frame: Option<MessageDialogFrame> = None;
@@ -4031,22 +4085,35 @@ impl ClientApp {
                 )
                 .ok()
                 .flatten();
+            let attributes_live = self.attributes_live_data();
+            #[cfg(feature = "dev-diagnostics")]
+            let attributes_preview = self.attributes_preview_data();
+            #[cfg(not(feature = "dev-diagnostics"))]
+            let attributes_preview = None;
+            attributes_frame = self
+                .attributes_window
+                .frame(
+                    &self.settings_v2,
+                    attributes_live,
+                    attributes_preview,
+                    viewport,
+                    pixels_per_unit,
+                    self.cursor_position,
+                )
+                .ok()
+                .flatten();
             if self.lifecycle.screen() == ClientScreen::Game {
+                let hud_live = self.gameplay_hud_live_data();
+                #[cfg(feature = "dev-diagnostics")]
+                let hud_preview = self.gameplay_hud_preview_data();
+                #[cfg(not(feature = "dev-diagnostics"))]
+                let hud_preview = None;
                 gameplay_hud_frame = self
                     .gameplay_hud
                     .frame(
                         &self.gameplay_hud_assets,
-                        self.gameplay_hud_live_data(),
-                        {
-                            #[cfg(feature = "dev-diagnostics")]
-                            {
-                                self.gameplay_hud_preview_data()
-                            }
-                            #[cfg(not(feature = "dev-diagnostics"))]
-                            {
-                                None
-                            }
-                        },
+                        hud_live,
+                        hud_preview,
                         viewport,
                         pixels_per_unit,
                         self.cursor_position,
@@ -4190,6 +4257,13 @@ impl ClientApp {
                 }
                 NormalWindowKind::Settings => {
                     if let Some(frame) = settings_frame.as_ref() {
+                        let mut skins = UiComposition::new(&[], &[], &frame.texts);
+                        skins.textured_quads = &frame.skin_quads;
+                        ui_compositions.push(skins);
+                    }
+                }
+                NormalWindowKind::Attributes => {
+                    if let Some(frame) = attributes_frame.as_ref() {
                         let mut skins = UiComposition::new(&[], &[], &frame.texts);
                         skins.textured_quads = &frame.skin_quads;
                         ui_compositions.push(skins);
@@ -6045,6 +6119,11 @@ impl ApplicationHandler for ClientApp {
                         event.state,
                         event.repeat,
                     );
+                    let attributes_key = self.attributes_window.apply_key(
+                        event.physical_key,
+                        event.state,
+                        event.repeat,
+                    );
                     if inventory_key {
                         if self.inventory_window.is_visible() {
                             self.focus_normal_window(NormalWindowKind::Inventory);
@@ -6055,6 +6134,13 @@ impl ApplicationHandler for ClientApp {
                     if equipment_key {
                         if self.equipment_window.is_visible() {
                             self.focus_normal_window(NormalWindowKind::Equipment);
+                        }
+                        window.request_redraw();
+                        return;
+                    }
+                    if attributes_key {
+                        if self.attributes_window.is_visible() {
+                            self.focus_normal_window(NormalWindowKind::Attributes);
                         }
                         window.request_redraw();
                         return;
@@ -6091,6 +6177,7 @@ impl ApplicationHandler for ClientApp {
                     self.inventory_window.cancel_pointer_interaction();
                     self.equipment_window.cancel_pointer_interaction();
                     self.settings_window.cancel_pointer_interaction();
+                    self.attributes_window.cancel_pointer_interaction();
                     self.settings_launcher.cancel_pointer_interaction();
                     #[cfg(feature = "dev-diagnostics")]
                     {
@@ -6139,6 +6226,11 @@ impl ApplicationHandler for ClientApp {
                                 pixels_per_unit,
                             )
                             || self.settings_window.pointer_moved(
+                                cursor,
+                                viewport,
+                                pixels_per_unit,
+                            )
+                            || self.attributes_window.pointer_moved(
                                 cursor,
                                 viewport,
                                 pixels_per_unit,
@@ -6214,6 +6306,7 @@ impl ApplicationHandler for ClientApp {
                     self.inventory_window.cancel_pointer_interaction();
                     self.equipment_window.cancel_pointer_interaction();
                     self.settings_window.cancel_pointer_interaction();
+                    self.attributes_window.cancel_pointer_interaction();
                     self.settings_launcher.cancel_pointer_interaction();
                     #[cfg(feature = "dev-diagnostics")]
                     {
