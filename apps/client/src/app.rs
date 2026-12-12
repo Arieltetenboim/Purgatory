@@ -891,6 +891,9 @@ impl ClientApp {
                     NetworkEvent::ChannelTransferStarted { channel, .. } => {
                         // The old channel's world is gone; open windows stay.
                         self.reset_session_world();
+                        // Any open dialog (a drop confirmation, a picker)
+                        // belongs to the old channel.
+                        self.pending_drop = None;
                         if self.message_dialog.is_active() {
                             self.message_dialog.close();
                         }
@@ -1312,6 +1315,15 @@ impl ClientApp {
             return;
         };
         if crate::channel_ui::owns(result) {
+            // The loading dialog stays until the move ends either way.
+            if result.id == crate::channel_ui::CHANNEL_TRANSFER_DIALOG_ID
+                && let Some(channel) = self.lifecycle.view().transferring_to
+            {
+                let _ = self
+                    .message_dialog
+                    .open(crate::channel_ui::transfer_dialog(channel));
+                return;
+            }
             if let Some(channel) = crate::channel_ui::picked_channel(result)
                 && let Some(network) = &self.network
                 && !network.try_send_change_channel(channel)
