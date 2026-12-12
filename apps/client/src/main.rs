@@ -40,6 +40,7 @@ mod ui_controls;
 #[cfg(feature = "dev-diagnostics")]
 mod ui_debug;
 mod ui_dialog;
+mod player_ui;
 mod ui_panel;
 mod ui_runtime;
 mod ui_textbox;

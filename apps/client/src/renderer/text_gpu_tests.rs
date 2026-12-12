@@ -397,7 +397,7 @@ fn renderer_repeated_text_consumer_calibration() {
     use crate::ui_dialog::{
         DialogAction, DialogButton, MessageDialog, MessageDialogRequest, MessageDialogV2Assets,
     };
-    use crate::ui_panel::{SettingsV2Assets, SettingsWindow};
+    use crate::player_ui::{SettingsV2Assets, SettingsWindow};
     let Some(directory) = std::env::var_os("PURGATORY_TEXT_SPECIMEN_DIR") else {
         return;
     };

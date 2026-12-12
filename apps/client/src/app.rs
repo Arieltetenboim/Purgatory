@@ -108,7 +108,7 @@ use crate::ui_dialog::{
     DialogAction, DialogButton, MessageDialog, MessageDialogFrame, MessageDialogRequest,
     MessageDialogV2Assets,
 };
-use crate::ui_panel::{
+use crate::player_ui::{
     AttributesLiveData, AttributesPreviewData, AttributesWindow, AttributesWindowFrame,
     DragDestination, DragResolution, DragSource, EquipmentV2Assets, EquipmentWindow,
     EquipmentWindowFrame, EquipmentWindowFrameInput, GameplayHud, GameplayHudAction,
@@ -6848,7 +6848,7 @@ fn ui_stack_order() -> &'static [UiStackLayer] {
 mod tests {
     use crate::platform::{DEV_WINDOW_HEIGHT, DEV_WINDOW_WIDTH};
     use crate::renderer::{Camera, DEFAULT_LOGICAL_HEIGHT, is_usable_surface};
-    use crate::ui_panel::{DragDestination, DragResolution, DragSource, SkillSourceKind};
+    use crate::player_ui::{DragDestination, DragResolution, DragSource, SkillSourceKind};
     use purgatory_common::{ContentId, ItemInstanceId};
     use purgatory_simulation::{
         FootnoteConfig, PlayerInput, SimulationClock, TICK_DURATION, World,
