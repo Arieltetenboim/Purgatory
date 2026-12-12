@@ -767,6 +767,7 @@ impl UiDebugWindow {
         repeat: bool,
         nav: UiTextNav,
         scale: f32,
+        clipboard: Option<&mut dyn crate::platform_clipboard::UiClipboard>,
     ) -> bool {
         if !self.wants_text_keyboard() {
             return false;
@@ -785,7 +786,7 @@ impl UiDebugWindow {
                 nav,
                 metrics,
                 policy,
-                None,
+                clipboard,
             ),
             1 => self.password.apply_key(
                 &mut self.state.password_text,
@@ -795,7 +796,7 @@ impl UiDebugWindow {
                 nav,
                 metrics,
                 policy,
-                None,
+                clipboard,
             ),
             2 => self.integer.apply_key(
                 &mut self.state.integer_text,
@@ -805,7 +806,7 @@ impl UiDebugWindow {
                 nav,
                 metrics,
                 policy,
-                None,
+                clipboard,
             ),
             3 => self.decimal.apply_key(
                 &mut self.state.decimal_text,
@@ -815,7 +816,7 @@ impl UiDebugWindow {
                 nav,
                 metrics,
                 policy,
-                None,
+                clipboard,
             ),
             4 => self.gameplay.apply_key(
                 &mut self.state.gameplay_text,
@@ -825,7 +826,7 @@ impl UiDebugWindow {
                 nav,
                 metrics,
                 policy,
-                None,
+                clipboard,
             ),
             5 => self.setting.apply_key(
                 &mut self.state.setting_text,
@@ -835,7 +836,7 @@ impl UiDebugWindow {
                 nav,
                 metrics,
                 policy,
-                None,
+                clipboard,
             ),
             6 => self.long_field.apply_key(
                 &mut self.state.long_text,
@@ -4745,6 +4746,7 @@ mod tests {
             false,
             UiTextNav::default(),
             1.0,
+            None,
         ));
         assert_eq!(window.ui_text.caret(), 11);
         assert!(window.apply_text_key(
@@ -4753,6 +4755,7 @@ mod tests {
             false,
             UiTextNav::default(),
             1.0,
+            None,
         ));
         assert_eq!(window.ui_text.caret(), 10);
         assert!(window.apply_text_key(
@@ -4761,6 +4764,7 @@ mod tests {
             false,
             UiTextNav::default(),
             1.0,
+            None,
         ));
         assert_eq!(window.state.input_text, "Hello worlud");
         assert!(window.wants_text_keyboard());
@@ -4803,6 +4807,7 @@ mod tests {
             false,
             UiTextNav::default(),
             1.0,
+            None,
         ));
         assert_eq!(window.state.input_text, before);
         window.toggle();
@@ -4813,6 +4818,7 @@ mod tests {
             true,
             UiTextNav::default(),
             1.0,
+            None,
         ));
     }
 

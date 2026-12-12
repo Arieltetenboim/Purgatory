@@ -302,8 +302,8 @@ struct ClientApp {
     ui_debug: UiDebugWindow,
     #[cfg(feature = "dev-diagnostics")]
     ui_debug_pointer: bool,
-    #[cfg(feature = "dev-diagnostics")]
     text_modifiers: ModifiersState,
+    clipboard: crate::platform_clipboard::SystemClipboard,
     inventory_window: InventoryWindow,
     equipment_window: EquipmentWindow,
     settings_window: SettingsWindow,
@@ -567,8 +567,8 @@ impl ClientApp {
             ui_debug,
             #[cfg(feature = "dev-diagnostics")]
             ui_debug_pointer: false,
-            #[cfg(feature = "dev-diagnostics")]
             text_modifiers: ModifiersState::default(),
+            clipboard: crate::platform_clipboard::SystemClipboard::new(),
             inventory_window,
             equipment_window: EquipmentWindow::default(),
             settings_window: SettingsWindow::default(),
@@ -3766,7 +3766,11 @@ impl ClientApp {
         let mut ui_compositions = Vec::with_capacity(7);
         ui_compositions.push(UiComposition::new(&scene_rects, &[], &[]));
         if let Some(frame) = &frontend_frame {
+            // Panels/buttons under TextBox skins; caret/selection over skins with texts.
             ui_compositions.push(UiComposition::new(&[], &frame.rects, &[]));
+            let mut textbox = UiComposition::new(&[], &frame.textbox_rects, &[]);
+            textbox.textured_quads = &frame.skin_quads;
+            ui_compositions.push(textbox);
             let mut composition = UiComposition::new(&frame.textured_rects, &[], &frame.texts);
             composition.textured_quads = &frame.preview_quads;
             ui_compositions.push(composition);
@@ -5566,6 +5570,11 @@ impl ApplicationHandler for ClientApp {
                             &event.logical_key,
                             event.text.as_deref(),
                             event.repeat,
+                            UiTextNav {
+                                shift: self.text_modifiers.shift_key(),
+                                word: self.text_modifiers.control_key(),
+                            },
+                            Some(&mut self.clipboard),
                         );
                         if let Some(action) = action {
                             self.frontend_action(action);
@@ -5598,6 +5607,7 @@ impl ApplicationHandler for ClientApp {
                                 word: self.text_modifiers.control_key(),
                             },
                             scale,
+                            Some(&mut self.clipboard),
                         );
                     }
                     window.request_redraw();
@@ -5937,14 +5947,7 @@ impl ApplicationHandler for ClientApp {
                 }
             }
             WindowEvent::ModifiersChanged(modifiers) => {
-                #[cfg(feature = "dev-diagnostics")]
-                {
-                    self.text_modifiers = modifiers.state();
-                }
-                #[cfg(not(feature = "dev-diagnostics"))]
-                {
-                    let _ = modifiers;
-                }
+                self.text_modifiers = modifiers.state();
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 if self.message_dialog.is_active() {
