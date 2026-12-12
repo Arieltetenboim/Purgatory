@@ -183,6 +183,14 @@ impl FrontendRuntime {
         })
     }
 
+    pub(crate) fn selected_character_name(&self) -> Option<&str> {
+        let slot = usize::from(self.selected_character()?);
+        match self.character_area.slots.get(slot)? {
+            CharacterSlotState::Occupied { name, .. } => Some(name.as_str()),
+            CharacterSlotState::Empty => None,
+        }
+    }
+
     /// Also used by diagnostic shortcuts; active transitions cannot be retargeted.
     pub(crate) fn request(&mut self, stage: FrontendStage, scene: &mut FrontendScene) {
         if self.handoff != EnterHandoff::Idle

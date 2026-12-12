@@ -1,6 +1,6 @@
 //! Headless Phase 8D proofs. No wgpu / window.
 
-use purgatory_animation::{DEAD_CLIP_DURATION, a5_attack_clip, dead_clip};
+use purgatory_animation::{DEAD_CLIP_DURATION, a5_attack_clip, a5_punch_clip, dead_clip};
 use purgatory_common::ContentId;
 use purgatory_content::{BoneTarget, ContentRegistry};
 use purgatory_protocol::PROTOCOL_VERSION;
@@ -979,7 +979,7 @@ fn a5_clip_end_holds_final_pose_while_semantic_active() {
         set.sync([(key, attack_state([0.0, 1.0]))], &registry, 0.05);
     }
     let entry = set.get(key).unwrap();
-    let clip = a5_attack_clip();
+    let clip = a5_punch_clip();
     assert_eq!(entry.playback_activity(), PresentationActivity::Attack);
     assert!(
         (entry.selected_sample_t() - clip.duration()).abs() < 1e-3,
@@ -993,8 +993,8 @@ fn a5_clip_end_holds_final_pose_while_semantic_active() {
         .map(|t| t.rotation)
         .unwrap_or(0.0);
     assert!(
-        (arm - 0.55).abs() < 0.05,
-        "held Attack end pose should keep front arm swung forward (+X), got {arm}"
+        (arm - 0.22).abs() < 0.05,
+        "held unarmed Attack end pose should keep front arm extended forward, got {arm}"
     );
 }
 

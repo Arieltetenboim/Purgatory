@@ -110,10 +110,11 @@ use crate::ui_dialog::{
 };
 use crate::ui_panel::{
     DragDestination, DragResolution, DragSource, EquipmentV2Assets, EquipmentWindow,
-    EquipmentWindowFrame, EquipmentWindowFrameInput, InventoryV2Assets, InventoryWindow,
-    InventoryWindowFrame, InventoryWindowFrameInput, SettingsAction, SettingsLauncher,
-    SettingsLauncherFrame, SettingsSessionState, SettingsV2Assets, SettingsWindow,
-    SettingsWindowFrame, UiItemIconAssets, resolve_drag,
+    EquipmentWindowFrame, EquipmentWindowFrameInput, GameplayHud, GameplayHudAction,
+    GameplayHudAssets, GameplayHudFrame, GameplayHudLiveData, GameplayHudPreviewData,
+    InventoryV2Assets, InventoryWindow, InventoryWindowFrame, InventoryWindowFrameInput,
+    SettingsAction, SettingsLauncher, SettingsLauncherFrame, SettingsSessionState,
+    SettingsV2Assets, SettingsWindow, SettingsWindowFrame, UiItemIconAssets, resolve_drag,
 };
 use crate::ui_runtime::UIRuntimeState;
 
@@ -333,6 +334,7 @@ struct ClientApp {
     inventory_v2: InventoryV2Assets,
     equipment_v2: EquipmentV2Assets,
     settings_v2: SettingsV2Assets,
+    gameplay_hud_assets: GameplayHudAssets,
     message_dialog_v2: MessageDialogV2Assets,
     #[cfg(feature = "dev-diagnostics")]
     ui_debug: UiDebugWindow,
@@ -345,6 +347,7 @@ struct ClientApp {
     settings_window: SettingsWindow,
     pending_channel_change: Option<u32>,
     pending_basic_attack_seq: Option<u32>,
+    gameplay_hud: GameplayHud,
     settings_launcher: SettingsLauncher,
     normal_window_order: Vec<NormalWindowKind>,
     pointer_window: Option<NormalWindowKind>,
@@ -568,6 +571,8 @@ impl ClientApp {
             .map_err(|error| format!("PURGATORY UI V2 equipment asset error: {error}"))?;
         let settings_v2 = SettingsV2Assets::load(&mut asset_runtime)
             .map_err(|error| format!("PURGATORY UI V2 settings asset error: {error}"))?;
+        let gameplay_hud_assets = GameplayHudAssets::load(&mut asset_runtime)
+            .map_err(|error| format!("PURGATORY gameplay HUD asset error: {error}"))?;
         let message_dialog_v2 = MessageDialogV2Assets::load(&mut asset_runtime)
             .map_err(|error| format!("PURGATORY UI V2 message dialog asset error: {error}"))?;
         let inventory_window = InventoryWindow::new(inventory_v2.metrics());
@@ -626,6 +631,7 @@ impl ClientApp {
             inventory_v2,
             equipment_v2,
             settings_v2,
+            gameplay_hud_assets,
             message_dialog_v2,
             #[cfg(feature = "dev-diagnostics")]
             ui_debug,
@@ -638,6 +644,7 @@ impl ClientApp {
             settings_window: SettingsWindow::default(),
             pending_channel_change: None,
             pending_basic_attack_seq: None,
+            gameplay_hud: GameplayHud::default(),
             settings_launcher: SettingsLauncher::default(),
             normal_window_order: vec![
                 NormalWindowKind::Inventory,
@@ -1052,6 +1059,7 @@ impl ClientApp {
         self.last_input = PlayerInput::idle();
         self.intent.reset();
         self.ui_runtime = UIRuntimeState::Idle;
+        self.gameplay_hud.cancel_pointer_interaction();
         self.inventory_window.cancel_pointer_interaction();
         self.dialogue_runtime.clear();
         self.speech_bubble_hit = None;
@@ -1148,6 +1156,43 @@ impl ClientApp {
             pending_channel: self.pending_channel_change,
             max_channel: purgatory_protocol::DEV_CHANNEL_MAX,
         }
+    }
+
+    fn gameplay_hud_live_data(&self) -> GameplayHudLiveData<'_> {
+        let health = self
+            .replica
+            .local_entity()
+            .and_then(|entity| entity.health)
+            .map(|health| (health.current, health.max));
+        GameplayHudLiveData {
+            character_name: self.frontend_runtime.selected_character_name(),
+            health,
+            channel: self.replica.observer_address().1,
+            map_name: self
+                .registry
+                .map_by_map_id(MapId::from_raw(self.replica.observer_address().0))
+                .map(|map| {
+                    if map.debug_name.is_empty() {
+                        map.authored_id.as_str()
+                    } else {
+                        map.debug_name.as_str()
+                    }
+                }),
+            attributes_enabled: false,
+            skills_enabled: false,
+        }
+    }
+
+    #[cfg(feature = "dev-diagnostics")]
+    fn gameplay_hud_preview_data(&self) -> Option<GameplayHudPreviewData<'_>> {
+        self.debug_overlay_visible().then_some(GameplayHudPreviewData {
+            profession: "Beginner",
+            level: 12,
+            hp: (92.0, 100.0),
+            mp: (34.0, 60.0),
+            stamina: (55.0, 80.0),
+            xp: (1_280, 2_000),
+        })
     }
 
     fn poll_channel_change_state(&mut self) {
@@ -3094,6 +3139,27 @@ impl ClientApp {
         false
     }
 
+    fn apply_gameplay_hud_action(&mut self, action: GameplayHudAction) {
+        match action {
+            GameplayHudAction::OpenAttributes | GameplayHudAction::OpenSkills => {}
+            GameplayHudAction::OpenInventory => {
+                self.inventory_window.open();
+                self.focus_normal_window(NormalWindowKind::Inventory);
+            }
+            GameplayHudAction::OpenEquipment => {
+                self.equipment_window.open();
+                self.focus_normal_window(NormalWindowKind::Equipment);
+            }
+            GameplayHudAction::OpenSettings => {
+                self.settings_window.open();
+                self.focus_normal_window(NormalWindowKind::Settings);
+            }
+        }
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+
     fn exit_application(&mut self, event_loop: &ActiveEventLoop) {
         println!("PURGATORY client closing");
         if let Some(network) = &self.network {
@@ -3902,6 +3968,7 @@ impl ClientApp {
         let mut inventory_frame: Option<InventoryWindowFrame> = None;
         let mut equipment_frame: Option<EquipmentWindowFrame> = None;
         let mut settings_frame: Option<SettingsWindowFrame> = None;
+        let mut gameplay_hud_frame: Option<GameplayHudFrame> = None;
         let mut settings_launcher_frame: Option<SettingsLauncherFrame> = None;
         let mut message_frame: Option<MessageDialogFrame> = None;
         #[cfg(feature = "dev-diagnostics")]
@@ -3964,15 +4031,39 @@ impl ClientApp {
                 )
                 .ok()
                 .flatten();
-            settings_launcher_frame = self
-                .settings_launcher
-                .frame(
-                    &self.settings_v2,
-                    viewport,
-                    pixels_per_unit,
-                    self.cursor_position,
-                )
-                .ok();
+            if self.lifecycle.screen() == ClientScreen::Game {
+                gameplay_hud_frame = self
+                    .gameplay_hud
+                    .frame(
+                        &self.gameplay_hud_assets,
+                        self.gameplay_hud_live_data(),
+                        {
+                            #[cfg(feature = "dev-diagnostics")]
+                            {
+                                self.gameplay_hud_preview_data()
+                            }
+                            #[cfg(not(feature = "dev-diagnostics"))]
+                            {
+                                None
+                            }
+                        },
+                        viewport,
+                        pixels_per_unit,
+                        self.cursor_position,
+                    )
+                    .ok();
+            }
+            if gameplay_hud_frame.is_none() {
+                settings_launcher_frame = self
+                    .settings_launcher
+                    .frame(
+                        &self.settings_v2,
+                        viewport,
+                        pixels_per_unit,
+                        self.cursor_position,
+                    )
+                    .ok();
+            }
             message_frame = self
                 .message_dialog
                 .frame(
@@ -4050,6 +4141,11 @@ impl ClientApp {
         }
 
         ui_compositions.push(UiComposition::new(&[], &ui_rects, &ui_text));
+        if let Some(frame) = gameplay_hud_frame.as_ref() {
+            let mut composition = UiComposition::new(&[], &[], &frame.texts);
+            composition.textured_quads = &frame.skin_quads;
+            ui_compositions.push(composition);
+        }
         if let Some(frame) = settings_launcher_frame.as_ref() {
             let mut composition = UiComposition::new(&[], &[], &frame.texts);
             composition.textured_quads = &frame.skin_quads;
@@ -5991,6 +6087,7 @@ impl ApplicationHandler for ClientApp {
                     // Clear held input and push Neutral immediately.
                     self.actions.release_on_focus_loss();
                     self.on_focus_loss_input();
+                    self.gameplay_hud.cancel_pointer_interaction();
                     self.inventory_window.cancel_pointer_interaction();
                     self.equipment_window.cancel_pointer_interaction();
                     self.settings_window.cancel_pointer_interaction();
@@ -6113,6 +6210,7 @@ impl ApplicationHandler for ClientApp {
                 if (!self.lifecycle.gameplay_actions_allowed() || !gameplay_mouse)
                     && button == MouseButton::Left
                 {
+                    self.gameplay_hud.cancel_pointer_interaction();
                     self.inventory_window.cancel_pointer_interaction();
                     self.equipment_window.cancel_pointer_interaction();
                     self.settings_window.cancel_pointer_interaction();
@@ -6144,6 +6242,35 @@ impl ApplicationHandler for ClientApp {
                     } else {
                         self.pointer_window
                     };
+                    if self.lifecycle.screen() == ClientScreen::Game
+                        && selected.is_none()
+                        && let Ok(frame) = self.gameplay_hud.frame(
+                            &self.gameplay_hud_assets,
+                            self.gameplay_hud_live_data(),
+                            {
+                                #[cfg(feature = "dev-diagnostics")]
+                                {
+                                    self.gameplay_hud_preview_data()
+                                }
+                                #[cfg(not(feature = "dev-diagnostics"))]
+                                {
+                                    None
+                                }
+                            },
+                            viewport,
+                            pixels_per_unit,
+                            self.cursor_position,
+                        )
+                        && let Some(action) = self.gameplay_hud.apply_pointer_button(
+                            &frame,
+                            state,
+                            self.cursor_position,
+                        )
+                    {
+                        self.apply_gameplay_hud_action(action);
+                        window.request_redraw();
+                        return;
+                    }
                     if (state == ElementState::Released || selected.is_none())
                         && self.settings_launcher.apply_pointer_button(
                             state,
