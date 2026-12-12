@@ -9510,15 +9510,15 @@ mod tests {
                     name: "Basic Punch".to_owned(),
                     description: "Unarmed melee strike available without a weapon.".to_owned(),
                     source: SkillSourceKind::Innate,
-                    availability: "Available".to_owned(),
-                    cooldown: "Ready".to_owned(),
+                    availability: "Usable".to_owned(),
+                    cooldown: "—".to_owned(),
                 },
                 SkillEntryView {
                     name: "Dash".to_owned(),
                     description: "Short grounded burst of movement.".to_owned(),
                     source: SkillSourceKind::Learned,
                     availability: "On cooldown".to_owned(),
-                    cooldown: "12 ticks remaining".to_owned(),
+                    cooldown: "~1.0s remaining".to_owned(),
                 },
             ],
         };
@@ -9538,7 +9538,7 @@ mod tests {
         assert!(
             labels
                 .iter()
-                .any(|label| label.contains("12 ticks remaining"))
+                .any(|label| label.contains("~1.0s remaining"))
         );
         assert!(!labels.iter().any(|label| label.starts_with("Skill Points")));
         assert!(!labels.iter().any(|label| label.contains("Upgrade")));
@@ -9558,8 +9558,8 @@ mod tests {
                         name: "Basic Punch".to_owned(),
                         description: "Unarmed melee strike available without a weapon.".to_owned(),
                         source: SkillSourceKind::Innate,
-                        availability: "Available".to_owned(),
-                        cooldown: "Ready".to_owned(),
+                        availability: "Usable".to_owned(),
+                        cooldown: "—".to_owned(),
                     }],
                 },
                 Some(SkillsPreviewData {

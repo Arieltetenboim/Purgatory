@@ -471,6 +471,80 @@ fn poll_pending_channel_change(
     ChannelPendingOutcome::Unchanged
 }
 
+fn build_skills_live_data(
+    grants: &[ContentId],
+    weapon: Option<ContentId>,
+    dash_remaining_ticks: Option<u64>,
+    tick_duration: Duration,
+) -> SkillsLiveData {
+    let weapon_attack = weapon.and_then(purgatory_common::weapon_basic_attack);
+    let mut entries = Vec::new();
+
+    // Never advertise Punch while a weapon is equipped, even if the mapping is broken.
+    if weapon.is_none() && grants.contains(&purgatory_common::ABILITY_BASIC_STRIKE) {
+        entries.push(SkillEntryView {
+            name: "Basic Punch".to_owned(),
+            description: "Unarmed melee strike available without a weapon.".to_owned(),
+            source: SkillSourceKind::Innate,
+            availability: "Usable".to_owned(),
+            cooldown: "—".to_owned(),
+        });
+    }
+
+    if let Some(ability_id) = weapon_attack {
+        let (name, description) = skill_presentation_for_id(ability_id);
+        entries.push(SkillEntryView {
+            name,
+            description,
+            source: SkillSourceKind::Equipment,
+            availability: "Usable".to_owned(),
+            cooldown: "—".to_owned(),
+        });
+    } else if weapon.is_some() {
+        entries.push(SkillEntryView {
+            name: "Equipped Weapon Attack".to_owned(),
+            description: "Equipped weapon has no valid basic-attack mapping.".to_owned(),
+            source: SkillSourceKind::Equipment,
+            availability: "Unavailable".to_owned(),
+            cooldown: "Blocked".to_owned(),
+        });
+    }
+
+    for ability_id in grants {
+        if *ability_id == purgatory_common::ABILITY_BASIC_STRIKE {
+            continue;
+        }
+        if weapon_attack == Some(*ability_id) {
+            continue;
+        }
+        let (name, description) = skill_presentation_for_id(*ability_id);
+        let (availability, cooldown) = if *ability_id == purgatory_common::ABILITY_MOVEMENT_DASH {
+            match dash_remaining_ticks {
+                Some(remaining) if remaining > 0 => (
+                    "On cooldown".to_owned(),
+                    format!(
+                        "~{:.1}s remaining",
+                        remaining as f32 * tick_duration.as_secs_f32()
+                    ),
+                ),
+                Some(_) => ("Learned".to_owned(), "Unknown".to_owned()),
+                None => ("Learned".to_owned(), "Unknown".to_owned()),
+            }
+        } else {
+            ("Learned".to_owned(), "Unknown".to_owned())
+        };
+        entries.push(SkillEntryView {
+            name,
+            description,
+            source: SkillSourceKind::Learned,
+            availability,
+            cooldown,
+        });
+    }
+
+    SkillsLiveData { entries }
+}
+
 fn skill_presentation_for_id(ability_id: ContentId) -> (String, String) {
     match ability_id {
         purgatory_common::ABILITY_BASIC_STRIKE => (
@@ -1323,77 +1397,20 @@ impl ClientApp {
     }
 
     fn skills_live_data(&self) -> SkillsLiveData {
-        let grants = &self.lifecycle.view().ability_grants;
         let weapon = self.replica.local_entity().and_then(|entity| {
             entity.equipment.and_then(|equipment| {
                 equipment.get(purgatory_simulation::EquipmentSlot::Weapon as u8)
             })
         });
-        let weapon_attack = weapon.and_then(purgatory_common::weapon_basic_attack);
-        let client_tick = self.clock.tick().get();
-        let mut entries = Vec::new();
-
-        if weapon_attack.is_none() && grants.contains(&purgatory_common::ABILITY_BASIC_STRIKE) {
-            entries.push(SkillEntryView {
-                name: "Basic Punch".to_owned(),
-                description: "Unarmed melee strike available without a weapon.".to_owned(),
-                source: SkillSourceKind::Innate,
-                availability: "Available".to_owned(),
-                cooldown: "Ready".to_owned(),
-            });
-        }
-
-        if let Some(ability_id) = weapon_attack {
-            let (name, description) = skill_presentation_for_id(ability_id);
-            entries.push(SkillEntryView {
-                name,
-                description,
-                source: SkillSourceKind::Equipment,
-                availability: "Available".to_owned(),
-                cooldown: "Ready".to_owned(),
-            });
-        } else if weapon.is_some() {
-            entries.push(SkillEntryView {
-                name: "Equipped Weapon Attack".to_owned(),
-                description: "Equipped weapon has no valid basic-attack mapping.".to_owned(),
-                source: SkillSourceKind::Equipment,
-                availability: "Unavailable".to_owned(),
-                cooldown: "Blocked".to_owned(),
-            });
-        }
-
-        for ability_id in grants {
-            if *ability_id == purgatory_common::ABILITY_BASIC_STRIKE {
-                continue;
-            }
-            if weapon_attack == Some(*ability_id) {
-                continue;
-            }
-            let (name, description) = skill_presentation_for_id(*ability_id);
-            let (availability, cooldown) = if *ability_id == purgatory_common::ABILITY_MOVEMENT_DASH
-            {
-                let remaining = self.prediction.dash_cooldown_remaining_ticks(client_tick);
-                if remaining == 0 {
-                    ("Available".to_owned(), "Ready".to_owned())
-                } else {
-                    (
-                        "On cooldown".to_owned(),
-                        format!("{remaining} ticks remaining"),
-                    )
-                }
-            } else {
-                ("Available".to_owned(), "Ready".to_owned())
-            };
-            entries.push(SkillEntryView {
-                name,
-                description,
-                source: SkillSourceKind::Learned,
-                availability,
-                cooldown,
-            });
-        }
-
-        SkillsLiveData { entries }
+        let dash_remaining = self
+            .prediction
+            .dash_cooldown_remaining_ticks(self.clock.tick().get());
+        build_skills_live_data(
+            &self.lifecycle.view().ability_grants,
+            weapon,
+            Some(dash_remaining),
+            purgatory_simulation::TICK_DURATION,
+        )
     }
 
     #[cfg(feature = "dev-diagnostics")]
@@ -6831,8 +6848,8 @@ fn ui_stack_order() -> &'static [UiStackLayer] {
 mod tests {
     use crate::platform::{DEV_WINDOW_HEIGHT, DEV_WINDOW_WIDTH};
     use crate::renderer::{Camera, DEFAULT_LOGICAL_HEIGHT, is_usable_surface};
-    use crate::ui_panel::{DragDestination, DragResolution, DragSource};
-    use purgatory_common::ItemInstanceId;
+    use crate::ui_panel::{DragDestination, DragResolution, DragSource, SkillSourceKind};
+    use purgatory_common::{ContentId, ItemInstanceId};
     use purgatory_simulation::{
         FootnoteConfig, PlayerInput, SimulationClock, TICK_DURATION, World,
     };
@@ -8278,6 +8295,72 @@ mod tests {
             super::ChannelPendingOutcome::TimedOut
         );
         assert!(pending.is_none());
+    }
+
+    #[test]
+    fn skills_live_data_hides_punch_for_invalid_equipped_weapon() {
+        let grants = [purgatory_common::ABILITY_BASIC_STRIKE];
+        let invalid_weapon = ContentId::from_raw(99_999);
+        let live = super::build_skills_live_data(
+            &grants,
+            Some(invalid_weapon),
+            Some(0),
+            Duration::from_millis(50),
+        );
+        assert!(
+            live.entries
+                .iter()
+                .all(|entry| entry.name != "Basic Punch"),
+            "invalid weapon mapping must not advertise Punch"
+        );
+        assert!(live.entries.iter().any(|entry| {
+            entry.source == SkillSourceKind::Equipment
+                && entry.availability == "Unavailable"
+                && entry.cooldown == "Blocked"
+        }));
+    }
+
+    #[test]
+    fn skills_live_data_uses_dash_prediction_only_for_active_cooldown() {
+        let grants = [
+            purgatory_common::ABILITY_BASIC_STRIKE,
+            purgatory_common::ABILITY_MOVEMENT_DASH,
+        ];
+        let cooling = super::build_skills_live_data(
+            &grants,
+            None,
+            Some(20),
+            Duration::from_millis(50),
+        );
+        let dash = cooling
+            .entries
+            .iter()
+            .find(|entry| entry.name == "Dash")
+            .expect("dash");
+        assert_eq!(dash.availability, "On cooldown");
+        assert!(dash.cooldown.contains('s'));
+        assert!(!dash.cooldown.contains("Ready"));
+
+        let idle = super::build_skills_live_data(
+            &grants,
+            None,
+            Some(0),
+            Duration::from_millis(50),
+        );
+        let dash = idle
+            .entries
+            .iter()
+            .find(|entry| entry.name == "Dash")
+            .expect("dash");
+        assert_eq!(dash.availability, "Learned");
+        assert_eq!(dash.cooldown, "Unknown");
+        let punch = idle
+            .entries
+            .iter()
+            .find(|entry| entry.name == "Basic Punch")
+            .expect("punch");
+        assert_eq!(punch.availability, "Usable");
+        assert_eq!(punch.cooldown, "—");
     }
 
     #[test]
