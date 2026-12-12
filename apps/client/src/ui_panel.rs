@@ -965,6 +965,7 @@ enum SettingsControl {
     Resolution,
     RenderQuality,
     UiScale,
+    ChangeChannel,
     #[cfg(feature = "dev-diagnostics")]
     ReturnToLogin,
     ExitGame,
@@ -975,6 +976,7 @@ const SETTINGS_CONTROLS: &[SettingsControl] = &[
     SettingsControl::Resolution,
     SettingsControl::RenderQuality,
     SettingsControl::UiScale,
+    SettingsControl::ChangeChannel,
     #[cfg(feature = "dev-diagnostics")]
     SettingsControl::ReturnToLogin,
     SettingsControl::ExitGame,
@@ -986,9 +988,17 @@ pub(crate) enum SettingsAction {
     SetResolution(Resolution),
     SetRenderScale(RenderScale),
     SetUiScale(UiScale),
+    ChangeChannel(u32),
     #[cfg(feature = "dev-diagnostics")]
     ReturnToLogin,
     ExitGame,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct SettingsSessionState {
+    pub(crate) current_channel: u32,
+    pub(crate) pending_channel: Option<u32>,
+    pub(crate) max_channel: u32,
 }
 
 pub(crate) struct SettingsV2Assets {
@@ -1048,6 +1058,7 @@ fn settings_section(control: SettingsControl) -> SettingsSection {
     match control {
         SettingsControl::Fullscreen | SettingsControl::Resolution => SettingsSection::Display,
         SettingsControl::RenderQuality | SettingsControl::UiScale => SettingsSection::Graphics,
+        SettingsControl::ChangeChannel => SettingsSection::Session,
         #[cfg(feature = "dev-diagnostics")]
         SettingsControl::ReturnToLogin => SettingsSection::Session,
         SettingsControl::ExitGame => SettingsSection::Session,
@@ -1279,6 +1290,14 @@ impl Default for SettingsWindow {
 }
 
 impl SettingsWindow {
+    fn default_session_state() -> SettingsSessionState {
+        SettingsSessionState {
+            current_channel: 0,
+            pending_channel: None,
+            max_channel: 0,
+        }
+    }
+
     pub(crate) fn open(&mut self) {
         self.chrome.open();
     }
@@ -1308,6 +1327,25 @@ impl SettingsWindow {
         &mut self,
         assets: &SettingsV2Assets,
         settings: DisplaySettings,
+        viewport: PixelViewport,
+        pixels_per_unit: f32,
+        cursor: Option<[f32; 2]>,
+    ) -> Result<Option<SettingsWindowFrame>, String> {
+        self.frame_with_session(
+            assets,
+            settings,
+            Self::default_session_state(),
+            viewport,
+            pixels_per_unit,
+            cursor,
+        )
+    }
+
+    pub(crate) fn frame_with_session(
+        &mut self,
+        assets: &SettingsV2Assets,
+        settings: DisplaySettings,
+        session: SettingsSessionState,
         viewport: PixelViewport,
         pixels_per_unit: f32,
         cursor: Option<[f32; 2]>,
@@ -1348,7 +1386,7 @@ impl SettingsWindow {
         ));
         let content_left = layout.header.min[0] + SETTINGS_CONTENT_PAD_UNITS * pixels_per_unit;
         for (control, bounds) in layout.controls {
-            let enabled = settings_control_enabled(control, settings);
+            let enabled = settings_control_enabled(control, settings, session);
             let hovered = enabled && cursor.is_some_and(|cursor| bounds.contains(cursor));
             let pressed = hovered && self.pressed_control == Some(control);
             skin_quads.extend(compose_v2_text_button(
@@ -1377,7 +1415,7 @@ impl SettingsWindow {
                 ),
             ));
             texts.push(button_label_text(
-                &settings_control_value(control, settings),
+                &settings_control_value(control, settings, session),
                 bounds,
                 SETTINGS_VALUE_FONT_SIZE_UNITS,
                 color,
@@ -1402,13 +1440,32 @@ impl SettingsWindow {
         pixels_per_unit: f32,
         settings: DisplaySettings,
     ) -> bool {
+        self.apply_pointer_button_with_session(
+            state,
+            cursor,
+            viewport,
+            pixels_per_unit,
+            settings,
+            Self::default_session_state(),
+        )
+    }
+
+    pub(crate) fn apply_pointer_button_with_session(
+        &mut self,
+        state: ElementState,
+        cursor: Option<[f32; 2]>,
+        viewport: PixelViewport,
+        pixels_per_unit: f32,
+        settings: DisplaySettings,
+        session: SettingsSessionState,
+    ) -> bool {
         let Ok(Some(layout)) = self.layout(viewport, pixels_per_unit) else {
             self.cancel_pointer_interaction();
             return false;
         };
         let hit = cursor.and_then(|point| {
             layout.controls.iter().find_map(|(control, bounds)| {
-                (settings_control_enabled(*control, settings) && bounds.contains(point))
+                (settings_control_enabled(*control, settings, session) && bounds.contains(point))
                     .then_some(*control)
             })
         });
@@ -1421,7 +1478,7 @@ impl SettingsWindow {
                 let pressed = self.pressed_control.take();
                 if pressed == hit {
                     self.completed_action =
-                        pressed.and_then(|control| settings_action(control, settings));
+                        pressed.and_then(|control| settings_action(control, settings, session));
                 }
                 true
             }
@@ -1601,8 +1658,25 @@ fn settings_heading(label: &str, bounds: ScreenRect, pixels_per_unit: f32) -> Te
     )
 }
 
-fn settings_control_enabled(control: SettingsControl, settings: DisplaySettings) -> bool {
-    control != SettingsControl::Resolution || settings.window_mode == WindowMode::Windowed
+fn next_settings_channel(session: SettingsSessionState) -> Option<u32> {
+    if session.max_channel == 0 {
+        return None;
+    }
+    Some((session.current_channel + 1) % (session.max_channel + 1))
+}
+
+fn settings_control_enabled(
+    control: SettingsControl,
+    settings: DisplaySettings,
+    session: SettingsSessionState,
+) -> bool {
+    match control {
+        SettingsControl::Resolution => settings.window_mode == WindowMode::Windowed,
+        SettingsControl::ChangeChannel => {
+            session.pending_channel.is_none() && next_settings_channel(session).is_some()
+        }
+        _ => true,
+    }
 }
 
 fn settings_control_name(control: SettingsControl) -> &'static str {
@@ -1611,13 +1685,18 @@ fn settings_control_name(control: SettingsControl) -> &'static str {
         SettingsControl::Resolution => "Resolution",
         SettingsControl::RenderQuality => "Render Quality",
         SettingsControl::UiScale => "UI Scale",
+        SettingsControl::ChangeChannel => "Change Channel",
         #[cfg(feature = "dev-diagnostics")]
         SettingsControl::ReturnToLogin => "Return to Login",
         SettingsControl::ExitGame => "Exit Game",
     }
 }
 
-fn settings_control_value(control: SettingsControl, settings: DisplaySettings) -> String {
+fn settings_control_value(
+    control: SettingsControl,
+    settings: DisplaySettings,
+    session: SettingsSessionState,
+) -> String {
     match control {
         SettingsControl::Fullscreen => match settings.window_mode {
             WindowMode::Windowed => "OFF".to_string(),
@@ -1628,6 +1707,15 @@ fn settings_control_value(control: SettingsControl, settings: DisplaySettings) -
             format!("{} ▼", render_quality_label(settings.render_scale))
         }
         SettingsControl::UiScale => format!("{}% ▼", settings.ui_scale.percent()),
+        SettingsControl::ChangeChannel => {
+            let current = session.current_channel + 1;
+            match session.pending_channel {
+                Some(target) => format!("{current} -> {}...", target + 1),
+                None => next_settings_channel(session)
+                    .map(|target| format!("{current} -> {} ▼", target + 1))
+                    .unwrap_or_else(|| current.to_string()),
+            }
+        }
         #[cfg(feature = "dev-diagnostics")]
         SettingsControl::ReturnToLogin => "RETURN".to_string(),
         SettingsControl::ExitGame => "EXIT".to_string(),
@@ -1642,7 +1730,11 @@ fn render_quality_label(scale: RenderScale) -> &'static str {
     }
 }
 
-fn settings_action(control: SettingsControl, settings: DisplaySettings) -> Option<SettingsAction> {
+fn settings_action(
+    control: SettingsControl,
+    settings: DisplaySettings,
+    session: SettingsSessionState,
+) -> Option<SettingsAction> {
     match control {
         SettingsControl::Fullscreen => {
             Some(SettingsAction::SetWindowMode(match settings.window_mode {
@@ -1675,6 +1767,9 @@ fn settings_action(control: SettingsControl, settings: DisplaySettings) -> Optio
             Some(SettingsAction::SetUiScale(
                 UI_SCALE_PRESETS[(current + 1) % UI_SCALE_PRESETS.len()],
             ))
+        }
+        SettingsControl::ChangeChannel => {
+            next_settings_channel(session).map(SettingsAction::ChangeChannel)
         }
         #[cfg(feature = "dev-diagnostics")]
         SettingsControl::ReturnToLogin => Some(SettingsAction::ReturnToLogin),
@@ -5139,20 +5234,25 @@ mod tests {
     #[test]
     fn settings_actions_map_to_existing_display_types() {
         let settings = DisplaySettings::default_dev();
+        let session = SettingsSessionState {
+            current_channel: 0,
+            pending_channel: None,
+            max_channel: 1,
+        };
         assert_eq!(
-            settings_action(SettingsControl::Fullscreen, settings),
+            settings_action(SettingsControl::Fullscreen, settings, session),
             Some(SettingsAction::SetWindowMode(
                 WindowMode::BorderlessFullscreen
             ))
         );
         assert_eq!(
-            settings_action(SettingsControl::RenderQuality, settings),
+            settings_action(SettingsControl::RenderQuality, settings, session),
             Some(SettingsAction::SetRenderScale(
                 RenderScale::PERFORMANCE_FALLBACK
             ))
         );
         assert_eq!(
-            settings_action(SettingsControl::Resolution, settings),
+            settings_action(SettingsControl::Resolution, settings, session),
             Some(SettingsAction::SetResolution(RESOLUTION_PRESETS[1]))
         );
         assert_eq!(render_quality_label(RenderScale::DEFAULT), "High");
@@ -5161,16 +5261,20 @@ mod tests {
             "Performance"
         );
         assert_eq!(
-            settings_action(SettingsControl::UiScale, settings),
+            settings_action(SettingsControl::UiScale, settings, session),
             Some(SettingsAction::SetUiScale(UiScale::P110))
+        );
+        assert_eq!(
+            settings_action(SettingsControl::ChangeChannel, settings, session),
+            Some(SettingsAction::ChangeChannel(1))
         );
         #[cfg(feature = "dev-diagnostics")]
         assert_eq!(
-            settings_action(SettingsControl::ReturnToLogin, settings),
+            settings_action(SettingsControl::ReturnToLogin, settings, session),
             Some(SettingsAction::ReturnToLogin)
         );
         assert_eq!(
-            settings_action(SettingsControl::ExitGame, settings),
+            settings_action(SettingsControl::ExitGame, settings, session),
             Some(SettingsAction::ExitGame)
         );
 
@@ -5178,10 +5282,11 @@ mod tests {
         fullscreen.window_mode = WindowMode::BorderlessFullscreen;
         assert!(!settings_control_enabled(
             SettingsControl::Resolution,
-            fullscreen
+            fullscreen,
+            session
         ));
         assert_eq!(
-            settings_action(SettingsControl::Resolution, fullscreen),
+            settings_action(SettingsControl::Resolution, fullscreen, session),
             None
         );
     }
@@ -5417,9 +5522,10 @@ mod tests {
         assert!(assets.header.slice_ltrb.iter().all(|inset| *inset > 0));
         let size = settings_window_size();
         assert!((300.0..=340.0).contains(&size[0]));
-        // Height follows the 44 px button face, so the window is taller than the
-        // previous 22 px row and still inside a 720 px viewport at 125%.
-        assert!((400.0..=450.0).contains(&size[1]));
+        // Height follows the 44 px button face, and the session section now has
+        // one additional production channel row while still fitting a 720 px
+        // viewport at 125%.
+        assert!((400.0..=520.0).contains(&size[1]));
         assert_ne!(size, [360.0, 290.0]);
         assert_ne!(size, [360.0, 261.0]);
     }

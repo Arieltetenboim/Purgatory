@@ -147,6 +147,7 @@ impl ClientLifecycle {
         match event {
             NetworkEvent::FrontendSessionReady { .. }
             | NetworkEvent::CharacterEnterRejected { .. }
+            | NetworkEvent::ChannelChangeRejected { .. }
             | NetworkEvent::CharacterCreateResult { .. }
             | NetworkEvent::GameplayReady { .. } => self.emit_log("frontend/gameplay control"),
             NetworkEvent::RttUpdated { .. } => {}
@@ -238,6 +239,7 @@ impl ClientLifecycle {
                     | ConnectionState::Connected
             ),
             NetworkEvent::CharacterEnterRejected { .. }
+            | NetworkEvent::ChannelChangeRejected { .. }
             | NetworkEvent::CharacterCreateResult { .. }
             | NetworkEvent::GameplayReady { .. }
             | NetworkEvent::RttUpdated { .. } => {

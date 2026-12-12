@@ -226,6 +226,7 @@
                 .enter_restored(
                     connection,
                     *restore,
+                    purgatory_simulation::ChannelId::DEFAULT,
                     Some(lease.clone()),
                     None,
                     Some(tx),
@@ -1010,6 +1011,7 @@
             .enter_restored(
                 ConnectionId::from_raw(1),
                 restore.clone(),
+                purgatory_simulation::ChannelId::DEFAULT,
                 Some(lease.clone()),
                 None,
                 None,
@@ -1048,6 +1050,7 @@
         let failed = owner.enter_restored(
             ConnectionId::from_raw(2),
             partial,
+            purgatory_simulation::ChannelId::DEFAULT,
             Some(lease.clone()),
             None,
             None,
@@ -1064,6 +1067,7 @@
             .enter_restored(
                 ConnectionId::from_raw(3),
                 restore,
+                purgatory_simulation::ChannelId::DEFAULT,
                 Some(lease),
                 None,
                 None,
@@ -2328,7 +2332,15 @@
             pg.next_connection += 1;
             let (tx, mut rx) = tokio::sync::mpsc::channel(8);
             pg.owner
-                .enter_restored(connection, *restore, Some(lease), None, Some(tx), None)
+                .enter_restored(
+                    connection,
+                    *restore,
+                    purgatory_simulation::ChannelId::DEFAULT,
+                    Some(lease),
+                    None,
+                    Some(tx),
+                    None,
+                )
                 .unwrap();
             let mut baseline = None;
             while let Ok(message) = rx.try_recv() {
@@ -2356,7 +2368,15 @@
             ))
             .unwrap();
             pg.owner
-                .enter_restored(reconnected, again, Some(next), None, Some(tx), None)
+                .enter_restored(
+                    reconnected,
+                    again,
+                    purgatory_simulation::ChannelId::DEFAULT,
+                    Some(next),
+                    None,
+                    Some(tx),
+                    None,
+                )
                 .unwrap();
             assert!(
                 pg.owner
@@ -2421,6 +2441,7 @@
             let failed = pg.owner.enter_restored(
                 ConnectionId::from_raw(pg.next_connection),
                 *partial,
+                purgatory_simulation::ChannelId::DEFAULT,
                 Some(lease.clone()),
                 None,
                 None,
@@ -2438,7 +2459,15 @@
             let connection = ConnectionId::from_raw(pg.next_connection);
             pg.next_connection += 1;
             pg.owner
-                .enter_restored(connection, *restore, Some(lease.clone()), None, None, None)
+                .enter_restored(
+                    connection,
+                    *restore,
+                    purgatory_simulation::ChannelId::DEFAULT,
+                    Some(lease.clone()),
+                    None,
+                    None,
+                    None,
+                )
                 .unwrap();
             let actor = pg.owner.entity_of(connection).unwrap();
             assert!(pg.owner.world().inventory_contains(actor, bag));
@@ -2457,7 +2486,15 @@
             let (next, again) = pg.service.supersede(&authority).unwrap();
             let reconnected = ConnectionId::from_raw(pg.next_connection);
             pg.owner
-                .enter_restored(reconnected, again, Some(next), None, None, None)
+                .enter_restored(
+                    reconnected,
+                    again,
+                    purgatory_simulation::ChannelId::DEFAULT,
+                    Some(next),
+                    None,
+                    None,
+                    None,
+                )
                 .unwrap();
             let actor = pg.owner.entity_of(reconnected).unwrap();
             assert!(pg.owner.world().inventory_contains(actor, bag));
@@ -3339,6 +3376,7 @@
                             CharacterItemLocation::Inventory { slot: 0 },
                         )],
                     ),
+                    purgatory_simulation::ChannelId::DEFAULT,
                     Some(lease),
                     None,
                     None,
@@ -3549,6 +3587,7 @@
             .enter_restored(
                 connection,
                 *restore,
+                purgatory_simulation::ChannelId::DEFAULT,
                 Some(lease.clone()),
                 None,
                 None,
@@ -4098,6 +4137,7 @@
                     narrative: CharacterNarrativeState::default(),
                     ability_cooldowns: Vec::new(),
                 },
+                purgatory_simulation::ChannelId::DEFAULT,
                 None,
                 None,
                 None,
@@ -4345,7 +4385,15 @@
             let connection = ConnectionId::from_raw(pg.next_connection);
             pg.next_connection += 1;
             pg.owner
-                .enter_restored(connection, *restore, Some(lease.clone()), None, None, None)
+                .enter_restored(
+                    connection,
+                    *restore,
+                    purgatory_simulation::ChannelId::DEFAULT,
+                    Some(lease.clone()),
+                    None,
+                    None,
+                    None,
+                )
                 .unwrap();
             let nia_actor = pg.owner.entity_of(connection).unwrap();
             assert!(
@@ -4927,7 +4975,15 @@
             let connection = ConnectionId::from_raw(pg.next_connection);
             pg.next_connection += 1;
             pg.owner
-                .enter_restored(connection, *restore, Some(lease.clone()), None, None, None)
+                .enter_restored(
+                    connection,
+                    *restore,
+                    purgatory_simulation::ChannelId::DEFAULT,
+                    Some(lease.clone()),
+                    None,
+                    None,
+                    None,
+                )
                 .unwrap();
             let actor = pg.owner.entity_of(connection).unwrap();
             arm_cooldown(&mut pg.owner, actor, dash_id(), 420);
@@ -5589,6 +5645,7 @@
             .enter_restored(
                 connection,
                 *restore,
+                purgatory_simulation::ChannelId::DEFAULT,
                 Some(lease.clone()),
                 None,
                 Some(tx),
@@ -6609,6 +6666,7 @@
                         .enter_restored(
                             connection,
                             *restore,
+                            purgatory_simulation::ChannelId::DEFAULT,
                             Some(lease.clone()),
                             None,
                             None,
@@ -6810,3 +6868,4 @@
             .expect("c6 shutdown runtime");
         let _ = runtime.block_on(worker.shutdown(std::time::Duration::from_secs(2), None));
     }
+

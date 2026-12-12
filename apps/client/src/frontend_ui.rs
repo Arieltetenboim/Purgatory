@@ -87,7 +87,7 @@ impl FrontendUi {
         )
     }
 
-    #[allow(clippy::collapsible_if, clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::collapsible_if, clippy::too_many_arguments)]
     pub(crate) fn key(
         &mut self,
         runtime: &mut FrontendRuntime,

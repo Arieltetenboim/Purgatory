@@ -207,8 +207,14 @@ impl BotSession {
                     result => return Err(format!("bot creation failed: {result:?}")),
                 }
             };
-            write_client_control(&mut send, &ClientControl::EnterCharacter { character_id })
-                .await?;
+            write_client_control(
+                &mut send,
+                &ClientControl::EnterCharacter {
+                    character_id,
+                    channel: 0,
+                },
+            )
+            .await?;
             control_msg = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_server_control(&mut recv))
                 .await
                 .map_err(|_| "entry timeout")??;
@@ -228,7 +234,9 @@ impl BotSession {
                 self.state = SessionState::Connected;
                 Ok(())
             }
-            ServerControl::EnterCharacterRejected(_) | ServerControl::CreateCharacterResult(_) => {
+            ServerControl::EnterCharacterRejected(_)
+            | ServerControl::ChannelChangeRejected(_)
+            | ServerControl::CreateCharacterResult(_) => {
                 Err("unexpected create result during handshake".into())
             }
             ServerControl::Welcome(welcome) => {
@@ -411,6 +419,7 @@ impl BotSession {
                 }
             }
             ServerControl::EnterCharacterRejected(_)
+            | ServerControl::ChannelChangeRejected(_)
             | ServerControl::FrontendSessionReady(_)
             | ServerControl::CreateCharacterResult(_)
             | ServerControl::Welcome(_)

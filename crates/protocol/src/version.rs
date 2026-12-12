@@ -53,7 +53,9 @@
 /// Protocol v34 rejects an unregistered development username before
 /// `FrontendSessionReady`. The username is a development allowlist, not a password.
 /// Protocol v35 adds semantic `RespawnRecovery` presentation oneshot kind `4`.
-pub const PROTOCOL_VERSION: u32 = 35;
+/// Protocol v36 adds authoritative requested-channel character entry and a
+/// production channel-transfer request/rejection path.
+pub const PROTOCOL_VERSION: u32 = 36;
 
 /// `Hello` includes `dev_login` from this version onward. Older goldens omit it.
 pub const HELLO_DEV_LOGIN_SINCE: u32 = 10;

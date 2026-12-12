@@ -15,8 +15,8 @@ use crate::equipment::{
     EquipRequest, EquipmentRejectReason, ServerEquipment, UnequipRequest, slot_valid,
 };
 use crate::interact::{
-    DevSetChannel, DevSetJump, DevSetSpeed, DevSpawnMonster, DevSpawnNpc, InteractClose,
-    InteractOpen, PortalActivate, ServerInteract,
+    ChangeChannelRequest, ChannelChangeRejectReason, DevSetChannel, DevSetJump, DevSetSpeed,
+    DevSpawnMonster, DevSpawnNpc, InteractClose, InteractOpen, PortalActivate, ServerInteract,
 };
 use crate::inventory::{
     INVENTORY_CAPACITY, InventoryEntry, ServerInventory, decode_inventory_entry,
@@ -76,6 +76,8 @@ const TAG_DROP_ACCEPTED: u8 = 41;
 const TAG_DROP_REJECTED: u8 = 42;
 const TAG_DEV_SPAWN_MONSTER: u8 = 43;
 const TAG_ABILITY_GRANTS: u8 = 44;
+const TAG_CHANGE_CHANNEL: u8 = 50;
+const TAG_CHANNEL_CHANGE_REJECTED: u8 = 51;
 
 /// Codec failure. Never treated as a successful message.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -287,6 +289,7 @@ impl InputCommand {
 pub enum ClientControl {
     EnterCharacter {
         character_id: purgatory_common::CharacterId,
+        channel: u32,
     },
     CreateCharacter {
         name: String,
@@ -300,6 +303,8 @@ pub enum ClientControl {
     DialogueAdvance(DialogueAdvance),
     DialogueChoose(DialogueChoose),
     PortalActivate(PortalActivate),
+    /// Production channel transfer request on the current map/instance.
+    ChangeChannel(ChangeChannelRequest),
     /// DEV overlay Channel request. Server validates and owns WorldAddress.
     DevSetChannel(DevSetChannel),
     /// DEV overlay movement speed request. Server validates and owns the result.
@@ -330,6 +335,7 @@ pub enum ClientControl {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ServerControl {
     EnterCharacterRejected(CharacterEnterRejection),
+    ChannelChangeRejected(ChannelChangeRejectReason),
     FrontendSessionReady(FrontendSessionReady),
     CreateCharacterResult(CreateCharacterResult),
     Welcome(Welcome),
@@ -381,9 +387,13 @@ pub fn validate_hello(hello: &Hello) -> Result<(), DisconnectReason> {
 
 pub fn encode_client_control(msg: &ClientControl) -> Result<Vec<u8>, CodecError> {
     match msg {
-        ClientControl::EnterCharacter { character_id } => {
+        ClientControl::EnterCharacter {
+            character_id,
+            channel,
+        } => {
             let mut out = vec![TAG_ENTER_CHARACTER];
             out.extend_from_slice(&character_id.raw().to_le_bytes());
+            out.extend_from_slice(&channel.to_le_bytes());
             Ok(out)
         }
         ClientControl::CreateCharacter { name } => {
@@ -451,6 +461,12 @@ pub fn encode_client_control(msg: &ClientControl) -> Result<Vec<u8>, CodecError>
             let mut out = Vec::with_capacity(1 + 8);
             out.push(TAG_PORTAL_ACTIVATE);
             write_wire_entity(&mut out, activate.target);
+            Ok(out)
+        }
+        ClientControl::ChangeChannel(req) => {
+            let mut out = Vec::with_capacity(1 + 4);
+            out.push(TAG_CHANGE_CHANNEL);
+            out.extend_from_slice(&req.channel.to_le_bytes());
             Ok(out)
         }
         ClientControl::DevSetChannel(req) => {
@@ -564,9 +580,13 @@ pub fn decode_client_control(bytes: &[u8]) -> Result<ClientControl, CodecError> 
     match tag {
         TAG_ENTER_CHARACTER => {
             let (id, rest) = read_u64(rest)?;
+            let (channel, rest) = read_u32(rest)?;
             expect_empty(rest)?;
             let character_id = purgatory_common::CharacterId::from_raw(id);
-            Ok(ClientControl::EnterCharacter { character_id })
+            Ok(ClientControl::EnterCharacter {
+                character_id,
+                channel,
+            })
         }
         TAG_CREATE_CHARACTER => {
             let (name, rest) = read_bounded_string(rest)?;
@@ -657,6 +677,13 @@ pub fn decode_client_control(bytes: &[u8]) -> Result<ClientControl, CodecError> 
             let (target, rest) = read_wire_entity(rest)?;
             expect_empty(rest)?;
             Ok(ClientControl::PortalActivate(PortalActivate { target }))
+        }
+        TAG_CHANGE_CHANNEL => {
+            let (channel, rest) = read_u32(rest)?;
+            expect_empty(rest)?;
+            Ok(ClientControl::ChangeChannel(ChangeChannelRequest {
+                channel,
+            }))
         }
         TAG_DEV_SET_CHANNEL => {
             let (channel, rest) = read_u32(rest)?;
@@ -829,6 +856,9 @@ pub fn encode_server_control(msg: &ServerControl) -> Result<Vec<u8>, CodecError>
         ServerControl::EnterCharacterRejected(reason) => {
             Ok(vec![TAG_ENTER_REJECTED, *reason as u8])
         }
+        ServerControl::ChannelChangeRejected(reason) => {
+            Ok(vec![TAG_CHANNEL_CHANGE_REJECTED, reason.as_u8()])
+        }
         ServerControl::CreateCharacterResult(result) => {
             let mut out = vec![TAG_CREATE_RESULT];
             match result {
@@ -909,6 +939,14 @@ pub fn decode_server_control(bytes: &[u8]) -> Result<ServerControl, CodecError> 
                 _ => return Err(CodecError::InvalidValue),
             };
             Ok(ServerControl::EnterCharacterRejected(reason))
+        }
+        TAG_CHANNEL_CHANGE_REJECTED => {
+            if rest.len() != 1 {
+                return Err(CodecError::InvalidValue);
+            }
+            let reason =
+                ChannelChangeRejectReason::from_u8(rest[0]).ok_or(CodecError::InvalidValue)?;
+            Ok(ServerControl::ChannelChangeRejected(reason))
         }
         TAG_CREATE_RESULT => Ok(ServerControl::CreateCharacterResult(decode_result(rest)?)),
         TAG_WELCOME => {

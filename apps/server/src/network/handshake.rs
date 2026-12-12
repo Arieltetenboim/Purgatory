@@ -7,10 +7,10 @@ use quinn::{Connection, RecvStream, SendStream};
 
 use purgatory_common::DevLogin;
 use purgatory_protocol::{
-    ClientControl, DisconnectReason, DisconnectReasonCode, FrontendSessionReady, Hello,
-    PROTOCOL_VERSION, ServerControl, ServerDatagram, decode_client_control, decode_client_datagram,
-    encode_frame, encode_gameplay_frame, encode_server_control, encode_server_datagram,
-    peek_frame_len, validate_hello,
+    ClientControl, DEV_CHANNEL_MAX, DisconnectReason, DisconnectReasonCode, FrontendSessionReady,
+    Hello, PROTOCOL_VERSION, ServerControl, ServerDatagram, decode_client_control,
+    decode_client_datagram, encode_frame, encode_gameplay_frame, encode_server_control,
+    encode_server_datagram, peek_frame_len, validate_hello,
 };
 use tokio::time::timeout;
 
@@ -487,6 +487,7 @@ async fn activate_owned_character(
     login: &DevLogin,
     connection_id: purgatory_protocol::ConnectionId,
     character_id: purgatory_common::CharacterId,
+    requested_channel: u32,
     channel_live: &std::sync::atomic::AtomicBool,
 ) -> Result<
     (
@@ -502,7 +503,11 @@ async fn activate_owned_character(
 > {
     use purgatory_persistence::SessionAdmission;
     use purgatory_protocol::CharacterEnterRejection as R;
+    use purgatory_simulation::ChannelId;
     use std::sync::atomic::Ordering;
+    if requested_channel > DEV_CHANNEL_MAX {
+        return Err(R::InvalidSelection);
+    }
     if !channel_live.load(Ordering::Relaxed) {
         return Err(R::StorageFailure);
     }
@@ -596,6 +601,7 @@ async fn activate_owned_character(
         .enter_restored(
             connection_id,
             owned,
+            ChannelId::from_raw(requested_channel),
             authority.clone(),
             deadline,
             Some(pipe.clone()),
@@ -836,7 +842,10 @@ async fn serve_connection(live: LiveSession) {
             }
             control = read_client_control(&mut recv, &stats) => {
                 match control {
-                    Ok(ClientControl::EnterCharacter { character_id }) => {
+                    Ok(ClientControl::EnterCharacter {
+                        character_id,
+                        channel,
+                    }) => {
                         use purgatory_protocol::CharacterEnterRejection as R;
                         if readiness_probe {
                             let response = ServerControl::EnterCharacterRejected(R::NotOwned);
@@ -859,6 +868,7 @@ async fn serve_connection(live: LiveSession) {
                                         &login,
                                         id,
                                         character_id,
+                                        channel,
                                         &channel_live,
                                     )
                                     .await
@@ -900,6 +910,36 @@ async fn serve_connection(live: LiveSession) {
                             Err(reason) => ServerControl::EnterCharacterRejected(reason),
                         };
                         if write_server_control(&mut send, &response).await.is_err() { break; }
+                    }
+                    Ok(ClientControl::ChangeChannel(req)) => {
+                        println!(
+                            "6D_CHANNEL recv ChangeChannel connection={id} channel={}",
+                            req.channel
+                        );
+                        match rate.note(Instant::now(), abuse_cfg) {
+                            RateDecision::Disconnect => {
+                                stats
+                                    .rate_limited
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                connection.close(
+                                    DisconnectReasonCode::Malformed.as_u8().into(),
+                                    b"protocol",
+                                );
+                                break;
+                            }
+                            RateDecision::Drop => {
+                                stats
+                                    .rate_limited
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            RateDecision::Allow => {
+                                if let Some(tx) = &gameplay
+                                    && !tx.send_change_channel(id, req.channel).await
+                                {
+                                    break;
+                                }
+                            }
+                        }
                     }
                     Ok(ClientControl::CreateCharacter { name }) => {
                         if readiness_probe {
@@ -1900,6 +1940,7 @@ mod admission_race {
             &login,
             connection_id,
             character_id,
+            0,
             &channel_live,
         ));
         let mut outcome = None;
@@ -2006,6 +2047,7 @@ mod admission_race {
             &login,
             connection_id,
             character_id,
+            0,
             &channel_live,
         ));
         let mut outcome = None;
@@ -2126,6 +2168,7 @@ mod admission_race {
             login,
             connection_id,
             character_id,
+            0,
             &channel_live,
         ));
         let (life_rx, input_rx) = queues;

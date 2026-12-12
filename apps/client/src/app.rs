@@ -89,8 +89,8 @@ use crate::prediction::{LocalPrediction, local_presentation_pose};
 use crate::renderer::rf_diag::{RfVertexProof, rf_probe_proof, rf_scene_quads};
 use crate::renderer::{
     Camera, DrawQuad, FOOTNOTE_LOGICAL_HEIGHT, FrameStatus, MAX_QUADS, PixelViewport, Renderer,
-    TextAlignment, TextBlock, TextContent, TextStyle, UiComposition, UiRect,
-    clamp_camera_center, constrained_pixel_viewport, parallax_quads,
+    TextAlignment, TextBlock, TextContent, TextStyle, UiComposition, UiRect, clamp_camera_center,
+    constrained_pixel_viewport, parallax_quads,
 };
 #[cfg(feature = "dev-diagnostics")]
 use crate::renderer::{PARALLAX_FAR, PARALLAX_MID, PARALLAX_NEAR, parallax_debug_quads};
@@ -112,8 +112,8 @@ use crate::ui_panel::{
     DragDestination, DragResolution, DragSource, EquipmentV2Assets, EquipmentWindow,
     EquipmentWindowFrame, EquipmentWindowFrameInput, InventoryV2Assets, InventoryWindow,
     InventoryWindowFrame, InventoryWindowFrameInput, SettingsAction, SettingsLauncher,
-    SettingsLauncherFrame, SettingsV2Assets, SettingsWindow, SettingsWindowFrame, UiItemIconAssets,
-    resolve_drag,
+    SettingsLauncherFrame, SettingsSessionState, SettingsV2Assets, SettingsWindow,
+    SettingsWindowFrame, UiItemIconAssets, resolve_drag,
 };
 use crate::ui_runtime::UIRuntimeState;
 
@@ -343,6 +343,7 @@ struct ClientApp {
     inventory_window: InventoryWindow,
     equipment_window: EquipmentWindow,
     settings_window: SettingsWindow,
+    pending_channel_change: Option<u32>,
     settings_launcher: SettingsLauncher,
     normal_window_order: Vec<NormalWindowKind>,
     pointer_window: Option<NormalWindowKind>,
@@ -634,6 +635,7 @@ impl ClientApp {
             inventory_window,
             equipment_window: EquipmentWindow::default(),
             settings_window: SettingsWindow::default(),
+            pending_channel_change: None,
             settings_launcher: SettingsLauncher::default(),
             normal_window_order: vec![
                 NormalWindowKind::Inventory,
@@ -816,12 +818,13 @@ impl ClientApp {
                 self.equipment_window
                     .apply_pointer_button(state, cursor, viewport, pixels_per_unit)
             }
-            NormalWindowKind::Settings => self.settings_window.apply_pointer_button(
+            NormalWindowKind::Settings => self.settings_window.apply_pointer_button_with_session(
                 state,
                 cursor,
                 viewport,
                 pixels_per_unit,
                 self.display.settings(),
+                self.settings_session_state(),
             ),
         }
     }
@@ -968,6 +971,29 @@ impl ClientApp {
                     NetworkEvent::CharacterEnterRejected { reason, .. } => {
                         self.frontend_runtime.enter_rejected(reason)
                     }
+                    NetworkEvent::ChannelChangeRejected { reason, .. } => {
+                        self.pending_channel_change = None;
+                        let body = match reason {
+                            purgatory_protocol::ChannelChangeRejectReason::InvalidSelection => {
+                                "That channel is unavailable."
+                            }
+                            purgatory_protocol::ChannelChangeRejectReason::Busy => {
+                                "Channel change is temporarily blocked during the current action or transition."
+                            }
+                            purgatory_protocol::ChannelChangeRejectReason::GameplayFailure => {
+                                "The server could not complete the channel change. You stayed on the current channel."
+                            }
+                        };
+                        self.message_dialog.open(MessageDialogRequest {
+                            id: 13_000_301,
+                            title: "Channel Change Rejected".to_string(),
+                            body: body.to_string(),
+                            buttons: vec![DialogButton::new("OK", DialogAction::Confirm)],
+                            default_action: Some(DialogAction::Confirm),
+                            cancel_action: Some(DialogAction::Confirm),
+                            dismissible: true,
+                        });
+                    }
                     NetworkEvent::CharacterCreateResult { result, .. } => {
                         self.frontend_runtime.create_result(&result)
                     }
@@ -1008,6 +1034,7 @@ impl ClientApp {
         self.equipment_window.cancel_pointer_interaction();
         self.last_item_click = None;
         if self.lifecycle.screen() != ClientScreen::Game {
+            self.pending_channel_change = None;
             self.close_all_normal_windows();
             if let Some(network) = &mut self.network {
                 let _ = network.poll_frames();
@@ -1078,6 +1105,23 @@ impl ClientApp {
         )
     }
 
+    fn settings_session_state(&self) -> SettingsSessionState {
+        SettingsSessionState {
+            current_channel: self.replica.observer_address().1,
+            pending_channel: self.pending_channel_change,
+            max_channel: purgatory_protocol::DEV_CHANNEL_MAX,
+        }
+    }
+
+    fn poll_channel_change_state(&mut self) {
+        if self
+            .pending_channel_change
+            .is_some_and(|channel| self.replica.observer_address().1 == channel)
+        {
+            self.pending_channel_change = None;
+        }
+    }
+
     fn camera_ready_for_transition(
         &self,
         kind: TransitionKind,
@@ -1099,14 +1143,13 @@ impl ClientApp {
         let Some(local_pose) = local_pose else {
             return false;
         };
-        self.last_rendered_transition_frame
-            .is_some_and(|frame| {
-                frame.matches(
-                    self.replica.observer_address(),
-                    self.replica.observer_epoch(),
-                    local_pose,
-                )
-            })
+        self.last_rendered_transition_frame.is_some_and(|frame| {
+            frame.matches(
+                self.replica.observer_address(),
+                self.replica.observer_epoch(),
+                local_pose,
+            )
+        })
     }
 
     fn rendered_transition_frame(
@@ -2975,6 +3018,25 @@ impl ClientApp {
                     scale.percent()
                 );
             }
+            SettingsAction::ChangeChannel(channel) => {
+                if self.pending_channel_change.is_none()
+                    && let Some(network) = &self.network
+                    && network.try_send_change_channel(channel)
+                {
+                    self.pending_channel_change = Some(channel);
+                    println!("6D_CHANNEL send ChangeChannel channel={channel}");
+                } else if self.pending_channel_change.is_none() {
+                    self.message_dialog.open(MessageDialogRequest {
+                        id: 13_000_302,
+                        title: "Channel Change Unavailable".to_string(),
+                        body: "The client could not send the channel change request.".to_string(),
+                        buttons: vec![DialogButton::new("OK", DialogAction::Confirm)],
+                        default_action: Some(DialogAction::Confirm),
+                        cancel_action: Some(DialogAction::Confirm),
+                        dismissible: true,
+                    });
+                }
+            }
             #[cfg(feature = "dev-diagnostics")]
             SettingsAction::ReturnToLogin => {
                 self.request_disconnect();
@@ -3140,16 +3202,22 @@ impl ClientApp {
                 .advance(frame_dt, &mut self.frontend_scene);
         }
         if let Some(character_id) = self.frontend_runtime.advance_handoff(frame_dt) {
-            let sent = self.network.as_ref().is_some_and(|net| {
-                net.try_send(NetworkCommand::EnterCharacter {
-                    attempt_id: self.lifecycle.view().active_attempt,
-                    character_id,
-                })
-            });
-            if !sent {
-                self.frontend_runtime.enter_rejected(
-                    purgatory_protocol::CharacterEnterRejection::GameplayEnterFailure,
-                );
+            if let Some(channel) = self.frontend_runtime.selected_channel().map(u32::from) {
+                let sent = self.network.as_ref().is_some_and(|net| {
+                    net.try_send(NetworkCommand::EnterCharacter {
+                        attempt_id: self.lifecycle.view().active_attempt,
+                        character_id,
+                        channel,
+                    })
+                });
+                if !sent {
+                    self.frontend_runtime.enter_rejected(
+                        purgatory_protocol::CharacterEnterRejection::GameplayEnterFailure,
+                    );
+                }
+            } else {
+                self.frontend_runtime
+                    .enter_rejected(purgatory_protocol::CharacterEnterRejection::InvalidSelection);
             }
         }
         let fade_dt = frame_dt;
@@ -3185,6 +3253,7 @@ impl ClientApp {
             self.record_jitter_sample(fade_dt);
         }
         self.maybe_notify_transition_ready();
+        self.poll_channel_change_state();
         if fade_before != "FadeIn" && self.map_fade.debug_phase() == "FadeIn" {
             let pose = self.presented_local_pose();
             println!(
@@ -3230,7 +3299,9 @@ impl ClientApp {
             self.refresh_character_presentation(frame_dt);
             let local_pose = self.frame_local.presented;
             let predicted_pose = self.frame_local.predicted;
-            let active_map = self.last_observer.map(|observer| MapId::from_raw(observer.0));
+            let active_map = self
+                .last_observer
+                .map(|observer| MapId::from_raw(observer.0));
             canonical_map_visuals = match active_map {
                 Some(map_id) => {
                     match self
@@ -3838,9 +3909,10 @@ impl ClientApp {
                 .flatten();
             settings_frame = self
                 .settings_window
-                .frame(
+                .frame_with_session(
                     &self.settings_v2,
                     self.display.settings(),
+                    self.settings_session_state(),
                     viewport,
                     pixels_per_unit,
                     self.cursor_position,

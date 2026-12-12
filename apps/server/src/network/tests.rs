@@ -4408,6 +4408,7 @@ async fn frontend_enter_exact_owned_character_same_connection_replication_and_de
         &mut bs,
         ClientControl::EnterCharacter {
             character_id: selected,
+            channel: 0,
         },
     )
     .await;
@@ -4420,6 +4421,7 @@ async fn frontend_enter_exact_owned_character_same_connection_replication_and_de
         &mut send,
         ClientControl::EnterCharacter {
             character_id: selected,
+            channel: 0,
         },
     )
     .await;
@@ -4437,6 +4439,7 @@ async fn frontend_enter_exact_owned_character_same_connection_replication_and_de
         &mut os,
         ClientControl::EnterCharacter {
             character_id: selected,
+            channel: 0,
         },
     )
     .await;
@@ -4450,6 +4453,7 @@ async fn frontend_enter_exact_owned_character_same_connection_replication_and_de
         &mut os,
         ClientControl::EnterCharacter {
             character_id: roster[0].character_id,
+            channel: 0,
         },
     )
     .await;
@@ -4506,6 +4510,7 @@ async fn frontend_enter_exact_owned_character_same_connection_replication_and_de
         &mut gs,
         ClientControl::EnterCharacter {
             character_id: selected,
+            channel: 0,
         },
     )
     .await;
@@ -4538,7 +4543,14 @@ async fn enter_character(
     recv: &mut RecvStream,
     character_id: purgatory_common::CharacterId,
 ) -> ServerControl {
-    write_control(send, ClientControl::EnterCharacter { character_id }).await;
+    write_control(
+        send,
+        ClientControl::EnterCharacter {
+            character_id,
+            channel: 0,
+        },
+    )
+    .await;
     timeout(Duration::from_secs(3), read_server_control(recv))
         .await
         .unwrap()
@@ -4577,6 +4589,7 @@ async fn c3_two_clients_keep_owner_private_state_and_reject_foreign_admission() 
         &mut bob_send,
         ClientControl::EnterCharacter {
             character_id: alice_first,
+            channel: 0,
         },
     )
     .await;

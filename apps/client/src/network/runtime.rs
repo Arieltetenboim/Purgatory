@@ -60,6 +60,7 @@ enum RuntimeCommand {
     EnterCharacter {
         attempt_id: ConnectionAttemptId,
         character_id: purgatory_common::CharacterId,
+        channel: u32,
     },
     CreateCharacter {
         attempt_id: ConnectionAttemptId,
@@ -90,6 +91,7 @@ enum ClientGameplayMsg {
     DialogueAdvance(u32),
     DialogueChoose(purgatory_protocol::DialogueChoose),
     PortalActivate(purgatory_protocol::WireEntityId),
+    ChangeChannel(u32),
     DevSetChannel(u32),
     DevSetSpeed(Option<u16>),
     DevSetJump(Option<u16>),
@@ -191,6 +193,7 @@ impl EventSink {
             match &event {
                 NetworkEvent::FrontendSessionReady { .. }
                 | NetworkEvent::CharacterEnterRejected { .. }
+                | NetworkEvent::ChannelChangeRejected { .. }
                 | NetworkEvent::CharacterCreateResult { .. }
                 | NetworkEvent::GameplayReady { .. } => self.trace("frontend/gameplay control"),
                 NetworkEvent::Connecting { attempt_id } => {
@@ -418,11 +421,13 @@ impl NetworkHandle {
             NetworkCommand::EnterCharacter {
                 attempt_id,
                 character_id,
+                channel,
             } => self
                 .commands
                 .try_send(RuntimeCommand::EnterCharacter {
                     attempt_id,
                     character_id,
+                    channel,
                 })
                 .is_ok(),
             NetworkCommand::CreateCharacter { attempt_id, name } => self
@@ -498,6 +503,10 @@ impl NetworkHandle {
 
     pub fn try_send_portal_activate(&self, target: purgatory_protocol::WireEntityId) -> bool {
         try_enqueue_gameplay(&self.input, ClientGameplayMsg::PortalActivate(target))
+    }
+
+    pub fn try_send_change_channel(&self, channel: u32) -> bool {
+        try_enqueue_gameplay(&self.input, ClientGameplayMsg::ChangeChannel(channel))
     }
 
     pub fn try_send_dev_set_channel(&self, channel: u32) -> bool {
@@ -1034,6 +1043,7 @@ async fn handshake_and_live(
                 .await;
         }
         Ok(ServerControl::EnterCharacterRejected(_))
+        | Ok(ServerControl::ChannelChangeRejected(_))
         | Ok(ServerControl::CreateCharacterResult(_)) => {
             return Err(NetworkEvent::Disconnected {
                 attempt_id,
@@ -1170,6 +1180,9 @@ fn controls_for_msg(msg: ClientGameplayMsg) -> (ClientControl, Option<ClientCont
         ClientGameplayMsg::PortalActivate(target) => {
             ClientControl::PortalActivate(purgatory_protocol::PortalActivate { target })
         }
+        ClientGameplayMsg::ChangeChannel(channel) => {
+            ClientControl::ChangeChannel(purgatory_protocol::ChangeChannelRequest { channel })
+        }
         ClientGameplayMsg::DevSetChannel(channel) => {
             ClientControl::DevSetChannel(purgatory_protocol::DevSetChannel { channel })
         }
@@ -1288,9 +1301,20 @@ async fn live_loop(
             biased;
             cmd = commands.recv() => {
                 match cmd {
-                    Some(RuntimeCommand::EnterCharacter { attempt_id: owner, character_id }) => {
+                    Some(RuntimeCommand::EnterCharacter {
+                        attempt_id: owner,
+                        character_id,
+                        channel,
+                    }) => {
                         if owner == attempt_id && !gameplay_ready && !entering {
-                            write_client_control(&mut send, &ClientControl::EnterCharacter { character_id }).await
+                            write_client_control(
+                                &mut send,
+                                &ClientControl::EnterCharacter {
+                                    character_id,
+                                    channel,
+                                },
+                            )
+                            .await
                                 .map_err(|kind| NetworkEvent::Disconnected { attempt_id, kind })?;
                             entering = true;
                         }
@@ -1397,6 +1421,14 @@ async fn live_loop(
                     Ok(ServerControl::EnterCharacterRejected(reason)) if entering && !gameplay_ready => {
                         entering = false;
                         events.emit(NetworkEvent::CharacterEnterRejected { attempt_id, reason }, control).await;
+                    }
+                    Ok(ServerControl::ChannelChangeRejected(reason)) => {
+                        events
+                            .emit(
+                                NetworkEvent::ChannelChangeRejected { attempt_id, reason },
+                                control,
+                            )
+                            .await;
                     }
                     Ok(ServerControl::EnterCharacterRejected(_)) | Ok(ServerControl::FrontendSessionReady(_)) | Ok(ServerControl::Welcome(_)) => {
                         return Err(NetworkEvent::Disconnected {
@@ -2602,7 +2634,8 @@ mod tests {
                 assert_eq!(
                     purgatory_protocol::decode_client_control(&bytes).unwrap(),
                     ClientControl::EnterCharacter {
-                        character_id: purgatory_common::CharacterId::from_raw(73)
+                        character_id: purgatory_common::CharacterId::from_raw(73),
+                        channel: 1,
                     }
                 );
                 assert!(write_welcome_frame(&mut send).await);
@@ -2883,7 +2916,8 @@ mod tests {
                     NetworkEvent::CharacterCreateResult { attempt_id, .. } => {
                         assert!(handle.try_send(NetworkCommand::EnterCharacter {
                             attempt_id: *attempt_id,
-                            character_id: purgatory_common::CharacterId::from_raw(73)
+                            character_id: purgatory_common::CharacterId::from_raw(73),
+                            channel: 1,
                         }));
                     }
                     NetworkEvent::GameplayReady { attempt_id } => {
