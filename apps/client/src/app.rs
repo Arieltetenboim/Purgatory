@@ -109,8 +109,8 @@ use crate::ui_dialog::{
     MessageDialogV2Assets,
 };
 use crate::ui_panel::{
-    DragDestination, DragResolution, DragSource, EquipmentV2Assets, EquipmentWindow,
     AttributesLiveData, AttributesPreviewData, AttributesWindow, AttributesWindowFrame,
+    DragDestination, DragResolution, DragSource, EquipmentV2Assets, EquipmentWindow,
     EquipmentWindowFrame, EquipmentWindowFrameInput, GameplayHud, GameplayHudAction,
     GameplayHudAssets, GameplayHudFrame, GameplayHudLiveData, GameplayHudPreviewData,
     InventoryV2Assets, InventoryWindow, InventoryWindowFrame, InventoryWindowFrameInput,
@@ -456,8 +456,8 @@ fn skill_presentation_for_id(ability_id: ContentId) -> (String, String) {
             "Short grounded burst of movement.".to_owned(),
         ),
         other => {
-            let label = purgatory_common::label_for_allocated_id(other)
-                .unwrap_or("Unknown ability");
+            let label =
+                purgatory_common::label_for_allocated_id(other).unwrap_or("Unknown ability");
             (
                 label.to_owned(),
                 format!("Authoritative ability `{label}`."),
@@ -484,7 +484,7 @@ fn escape_close_target(
     modal_active: bool,
     modal_dismissible: bool,
     order: &[NormalWindowKind],
-    mut visible: impl FnMut(NormalWindowKind) -> bool,
+    visible: impl FnMut(NormalWindowKind) -> bool,
 ) -> EscapeCloseTarget {
     if modal_active {
         return if modal_dismissible {
@@ -493,7 +493,7 @@ fn escape_close_target(
             EscapeCloseTarget::None
         };
     }
-    topmost_normal_window(order, |kind| visible(kind))
+    topmost_normal_window(order, visible)
         .map(EscapeCloseTarget::Window)
         .unwrap_or(EscapeCloseTarget::None)
 }
@@ -1261,46 +1261,46 @@ impl ClientApp {
 
     #[cfg(feature = "dev-diagnostics")]
     fn gameplay_hud_preview_data(&self) -> Option<GameplayHudPreviewData<'_>> {
-        self.debug_overlay_visible().then_some(GameplayHudPreviewData {
-            profession: "Beginner",
-            level: 12,
-            hp: (92.0, 100.0),
-            mp: (34.0, 60.0),
-            stamina: (55.0, 80.0),
-            xp: (1_280, 2_000),
-        })
+        self.debug_overlay_visible()
+            .then_some(GameplayHudPreviewData {
+                profession: "Beginner",
+                level: 12,
+                hp: (92.0, 100.0),
+                mp: (34.0, 60.0),
+                stamina: (55.0, 80.0),
+                xp: (1_280, 2_000),
+            })
     }
 
     #[cfg(feature = "dev-diagnostics")]
     fn attributes_preview_data(&self) -> Option<AttributesPreviewData> {
-        self.debug_overlay_visible().then_some(AttributesPreviewData {
-            profession: "Beginner",
-            level: 12,
-            xp: (1_280, 2_000),
-            attribute_points: 5,
-            primary: [14, 12, 13, 15, 10, 11],
-            base: [12, 12, 12, 12, 10, 10],
-            equipment: [2, 0, 1, 3, 0, 1],
-            derived: [28, 16, 22, 14, 110, 95, 8, 100],
-            mp: (34.0, 60.0),
-            stamina: (55.0, 80.0),
-        })
+        self.debug_overlay_visible()
+            .then_some(AttributesPreviewData {
+                profession: "Beginner",
+                level: 12,
+                xp: (1_280, 2_000),
+                attribute_points: 5,
+                primary: [14, 12, 13, 15, 10, 11],
+                base: [12, 12, 12, 12, 10, 10],
+                equipment: [2, 0, 1, 3, 0, 1],
+                derived: [28, 16, 22, 14, 110, 95, 8, 100],
+                mp: (34.0, 60.0),
+                stamina: (55.0, 80.0),
+            })
     }
 
     fn skills_live_data(&self) -> SkillsLiveData {
         let grants = &self.lifecycle.view().ability_grants;
         let weapon = self.replica.local_entity().and_then(|entity| {
-            entity
-                .equipment
-                .and_then(|equipment| equipment.get(purgatory_simulation::EquipmentSlot::Weapon as u8))
+            entity.equipment.and_then(|equipment| {
+                equipment.get(purgatory_simulation::EquipmentSlot::Weapon as u8)
+            })
         });
         let weapon_attack = weapon.and_then(purgatory_common::weapon_basic_attack);
         let client_tick = self.clock.tick().get();
         let mut entries = Vec::new();
 
-        if weapon_attack.is_none()
-            && grants.contains(&purgatory_common::ABILITY_BASIC_STRIKE)
-        {
+        if weapon_attack.is_none() && grants.contains(&purgatory_common::ABILITY_BASIC_STRIKE) {
             entries.push(SkillEntryView {
                 name: "Basic Punch".to_owned(),
                 description: "Unarmed melee strike available without a weapon.".to_owned(),
@@ -1337,20 +1337,20 @@ impl ClientApp {
                 continue;
             }
             let (name, description) = skill_presentation_for_id(*ability_id);
-            let (availability, cooldown) =
-                if *ability_id == purgatory_common::ABILITY_MOVEMENT_DASH {
-                    let remaining = self.prediction.dash_cooldown_remaining_ticks(client_tick);
-                    if remaining == 0 {
-                        ("Available".to_owned(), "Ready".to_owned())
-                    } else {
-                        (
-                            "On cooldown".to_owned(),
-                            format!("{remaining} ticks remaining"),
-                        )
-                    }
-                } else {
+            let (availability, cooldown) = if *ability_id == purgatory_common::ABILITY_MOVEMENT_DASH
+            {
+                let remaining = self.prediction.dash_cooldown_remaining_ticks(client_tick);
+                if remaining == 0 {
                     ("Available".to_owned(), "Ready".to_owned())
-                };
+                } else {
+                    (
+                        "On cooldown".to_owned(),
+                        format!("{remaining} ticks remaining"),
+                    )
+                }
+            } else {
+                ("Available".to_owned(), "Ready".to_owned())
+            };
             entries.push(SkillEntryView {
                 name,
                 description,
@@ -6282,11 +6282,9 @@ impl ApplicationHandler for ClientApp {
                         event.state,
                         event.repeat,
                     );
-                    let skills_key = self.skills_window.apply_key(
-                        event.physical_key,
-                        event.state,
-                        event.repeat,
-                    );
+                    let skills_key =
+                        self.skills_window
+                            .apply_key(event.physical_key, event.state, event.repeat);
                     if inventory_key {
                         if self.inventory_window.is_visible() {
                             self.focus_normal_window(NormalWindowKind::Inventory);
@@ -6406,11 +6404,9 @@ impl ApplicationHandler for ClientApp {
                                 viewport,
                                 pixels_per_unit,
                             )
-                            || self.skills_window.pointer_moved(
-                                cursor,
-                                viewport,
-                                pixels_per_unit,
-                            ))
+                            || self
+                                .skills_window
+                                .pointer_moved(cursor, viewport, pixels_per_unit))
                     {
                         window.request_redraw();
                     }

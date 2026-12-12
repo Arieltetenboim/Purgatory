@@ -8,8 +8,8 @@ The root [`PHASE`](../PHASE) file is the exact gameplay-phase marker. Parallel t
 
 - **ERA II — Combat & First Playable Loop**
 - **Phase 12 — Character Continuity: formally closed for engineering development**
-- **Root `PHASE`: `12.closeout`** (Phase 13 not started; not production-certified)
-- **Version:** `12.1.24` on `DEV` (root [`VERSION`](../VERSION)); `master` is the separate PROD checkpoint — see [`VERSIONING.md`](VERSIONING.md).
+- **Root `PHASE`: `12.closeout`** (Phase 13 not promoted; not production-certified)
+- **Version:** `12.1.24` on `DEV` (root [`VERSION`](../VERSION)); branch `phase13/player-experience-foundation` carries Stage 13A–13G foundation evidence at a higher label — see [`PHASE_13_PLAYER_EXPERIENCE.md`](PHASE_13_PLAYER_EXPERIENCE.md) and [`VERSIONING.md`](VERSIONING.md).
 - **FORGE M:** M4 implementation merged; #75 remains open for manual two-Monster visual/runtime acceptance evidence before final M4/M5 closeout
 - **Character Lab:** current Hub-launched Template V1 / visual-pack authoring path is integrated
 - **Character presentation:** smooth arm + full-body V1 owner-art path on `DEV`

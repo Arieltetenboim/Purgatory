@@ -1309,6 +1309,7 @@ impl Default for SettingsWindow {
 }
 
 impl SettingsWindow {
+    #[cfg(test)]
     fn default_session_state() -> SettingsSessionState {
         SettingsSessionState {
             current_channel: 0,
@@ -1342,6 +1343,7 @@ impl SettingsWindow {
         Ok(Some(layout_settings(window, pixels_per_unit)?))
     }
 
+    #[cfg(test)]
     pub(crate) fn frame(
         &mut self,
         assets: &SettingsV2Assets,
@@ -1451,6 +1453,7 @@ impl SettingsWindow {
         Ok(Some(SettingsWindowFrame { skin_quads, texts }))
     }
 
+    #[cfg(test)]
     pub(crate) fn apply_pointer_button(
         &mut self,
         state: ElementState,
@@ -1645,6 +1648,7 @@ pub(crate) struct SettingsLauncherFrame {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(clippy::enum_variant_names)]
 pub(crate) enum GameplayHudAction {
     OpenAttributes,
     OpenSkills,
@@ -1769,7 +1773,10 @@ impl GameplayHud {
         let buttons_top = content.max[1] - buttons_height;
         let info_bounds = ScreenRect {
             min: content.min,
-            max: [content.max[0], (buttons_top - HUD_SECTION_GAP_UNITS * pixels_per_unit).max(content.min[1])],
+            max: [
+                content.max[0],
+                (buttons_top - HUD_SECTION_GAP_UNITS * pixels_per_unit).max(content.min[1]),
+            ],
         };
         let live_name = live.character_name.unwrap_or("Adventurer");
         texts.push(hud_text(
@@ -1819,7 +1826,8 @@ impl GameplayHud {
         let meter_gap = HUD_BAR_GAP_UNITS * pixels_per_unit;
         let meter_total_height =
             live_bar_height * meter_rows as f32 + meter_gap * (meter_rows.saturating_sub(1)) as f32;
-        let start_y = (bars_bounds.min[1] + (bars_bounds.height() - meter_total_height).max(0.0) * 0.5)
+        let start_y = (bars_bounds.min[1]
+            + (bars_bounds.height() - meter_total_height).max(0.0) * 0.5)
             .max(bars_bounds.min[1]);
         let mut meter_y = start_y;
         if let Some((current, max)) = live.health {
@@ -1910,8 +1918,8 @@ impl GameplayHud {
         let button_width = ((row_width - HUD_BUTTON_GAP_UNITS * pixels_per_unit * gap_count)
             / buttons.len() as f32)
             .max(HUD_BUTTON_MIN_WIDTH_UNITS * pixels_per_unit);
-        let total_width =
-            button_width * buttons.len() as f32 + HUD_BUTTON_GAP_UNITS * pixels_per_unit * gap_count;
+        let total_width = button_width * buttons.len() as f32
+            + HUD_BUTTON_GAP_UNITS * pixels_per_unit * gap_count;
         let mut button_x = content.min[0] + ((row_width - total_width).max(0.0) * 0.5);
         for (action, label, enabled) in buttons {
             let bounds = ScreenRect {
@@ -1938,8 +1946,7 @@ impl GameplayHud {
                 [
                     (content_bounds.min[0] + content_bounds.max[0]) * 0.5,
                     content_bounds.min[1]
-                        + ((content_bounds.height()
-                            - HUD_SMALL_FONT_SIZE_UNITS * pixels_per_unit)
+                        + ((content_bounds.height() - HUD_SMALL_FONT_SIZE_UNITS * pixels_per_unit)
                             * 0.5)
                             .max(0.0),
                 ],
@@ -1964,9 +1971,12 @@ impl GameplayHud {
         cursor: Option<[f32; 2]>,
     ) -> Option<GameplayHudAction> {
         let hovered = cursor.and_then(|cursor| {
-            frame.button_hits.iter().find_map(|(action, bounds, enabled)| {
-                (*enabled && bounds.contains(cursor)).then_some(*action)
-            })
+            frame
+                .button_hits
+                .iter()
+                .find_map(|(action, bounds, enabled)| {
+                    (*enabled && bounds.contains(cursor)).then_some(*action)
+                })
         });
         match state {
             ElementState::Pressed => {
@@ -1995,10 +2005,16 @@ fn gameplay_hud_bounds(
     let width = (viewport.width as f32 - 32.0)
         .min(HUD_MAX_WIDTH_UNITS * pixels_per_unit)
         .max(HUD_MIN_WIDTH_UNITS * pixels_per_unit);
-    let height = (HUD_HEIGHT_UNITS + if preview { HUD_PREVIEW_EXTRA_HEIGHT_UNITS } else { 0.0 })
+    let height = (HUD_HEIGHT_UNITS
+        + if preview {
+            HUD_PREVIEW_EXTRA_HEIGHT_UNITS
+        } else {
+            0.0
+        })
         * pixels_per_unit;
     let min_x = viewport.x as f32 + ((viewport.width as f32 - width) * 0.5).max(0.0);
-    let max_y = viewport.y as f32 + viewport.height as f32 - HUD_BOTTOM_INSET_UNITS * pixels_per_unit;
+    let max_y =
+        viewport.y as f32 + viewport.height as f32 - HUD_BOTTOM_INSET_UNITS * pixels_per_unit;
     Ok(ScreenRect {
         min: [min_x, max_y - height],
         max: [min_x + width, max_y],
@@ -2016,6 +2032,7 @@ fn hud_text(
     settings_text(text, font_size, color, anchor, alignment, max_width)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn hud_meter(
     skin_quads: &mut Vec<UiTexturedQuad>,
     texts: &mut Vec<TextBlock>,
@@ -2037,18 +2054,23 @@ fn hud_meter(
     };
     skin_quads.extend(compose_nine_slice_with_borders(
         track_bounds.min,
-        [track_bounds.width() / pixels_per_unit, track_bounds.height() / pixels_per_unit],
+        [
+            track_bounds.width() / pixels_per_unit,
+            track_bounds.height() / pixels_per_unit,
+        ],
         pixels_per_unit,
         track.texture,
         track.size_px,
         track.slice_ltrb,
         HUD_TRACK_BORDER_UNITS,
     )?);
-    if let Some(fill_bounds) = hud_meter_fill_bounds(track_bounds, current, max)
-    {
+    if let Some(fill_bounds) = hud_meter_fill_bounds(track_bounds, current, max) {
         let mut fill_quads = compose_nine_slice_with_borders(
             fill_bounds.min,
-            [fill_bounds.width() / pixels_per_unit, fill_bounds.height() / pixels_per_unit],
+            [
+                fill_bounds.width() / pixels_per_unit,
+                fill_bounds.height() / pixels_per_unit,
+            ],
             pixels_per_unit,
             fill.texture,
             fill.size_px,
@@ -2165,7 +2187,10 @@ impl Default for AttributesWindow {
     fn default() -> Self {
         Self {
             chrome: ProofPanelWindow::with_size_and_center_offset(
-                [ATTRIBUTES_WINDOW_WIDTH_UNITS, ATTRIBUTES_WINDOW_HEIGHT_UNITS],
+                [
+                    ATTRIBUTES_WINDOW_WIDTH_UNITS,
+                    ATTRIBUTES_WINDOW_HEIGHT_UNITS,
+                ],
                 ATTRIBUTES_INITIAL_CENTER_OFFSET_UNITS,
             ),
         }
@@ -2215,8 +2240,8 @@ impl AttributesWindow {
         };
         let close_button = ScreenRect {
             min: [
-                header.max[0] - (INVENTORY_CLOSE_INSET_UNITS + INVENTORY_CLOSE_SIZE_UNITS)
-                    * pixels_per_unit,
+                header.max[0]
+                    - (INVENTORY_CLOSE_INSET_UNITS + INVENTORY_CLOSE_SIZE_UNITS) * pixels_per_unit,
                 header.min[1] + INVENTORY_CLOSE_INSET_UNITS * pixels_per_unit,
             ],
             max: [
@@ -2288,10 +2313,7 @@ impl AttributesWindow {
             pixels_per_unit,
         ));
         cursor_y += heading_h + gap;
-        let name = live
-            .character_name
-            .as_deref()
-            .unwrap_or("Adventurer");
+        let name = live.character_name.as_deref().unwrap_or("Adventurer");
         texts.push(attributes_row_text(
             &format!("Name  {name}"),
             layout.content.min[0],
@@ -2480,10 +2502,9 @@ fn attributes_title(layout: &AttributesLayout, pixels_per_unit: f32) -> TextBloc
         layout.header.min[0] + ATTRIBUTES_CONTENT_PAD_UNITS * pixels_per_unit,
         layout.header.min[1] + (layout.header.height() - font_px).max(0.0) * 0.5,
     ];
-    let max_width = (layout.close_button.min[0]
-        - TITLE_CONTROL_GAP_UNITS * pixels_per_unit
-        - title_anchor[0])
-        .max(1.0);
+    let max_width =
+        (layout.close_button.min[0] - TITLE_CONTROL_GAP_UNITS * pixels_per_unit - title_anchor[0])
+            .max(1.0);
     TextBlock {
         content: TextContent("CHARACTER".to_owned()),
         style: TextStyle::at_size(
@@ -2637,8 +2658,8 @@ impl SkillsWindow {
         };
         let close_button = ScreenRect {
             min: [
-                header.max[0] - (INVENTORY_CLOSE_INSET_UNITS + INVENTORY_CLOSE_SIZE_UNITS)
-                    * pixels_per_unit,
+                header.max[0]
+                    - (INVENTORY_CLOSE_INSET_UNITS + INVENTORY_CLOSE_SIZE_UNITS) * pixels_per_unit,
                 header.min[1] + INVENTORY_CLOSE_INSET_UNITS * pixels_per_unit,
             ],
             max: [
@@ -2832,10 +2853,9 @@ fn skills_title(layout: &SkillsLayout, pixels_per_unit: f32) -> TextBlock {
         layout.header.min[0] + SKILLS_CONTENT_PAD_UNITS * pixels_per_unit,
         layout.header.min[1] + (layout.header.height() - font_px).max(0.0) * 0.5,
     ];
-    let max_width = (layout.close_button.min[0]
-        - TITLE_CONTROL_GAP_UNITS * pixels_per_unit
-        - title_anchor[0])
-        .max(1.0);
+    let max_width =
+        (layout.close_button.min[0] - TITLE_CONTROL_GAP_UNITS * pixels_per_unit - title_anchor[0])
+            .max(1.0);
     TextBlock {
         content: TextContent("SKILLS".to_owned()),
         style: TextStyle::at_size(
@@ -9324,7 +9344,11 @@ mod tests {
                 None,
             )
             .unwrap();
-        let labels: Vec<&str> = frame.texts.iter().map(|text| text.content.0.as_str()).collect();
+        let labels: Vec<&str> = frame
+            .texts
+            .iter()
+            .map(|text| text.content.0.as_str())
+            .collect();
         assert!(labels.contains(&"Ariel"));
         assert!(labels.contains(&"Channel 3  |  map.dev.start"));
         assert!(labels.contains(&"HP  42 / 50"));
@@ -9376,13 +9400,9 @@ mod tests {
             Some(GameplayHudAction::OpenInventory)
         );
 
-        assert!(
-            frame
-                .button_hits
-                .iter()
-                .all(|(action, _, _)| *action != GameplayHudAction::OpenAttributes
-                    && *action != GameplayHudAction::OpenSkills)
-        );
+        assert!(frame.button_hits.iter().all(|(action, _, _)| *action
+            != GameplayHudAction::OpenAttributes
+            && *action != GameplayHudAction::OpenSkills));
     }
 
     #[test]
@@ -9419,7 +9439,11 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-        let labels: Vec<&str> = frame.texts.iter().map(|text| text.content.0.as_str()).collect();
+        let labels: Vec<&str> = frame
+            .texts
+            .iter()
+            .map(|text| text.content.0.as_str())
+            .collect();
         assert!(labels.contains(&"CHARACTER"));
         assert!(labels.contains(&"Name  Ariel"));
         assert!(labels.contains(&"HP  42 / 50"));
@@ -9459,7 +9483,11 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-        let labels: Vec<&str> = frame.texts.iter().map(|text| text.content.0.as_str()).collect();
+        let labels: Vec<&str> = frame
+            .texts
+            .iter()
+            .map(|text| text.content.0.as_str())
+            .collect();
         assert!(labels.iter().any(|label| label.starts_with("Profession")));
         assert!(labels.iter().any(|label| label.starts_with("STR")));
         assert!(labels.iter().any(|label| label.contains("Physical Attack")));
@@ -9498,12 +9526,20 @@ mod tests {
             .frame(&assets, &live, None, viewport(), 1.0, None)
             .unwrap()
             .unwrap();
-        let labels: Vec<&str> = frame.texts.iter().map(|text| text.content.0.as_str()).collect();
+        let labels: Vec<&str> = frame
+            .texts
+            .iter()
+            .map(|text| text.content.0.as_str())
+            .collect();
         assert!(labels.contains(&"SKILLS"));
         assert!(labels.iter().any(|label| label.contains("Basic Punch")));
         assert!(labels.iter().any(|label| label.contains("[Innate]")));
         assert!(labels.iter().any(|label| label.contains("Dash")));
-        assert!(labels.iter().any(|label| label.contains("12 ticks remaining")));
+        assert!(
+            labels
+                .iter()
+                .any(|label| label.contains("12 ticks remaining"))
+        );
         assert!(!labels.iter().any(|label| label.starts_with("Skill Points")));
         assert!(!labels.iter().any(|label| label.contains("Upgrade")));
     }
@@ -9539,7 +9575,11 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-        let labels: Vec<&str> = frame.texts.iter().map(|text| text.content.0.as_str()).collect();
+        let labels: Vec<&str> = frame
+            .texts
+            .iter()
+            .map(|text| text.content.0.as_str())
+            .collect();
         assert!(labels.iter().any(|label| label.starts_with("Skill Points")));
         assert!(labels.iter().any(|label| label.starts_with("Rank")));
         assert!(labels.iter().any(|label| label.contains("Upgrade")));

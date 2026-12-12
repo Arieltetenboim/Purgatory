@@ -1,0 +1,72 @@
+# Phase 13 — Player Experience Foundation (branch evidence)
+
+Working branch: `phase13/player-experience-foundation`  
+Root `PHASE` remains `12.closeout`. This document records implemented Stage evidence on the dedicated branch. It does **not** authorize Phase 13 promotion into `DEV`/`master`.
+
+## UI bindings
+
+| Affordance | Binding / entry |
+|---|---|
+| Inventory | `I`, HUD launcher |
+| Equipment | `O`, HUD launcher |
+| Settings | HUD launcher / Settings control; Escape closes topmost window/modal |
+| Character Attributes | `C`, HUD launcher |
+| Skills | `K`, HUD launcher |
+| Login submit | Enter / Numpad Enter (parity with Login button) |
+| Settings close | Escape (topmost layer only; no reopen on same event) |
+
+## HUD and window data ownership
+
+Production surfaces bind only currently authoritative values:
+
+| Surface | Live source | Deferred / preview-only |
+|---|---|---|
+| HUD identity | Frontend selected character name | Profession, Level |
+| HUD resources | Replica local health | MP, Stamina, XP |
+| HUD world | Replica observer channel + content map display/authored id | — |
+| Attributes window | Name + HP | Profession, Level, XP, attribute points, primary/derived stats, MP/Stamina |
+| Skills window | Ability grants + equipped weapon mapping + Dash prediction cooldown | Rank, skill points, upgrade controls |
+
+Development diagnostics overlay enables fixture previews for the complete future layouts. Preview values are never presented as live gameplay state.
+
+## Transition readiness contract (13B)
+
+Fade reveal waits for a destination frame that is both logically and renderably ready:
+
+- authoritative destination address + transition epoch
+- membership / destination-ready owners already present in the transition path
+- required map/collision presentation available
+- visuals ready (background/foreground/essential textures)
+- local player destination pose present
+- camera synchronized for map transitions
+- a hidden destination frame has already been produced (`frame_ready`)
+
+Reveal is not gated by arbitrary sleeps or longer fade duration. Blocking readiness should remain diagnosable from the existing transition owner.
+
+## Channel authority (13C)
+
+- Frontend channel selection feeds production `EnterCharacter { character_id, channel }`.
+- In-game Settings uses production `ChangeChannel` (not `DevSetChannel`).
+- Server validates channel range; rejection is explicit (`ChannelChangeRejected`).
+- Durable restore map/point remains independent of the requested runtime channel.
+- No silent fallback channel; no client-only channel label spoofing.
+
+## Basic attack selection (13D)
+
+- Client requests generic `skill.basic.strike`.
+- Server resolves: no weapon → Punch/basic strike; valid weapon → mapped weapon attack; invalid weapon mapping → explicit reject (no silent Punch fallback).
+- Unarmed presentation uses dedicated `a5_punch` clip; weapon keep existing attack clip.
+
+## Persistence Impact
+
+| Stage | Data class | Owner / commit boundary | Pending | Stale / retry | Disconnect / restart | Migration |
+|---|---|---|---|---|---|---|
+| 13A | none | UI input routing only | — | — | — | none |
+| 13B | none (runtime presentation) | existing map fade / membership owner | optional asset waits intentionally excluded | stale destination packets ignored by epoch/address match | disconnect clears transition pending | none |
+| 13C | runtime membership channel; durable restore unchanged | server gameplay admission/transfer | distributed multi-process topology not introduced | rejected transfer preserves session when permitted | reconnect uses authoritative restore + requested channel rules | none (protocol bump for production channel envelopes) |
+| 13D | none new; uses existing grants/equipment | server ability authorization | attribute/combat formulas deferred | invalid weapon mapping rejects | reconnect restores grants/equipment | none |
+| 13E–13G | presentation only | client UI consumes replica/frontend/grants | progression systems deferred | character switch / screen change cancels pointer and refreshes from live sources | reconnect uses authoritative grants/HP/equipment | none |
+
+## Visual verification still required
+
+Native rendered acceptance for login/settings, transitions, channel switch, Punch animation, HUD, Attributes, and Skills remains owner-local where the automation environment cannot capture the live client safely beside an active Hub session.

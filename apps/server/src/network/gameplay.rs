@@ -1075,6 +1075,7 @@ impl GameplayTx {
         rx.await.map_err(|_| ())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn enter_restored(
         &self,
         connection_id: ConnectionId,
@@ -2751,6 +2752,7 @@ impl GameplayOwner {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn enter_restored(
         &mut self,
         connection_id: ConnectionId,
