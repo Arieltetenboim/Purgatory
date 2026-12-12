@@ -1,9 +1,11 @@
 # Phase 12 closeout requirements
 
-Status: **open**. This is the checklist for a future Phase 12 exit. It does not
-authorize advancing root `PHASE` or calling Phase 12 GREEN. Engineering closeout
-candidate: [`PHASE_12_FINAL_CLOSEOUT.md`](PHASE_12_FINAL_CLOSEOUT.md) on
-`fix/phase12-final-closeout` (`VERSION` 12.1.24); owner acceptance still required.
+Status: **open / formal exit BLOCKED**. This checklist does not authorize
+advancing root `PHASE` or calling Phase 12 GREEN. Engineering candidate:
+[`PHASE_12_FINAL_CLOSEOUT.md`](PHASE_12_FINAL_CLOSEOUT.md) on
+`fix/phase12-final-closeout` (`VERSION` 12.1.24). Harness isolation and C9
+repairs are evidenced; GUI dual-client live-path proof and explicit owner
+`PHASE` decision remain outstanding.
 
 ## Already recorded (not exit)
 

@@ -107,7 +107,7 @@ See [`PHASE_12_ENTRY.md`](PHASE_12_ENTRY.md).
 | 12A | PostgreSQL durable foundation | accepted 2026-09-29; not a Phase 12 exit |
 | 12B | Save / Load and lifecycle | accepted 2026-09-30; not a Phase 12 exit |
 | 12C | Existing item and NPC-earned state integration | accepted 2026-10-01; not a Phase 12 exit |
-| Phase 12 exit | Continuity, isolation, recovery and measured-load proof | open; partial normal-client proof recorded |
+| Phase 12 exit | Continuity, isolation, recovery and measured-load proof | open / formal exit BLOCKED; C9 candidate on `fix/phase12-final-closeout`; GUI dual-client live-path + owner `PHASE` decision still required ([`PHASE_12_FINAL_CLOSEOUT.md`](PHASE_12_FINAL_CLOSEOUT.md)) |
 
 12A is the accepted storage foundation, 12B the accepted save/load lifecycle,
 and 12C the accepted existing-gameplay integration. Normal-client reconnect,
