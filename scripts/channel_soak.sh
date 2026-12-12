@@ -16,10 +16,12 @@
 # soak and is restarted 67 s later (a killed channel generation stays live
 # for 60 s, and a restart before that is refused by design).
 #
-# Exit 0 only when the soak exited 0, the ledger (every live item's id,
-# owner, definition and quantity, plus the live/owned/ground/retired counts
-# and the owned quantity sum) is identical before and after, and no lease is
-# left. Anything else exits 1.
+# Exit 0 only when the soak exited 0, soak.json shows a real run (at least
+# one channel change, no login failures, no errors, no TransferFailed unless
+# --kill-channel, and at least one accepted equip), the ledger (every live
+# item's id, owner, definition and quantity, plus the live/owned/ground/
+# retired counts and the owned quantity sum) is non-empty and identical
+# before and after, and no lease is left. Anything else exits 1.
 #
 # Database: an initialized SCRATCH database (migrations through 0006), named
 # by the same settings as a server: PURGATORY_DATABASE_URL,
@@ -29,7 +31,8 @@
 # dev_users and item_instances and update durable_meta. The script writes
 # development logins, characters and items, so it refuses to run without
 # --scratch-database and refuses the local development database
-# (Purgatory_dev). Connection strings are never printed; psql receives its
+# (Purgatory_dev): it asks the server for current_database() on both
+# connections and refuses that name in any case. Connection strings are never printed; psql receives its
 # URL on the command line, so run this on a machine you control.
 #
 # The run directory (default target/channel-soak/<UTC time>) keeps the
@@ -84,14 +87,17 @@ SCHEMA="${PURGATORY_DATABASE_SCHEMA:-purgatory_game}"
 export PURGATORY_DATABASE_URL PURGATORY_DEPLOYMENT_ID
 export PURGATORY_DATABASE_SCHEMA="$SCHEMA"
 SQL_URL="${PURGATORY_SOAK_SQL_URL:-$PURGATORY_DATABASE_URL}"
-for url in "$PURGATORY_DATABASE_URL" "$SQL_URL"; do
-  db="${url%%\?*}"
-  db="${db##*/}"
-  db_lower="$(printf '%s' "$db" | tr '[:upper:]' '[:lower:]')"
-  [[ "$db_lower" != "purgatory_dev" ]] || die "refusing the local development database; use a scratch database"
-done
 PSQL="${PSQL:-$(command -v psql || true)}"
 [[ -x "$PSQL" ]] || die "psql not found (set PSQL)"
+# Ask the server which database each URL reaches (a URL's last path segment
+# is not reliable: libpq also takes the name from ?dbname= and the
+# environment). Both the server URL and the psql URL must be scratch.
+for url in "$PURGATORY_DATABASE_URL" "$SQL_URL"; do
+  db="$("$PSQL" "$url" -v ON_ERROR_STOP=1 -qAt -c 'SELECT current_database()')" \
+    || die "could not connect to the database to check its name"
+  db_lower="$(printf '%s' "$db" | tr '[:upper:]' '[:lower:]')"
+  [[ -n "$db_lower" && "$db_lower" != "purgatory_dev" ]] || die "refusing the local development database; use a scratch database"
+done
 command -v curl >/dev/null || die "curl not found"
 command -v python3 >/dev/null || die "python3 not found"
 
@@ -133,13 +139,13 @@ SELECT encode(item_instance_id,'hex')||' '||coalesce(encode(owner_character_id,'
 FROM item_instances WHERE state='live' ORDER BY 1;"
 COUNTS_SQL="SET search_path TO $SCHEMA;
 SELECT 'live_total', count(*) FROM item_instances WHERE state='live'
-UNION ALL SELECT 'live_owned_by_soak', count(*) FROM item_instances i JOIN characters c ON c.character_id=i.owner_character_id WHERE i.state='live' AND c.owner_login LIKE '$PREFIX.%'
+UNION ALL SELECT 'live_owned_by_soak', count(*) FROM item_instances i JOIN characters c ON c.character_id=i.owner_character_id WHERE i.state='live' AND starts_with(c.owner_login, '$PREFIX.')
 UNION ALL SELECT 'live_ground', count(*) FROM item_instances WHERE state='live' AND location_kind='ground'
 UNION ALL SELECT 'retired', count(*) FROM item_instances WHERE state='retired'
 UNION ALL SELECT 'quantity_sum_owned', coalesce(sum(quantity),0) FROM item_instances WHERE state='live' AND owner_character_id IS NOT NULL
-UNION ALL SELECT 'soak_characters', count(*) FROM characters WHERE owner_login LIKE '$PREFIX.%';"
+UNION ALL SELECT 'soak_characters', count(*) FROM characters WHERE starts_with(owner_login, '$PREFIX.');"
 LEASES_SQL="SET search_path TO $SCHEMA; SELECT count(*) FROM character_leases WHERE expires_at > now();"
-SOAK_CHARS_SQL="SET search_path TO $SCHEMA; SELECT count(*) FROM characters WHERE owner_login LIKE '$PREFIX.%';"
+SOAK_CHARS_SQL="SET search_path TO $SCHEMA; SELECT count(*) FROM characters WHERE starts_with(owner_login, '$PREFIX.');"
 LAST_BOT=$((BOTS - 1))
 PROVISION_SQL="SET search_path TO $SCHEMA;
 INSERT INTO dev_users (login)
@@ -155,7 +161,7 @@ WITH meta AS (
 ), chars AS (
   SELECT character_id, row_number() OVER (ORDER BY character_id) - 1 AS n
   FROM characters
-  WHERE owner_login LIKE '$PREFIX.%'
+  WHERE starts_with(owner_login, '$PREFIX.')
     AND NOT EXISTS (SELECT 1 FROM item_instances i WHERE i.owner_character_id = characters.character_id)
 ), rows AS (
   SELECT c.character_id, (SELECT next FROM meta) + c.n * 3 + k AS id, k
@@ -206,7 +212,16 @@ stop_world() {
   PIDS=()
   CHANNEL_PIDS=()
 }
-trap 'stop_world' EXIT
+SOAK_PID=""
+cleanup() {
+  # The soak bot first: it must not outlive the world it talks to.
+  if [[ -n "$SOAK_PID" ]]; then
+    kill "$SOAK_PID" 2>/dev/null || true
+    wait "$SOAK_PID" 2>/dev/null || true
+  fi
+  stop_world
+}
+trap 'cleanup' EXIT
 trap 'exit 130' INT TERM
 
 wait_channels_up() { # count
@@ -250,6 +265,8 @@ sql -c "$LEDGER_SQL" >"$RUN_DIR/ledger_before.txt"
 echo ">> ledger before: $(wc -l <"$RUN_DIR/ledger_before.txt" | tr -d ' ') live items"
 
 echo ">> soak: $BOTS bots, $DURATION, channels $CHANNEL_LIST"
+# A soak.json left by an earlier run in this directory must not pass for this one.
+rm -f "$RUN_DIR/soak.json"
 "${SOAK[@]}" --duration "$DURATION" --out "$RUN_DIR/soak.json" >"$RUN_DIR/soak.stdout" 2>&1 &
 SOAK_PID=$!
 if (( KILL_CHANNEL > 0 )); then
@@ -264,6 +281,7 @@ if (( KILL_CHANNEL > 0 )); then
 fi
 SOAK_EXIT=0
 wait "$SOAK_PID" || SOAK_EXIT=$?
+SOAK_PID=""
 sleep 3
 stop_world
 echo ">> world stopped; waiting for leases to clear"
@@ -272,17 +290,45 @@ wait_no_leases 90 || LEASES_CLEAR=0
 sql -c "$COUNTS_SQL" >"$RUN_DIR/counts_after.txt"
 sql -c "$LEDGER_SQL" >"$RUN_DIR/ledger_after.txt"
 
-python3 - "$RUN_DIR/soak.json" <<'PY' || echo "soak: no summary (see $RUN_DIR/soak.stdout)"
-import json, sys
-s = json.load(open(sys.argv[1]))
-t = s["transfer_ms"]
-print(f"soak: {s['transfers']} transfers of {s['change_requests']} requests; "
-      f"transfer p50 {t['p50']} ms p95 {t['p95']} ms p99 {t['p99']} ms max {t['max']} ms; "
-      f"equips accepted {s['equip_accepted']}; refused {s['refused']}; "
-      f"TransferFailed {s['transfer_failed_disconnects']}; recoveries {s['recoveries']}; errors {s['errors']}")
-PY
-
 FAIL=0
+# The soak binary exits 0 even with login failures, errors or no transfers at
+# all, so soak.json decides. The summary exits 1 on any failure; a missing or
+# unreadable soak.json fails the run too.
+LEDGER_ITEMS_BEFORE="$(wc -l <"$RUN_DIR/ledger_before.txt" | tr -d ' ')"
+python3 - "$RUN_DIR/soak.json" "$KILL_CHANNEL" "$LEDGER_ITEMS_BEFORE" <<'PY' || { echo "SOAK RESULT CHECK FAILED"; FAIL=1; }
+import json, sys
+
+path, kill_channel, ledger_items = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+try:
+    s = json.load(open(path))
+    t = s["transfer_ms"]
+    errors = sum(s["errors"].values())
+    print(f"soak: {s['transfers']} transfers of {s['change_requests']} requests; "
+          f"transfer p50 {t['p50']} ms p95 {t['p95']} ms p99 {t['p99']} ms max {t['max']} ms; "
+          f"equips accepted {s['equip_accepted']}; refused {s['refused']}; "
+          f"TransferFailed {s['transfer_failed_disconnects']}; recoveries {s['recoveries']}; "
+          f"login failures {s['login_failures']}; errors {errors}")
+except (OSError, ValueError, KeyError, TypeError, AttributeError) as err:
+    print(f"soak: no usable summary in {path}: {err!r} (see soak.stdout)")
+    sys.exit(1)
+
+problems = []
+if s["transfers"] == 0:
+    problems.append("no channel change completed")
+if s["login_failures"] != 0:
+    problems.append(f"{s['login_failures']} login failures")
+if errors != 0:
+    problems.append(f"errors {s['errors']}")
+if kill_channel == 0 and s["transfer_failed_disconnects"] != 0:
+    problems.append(f"{s['transfer_failed_disconnects']} TransferFailed disconnects")
+if s["equip_accepted"] == 0:
+    problems.append("no equip was accepted (the item ledger saw no item traffic)")
+if ledger_items == 0:
+    problems.append("the ledger before the soak is empty (no live items)")
+for problem in problems:
+    print(f"SOAK CHECK: {problem}")
+sys.exit(1 if problems else 0)
+PY
 if ! diff -u "$RUN_DIR/ledger_before.txt" "$RUN_DIR/ledger_after.txt" >"$RUN_DIR/ledger.diff"; then
   echo "LEDGER CHANGED: see $RUN_DIR/ledger.diff"
   FAIL=1

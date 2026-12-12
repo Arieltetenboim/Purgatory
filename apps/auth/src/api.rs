@@ -118,10 +118,14 @@ const CHANNEL_LIST_CACHE: Duration = Duration::from_secs(1);
 /// At most one "World Director unavailable" warning per this interval.
 const DIRECTOR_WARN_INTERVAL: Duration = Duration::from_secs(60);
 
-/// Warning state of the Director link: when the last warning was logged.
+/// Warning state of the Director link: when the last warning was logged
+/// (kept across a recovery, so a link that flaps still warns at most once per
+/// interval), whether the last answer was a failure, and how many failures
+/// went unlogged since the last warning.
 #[derive(Default)]
 struct DirectorWarn {
     last: Option<std::time::Instant>,
+    down: bool,
     suppressed: u64,
 }
 
@@ -193,14 +197,16 @@ impl ChannelSource {
 
     fn note_director_ok(&self) {
         let mut warn = self.warn.lock().unwrap_or_else(|err| err.into_inner());
-        if warn.last.take().is_some() {
+        if std::mem::take(&mut warn.down) {
+            // `last` and `suppressed` stay: the next failure is rate limited
+            // from the last warning and reports what went unlogged since.
             tracing::info!(target: "purgatory_auth", "World Director reachable again");
         }
-        warn.suppressed = 0;
     }
 
     fn note_director_failed(&self, err: &purgatory_world_link::LinkError) {
         let mut warn = self.warn.lock().unwrap_or_else(|err| err.into_inner());
+        warn.down = true;
         let due = warn
             .last
             .is_none_or(|at| at.elapsed() >= DIRECTOR_WARN_INTERVAL);
@@ -1311,6 +1317,38 @@ mod tests {
         let warn = source.warn.lock().unwrap();
         assert!(warn.last.is_some(), "the failure was reported once");
         assert_eq!(warn.suppressed, 0, "later calls were served from the cache");
+    }
+
+    #[test]
+    fn a_flapping_director_warns_at_most_once_per_interval() {
+        let source = ChannelSource::fixed(Vec::new());
+        let err = purgatory_world_link::LinkError::Unavailable("down".to_string());
+        source.note_director_failed(&err);
+        let first = {
+            let warn = source.warn.lock().unwrap();
+            assert!(warn.down);
+            assert_eq!(warn.suppressed, 0);
+            warn.last.expect("the first failure warns")
+        };
+        // Recovery keeps the time of the last warning, and clears the flag.
+        source.note_director_ok();
+        {
+            let warn = source.warn.lock().unwrap();
+            assert!(!warn.down);
+            assert_eq!(warn.last, Some(first), "recovery must not reset the limit");
+        }
+        // The next failures, within the interval, are counted and not logged.
+        source.note_director_failed(&err);
+        source.note_director_ok();
+        source.note_director_failed(&err);
+        let warn = source.warn.lock().unwrap();
+        assert!(warn.down);
+        assert_eq!(
+            warn.last,
+            Some(first),
+            "no second warning inside the interval"
+        );
+        assert_eq!(warn.suppressed, 2);
     }
 
     #[tokio::test]

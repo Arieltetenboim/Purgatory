@@ -575,6 +575,19 @@ macOS (Darwin 27), cargo 1.100.1, PostgreSQL 18 (Homebrew) scratch cluster, 2026
   453 channel changes of 453 requests, 0 refused, 0 `TransferFailed`, 0 errors, 2470 equips accepted. Transfer p50 21.2 ms, p95 25.3 ms, p99 55.2 ms, max 90.5 ms. Item ledger: 54 live items before and after, identical (each live item's id, owner, definition and quantity, plus the live, owned, ground and retired counts), 0 leases left: **0 items duplicated or lost**.
 - **The script's first run tested stale binaries.** Its build step was one `cargo build -p purgatory-server -p purgatory-world-director -p purgatory-bot-client --bin purgatory-channel-soak`; the `--bin` filter applies to every package, so only the soak bot was rebuilt and the run used the server and Director built the night before (it passed, but proves nothing about these fixes). The script now builds in two commands. The run above rebuilt all three binaries, and the server binary contains the new heartbeat-stop message.
 
+### Soak script and Director warning follow-ups (2026-12-12)
+
+| Review item | Fix | Where |
+| --- | --- | --- |
+| MAJOR: the soak script could pass vacuously (the soak binary exits 0 with login failures, errors or no transfers) | After the soak, a Python check reads `soak.json` and fails the run when `transfers` is 0, `login_failures` or `errors` is non-zero, `transfer_failed_disconnects` is non-zero outside `--kill-channel` runs, `equip_accepted` is 0, the ledger before the soak is empty, or `soak.json` is missing or unreadable. A `soak.json` left in a reused run directory is deleted before the soak. | `scripts/channel_soak.sh` |
+| `Purgatory_dev` guard read only the URL's last path segment | Asks the server (`SELECT current_database()`, for the server URL and the psql URL) and refuses `Purgatory_dev` in any case; a URL that cannot be queried is refused. | `scripts/channel_soak.sh` |
+| `LIKE '<prefix>.%'` treated `_` in the prefix as a wildcard | `starts_with(owner_login, '<prefix>.')`. | `scripts/channel_soak.sh` |
+| The soak bot outlived an interrupted script | The EXIT trap kills and waits for the soak process before stopping the world. | `scripts/channel_soak.sh` |
+| Director warning limit reset on recovery | `DirectorWarn` keeps `last` and `suppressed` across a recovery and has a `down` flag for the one "reachable again" line, so a flapping Director warns at most once a minute. Test: `a_flapping_director_warns_at_most_once_per_interval`. | `apps/auth/src/api.rs` |
+| Review document status | One-line dated status note at the top. | `docs/PURGATORY_REVIEW_2026-12-11.md` |
+
+Checked (2026-12-12, throwaway database `purgatory_soakfix_20261212`, dropped afterwards; bootstrapped to `purgatory_game`, so this was the first run of the warm-up and seeding steps from an empty database): a 120 s run through the changed script passed (298 transfers of 298, 1639 equips accepted, 0 login failures, 0 errors, 54 live items before and after, 0 leases left). A run with `--hold-min 60s --hold-max 60s --duration 15s` (no channel change can complete) now exits 1 with "no channel change completed"; before, it would have passed. A URL carrying `?dbname=Purgatory_dev` is refused by the new guard. SIGTERM mid-soak exits 130 and leaves no process. `cargo test -p purgatory-auth` 46 passed; clippy on `purgatory-auth` with `-D warnings` clean; `./scripts/check.sh` exit 0 (3333 passed, 0 failed, 119 ignored). Not run: `--kill-channel` with the new checks (a chaos run may report login failures or errors that now fail it).
+
 ### Unverified
 
 - The 1 h soak is still not run (this run was 3 min).

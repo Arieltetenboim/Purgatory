@@ -1,5 +1,7 @@
 # PURGATORY: multi-aspect review
 
+> Status 2026-12-12: some of these findings have since been addressed on `feat/mmo-overhaul`; `docs/MMO_OVERHAUL_PROGRESS.md` says which.
+
 **Repo:** github.com/Arieltetenboim/Purgatory, branch `DEV` @ `9d97763` (VERSION 12.1.15, PHASE 12.12C, protocol v35 in code)
 **Date:** 2026-12-11
 **Method:** 7 independent read-only agent runs. They were security, correctness (bugbot), architecture/gates/docs, product, design, performance and macOS compatibility, after a scoping pass. An independent fact-check then re-read every top-priority claim against the code; this version includes its corrections. The review itself was static. Afterwards, a Rust toolchain was installed and the gate run on macOS, which confirmed #7 and found #7b. Findings cite `file:line` on `DEV` @ `9d97763`. The "Found by" IDs (F1, H2, …) refer to the individual run reports.
