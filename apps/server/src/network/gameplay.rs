@@ -2491,6 +2491,28 @@ impl GameplayOwner {
         })
     }
 
+    fn resolve_requested_ability_id(
+        &self,
+        actor: EntityId,
+        requested_ability_id: ContentId,
+    ) -> Result<ContentId, AbilityCommandReject> {
+        if requested_ability_id != live_basic_strike_id() {
+            return Ok(requested_ability_id);
+        }
+        let Some(weapon_definition) = self.world.equipment_slot(actor, EquipmentSlot::Weapon)
+        else {
+            return Ok(requested_ability_id);
+        };
+        let Some(weapon_ability_id) = purgatory_common::weapon_basic_attack(weapon_definition)
+        else {
+            eprintln!(
+                "13D_PUNCH basic attack mapping missing actor={actor} weapon={weapon_definition}"
+            );
+            return Err(AbilityCommandReject::UnknownAbility);
+        };
+        Ok(weapon_ability_id)
+    }
+
     fn control_ended(channel_expired: bool, binding: &PlayerBinding) -> bool {
         channel_expired
             || binding.authority_lost
@@ -4205,15 +4227,34 @@ impl GameplayOwner {
         let last_received = binding.input.last_received_seq.unwrap_or(0);
         let next_input = last_received.saturating_add(1);
         let pending_full = binding.pending_abilities.len() >= 8;
-        let duplicate_pending_ability = binding
-            .pending_abilities
-            .iter()
-            .any(|pending| pending.ability_id == request.ability_id);
+        let interact_tx = binding.interact.clone();
+        let actor = binding.entity;
+        let resolved_ability_id = match self.resolve_requested_ability_id(actor, request.ability_id)
+        {
+            Ok(id) => id,
+            Err(reason) => {
+                let event = ServerAbility::Rejected {
+                    seq: request.seq,
+                    reason,
+                };
+                if let Some(binding) = self.bindings.get_mut(&connection_id) {
+                    binding.last_ability_seq = Some(request.seq);
+                    binding.last_ability_result = Some(event);
+                }
+                Self::send_ability_result(interact_tx.as_ref(), event);
+                return;
+            }
+        };
+        let duplicate_pending_ability = binding.pending_abilities.iter().any(|pending| {
+            self.resolve_requested_ability_id(actor, pending.ability_id)
+                .ok()
+                .unwrap_or(pending.ability_id)
+                == resolved_ability_id
+        });
         let dash_pending = binding
             .pending_abilities
             .iter()
             .any(|pending| pending.ability_id == live_dash_id());
-        let actor = binding.entity;
         let dash_action_active = self.world.active_action(actor).is_some_and(|action| {
             matches!(
                 action.kind,
@@ -4234,7 +4275,7 @@ impl GameplayOwner {
         {
             Some(AbilityCommandReject::Busy)
         } else {
-            match self.registry.ability_by_id(request.ability_id) {
+            match self.registry.ability_by_id(resolved_ability_id) {
                 None => Some(AbilityCommandReject::UnknownAbility),
                 Some(def) if !self.world.ability_granted(actor, def.id) => {
                     Some(AbilityCommandReject::NotGranted)
@@ -4478,9 +4519,10 @@ impl GameplayOwner {
                 return Err(AbilityCommandReject::StateBlocked);
             }
         };
+        let resolved_ability_id = self.resolve_requested_ability_id(actor, request.ability_id)?;
         let def = self
             .registry
-            .ability_by_id(request.ability_id)
+            .ability_by_id(resolved_ability_id)
             .cloned()
             .ok_or(AbilityCommandReject::UnknownAbility)?;
         if !self.world.ability_granted(actor, def.id) {
@@ -11465,6 +11507,88 @@ mod tests {
             definition.movement_speed
         );
         assert!(!owner.world().ability_granted(creature, basic_strike_id()));
+    }
+
+    #[test]
+    fn basic_attack_resolves_to_weapon_override_and_back_to_punch() {
+        let mut owner = GameplayOwner::new();
+        let id = ConnectionId::from_raw(1);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        owner.attach(id);
+        owner.bindings.get_mut(&id).unwrap().interact = Some(tx);
+        let actor = owner.entity_of(id).unwrap();
+
+        activate_strike(&mut owner, id, 1, None);
+        assert_eq!(recv_ability(&mut rx), ServerAbility::Accepted { seq: 1 });
+        assert_eq!(
+            owner.world().active_action(actor).unwrap().kind,
+            ActionKind::Ability {
+                id: basic_strike_id()
+            }
+        );
+        tick_ability(&mut owner, 16);
+
+        let sword = owned_debug_sword(&mut owner, actor);
+        owner
+            .world_mut()
+            .equip_item(actor, sword, EquipmentSlot::Weapon)
+            .expect("equip practice sword");
+        assert!(
+            owner
+                .world()
+                .ability_granted(actor, purgatory_common::ABILITY_PRACTICE_SWORD_STRIKE)
+        );
+
+        activate_strike(&mut owner, id, 2, None);
+        assert_eq!(recv_ability(&mut rx), ServerAbility::Accepted { seq: 2 });
+        assert_eq!(
+            owner.world().active_action(actor).unwrap().kind,
+            ActionKind::Ability {
+                id: purgatory_common::ABILITY_PRACTICE_SWORD_STRIKE
+            }
+        );
+        tick_ability(&mut owner, 16);
+
+        owner
+            .world_mut()
+            .unequip_item(actor, EquipmentSlot::Weapon)
+            .expect("unequip practice sword");
+        activate_strike(&mut owner, id, 3, None);
+        assert_eq!(recv_ability(&mut rx), ServerAbility::Accepted { seq: 3 });
+        assert_eq!(
+            owner.world().active_action(actor).unwrap().kind,
+            ActionKind::Ability {
+                id: basic_strike_id()
+            }
+        );
+    }
+
+    #[test]
+    fn invalid_weapon_basic_attack_mapping_rejects_without_punch_fallback() {
+        let mut owner = GameplayOwner::new();
+        let id = ConnectionId::from_raw(1);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        owner.attach(id);
+        owner.bindings.get_mut(&id).unwrap().interact = Some(tx);
+        let actor = owner.entity_of(id).unwrap();
+        assert!(owner.world_mut().set_equipment_slot(
+            actor,
+            EquipmentSlot::Weapon,
+            Some(purgatory_common::ITEM_TUNIC),
+        ));
+
+        activate_strike(&mut owner, id, 1, None);
+        assert_eq!(
+            recv_ability(&mut rx),
+            ServerAbility::Rejected {
+                seq: 1,
+                reason: AbilityCommandReject::UnknownAbility,
+            }
+        );
+        assert!(
+            owner.world().active_action(actor).is_none(),
+            "broken weapon mapping must not fall back to Punch"
+        );
     }
 
     #[test]

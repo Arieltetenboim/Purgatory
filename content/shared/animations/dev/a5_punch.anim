@@ -1,0 +1,53 @@
+schema_version 1
+duration 0.40
+loop Once
+
+track torso
+rot 0.00 0.00 Linear
+rot 0.08 0.04 Linear
+rot 0.20 0.18 Linear
+rot 0.30 0.10 Linear
+rot 0.40 0.02 Linear
+endtrack
+
+track head
+rot 0.00 0.00 Linear
+rot 0.08 -0.03 Linear
+rot 0.20 -0.08 Linear
+rot 0.30 -0.05 Linear
+rot 0.40 -0.02 Linear
+endtrack
+
+track upper_arm_front
+rot 0.00 0.10 Linear
+rot 0.08 -0.14 Linear
+rot 0.20 1.18 Linear
+rot 0.30 1.30 Linear
+rot 0.40 0.22 Linear
+endtrack
+
+track lower_arm_front
+rot 0.00 0.62 Linear
+rot 0.08 0.92 Linear
+rot 0.20 0.26 Linear
+rot 0.30 0.18 Linear
+rot 0.40 0.66 Linear
+endtrack
+
+track upper_arm_back
+rot 0.00 -0.04 Linear
+rot 0.08 -0.10 Linear
+rot 0.20 -0.42 Linear
+rot 0.30 -0.30 Linear
+rot 0.40 -0.10 Linear
+endtrack
+
+track lower_arm_back
+rot 0.00 0.58 Linear
+rot 0.20 0.98 Linear
+rot 0.30 0.90 Linear
+rot 0.40 0.62 Linear
+endtrack
+
+markers
+endmarkers

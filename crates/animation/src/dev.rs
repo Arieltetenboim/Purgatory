@@ -41,6 +41,10 @@ const A5_ATTACK_ASSET: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../content/shared/animations/dev/a5_attack.anim"
 ));
+const A5_PUNCH_ASSET: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../content/shared/animations/dev/a5_punch.anim"
+));
 const A5_HURT_ASSET: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../content/shared/animations/dev/a5_hurt.anim"
@@ -73,6 +77,8 @@ pub const A4_TRANSITION_DURATION: f32 = 0.10;
 
 /// Duration of the A5 debug Attack one-shot (seconds).
 pub const A5_ATTACK_CLIP_DURATION: f32 = 0.40;
+/// Duration of the unarmed A5 Punch one-shot (seconds).
+pub const A5_PUNCH_CLIP_DURATION: f32 = 0.40;
 
 /// Duration of the A5 debug Hurt one-shot (seconds).
 pub const A5_HURT_CLIP_DURATION: f32 = 0.35;
@@ -211,6 +217,22 @@ pub fn a5_attack_clip() -> &'static AnimationClip {
             .unwrap_or_else(|err| {
                 eprintln!("A5 attack asset invalid: {err}; falling back to bind/no-animation");
                 bind_rotation_noop_clip(def, A5_ATTACK_CLIP_DURATION, LoopPolicy::Once)
+            })
+    })
+}
+
+/// A5 unarmed Punch: short anticipation, forward extension, guarded off-arm,
+/// and controlled recovery. Authored for Facing::Right.
+#[must_use]
+pub fn a5_punch_clip() -> &'static AnimationClip {
+    static CLIP: OnceLock<AnimationClip> = OnceLock::new();
+    CLIP.get_or_init(|| {
+        let def = humanoid_v0();
+        parse_animation_asset_v1("a5_punch.anim", A5_PUNCH_ASSET, def)
+            .map(|asset| asset.clip)
+            .unwrap_or_else(|err| {
+                eprintln!("A5 punch asset invalid: {err}; falling back to bind/no-animation");
+                bind_rotation_noop_clip(def, A5_PUNCH_CLIP_DURATION, LoopPolicy::Once)
             })
     })
 }

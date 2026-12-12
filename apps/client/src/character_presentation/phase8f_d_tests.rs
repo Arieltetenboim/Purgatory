@@ -7,7 +7,7 @@ use purgatory_simulation::EquipmentSlot;
 use purgatory_skeleton::PELVIS;
 
 use super::adapters::{apply_climb_back_overlay, from_local, from_remote};
-use super::collection::clip_for_playback_activity;
+use super::collection::{clip_for_activity_and_equipment, clip_for_playback_activity};
 use super::debug_visual::presentation_debug_quads;
 use super::draw_order::{BasePiece, PlannedKind, plan_character_draw};
 use super::state::{EquipmentView, Facing, PresentationActivity, PresentationView};
@@ -98,6 +98,29 @@ fn climb_back_selects_climb_back_clip_not_idle() {
     assert_eq!(
         clip_for_playback_activity(PresentationActivity::Dash) as *const _,
         purgatory_animation::dash_clip() as *const _
+    );
+}
+
+#[test]
+fn attack_clip_switches_between_unarmed_punch_and_weapon_swing() {
+    assert_eq!(
+        clip_for_activity_and_equipment(PresentationActivity::Attack, EquipmentView::Absent)
+            as *const _,
+        purgatory_animation::a5_punch_clip() as *const _
+    );
+    assert_eq!(
+        clip_for_activity_and_equipment(
+            PresentationActivity::Attack,
+            EquipmentView::empty_present()
+        ) as *const _,
+        purgatory_animation::a5_punch_clip() as *const _
+    );
+    assert_eq!(
+        clip_for_activity_and_equipment(
+            PresentationActivity::Attack,
+            present_slots(&[(EquipmentSlot::Weapon, cid("equipment.debug.practice_sword"))]),
+        ) as *const _,
+        purgatory_animation::a5_attack_clip() as *const _
     );
 }
 

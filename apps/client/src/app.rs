@@ -344,6 +344,7 @@ struct ClientApp {
     equipment_window: EquipmentWindow,
     settings_window: SettingsWindow,
     pending_channel_change: Option<u32>,
+    pending_basic_attack_seq: Option<u32>,
     settings_launcher: SettingsLauncher,
     normal_window_order: Vec<NormalWindowKind>,
     pointer_window: Option<NormalWindowKind>,
@@ -636,6 +637,7 @@ impl ClientApp {
             equipment_window: EquipmentWindow::default(),
             settings_window: SettingsWindow::default(),
             pending_channel_change: None,
+            pending_basic_attack_seq: None,
             settings_launcher: SettingsLauncher::default(),
             normal_window_order: vec![
                 NormalWindowKind::Inventory,
@@ -950,6 +952,40 @@ impl ClientApp {
             }
             if active_attempt
                 && let crate::network::state::NetworkEvent::Ability { event, .. } = &event
+            {
+                let basic_attack_rejected = matches!(
+                    *event,
+                    purgatory_protocol::ServerAbility::Rejected { seq, reason }
+                        if self.pending_basic_attack_seq == Some(seq)
+                            && matches!(
+                                reason,
+                                purgatory_protocol::AbilityCommandReject::UnknownAbility
+                                    | purgatory_protocol::AbilityCommandReject::NotGranted
+                            )
+                );
+                if basic_attack_rejected {
+                    self.message_dialog.open(MessageDialogRequest {
+                        id: 13_000_401,
+                        title: "Basic Attack Unavailable".to_string(),
+                        body: "The equipped weapon could not provide a valid basic attack. Remove the weapon or reconnect.".to_string(),
+                        buttons: vec![DialogButton::new("OK", DialogAction::Confirm)],
+                        default_action: Some(DialogAction::Confirm),
+                        cancel_action: Some(DialogAction::Confirm),
+                        dismissible: true,
+                    });
+                }
+                match *event {
+                    purgatory_protocol::ServerAbility::Accepted { seq }
+                    | purgatory_protocol::ServerAbility::Rejected { seq, .. }
+                        if self.pending_basic_attack_seq == Some(seq) =>
+                    {
+                        self.pending_basic_attack_seq = None;
+                    }
+                    _ => {}
+                }
+            }
+            if active_attempt
+                && let crate::network::state::NetworkEvent::Ability { event, .. } = &event
                 && let purgatory_protocol::ServerAbility::Rejected { seq, .. } = *event
                 && self.prediction.reject_predicted_ability(
                     seq,
@@ -1033,6 +1069,7 @@ impl ClientApp {
         self.inventory_window.cancel_pointer_interaction();
         self.equipment_window.cancel_pointer_interaction();
         self.last_item_click = None;
+        self.pending_basic_attack_seq = None;
         if self.lifecycle.screen() != ClientScreen::Game {
             self.pending_channel_change = None;
             self.close_all_normal_windows();
@@ -2466,7 +2503,9 @@ impl ClientApp {
         }
         let requested = [
             (dash_requested, "skill.movement.dash"),
-            (strike_requested, "skill.debug.practice_sword_strike"),
+            // The client issues one generic basic-attack request; the server
+            // resolves unarmed Punch versus the equipped weapon attack.
+            (strike_requested, "skill.basic.strike"),
         ];
         let mut selected = None;
         for (pressed, authored) in requested {
@@ -2530,6 +2569,9 @@ impl ClientApp {
             ability_id,
             selected: None,
         };
+        if authored == "skill.basic.strike" {
+            self.pending_basic_attack_seq = Some(seq);
+        }
 
         // Predict Dash before enqueueing so a local precondition failure does
         // not create a request that can only come back as a corrective reject.
@@ -2561,6 +2603,9 @@ impl ClientApp {
             .try_send_input_with_ability(command, request)
         {
             eprintln!("9C_ABILITY paired input send failed seq={seq}");
+            if authored == "skill.basic.strike" {
+                self.pending_basic_attack_seq = None;
+            }
             if authored == "skill.movement.dash" {
                 let _ = self.prediction.reject_predicted_ability(
                     seq,
