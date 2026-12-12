@@ -7,7 +7,6 @@ use egui_wgpu::{Renderer as EguiRenderer, RendererOptions, ScreenDescriptor};
 use egui_winit::State;
 use purgatory_common::ContentId;
 use purgatory_content::ContentRegistry;
-use purgatory_protocol::ReplicatedHealth;
 use winit::event::{ElementState, KeyEvent, WindowEvent};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::Window;
@@ -206,18 +205,14 @@ impl DebugOverlay {
         draw_debug_window(ctx, frame, visible, tab, ui_state, resources, actions);
     }
 
-    /// Diagnostic egui frame and existing gameplay HUD.
+    /// Diagnostic egui frame. Player health belongs on the production HUD, not here.
     pub fn submit_frame(
         &mut self,
         window: &Window,
         pass: OverlayPass<'_>,
         frame: &DiagnosticsFrame,
-        gameplay_health: Option<ReplicatedHealth>,
     ) -> (Vec<wgpu::CommandBuffer>, Vec<DebugCommand>) {
-        if !self.visible
-            && !has_persistent_dev_warnings(&self.ui)
-            && !self.ui.center_toast_live()
-            && gameplay_health.is_none()
+        if !self.visible && !has_persistent_dev_warnings(&self.ui) && !self.ui.center_toast_live()
         {
             return (Vec::new(), Vec::new());
         }
@@ -236,9 +231,6 @@ impl DebugOverlay {
         let npc_spawn_options = &self.npc_spawn_options;
         let monster_spawn_options = &self.monster_spawn_options;
         let mut full_output = self.ctx.run_ui(raw_input, |egui_ctx| {
-            if let Some(health) = gameplay_health {
-                draw_gameplay_hud(egui_ctx, health, &mut actions);
-            }
             if visible {
                 Self::paint(
                     egui_ctx,
@@ -320,38 +312,6 @@ impl DebugOverlay {
 
         (extra, actions)
     }
-}
-
-fn draw_gameplay_hud(
-    ctx: &Context,
-    health: purgatory_protocol::ReplicatedHealth,
-    _actions: &mut Vec<DebugCommand>,
-) {
-    egui::Area::new(egui::Id::new("purgatory-gameplay-hud"))
-        .anchor(egui::Align2::LEFT_TOP, [16.0, 16.0])
-        .order(egui::Order::Foreground)
-        .show(ctx, |ui| {
-            egui::Frame::new()
-                .fill(egui::Color32::from_rgba_unmultiplied(10, 12, 16, 220))
-                .inner_margin(egui::Margin::symmetric(10, 8))
-                .show(ui, |ui| {
-                    ui.label(format!(
-                        "Health: {:.0} / {:.0}",
-                        health.current.max(0.0),
-                        health.max.max(0.0)
-                    ));
-                    let fraction = if health.max > 0.0 {
-                        (health.current / health.max).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    ui.add(
-                        egui::ProgressBar::new(fraction)
-                            .desired_width(180.0)
-                            .fill(egui::Color32::from_rgb(70, 190, 95)),
-                    );
-                });
-        });
 }
 
 #[must_use]

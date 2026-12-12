@@ -4633,12 +4633,7 @@ impl ClientApp {
                         let Some(overlay) = overlay else {
                             return Vec::new();
                         };
-                        let (extras, commands) = overlay.submit_frame(
-                            &window,
-                            pass,
-                            &frame,
-                            self.replica.local_entity().and_then(|entity| entity.health),
-                        );
+                        let (extras, commands) = overlay.submit_frame(&window, pass, &frame);
                         actions = commands;
                         extras
                     },
