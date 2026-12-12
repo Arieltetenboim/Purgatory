@@ -70,9 +70,11 @@ impl GameplayHudAssets {
     }
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct GameplayHud {
     pressed: Option<GameplayHudAction>,
+    hp_meter: ResourceMeterAnimator,
+    hp_identity: Option<String>,
 }
 
 pub(crate) struct GameplayHudFrame {
@@ -82,6 +84,30 @@ pub(crate) struct GameplayHudFrame {
 }
 
 impl GameplayHud {
+    pub(crate) fn tick_hp(
+        &mut self,
+        character_name: Option<&str>,
+        health: Option<(f32, f32)>,
+        dt: Duration,
+    ) {
+        let identity = character_name.map(str::to_owned);
+        if identity != self.hp_identity {
+            self.hp_identity = identity;
+            match health {
+                Some((current, max)) => self.hp_meter.reset(current, max),
+                None => self.hp_meter.clear(),
+            }
+            return;
+        }
+        match health {
+            Some((current, max)) => {
+                self.hp_meter.set_authoritative(current, max);
+                self.hp_meter.tick(dt);
+            }
+            None => self.hp_meter.clear(),
+        }
+    }
+
     pub(crate) fn frame(
         &self,
         assets: &GameplayHudAssets,
@@ -203,15 +229,24 @@ impl GameplayHud {
         let mut meter_y = (meters.min[1] + (meters.height() - meter_total_height).max(0.0) * 0.5)
             .max(meters.min[1]);
         if let Some((current, max)) = live.health {
+            let visual = self
+                .hp_meter
+                .numeric()
+                .map(|_| self.hp_meter.visual_current())
+                .unwrap_or(current);
+            let trail = self.hp_meter.trail_current();
             hud_meter(
                 &mut skin_quads,
                 &mut texts,
                 &assets.status_track,
                 &assets.status_hp,
                 None,
+                Some([0.85, 0.55, 0.28, 0.85]),
                 "HP",
                 current,
                 max,
+                visual,
+                trail,
                 meters.min[0],
                 meter_y,
                 meters.width(),
@@ -227,9 +262,12 @@ impl GameplayHud {
                 &assets.status_track,
                 &assets.status_mp,
                 None,
+                None,
                 "MP",
                 preview.mp.0,
                 preview.mp.1,
+                preview.mp.0,
+                None,
                 meters.min[0],
                 meter_y,
                 meters.width(),
@@ -243,9 +281,12 @@ impl GameplayHud {
                 &assets.status_track,
                 &assets.status_exp,
                 None,
+                None,
                 "XP",
                 preview.xp.0 as f32,
                 preview.xp.1 as f32,
+                preview.xp.0 as f32,
+                None,
                 meters.min[0],
                 meter_y,
                 meters.width(),
@@ -422,10 +463,13 @@ fn hud_meter(
     texts: &mut Vec<TextBlock>,
     track: &UiV2NineSlice,
     fill: &UiV2NineSlice,
-    tint: Option<[f32; 4]>,
+    fill_tint: Option<[f32; 4]>,
+    trail_tint: Option<[f32; 4]>,
     label: &str,
-    current: f32,
+    numeric_current: f32,
     max: f32,
+    visual_current: f32,
+    trail_current: Option<f32>,
     x: f32,
     y: f32,
     width: f32,
@@ -448,7 +492,29 @@ fn hud_meter(
         track.slice_ltrb,
         HUD_TRACK_BORDER_UNITS,
     )?);
-    if let Some(fill_bounds) = hud_meter_fill_bounds(track_bounds, current, max) {
+    if let Some(trail) = trail_current
+        && let Some(trail_bounds) = hud_meter_fill_bounds(track_bounds, trail, max)
+    {
+        let mut trail_quads = compose_nine_slice_with_borders(
+            trail_bounds.min,
+            [
+                trail_bounds.width() / pixels_per_unit,
+                trail_bounds.height() / pixels_per_unit,
+            ],
+            pixels_per_unit,
+            fill.texture,
+            fill.size_px,
+            fill.slice_ltrb,
+            HUD_FILL_BORDER_UNITS,
+        )?;
+        if let Some(tint) = trail_tint {
+            for quad in &mut trail_quads {
+                quad.tint = tint;
+            }
+        }
+        skin_quads.extend(trail_quads);
+    }
+    if let Some(fill_bounds) = hud_meter_fill_bounds(track_bounds, visual_current, max) {
         let mut fill_quads = compose_nine_slice_with_borders(
             fill_bounds.min,
             [
@@ -461,14 +527,14 @@ fn hud_meter(
             fill.slice_ltrb,
             HUD_FILL_BORDER_UNITS,
         )?;
-        if let Some(tint) = tint {
+        if let Some(tint) = fill_tint {
             for quad in &mut fill_quads {
                 quad.tint = tint;
             }
         }
         skin_quads.extend(fill_quads);
     }
-    let value = hud_meter_value_text(label, current, max);
+    let value = hud_meter_value_text(label, numeric_current, max);
     texts.push(settings_text(
         &value,
         HUD_SMALL_FONT_SIZE_UNITS,

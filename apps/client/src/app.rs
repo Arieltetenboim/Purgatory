@@ -4398,6 +4398,15 @@ impl ClientApp {
                 .ok()
                 .flatten();
             if self.lifecycle.screen() == ClientScreen::Game {
+                let (hp_name, hp_health) = {
+                    let live = self.gameplay_hud_live_data();
+                    (live.character_name.map(str::to_owned), live.health)
+                };
+                self.gameplay_hud.tick_hp(
+                    hp_name.as_deref(),
+                    hp_health,
+                    Duration::from_secs_f32(frame_dt.max(0.0)),
+                );
                 let hud_live = self.gameplay_hud_live_data();
                 #[cfg(feature = "dev-diagnostics")]
                 let hud_preview = self.gameplay_hud_preview_data();

@@ -1,6 +1,7 @@
 //! Authored panel/window chrome and the local production-UI proof.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use purgatory_common::{ContentId, ItemInstanceId};
 use purgatory_content::{ContentRegistry, ItemCategory};
@@ -31,6 +32,8 @@ use crate::ui_v2::{
 include!("chrome.rs");
 include!("shared.rs");
 include!("settings.rs");
+mod resource_meter;
+use resource_meter::ResourceMeterAnimator;
 include!("hud.rs");
 include!("attributes.rs");
 include!("skills.rs");
