@@ -43,6 +43,7 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 wgpu = "30.0.1"
 winit = "0.30.13"
+arboard = "3.7"
 
 [build-dependencies]
 purgatory-content = { path = "../../crates/content", features = ["map-authoring"] }

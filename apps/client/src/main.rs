@@ -29,6 +29,7 @@ mod map_presentation;
 mod network;
 mod npc_presentation;
 mod platform;
+mod platform_clipboard;
 mod practice_sword;
 mod prediction;
 mod renderer;
@@ -41,6 +42,7 @@ mod ui_debug;
 mod ui_dialog;
 mod ui_panel;
 mod ui_runtime;
+mod ui_textbox;
 mod ui_v2;
 
 use tracing_subscriber::EnvFilter;

@@ -474,13 +474,28 @@ impl ClientApp {
             .map_err(|error| format!("PURGATORY turn animation error: {error}"))?;
         let logo = crate::assets::ClientAssetLoader::new(&mut asset_runtime)
             .load_png("frontend.logo", "frontend/LOGO.png")?;
-        let image = &asset_runtime
-            .resource(logo)
-            .ok_or("frontend.logo: registered texture missing")?
-            .image;
+        let logo_aspect = {
+            let image = &asset_runtime
+                .resource(logo)
+                .ok_or("frontend.logo: registered texture missing")?
+                .image;
+            image.width() as f32 / image.height() as f32
+        };
+        let frontend_textbox = {
+            let catalog = crate::ui_v2::load_ui_v2_catalog(&mut asset_runtime)
+                .map_err(|error| format!("PURGATORY frontend textbox catalog: {error}"))?;
+            let mut loader = crate::assets::ClientAssetLoader::new(&mut asset_runtime);
+            crate::ui_textbox::load_textbox_skin(
+                &mut loader,
+                &catalog,
+                crate::ui_textbox::UiTextBoxStyle::Ui,
+            )
+            .map_err(|error| format!("PURGATORY frontend textbox skin: {error}"))?
+        };
         let frontend_ui_assets = FrontendUiAssets {
             logo,
-            logo_aspect: image.width() as f32 / image.height() as f32,
+            logo_aspect,
+            textbox_ui: frontend_textbox,
         };
 
         let inventory_v2 = InventoryV2Assets::load(&mut asset_runtime)
