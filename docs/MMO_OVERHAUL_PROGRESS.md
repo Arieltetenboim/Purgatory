@@ -417,3 +417,98 @@ macOS (Darwin 27), PostgreSQL 18 (Homebrew) scratch cluster, database `purgatory
 
 - A dedicated auth database role (ADR-0079 amendment, residual risk): the game server can still insert sessions and refresh tokens and read password hashes.
 - Shared lockout and rate-limit state if several auth processes run (today each has its own).
+
+## Phase 3: Split the process — channel processes and the World Director
+
+Status: committed locally on `feat/mmo-overhaul`, not pushed, not merged.
+Version `12.4.0` (MINOR: a capability bundle). Protocol **v37**.
+Decisions: ADR-0081 (one channel server process per channel; channel change reconnects with a ticket), ADR-0082 (Director link over HTTP; PostgreSQL stays the only durable bus) and ADR-0083 (the lease generation is the transfer epoch; Director-signed channel tickets) in `docs/DECISIONS.md`.
+
+The owner's decision replaces the plan's zone split: MapleStory-style **channels**. One process hosts one channel with every open map, so portals stay in-process. The cross-process transfer is used for channel change (with a cooldown); login placement uses the Director's channel list. Characters and items are shared through PostgreSQL. Private instances stay inside the channel process as before.
+
+### Done
+
+| Item | Change | Where |
+| --- | --- | --- |
+| ADRs | ADR-0081, ADR-0082, ADR-0083. | `docs/DECISIONS.md` |
+| Channel tickets | `typ` = `channel_ticket` in the ADR-0079 envelope, signed by the Director's own Ed25519 key; claims `aud`, `sub`, `login`, `sid`, `chr`, `ch`, `generation`, `jti`, 15 s lifetime. A ticket is not a session token and the other way round. | `crates/auth_token` |
+| Lease epoch | Migration `0006_channel_leases`: `character_leases.holder_channel`. `transfer_lease` (Director: g → g+1 at the target, 10 s arrival window, target generation must be live) and `admit_transfer` (target: g+1 → g+2). Runtime grants extended. | `crates/persistence/{migrations/0006_channel_leases.sql,src/lifecycle.rs,src/postgres.rs,src/service.rs}` |
+| Protocol v37 | Client `ChangeChannel` (50), server `TransferTo` (51) and `ChangeChannelRejected` (52), `HelloCredential::TransferTicket` (kind 3, v37 only), `DisconnectReasonCode::TransferFailed` (10). Golden bytes. | `crates/protocol/src/{channel,message,version}.rs`, `crates/protocol/tests/wire_golden.rs` |
+| World Director | `apps/world_director` (axum): heartbeat registry (2 s, down after 6 s), `GET /v1/channels`, `POST /v1/transfer` (lease compare-and-set plus ticket), `GET /v1/presence/{login}`, service token, loopback-only bind. `crates/world_link`: the shared HTTP client and wire types (plain HTTP only to loopback). | `apps/world_director/*`, `crates/world_link/*` |
+| Channel server | `PURGATORY_CHANNEL_ID` (1..=99) claims `channel_generations` row N instead of 0; heartbeats to the Director; `ChangeChannel`: 5 s cooldown, freeze, wait for the pending durable command (up to 5 s), save under the lease, Director move (3 s timeout), `TransferTo`, remove without a second save. An unclear Director answer is settled by one lease renewal. Ticket arrivals are checked for channel, character, single use (account tickets through the account store) and admitted by `admit_transfer`. Shutdown prints `PURGATORY channel stats`. | `apps/server/src/network/{channel,auth,handshake,gameplay,persist,mod}.rs` |
+| Auth placement | `PURGATORY_AUTH_DIRECTOR_URL`: `/v1/channels` and the login reply list the Director's channels, live ones least loaded first, then full, then down; 1 s cache; falls back to `PURGATORY_AUTH_CHANNELS` when the Director is unreachable or lists none. | `apps/auth/src/{api,config,main}.rs` |
+| Client | `TransferTo` closes the session and reconnects inside the same attempt with the ticket; enters the same character without the frontend; must reach `Welcome` within 10 s, otherwise `TransferFailed`. A non-dismissible "Changing Channel" dialog covers the move; the old world is reset while open windows stay. `C` opens a channel picker (`PURGATORY_CLIENT_CHANNELS`, default 3); refusals show their reason. The dev overlay channel buttons send `ChangeChannel`; the client no longer sends `DevSetChannel`. | `apps/client/src/{channel_ui,app,lifecycle,main}.rs`, `apps/client/src/network/{runtime,state}.rs`, `apps/client/src/debug/*` |
+| Soak bot | `purgatory-channel-soak`: N bots hop channels at random holds, toggle an item on and off between hops, recover through a development login on another channel when a channel dies, and write JSON stats (transfer p50/p95/p99, source time, refusals, errors). | `tools/bot_client/src/{channel_soak,bin/purgatory_channel_soak}.rs` |
+| Launcher | `scripts/start_world.sh --channels N [--release] [--no-auth]`: Director, N channels, optional auth; generates the Director key and service token in the run directory (mode 600, never printed). | `scripts/start_world.sh` |
+| Docs | PROTOCOL v37, ARCHITECTURE, persistence contract (migration 6), README (local world, env vars), VERSION. | `docs/*`, `README.md`, `VERSION` |
+
+### Tests added
+
+- `crates/auth_token`: `a_channel_ticket_round_trips_and_is_not_a_session_token`, `a_ticket_is_refused_when_expired_foreign_or_from_another_key`, `ticket_fields_are_validated_after_the_signature`.
+- `crates/persistence` (PostgreSQL, `--ignored`): `a_moved_lease_fences_the_source_and_admits_the_target_once`, `an_unclaimed_arrival_expires_and_the_character_logs_in_anywhere`, `concurrent_moves_of_one_lease_admit_exactly_one`, `the_runtime_role_can_move_and_admit_leases`.
+- Protocol: `channel_change_messages_v37_match_golden_bytes`, `hello_v37_transfer_ticket_matches_golden_bytes`, `channel_change_v37_bounds_are_enforced`, `grants_do_not_print_tickets_and_messages_round_trip`.
+- World Director and link: `a_transfer_moves_the_lease_once_and_signs_a_ticket_for_the_target`, `down_full_and_storage_failures_are_refused_without_a_ticket`, `a_silent_channel_is_down_and_refuses_arrivals`, `service_routes_need_the_token`, `channels_go_down_without_heartbeats_and_fill_with_arrivals`, `an_older_generation_cannot_replace_a_restarted_channel`, `config_needs_a_key_a_token_and_a_loopback_bind`, `director_urls_are_loopback_http_only`, `an_unreachable_director_is_unavailable`, `tokens_compare_exactly`.
+- Server: `transfer_freeze_saves_then_leaves_without_a_second_save_or_thaws`, `a_lost_lease_or_an_unfrozen_binding_cannot_transfer`, `channel_config_defaults_and_bounds`.
+- Auth: `director_lists_put_the_emptiest_live_channel_first`, `an_unreachable_director_falls_back_to_the_configured_list`.
+- Client: `a_channel_change_stays_in_game_and_a_failed_one_returns_to_the_frontend`, `the_picker_offers_other_channels_and_returns_the_pick`, `transfer_and_refusal_dialogs_fit_the_dialog_rules`.
+- Soak bot: `channel_lists_parse_and_need_two_channels`, `percentiles_use_nearest_rank`, `the_toggle_follows_the_inventory`.
+
+None of these ran against the code before its change; the existing suites ran before and after.
+
+### Gate result
+
+macOS (Darwin 27), PostgreSQL 18 (Homebrew) scratch cluster, 2026-12-12. Live runs used release builds, database `purgatory_p3_soak` (deployment `p3-soak`, not `Purgatory_dev`) with 18 development characters holding 3 items each (54 live items, quantity 162), three channels on 127.0.0.1:5001/5011/5021 and the Director on 127.0.0.1:7790. "Item ledger" means: before and after each run, every live `item_instances` row (id, owner, definition, quantity) was listed and compared, plus counts of live, owned, ground and retired items and live leases. After the last process stopped, the runs waited for leases to expire (chaos) before counting.
+
+| Run | Result |
+| --- | --- |
+| Soak, 12 min (`--bots 18 --duration 720s --hold-min 5s --hold-max 9s`) | 1831 channel changes, 1831 arrivals, 0 errors, 0 refusals, 0 `TransferFailed`. Transfer (request to `Welcome` on the target) p50 21.3 ms, **p95 29.8 ms**, p99 48.1 ms, max 122.9 ms; source side (freeze, save, Director move) p50 13.3 ms, p95 17.5 ms. Director compare-and-set p50 1.2 ms, p95 2.0 ms, max 34.7 ms. 9849 equip/unequip toggles accepted between changes. Channel stats: out 609/604/618, in 610/602/619 (sums 1831 = 1831), 0 lost. Tick p99 about 0.26 ms, max 20.1 ms. **Item ledger: 54 rows before and after, ids, owners, definitions and quantities identical; 0 duplicated, 0 lost; 0 leases left.** |
+| Chaos (`kill -9` channel 2 at +30 s right after a channel change line, restart after 67 s, 18 bots for 200 s) | 454 completed changes, transfer p95 29.3 ms, 0 `TransferFailed`. The Director showed channel 2 down 9 s after the kill (up at +3 s) and refused 84 moves to it (`channel down`). 8 tickets issued to channel 2 in the 6 s before it was marked down could not be used (connection timeout); those characters' leases expired 10 s later. Bots whose character had been on channel 2 got `Occupied` until its leases expired (36 refusals); recovery by logging in elsewhere took p50 9.0 s, max 41.1 s (10 recoveries). The restarted channel 2 claimed a new generation and took 108 arrivals. **Item ledger: identical; 0 duplicated, 0 lost; 0 leases left.** |
+| Chaos, first attempt | Restart 40 s after the kill was refused (`channel 2 generation 2 is still live; refusing to start`), as designed: a channel generation lives 60 s. The script was changed to restart after 67 s. Ledger identical. |
+| Chaos, invalid attempt | The Mac went to sleep for 16 min during the run. Every channel lost its generation and its leases; channels stopped admission and refused saves with `LeaseLost`, changes were refused (`busy`, `storage failure`). Ledger identical. Not counted; later runs held the machine awake with `caffeinate`. |
+| Smoke | 6 bots 30 s: 17/17 changes, p95 25 ms. 18 bots 45 s with items: 80 changes, p95 25.2 ms, 608 equips, 0 errors, ledger identical, channel stats out 290 = in 290. |
+
+The plan's gate is: bots cross between 3 processes for **an hour** with 0 item duplication or loss; a chaos kill mid-transfer; transfer p95 ≤ 2 s. Met: 3 processes, 0 duplication or loss, chaos kill, p95 about 30 ms. **Not met: the one-hour duration** (12 min run).
+
+Checks on the final code (docs edited afterwards):
+
+- `./scripts/check.sh`: exit 0, "PURGATORY quality gate OK"; 3316 passed, 0 failed, 117 ignored summed over all cargo test binaries; shipping markers clean for server and client. `VERSION` 12.4.0 was in the tree.
+- PostgreSQL, throwaway database on the scratch cluster (not `Purgatory_dev`), `-- --ignored --test-threads=1`: persistence `--lib postgres_tests` 46 passed (4 new lease-move tests); server `postgres_12c` 21 passed (plus 1 in the startup binary); server `--test postgres_startup` 1 passed; `purgatory-auth postgres` 1 passed. The Director has no PostgreSQL-only tests; its lease moves go through the persistence functions tested above.
+
+### Persistence Impact
+
+- Data class: character lease rows (`character_leases.generation`, new `holder_channel`), channel generation rows (one per channel id instead of the single id 0), consumed ticket ids for account tickets (same table as session tokens). Character snapshots and items are written exactly as before; no new item path.
+- Owner and commit boundary: the source channel owns the character until the Director's `transfer_lease` commits (one transaction, row lock, compare-and-set on generation, holder channel, expiry and a live target generation). From that commit the target owns it; `admit_transfer` is the target's own compare-and-set. The source saves the snapshot under its lease **before** asking for the move, and removes the character afterwards without a second save.
+- Pending: the source waits up to 5 s for the character's pending durable command before saving; a still-pending command refuses the change (`busy`). Nothing is written behind the move.
+- Stale state and retries: after the move every lease-checked write by the source (save, durable command, renew, release) fails with `LeaseLost`. A ticket is single use (generation g+1 can be admitted once). An unclear Director answer (timeout) is settled by one lease renewal on the source: renewed means nothing moved, `LeaseLost` means it moved and the client is disconnected with `TransferFailed`.
+- Disconnect and restart: a client that never arrives leaves a lease that expires 10 s after the move; the next login anywhere admits the character at the snapshot the source saved. A killed channel leaves its leases and its channel generation to expire (60 s); a restart before that is refused (`channel N generation G is still live`), by design. The Director keeps no durable state; it rebuilds its registry from heartbeats within one interval.
+- Migration: `0006_channel_leases` (versioned, forward only). Existing databases must be migrated before a Phase 3 server starts. Existing leases keep `holder_channel` NULL and cannot be moved until re-admitted.
+- Tests: the PostgreSQL suites below (four new lease-move tests in `postgres_tests`) and the item ledger in the gates.
+
+### Unverified
+
+- **The 1 h soak was not run.** The gate asks for an hour; a 12 min soak was run instead (below).
+- **The client's channel change was not run against a live world.** No game window was opened; the client runtime's `TransferTo` reconnect, the 10 s entry deadline, the loading dialog and the `C` picker are covered by unit tests (lifecycle, dialogs) and by reading the code. The live soak drives the same server path through the bot client, which has its own copy of the reconnect.
+- An **account** (session token) channel change was not run live: the soak uses development logins and development tickets. The account ticket path (`admit_session_token` with the ticket's `jti`/`sid`) is covered by reading the code and the shared admission test of Phase 2, not by a ticket-specific test.
+- The auth service's Director-backed channel list was unit tested (ordering, and the fallback when the Director is unreachable), not run against a live Director (the bots enter channels directly).
+- `scripts/start_world.sh` was used for the smoke runs; the gate runs used a scratch harness with the same binaries and environment so the processes could be killed one by one.
+- A Director restart during a soak (registry rebuilt from heartbeats) was not exercised live; its unit tests cover the registry.
+- Windows (`scripts/check.ps1`, Dev Hub), Linux and CI were not run.
+
+### Deviations
+
+- **Channels instead of zones** (owner's decision): portals stay in-process; the plan's "portals to non-local zones go through transfer" does not apply. The transfer machinery is the same one a zone split would need.
+- **No `characters.lease_epoch` column.** The epoch is the existing `character_leases.generation` plus a new `holder_channel` (ADR-0083).
+- **Plain-HTTP Director on loopback only**, with a shared service token. TLS or mTLS for a Director on another host is future work (ADR-0082).
+- **Login placement is the auth list order** (live channels least loaded first). The client still enters the first listed channel; there is no channel select screen yet (the Phase 2 screen-order deviation stands).
+- **The channel picker is minimal**: a message dialog with up to three other channels (`C`), not a designed window.
+- **No automatic restart of a dead channel.** The plan's "the Director then reassigns the zone" becomes: the Director shows the channel down within 6 s and refuses moves to it; players reconnect through login elsewhere; an operator (or the launcher) restarts the process after its generation expires (60 s).
+- **Dev Hub** was not extended; the one-command start is the POSIX `scripts/start_world.sh` only. It stops on Ctrl-C / SIGTERM (a backgrounded bash job ignores SIGINT).
+- **Existing databases need migration 6** before a Phase 3 server starts.
+
+### For later phases
+
+- Environment: `PURGATORY_CHANNEL_ID`, `PURGATORY_CHANNEL_NAME`, `PURGATORY_CHANNEL_PUBLIC_ADDR`, `PURGATORY_CHANNEL_SERVER_NAME`, `PURGATORY_CHANNEL_CAPACITY`, `PURGATORY_DIRECTOR_URL`, `PURGATORY_DIRECTOR_SERVICE_TOKEN`, `PURGATORY_DIRECTOR_PUBLIC_KEYS` (server); `PURGATORY_DIRECTOR_BIND`, `PURGATORY_DIRECTOR_SIGNING_KEY_FILE`, `PURGATORY_DIRECTOR_KEY_ID`, `PURGATORY_DIRECTOR_SERVICE_TOKEN` (Director; `purgatory-world-director --generate-key <path>`); `PURGATORY_AUTH_DIRECTOR_URL` (auth); `PURGATORY_CLIENT_CHANNELS` (client).
+- Phase 4: every channel change costs one snapshot save, one Director transaction (row lock on the lease) and one admission transaction; the Director's compare-and-set (`cas_us` in its log) had p50 1.3 ms, p95 2.0 ms, p99 3.3 ms and max 58 ms over 462 moves in the chaos run. Lease renewal and channel generation renewal share the persistence worker with saves; the plan's dedicated renewal lane matters more with N processes. ID allocation is still the global `next_item_instance_id` row.
+- The killed channel's players cannot log in for up to 60 s (their leases are still live); a shorter lease or an operator "release channel N" command would shorten recovery.
+- Phase 5 (social) should run beside the Director, not inside a channel; presence is already answerable from the lease rows (`GET /v1/presence/{login}`).
+- A channel select screen (owner's screen order) can use the Director list the auth service already returns.
