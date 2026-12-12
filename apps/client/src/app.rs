@@ -977,6 +977,13 @@ impl ClientApp {
         self.last_input = PlayerInput::idle();
         self.intent.reset();
         self.dialogue_runtime.clear();
+        // An open interaction and its bubble hit areas belong to the old
+        // session's world.
+        self.ui_runtime = UIRuntimeState::Idle;
+        self.speech_bubble_hit = None;
+        self.choice_bubble_hits.clear();
+        self.choice_click_edge = None;
+        self.bubble_click_edge = false;
         {
             if let Some(network) = &mut self.network {
                 let _ = network.poll_frames();

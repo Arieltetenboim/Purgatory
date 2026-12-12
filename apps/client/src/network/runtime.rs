@@ -1019,6 +1019,7 @@ async fn run_session(
         attempt_id,
         epoch,
         &target.credential,
+        target.channel,
         commands,
         inputs,
         events,
@@ -1095,6 +1096,7 @@ async fn handshake_and_live(
     attempt_id: ConnectionAttemptId,
     epoch: u64,
     credential: &HelloCredential,
+    channel: Option<u32>,
     commands: &mut mpsc::Receiver<RuntimeCommand>,
     inputs: &mut mpsc::Receiver<ClientGameplayMsg>,
     events: &EventSink,
@@ -1222,7 +1224,11 @@ async fn handshake_and_live(
         Ok(ServerControl::FrontendSessionReady(ready)) => {
             events
                 .emit(
-                    NetworkEvent::FrontendSessionReady { attempt_id, ready },
+                    NetworkEvent::FrontendSessionReady {
+                        attempt_id,
+                        ready,
+                        channel,
+                    },
                     control,
                 )
                 .await;
@@ -1244,6 +1250,7 @@ async fn handshake_and_live(
                         connection_id: welcome.connection_id,
                         protocol_version: welcome.protocol_version,
                         server_tick_rate: welcome.server_tick_rate,
+                        channel,
                     },
                     control,
                 )
@@ -1647,6 +1654,7 @@ async fn live_loop(
                         return Ok(AfterSession::Transfer(Box::new(TransferPlan {
                             channel: to.channel,
                             target: SessionTarget {
+                                channel: Some(to.channel),
                                 address,
                                 server_name: to.server_name,
                                 credential: HelloCredential::TransferTicket(to.ticket),
@@ -1893,6 +1901,8 @@ fn apply_idle_timeout(transport: &mut TransportConfig, idle: std::time::Duration
 
 /// Where one session connects and what its `Hello` carries.
 struct SessionTarget {
+    /// Channel id, when the login or the transfer named one.
+    channel: Option<u32>,
     address: SocketAddr,
     /// TLS server name verified against the certificate.
     server_name: String,
@@ -1922,6 +1932,7 @@ async fn resolve_target(
 ) -> Result<SessionTarget, (NetworkFailureKind, String)> {
     match login {
         LoginRequest::Dev(name) => Ok(SessionTarget {
+            channel: None,
             address: config.server,
             server_name: "localhost".into(),
             credential: HelloCredential::DevLogin(name.clone()),
@@ -1955,6 +1966,7 @@ async fn resolve_target(
                 channel.name.escape_debug()
             );
             Ok(SessionTarget {
+                channel: Some(channel.id),
                 address,
                 server_name: channel.server_name.clone(),
                 credential: HelloCredential::SessionToken(signed.session_token.into_bytes()),
@@ -2329,6 +2341,7 @@ mod tests {
                     connection_id: ConnectionId::from_raw(3),
                     protocol_version: PROTOCOL_VERSION,
                     server_tick_rate: 30,
+                    channel: None,
                 },
                 &rx,
             )
@@ -3388,6 +3401,7 @@ mod tests {
                     NetworkEvent::FrontendSessionReady {
                         attempt_id,
                         ready: session,
+                        ..
                     } => {
                         assert!(session.roster.is_empty());
                         ready = true;

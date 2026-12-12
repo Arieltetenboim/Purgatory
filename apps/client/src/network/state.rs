@@ -127,6 +127,10 @@ pub enum NetworkEvent {
     FrontendSessionReady {
         attempt_id: ConnectionAttemptId,
         ready: purgatory_protocol::FrontendSessionReady,
+        /// Channel id of the connect target, when the login named one
+        /// (an account login's channel list); `None` for a development
+        /// login to a configured address.
+        channel: Option<u32>,
     },
     CharacterCreateResult {
         attempt_id: ConnectionAttemptId,
@@ -147,6 +151,8 @@ pub enum NetworkEvent {
         connection_id: ConnectionId,
         protocol_version: u32,
         server_tick_rate: u32,
+        /// Channel id of the connect target, when known.
+        channel: Option<u32>,
     },
     Rejected {
         attempt_id: ConnectionAttemptId,
@@ -276,7 +282,8 @@ pub struct NetworkView {
     pub inventory: Vec<purgatory_protocol::InventoryEntry>,
     /// Owner-private authoritative ability grants. Empty until the baseline arrives.
     pub ability_grants: Vec<purgatory_common::ContentId>,
-    /// Channel of the current session, when known (after a channel change).
+    /// Channel of the current session, when known: the connect target's
+    /// channel (account login) or the channel a change arrived on.
     pub channel: Option<u32>,
     /// Set while the runtime reconnects to another channel.
     pub transferring_to: Option<u32>,
@@ -405,17 +412,23 @@ impl NetworkView {
         self.connected_since = None;
         self.inventory.clear();
         self.ability_grants.clear();
+        self.channel = None;
         self.transferring_to = None;
     }
 
     pub fn apply_trusted(&mut self, event: NetworkEvent) {
         match event {
-            NetworkEvent::FrontendSessionReady { attempt_id, ready } => {
+            NetworkEvent::FrontendSessionReady {
+                attempt_id,
+                ready,
+                channel,
+            } => {
                 self.apply_trusted(NetworkEvent::Connected {
                     attempt_id,
                     connection_id: ready.connection_id,
                     protocol_version: purgatory_protocol::PROTOCOL_VERSION,
                     server_tick_rate: 0,
+                    channel,
                 });
                 self.server_tick_rate = None;
             }
@@ -440,10 +453,11 @@ impl NetworkView {
                 connection_id,
                 protocol_version,
                 server_tick_rate,
-                ..
+                channel,
             } => {
                 self.state = ConnectionState::Connected;
                 self.connection_id = Some(connection_id);
+                self.channel = channel;
                 self.protocol_version = Some(protocol_version);
                 self.server_tick_rate = Some(server_tick_rate);
                 self.connected_since = Some(Instant::now());

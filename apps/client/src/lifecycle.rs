@@ -347,6 +347,7 @@ mod tests {
             connection_id: ConnectionId::from_raw(conn),
             protocol_version: PROTOCOL_VERSION,
             server_tick_rate: 30,
+            channel: None,
         }
     }
 
@@ -506,6 +507,37 @@ mod tests {
             channel: 3,
             connection_id: ConnectionId::from_raw(10),
         }));
+    }
+
+    #[test]
+    fn the_session_channel_comes_from_the_connect_target_and_is_cleared() {
+        let mut life = ClientLifecycle::new(SERVER);
+        let id = start_handshaking(&mut life);
+        life.apply(NetworkEvent::FrontendSessionReady {
+            attempt_id: id,
+            ready: purgatory_protocol::FrontendSessionReady {
+                connection_id: ConnectionId::from_raw(4),
+                roster: Vec::new(),
+            },
+            channel: Some(3),
+        });
+        assert_eq!(life.view().channel, Some(3), "set on Connected");
+        life.apply(disconnected(id.get(), NetworkFailureKind::TransportLost));
+        assert_eq!(life.view().channel, None, "cleared with the session");
+
+        // A development login to a configured address names no channel.
+        let id = start_handshaking(&mut life);
+        life.apply(welcome(id.get(), 5));
+        assert_eq!(life.view().channel, None);
+        life.apply(NetworkEvent::ChannelChanged {
+            attempt_id: id,
+            channel: 2,
+            connection_id: ConnectionId::from_raw(6),
+        });
+        assert_eq!(life.view().channel, Some(2));
+        let mut view = life.view().clone();
+        view.clear_session_local();
+        assert_eq!(view.channel, None);
     }
 
     #[test]
