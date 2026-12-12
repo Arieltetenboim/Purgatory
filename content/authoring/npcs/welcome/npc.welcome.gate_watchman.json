@@ -108,7 +108,7 @@
               },
               {
                 "grant_ability": {
-                  "ability": "skill.movment.dash"
+                  "ability": "skill.movement.dash"
                 }
               }
             ]
