@@ -111,8 +111,19 @@ impl ChannelInfo {
 
 type CachedList = (std::time::Instant, Arc<Vec<ChannelInfo>>);
 
-/// How long a Director channel list is reused.
+/// How long a Director channel list is reused. The configured fallback
+/// list is cached as long after a failed or empty answer, so an unreachable
+/// Director costs one request per interval, not one per login.
 const CHANNEL_LIST_CACHE: Duration = Duration::from_secs(1);
+/// At most one "World Director unavailable" warning per this interval.
+const DIRECTOR_WARN_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Warning state of the Director link: when the last warning was logged.
+#[derive(Default)]
+struct DirectorWarn {
+    last: Option<std::time::Instant>,
+    suppressed: u64,
+}
 
 /// Where the channel list comes from (ADR-0082): the World Director's live
 /// list, ordered for login placement, or the configured list
@@ -123,6 +134,7 @@ pub struct ChannelSource {
     fallback: Arc<Vec<ChannelInfo>>,
     director: Option<purgatory_world_link::DirectorClient>,
     cache: Arc<Mutex<Option<CachedList>>>,
+    warn: Arc<Mutex<DirectorWarn>>,
 }
 
 impl ChannelSource {
@@ -131,6 +143,7 @@ impl ChannelSource {
             fallback: Arc::new(channels),
             director: None,
             cache: Arc::new(Mutex::new(None)),
+            warn: Arc::new(Mutex::new(DirectorWarn::default())),
         }
     }
 
@@ -159,18 +172,44 @@ impl ChannelSource {
         {
             return Arc::clone(list);
         }
-        match director.channels().await {
+        let list = match director.channels().await {
             Ok(live) if !live.channels.is_empty() => {
-                let list = Arc::new(placement_order(live.channels));
-                *self.cache.lock().unwrap_or_else(|err| err.into_inner()) =
-                    Some((std::time::Instant::now(), Arc::clone(&list)));
-                list
+                self.note_director_ok();
+                Arc::new(placement_order(live.channels))
             }
-            Ok(_) => Arc::clone(&self.fallback),
-            Err(err) => {
-                tracing::warn!(target: "purgatory_auth", %err, "World Director unavailable; using the configured channel list");
+            Ok(_) => {
+                self.note_director_ok();
                 Arc::clone(&self.fallback)
             }
+            Err(err) => {
+                self.note_director_failed(&err);
+                Arc::clone(&self.fallback)
+            }
+        };
+        *self.cache.lock().unwrap_or_else(|err| err.into_inner()) =
+            Some((std::time::Instant::now(), Arc::clone(&list)));
+        list
+    }
+
+    fn note_director_ok(&self) {
+        let mut warn = self.warn.lock().unwrap_or_else(|err| err.into_inner());
+        if warn.last.take().is_some() {
+            tracing::info!(target: "purgatory_auth", "World Director reachable again");
+        }
+        warn.suppressed = 0;
+    }
+
+    fn note_director_failed(&self, err: &purgatory_world_link::LinkError) {
+        let mut warn = self.warn.lock().unwrap_or_else(|err| err.into_inner());
+        let due = warn
+            .last
+            .is_none_or(|at| at.elapsed() >= DIRECTOR_WARN_INTERVAL);
+        if due {
+            let suppressed = std::mem::take(&mut warn.suppressed);
+            warn.last = Some(std::time::Instant::now());
+            tracing::warn!(target: "purgatory_auth", %err, suppressed, "World Director unavailable; using the configured channel list");
+        } else {
+            warn.suppressed = warn.suppressed.saturating_add(1);
         }
     }
 }
@@ -1232,6 +1271,46 @@ mod tests {
         let list = source.list().await;
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].address, "127.0.0.1:5001");
+    }
+
+    #[tokio::test]
+    async fn a_failed_director_answer_is_cached_like_a_list() {
+        // A listener that accepts and hangs up: every request fails fast.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = accepted.clone();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                drop(socket);
+            }
+        });
+        let director =
+            purgatory_world_link::DirectorClient::new(&format!("http://127.0.0.1:{port}"), None)
+                .unwrap()
+                .with_timeout(Duration::from_millis(500));
+        let source = ChannelSource::with_director(
+            vec![ChannelInfo::fixed(
+                1,
+                "Channel 1",
+                "127.0.0.1:5001",
+                "localhost",
+            )],
+            director,
+        );
+        for _ in 0..5 {
+            let list = source.list().await;
+            assert_eq!(list[0].address, "127.0.0.1:5001");
+        }
+        assert_eq!(
+            accepted.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the fallback is reused for the cache interval"
+        );
+        let warn = source.warn.lock().unwrap();
+        assert!(warn.last.is_some(), "the failure was reported once");
+        assert_eq!(warn.suppressed, 0, "later calls were served from the cache");
     }
 
     #[tokio::test]
