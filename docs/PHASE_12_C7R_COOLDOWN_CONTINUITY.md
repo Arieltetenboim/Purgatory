@@ -77,7 +77,9 @@ persistence ignored lib tests **41 passed**.
 - **Owner / commit boundary:** admission-time `live` marker; leased staging +
   applied snapshot; settle on logout; crash recovery settlement-only path.
 - **Pending:** process-local `PendingHandoff` retained across staging/DB failures
-  until confirmed settlement; bounded without silent eviction.
+  until confirmed settlement; bounded without silent eviction; normal-operation
+  worker retry (`KickPendingRetry` + idle batch) in addition to shutdown settle.
+  See [`PHASE_12_FINAL_CLOSEOUT.md`](PHASE_12_FINAL_CLOSEOUT.md).
 - **Stale / concurrent / retries:** unresolved continuity blocks foreign ordinary
   admit; expired recovering authority cannot grant gameplay; newer recovery
   generations reject older settlement.

@@ -703,8 +703,20 @@ async fn finish_logout(
     tx: &GameplayTx,
     connection_id: purgatory_protocol::ConnectionId,
 ) -> bool {
-    match tx.prepare_logout(connection_id).await {
+    match tx.stage_logout_handoff(connection_id).await {
         Ok(Ok(Some((authority, snapshot)))) => {
+            if let Err(err) = worker.remember_pending_handoff(authority.clone(), snapshot.clone()) {
+                eprintln!(
+                    "PURGATORY persist logout refused before unlink; pending handoff was not reserved connection={connection_id}: {err}"
+                );
+                // Keep the runtime entity. Caller must not report settlement.
+                return false;
+            }
+            if tx.confirm_staged_logout(connection_id).await != Ok(Ok(())) {
+                eprintln!(
+                    "PURGATORY persist logout unlink failed after pending reserve connection={connection_id}"
+                );
+            }
             match worker.complete_logout_handoff(authority, snapshot).await {
                 Ok(_) => {}
                 Err(err) => {
@@ -715,7 +727,11 @@ async fn finish_logout(
             }
             true
         }
-        Ok(Ok(None)) => true,
+        Ok(Ok(None)) => {
+            // No lease to settle; ordinary detach/save path.
+            let _ = tx.prepare_logout(connection_id).await;
+            true
+        }
         Ok(Err(EnterError::Pending)) => {
             eprintln!(
                 "PURGATORY persist logout blocked: durable command still pending connection={connection_id}"

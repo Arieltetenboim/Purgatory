@@ -202,8 +202,10 @@ the durable transaction foundation.
   player ability cooldowns use durable absolute `ready_at_unix_ms` across
   logout, reconnect, character switch, and clean restart, continue expiring
   offline, and stay live across ordinary respawn and map/channel transitions.
-  Final handoff stages cooldowns under the live lease before the character
-  snapshot and releases only after an applied snapshot that settles continuity.
+  Final handoff uses recoverable staged settlement: cooldown replace, then
+  applied character snapshot, then settle/release (separate transactions with
+  durable fencing). Releases only after an applied snapshot. See
+  [`PHASE_12_FINAL_CLOSEOUT.md`](PHASE_12_FINAL_CLOSEOUT.md).
   Ability cooldown continuity uses admission-time unresolved markers on
   `character_leases` (migration `0006`, ADR-0075): ordinary admit sets
   `continuity=live` with a `holder_process_id` before gameplay authority;

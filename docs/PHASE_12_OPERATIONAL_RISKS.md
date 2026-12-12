@@ -21,12 +21,19 @@ Status: living list for Phase 12 continuity operations. Not a Phase 12 exit.
 | Lease expiry mistaken for crash | Explicitly not proof; recovery remains operator-authorized |
 | Controlled migration `0006` requires stopped servers | Documented prerequisite |
 
+## Mitigated in final closeout (C9) — still not a Phase 12 exit
+
+- Normal-operation pending-handoff recovery (no shutdown/login required)
+- Pending-handoff capacity refusal without silent eviction
+- Truthful shutdown fields: pending remaining + channel release failure
+- Authority-loss logout retains same-process recoverable handoff
+
 ## Future Server Administration must address
 
-- Graceful shutdown confirmation and settlement reporting
+- Graceful shutdown confirmation UX / Hub surfacing of settlement reporting
 - Maintenance mode / controlled restart
 - Unresolved-session inspection UI
-- Pending-handoff diagnostics
+- Richer pending-handoff operator diagnostics
 - Authorized recovery workflow with audit logging
 - Safe resolution of abandoned continuity markers after confirmed fencing
 

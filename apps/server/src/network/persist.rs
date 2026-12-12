@@ -7,9 +7,9 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use purgatory_common::DevLogin;
 use purgatory_persistence::{
@@ -142,19 +142,27 @@ enum PersistCmd {
         channel: Option<(i64, u64)>,
         reply: tokio::sync::oneshot::Sender<PersistenceShutdown>,
     },
+    /// Wake the worker to attempt pending-handoff settlement without requiring
+    /// unrelated persistence traffic. Inserted when process-local pending state
+    /// is reserved off the worker thread.
+    KickPendingRetry,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PersistenceShutdown {
     /// The worker finished the queued snapshots. `save_failures` counts writes
-    /// that did not commit. Zero failures is still not a client-visible "saved"
-    /// acknowledgement by itself.
+    /// that did not commit during this drain. Zero failures is still not a
+    /// client-visible "saved" acknowledgement by itself. Remaining pending
+    /// handoffs mean character settlement was not fully confirmed.
     Drained {
         save_failures: u64,
+        pending_handoffs_remaining: u64,
+        channel_release_failed: bool,
     },
     /// The drain exceeded its bound. Snapshots still queued were not confirmed.
     TimedOut {
         save_failures: u64,
+        pending_handoffs_remaining: u64,
     },
     WorkerClosed,
 }
@@ -168,6 +176,9 @@ pub struct PersistenceDiagnosticsSnapshot {
     pub coalesced_stale_ignored: u64,
     pub worker_closed: u64,
     pub save_failures: u64,
+    pub pending_capacity_rejected: u64,
+    pub pending_retry_attempts: u64,
+    pub pending_stale_rejected: u64,
 }
 
 #[derive(Default)]
@@ -179,6 +190,9 @@ struct PersistenceDiagnostics {
     coalesced_stale_ignored: AtomicU64,
     worker_closed: AtomicU64,
     save_failures: AtomicU64,
+    pending_capacity_rejected: AtomicU64,
+    pending_retry_attempts: AtomicU64,
+    pending_stale_rejected: AtomicU64,
 }
 
 impl PersistenceDiagnostics {
@@ -191,6 +205,9 @@ impl PersistenceDiagnostics {
             coalesced_stale_ignored: self.coalesced_stale_ignored.load(Ordering::Relaxed),
             worker_closed: self.worker_closed.load(Ordering::Relaxed),
             save_failures: self.save_failures.load(Ordering::Relaxed),
+            pending_capacity_rejected: self.pending_capacity_rejected.load(Ordering::Relaxed),
+            pending_retry_attempts: self.pending_retry_attempts.load(Ordering::Relaxed),
+            pending_stale_rejected: self.pending_stale_rejected.load(Ordering::Relaxed),
         }
     }
 }
@@ -201,13 +218,37 @@ impl PersistenceDiagnostics {
 pub struct PendingHandoff {
     pub authority: purgatory_persistence::LeaseAuthority,
     pub snapshot: PersistentCharacterSnapshot,
+    /// Wall-clock gate for normal-operation retry. Absolute cooldown deadlines
+    /// inside `snapshot` are never adjusted by retries.
+    next_attempt_at: Instant,
+    fail_count: u32,
+}
+
+impl PendingHandoff {
+    #[must_use]
+    pub fn new(
+        authority: purgatory_persistence::LeaseAuthority,
+        snapshot: PersistentCharacterSnapshot,
+    ) -> Self {
+        Self {
+            authority,
+            snapshot,
+            next_attempt_at: Instant::now(),
+            fail_count: 0,
+        }
+    }
 }
 
 /// Hard bound so an unbounded disconnect storm cannot grow without bound.
 /// Inserts beyond this refuse rather than dropping another character's state.
-const MAX_PENDING_HANDOFFS: usize = 4096;
+const DEFAULT_MAX_PENDING_HANDOFFS: usize = 4096;
+/// Idle wait when pending handoffs exist and the command queue is empty.
+const PENDING_RETRY_IDLE: Duration = Duration::from_millis(50);
+/// Max pending handoffs settled between ordinary commands / idle wakes.
+const PENDING_RETRY_BATCH: usize = 4;
+const PENDING_RETRY_BASE: Duration = Duration::from_millis(100);
+const PENDING_RETRY_MAX: Duration = Duration::from_secs(5);
 
-#[derive(Default)]
 struct SharedSaveState {
     latest: Mutex<
         HashMap<
@@ -220,6 +261,8 @@ struct SharedSaveState {
     >,
     /// Unsettled logout/disconnect handoffs for this process.
     pending_handoffs: Mutex<HashMap<purgatory_common::CharacterId, PendingHandoff>>,
+    /// Capacity for [`Self::pending_handoffs`]. Default [`DEFAULT_MAX_PENDING_HANDOFFS`].
+    max_pending_handoffs: AtomicUsize,
     diagnostics: PersistenceDiagnostics,
     /// Worker-thread save results. The simulation thread drains them. A push
     /// happens only after `save_snapshot_leased` returns, so queue acceptance
@@ -273,6 +316,51 @@ struct SharedSaveState {
     scripted_admit: Mutex<Option<purgatory_persistence::SessionAdmission>>,
     #[cfg(test)]
     saved_ids: Mutex<Vec<(purgatory_common::CharacterId, u64)>>,
+}
+
+impl Default for SharedSaveState {
+    fn default() -> Self {
+        Self {
+            latest: Mutex::new(HashMap::new()),
+            pending_handoffs: Mutex::new(HashMap::new()),
+            max_pending_handoffs: AtomicUsize::new(DEFAULT_MAX_PENDING_HANDOFFS),
+            diagnostics: PersistenceDiagnostics::default(),
+            save_reports: Mutex::new(Vec::new()),
+            stop_writer: AtomicBool::new(false),
+            #[cfg(test)]
+            worker_stall: Mutex::new(None),
+            #[cfg(test)]
+            stall_entered: AtomicBool::new(false),
+            #[cfg(test)]
+            shutdown_save_stall: Mutex::new(None),
+            #[cfg(test)]
+            shutdown_save_stall_entered: AtomicBool::new(false),
+            #[cfg(test)]
+            deferred_save_stall: Mutex::new(None),
+            #[cfg(test)]
+            deferred_save_stall_entered: AtomicBool::new(false),
+            #[cfg(test)]
+            command_save_stall: Mutex::new(None),
+            #[cfg(test)]
+            command_save_stall_entered: AtomicBool::new(false),
+            #[cfg(test)]
+            shutdown_enqueued: AtomicBool::new(false),
+            #[cfg(test)]
+            channel_release_calls: AtomicU64::new(0),
+            #[cfg(test)]
+            release_calls: AtomicU64::new(0),
+            #[cfg(test)]
+            writer_finished: AtomicBool::new(false),
+            #[cfg(test)]
+            admit_hold: Mutex::new(None),
+            #[cfg(test)]
+            renew_channel_hold: Mutex::new(None),
+            #[cfg(test)]
+            scripted_admit: Mutex::new(None),
+            #[cfg(test)]
+            saved_ids: Mutex::new(Vec::new()),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -563,15 +651,40 @@ impl PersistenceHandle {
     }
 }
 
+fn pending_handoff_count_locked(shared: &SharedSaveState) -> usize {
+    shared
+        .pending_handoffs
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .len()
+}
+
 fn run_worker(
     mut service: PersistenceService,
     mut rx: tokio::sync::mpsc::Receiver<PersistCmd>,
     worker_shared: Arc<SharedSaveState>,
 ) {
-    while let Some(cmd) = rx.blocking_recv() {
+    loop {
         if worker_shared.stop_writer.load(Ordering::SeqCst) {
             break;
         }
+        let has_pending = pending_handoff_count_locked(&worker_shared) > 0;
+        let cmd = if has_pending {
+            match rx.try_recv() {
+                Ok(cmd) => Some(cmd),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                    retry_eligible_pending_handoffs(&mut service, &worker_shared);
+                    std::thread::sleep(PENDING_RETRY_IDLE);
+                    continue;
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => None,
+            }
+        } else {
+            rx.blocking_recv()
+        };
+        let Some(cmd) = cmd else {
+            break;
+        };
         #[cfg(test)]
         {
             let stall = worker_shared
@@ -672,23 +785,13 @@ fn run_worker(
                 snapshot,
                 reply,
             } => {
-                let _ = remember_pending_handoff(
+                let result = run_final_character_handoff(
+                    &mut service,
                     &worker_shared,
-                    PendingHandoff {
-                        authority: authority.clone(),
-                        snapshot: snapshot.clone(),
-                    },
+                    authority,
+                    snapshot,
+                    false,
                 );
-                let result = service.save_final_character_handoff(&authority, snapshot);
-                match &result {
-                    Ok(_) => clear_pending_handoff(&worker_shared, authority.character_id),
-                    Err(_) => {
-                        worker_shared
-                            .diagnostics
-                            .save_failures
-                            .fetch_add(1, Ordering::Relaxed);
-                    }
-                }
                 let _ = reply.send(result);
             }
             PersistCmd::CompleteLogoutHandoff {
@@ -696,23 +799,13 @@ fn run_worker(
                 snapshot,
                 reply,
             } => {
-                let _ = remember_pending_handoff(
+                let result = run_final_character_handoff(
+                    &mut service,
                     &worker_shared,
-                    PendingHandoff {
-                        authority: authority.clone(),
-                        snapshot: snapshot.clone(),
-                    },
+                    authority,
+                    snapshot,
+                    true,
                 );
-                let result = service.complete_logout_handoff(&authority, snapshot);
-                match &result {
-                    Ok(_) => clear_pending_handoff(&worker_shared, authority.character_id),
-                    Err(_) => {
-                        worker_shared
-                            .diagnostics
-                            .save_failures
-                            .fetch_add(1, Ordering::Relaxed);
-                    }
-                }
                 let _ = reply.send(result);
             }
             PersistCmd::Admit {
@@ -761,6 +854,9 @@ fn run_worker(
             } => {
                 let _ = reply.send(service.release_channel(channel_id, generation));
             }
+            PersistCmd::KickPendingRetry => {
+                retry_eligible_pending_handoffs(&mut service, &worker_shared);
+            }
             PersistCmd::Shutdown { channel, reply } => {
                 while let Ok(extra) = rx.try_recv() {
                     if worker_shared.stop_writer.load(Ordering::SeqCst) {
@@ -782,6 +878,7 @@ fn run_worker(
                     settle_pending_handoffs_on_shutdown(&mut service, &worker_shared);
                 }
                 if !worker_shared.stop_writer.load(Ordering::SeqCst) {
+                    let mut channel_release_failed = false;
                     if let Some((channel_id, generation)) = channel {
                         #[cfg(test)]
                         {
@@ -790,20 +887,30 @@ fn run_worker(
                                 .fetch_add(1, Ordering::SeqCst);
                         }
                         if let Err(err) = service.release_channel(channel_id, generation) {
+                            channel_release_failed = true;
                             eprintln!(
                                 "PURGATORY channel release failed id={channel_id} generation={generation}: {err}"
                             );
                         }
                     }
+                    let pending_remaining = pending_handoff_count_locked(&worker_shared) as u64;
                     let _ = reply.send(PersistenceShutdown::Drained {
                         save_failures: worker_shared
                             .diagnostics
                             .save_failures
                             .load(Ordering::Relaxed),
+                        pending_handoffs_remaining: pending_remaining,
+                        channel_release_failed,
                     });
                 }
                 break;
             }
+        }
+        // Prefer ordinary command work first; then attempt a bounded pending retry.
+        if !worker_shared.stop_writer.load(Ordering::SeqCst)
+            && pending_handoff_count_locked(&worker_shared) > 0
+        {
+            retry_eligible_pending_handoffs(&mut service, &worker_shared);
         }
         flush_deferred_latest(&mut service, &worker_shared);
     }
@@ -1166,16 +1273,12 @@ impl PersistenceHandle {
     }
 
     /// Process-local unsettled handoffs. Diagnostic / shutdown aid only.
-    #[allow(dead_code)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn pending_handoff_count(&self) -> usize {
-        self.shared
-            .pending_handoffs
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .len()
+        pending_handoff_count_locked(&self.shared)
     }
 
-    #[allow(dead_code)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn pending_handoff_character_ids(&self) -> Vec<purgatory_common::CharacterId> {
         self.shared
             .pending_handoffs
@@ -1184,6 +1287,26 @@ impl PersistenceHandle {
             .keys()
             .copied()
             .collect()
+    }
+
+    /// Reserve process-local recovery state before runtime ownership is
+    /// surrendered. Does not perform database I/O. Nudges the worker so
+    /// settlement can proceed without unrelated persistence traffic.
+    pub fn remember_pending_handoff(
+        &self,
+        authority: purgatory_persistence::LeaseAuthority,
+        snapshot: PersistentCharacterSnapshot,
+    ) -> Result<(), PersistError> {
+        remember_pending_handoff(&self.shared, PendingHandoff::new(authority, snapshot))?;
+        let _ = self.tx.try_send(PersistCmd::KickPendingRetry);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn set_max_pending_handoffs_for_test(&self, max: usize) {
+        self.shared
+            .max_pending_handoffs
+            .store(max.max(1), Ordering::SeqCst);
     }
 
     pub async fn admit(
@@ -1447,6 +1570,7 @@ impl PersistenceHandle {
                 shared.stop_writer.store(true, Ordering::SeqCst);
                 PersistenceShutdown::TimedOut {
                     save_failures: shared.diagnostics.save_failures.load(Ordering::Relaxed),
+                    pending_handoffs_remaining: pending_handoff_count_locked(&shared) as u64,
                 }
             }
         }
@@ -1479,11 +1603,49 @@ fn remember_pending_handoff(
         .lock()
         .unwrap_or_else(|err| err.into_inner());
     let id = pending.authority.character_id;
+    let max = shared.max_pending_handoffs.load(Ordering::Relaxed);
     if let std::collections::hash_map::Entry::Occupied(mut entry) = map.entry(id) {
-        entry.insert(pending);
+        let existing = entry.get();
+        if pending.authority.generation < existing.authority.generation {
+            shared
+                .diagnostics
+                .pending_stale_rejected
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(PersistError::conflict(
+                "postgresql",
+                "pending handoff refused: stale lease generation",
+            ));
+        }
+        if pending.authority.generation == existing.authority.generation
+            && pending.snapshot.persistence_revision < existing.snapshot.persistence_revision
+        {
+            shared
+                .diagnostics
+                .pending_stale_rejected
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(PersistError::conflict(
+                "postgresql",
+                "pending handoff refused: stale snapshot revision",
+            ));
+        }
+        // Preserve backoff when refreshing an equal-or-newer retry of the same
+        // settlement identity so concurrent workers cannot reset the delay.
+        let mut next = pending;
+        if next.authority.generation == existing.authority.generation
+            && next.snapshot.persistence_revision == existing.snapshot.persistence_revision
+            && existing.fail_count > 0
+        {
+            next.fail_count = existing.fail_count;
+            next.next_attempt_at = existing.next_attempt_at;
+        }
+        entry.insert(next);
         return Ok(());
     }
-    if map.len() >= MAX_PENDING_HANDOFFS {
+    if map.len() >= max {
+        shared
+            .diagnostics
+            .pending_capacity_rejected
+            .fetch_add(1, Ordering::Relaxed);
         return Err(PersistError::conflict(
             "postgresql",
             "pending handoff capacity exhausted; refusing to evict unsaved character state",
@@ -1499,6 +1661,94 @@ fn clear_pending_handoff(shared: &SharedSaveState, character_id: purgatory_commo
         .lock()
         .unwrap_or_else(|err| err.into_inner())
         .remove(&character_id);
+}
+
+fn note_pending_handoff_failure(
+    shared: &SharedSaveState,
+    character_id: purgatory_common::CharacterId,
+) {
+    let mut map = shared
+        .pending_handoffs
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    if let Some(entry) = map.get_mut(&character_id) {
+        entry.fail_count = entry.fail_count.saturating_add(1);
+        let shift = entry.fail_count.min(6);
+        let delay = PENDING_RETRY_BASE
+            .saturating_mul(1u32 << shift)
+            .min(PENDING_RETRY_MAX);
+        entry.next_attempt_at = Instant::now() + delay;
+    }
+}
+
+fn run_final_character_handoff(
+    service: &mut PersistenceService,
+    shared: &SharedSaveState,
+    authority: purgatory_persistence::LeaseAuthority,
+    snapshot: PersistentCharacterSnapshot,
+    release_lease: bool,
+) -> Result<purgatory_persistence::SnapshotSaveOutcome, PersistError> {
+    let pending = PendingHandoff::new(authority.clone(), snapshot.clone());
+    // Capacity or stale refusal must not proceed into a settle that could be
+    // reported successful while process-local recovery state was rejected.
+    remember_pending_handoff(shared, pending)?;
+    let result = if release_lease {
+        service.complete_logout_handoff(&authority, snapshot)
+    } else {
+        service.save_final_character_handoff(&authority, snapshot)
+    };
+    match &result {
+        Ok(_) => clear_pending_handoff(shared, authority.character_id),
+        Err(_) => {
+            shared
+                .diagnostics
+                .save_failures
+                .fetch_add(1, Ordering::Relaxed);
+            note_pending_handoff_failure(shared, authority.character_id);
+        }
+    }
+    result
+}
+
+fn retry_eligible_pending_handoffs(service: &mut PersistenceService, shared: &SharedSaveState) {
+    if shared.stop_writer.load(Ordering::SeqCst) {
+        return;
+    }
+    let now = Instant::now();
+    let eligible: Vec<PendingHandoff> = {
+        let map = shared
+            .pending_handoffs
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        map.values()
+            .filter(|handoff| handoff.next_attempt_at <= now)
+            .take(PENDING_RETRY_BATCH)
+            .cloned()
+            .collect()
+    };
+    for handoff in eligible {
+        if shared.stop_writer.load(Ordering::SeqCst) {
+            break;
+        }
+        shared
+            .diagnostics
+            .pending_retry_attempts
+            .fetch_add(1, Ordering::Relaxed);
+        match service.complete_logout_handoff(&handoff.authority, handoff.snapshot.clone()) {
+            Ok(_) => clear_pending_handoff(shared, handoff.authority.character_id),
+            Err(err) => {
+                shared
+                    .diagnostics
+                    .save_failures
+                    .fetch_add(1, Ordering::Relaxed);
+                note_pending_handoff_failure(shared, handoff.authority.character_id);
+                eprintln!(
+                    "PURGATORY pending handoff retry failed character={}: {err}",
+                    handoff.authority.character_id.raw()
+                );
+            }
+        }
+    }
 }
 
 fn settle_pending_handoffs_on_shutdown(service: &mut PersistenceService, shared: &SharedSaveState) {
@@ -1670,6 +1920,9 @@ mod tests {
                 coalesced_stale_ignored: 1,
                 worker_closed: 0,
                 save_failures: 0,
+                pending_capacity_rejected: 0,
+                pending_retry_attempts: 0,
+                pending_stale_rejected: 0,
             }
         );
     }
@@ -2239,5 +2492,148 @@ mod frontend_worker_tests {
         );
         worker.shutdown(Duration::from_secs(2), None).await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn test_authority(
+        character_id: purgatory_common::CharacterId,
+        generation: u64,
+    ) -> purgatory_persistence::LeaseAuthority {
+        purgatory_persistence::LeaseAuthority {
+            login: DevLogin::parse("dev.local").unwrap(),
+            character_id,
+            generation,
+        }
+    }
+
+    fn test_snapshot(
+        character_id: purgatory_common::CharacterId,
+        revision: u64,
+    ) -> PersistentCharacterSnapshot {
+        let mut character = purgatory_persistence::PersistentCharacter::new_default(character_id);
+        character.persistence_revision = revision;
+        PersistentCharacterSnapshot::from_character(&character)
+    }
+
+    #[test]
+    fn pending_handoff_capacity_refuses_new_characters_without_eviction() {
+        let shared = SharedSaveState::default();
+        shared.max_pending_handoffs.store(2, Ordering::SeqCst);
+        let a = purgatory_common::CharacterId::from_raw(101);
+        let b = purgatory_common::CharacterId::from_raw(102);
+        let c = purgatory_common::CharacterId::from_raw(103);
+        remember_pending_handoff(
+            &shared,
+            PendingHandoff::new(test_authority(a, 1), test_snapshot(a, 1)),
+        )
+        .unwrap();
+        remember_pending_handoff(
+            &shared,
+            PendingHandoff::new(test_authority(b, 1), test_snapshot(b, 1)),
+        )
+        .unwrap();
+        let err = remember_pending_handoff(
+            &shared,
+            PendingHandoff::new(test_authority(c, 1), test_snapshot(c, 1)),
+        )
+        .expect_err("third distinct character must be refused at capacity");
+        assert!(err.to_string().contains("capacity exhausted"), "{err}");
+        assert_eq!(pending_handoff_count_locked(&shared), 2);
+        let ids: Vec<_> = shared
+            .pending_handoffs
+            .lock()
+            .unwrap()
+            .keys()
+            .copied()
+            .collect();
+        assert!(ids.contains(&a) && ids.contains(&b));
+        assert_eq!(
+            shared
+                .diagnostics
+                .pending_capacity_rejected
+                .load(Ordering::Relaxed),
+            1
+        );
+        // Same-character replace at full capacity remains allowed.
+        remember_pending_handoff(
+            &shared,
+            PendingHandoff::new(test_authority(a, 1), test_snapshot(a, 2)),
+        )
+        .unwrap();
+        assert_eq!(pending_handoff_count_locked(&shared), 2);
+        let kept = shared
+            .pending_handoffs
+            .lock()
+            .unwrap()
+            .get(&a)
+            .unwrap()
+            .snapshot
+            .persistence_revision;
+        assert_eq!(kept, 2);
+    }
+
+    #[test]
+    fn pending_handoff_rejects_stale_generation_and_revision() {
+        let shared = SharedSaveState::default();
+        let id = purgatory_common::CharacterId::from_raw(201);
+        remember_pending_handoff(
+            &shared,
+            PendingHandoff::new(test_authority(id, 2), test_snapshot(id, 5)),
+        )
+        .unwrap();
+        let stale_gen = remember_pending_handoff(
+            &shared,
+            PendingHandoff::new(test_authority(id, 1), test_snapshot(id, 9)),
+        )
+        .expect_err("older generation must not replace newer pending");
+        assert!(stale_gen.to_string().contains("stale lease generation"));
+        let stale_rev = remember_pending_handoff(
+            &shared,
+            PendingHandoff::new(test_authority(id, 2), test_snapshot(id, 4)),
+        )
+        .expect_err("older revision must not replace newer pending");
+        assert!(stale_rev.to_string().contains("stale snapshot revision"));
+        assert_eq!(
+            shared
+                .diagnostics
+                .pending_stale_rejected
+                .load(Ordering::Relaxed),
+            2
+        );
+        let kept = shared
+            .pending_handoffs
+            .lock()
+            .unwrap()
+            .get(&id)
+            .unwrap()
+            .clone();
+        assert_eq!(kept.authority.generation, 2);
+        assert_eq!(kept.snapshot.persistence_revision, 5);
+    }
+
+    #[tokio::test]
+    async fn shutdown_reports_remaining_pending_handoffs() {
+        let handle = PersistenceHandle::spawn_fixture().expect("spawn");
+        let id = purgatory_common::CharacterId::from_raw(301);
+        handle
+            .remember_pending_handoff(test_authority(id, 1), test_snapshot(id, 1))
+            .unwrap();
+        assert_eq!(handle.pending_handoff_count(), 1);
+        assert_eq!(handle.pending_handoff_character_ids(), vec![id]);
+        let status = handle.clone().shutdown(Duration::from_secs(2), None).await;
+        match status {
+            PersistenceShutdown::Drained {
+                pending_handoffs_remaining,
+                channel_release_failed,
+                ..
+            } => {
+                // Fixture settlement cannot release a real lease; pending remains.
+                assert_eq!(
+                    pending_handoffs_remaining, 1,
+                    "shutdown must report unsettled pending handoffs"
+                );
+                assert!(!channel_release_failed);
+            }
+            other => panic!("expected drained shutdown, got {other:?}"),
+        }
     }
 }
