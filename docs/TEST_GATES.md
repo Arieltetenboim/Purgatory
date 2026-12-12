@@ -855,5 +855,5 @@ with zero save failures.
 - Command/test: `./scripts/check.ps1` **PASS** (fmt, check, clippy `-D warnings`, workspace tests, mob-lab, item-lab, authoring-chart, content validation)
 - Scope recorded: F1–F4 correctness repairs; `player_ui` modularization; obsolete debug Health HUD removal; compact HUD + camera bottom safe area; HP meter animation V1; Skills wrap/`measure_text` layout; Attributes live typography. Evidence notes: [`PHASE_13_PLAYER_EXPERIENCE.md`](PHASE_13_PLAYER_EXPERIENCE.md).
 - Manual / runtime still required: native visual check with diagnostics closed (no top-left Health HUD, compact bottom bar, Skills status vs wrapped descriptions, player above HUD on ordinary ground).
-- `PHASE` unchanged: `12.closeout`. Human-facing `VERSION` bumped to `12.1.28` on this branch.
+- `PHASE` unchanged: `12.closeout`. Human-facing `VERSION` bumped to `12.1.29` on this branch (HUD Art Kit V1 production integration).
 

@@ -3144,11 +3144,13 @@
             .collect();
         assert!(labels.contains(&"Ariel"));
         assert!(labels.contains(&"Ch 3 · map.dev.start"));
-        assert!(labels.contains(&"HP  42 / 50"));
-        assert!(!labels.iter().any(|label| label.starts_with("Lv.")));
-        assert!(!labels.iter().any(|label| label.starts_with("MP ")));
-        assert!(!labels.iter().any(|label| label.starts_with("STA ")));
-        assert!(!labels.iter().any(|label| label.starts_with("XP ")));
+        assert!(labels.contains(&"HP"));
+        assert!(labels.contains(&"[42 / 50]"));
+        assert!(!labels.iter().any(|label| label.starts_with("LV.")));
+        assert!(!labels.contains(&"MP"));
+        assert!(!labels.contains(&"STA"));
+        assert!(!labels.contains(&"EXP"));
+        assert!(frame.skin_quads.len() <= 128);
     }
 
     #[test]
@@ -3216,6 +3218,202 @@
         let short = gameplay_hud_bottom_safe_world(9.0, 360, 1.0, false);
         assert!(tall > 0.0);
         assert!(short > tall);
+        assert!((tall - gameplay_hud_height_units(false) * 9.0 / 720.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn gameplay_hud_loads_hud_v1_art_kit_assets() {
+        let mut runtime = AssetRuntime::new();
+        let assets = GameplayHudAssets::load(&mut runtime).unwrap();
+        assert_eq!(assets.rail.size_px, [48, 40]);
+        assert_eq!(assets.track.size_px, [104, 18]);
+        assert_eq!(assets.hp.size_px, [24, 10]);
+        assert_eq!(assets.empty.size_px, [24, 10]);
+        assert_eq!(assets.trail.size_px, [24, 10]);
+        assert_eq!(assets.icons_32[0].size_px, [32, 32]);
+        assert_eq!(assets.icons_64[4].size_px, [64, 64]);
+        assert_eq!(
+            runtime.texture_for_key("hud_rail"),
+            Some(assets.rail.texture)
+        );
+        assert_eq!(
+            runtime.texture_for_key("hud_character_32"),
+            Some(assets.icons_32[0].texture)
+        );
+    }
+
+    #[test]
+    fn gameplay_hud_segment_fill_clips_partial_segments() {
+        let mut runtime = AssetRuntime::new();
+        let assets = GameplayHudAssets::load(&mut runtime).unwrap();
+        let mut hud = GameplayHud::default();
+        hud.tick_hp(Some("Ariel"), Some((51.0, 100.0)), Duration::ZERO);
+        let mid = hud
+            .frame(
+                &assets,
+                GameplayHudLiveData {
+                    character_name: Some("Ariel"),
+                    health: Some((51.0, 100.0)),
+                    channel: 0,
+                    map_name: None,
+                    attributes_enabled: true,
+                    skills_enabled: true,
+                },
+                None,
+                viewport(),
+                1.0,
+                None,
+            )
+            .unwrap();
+        hud.tick_hp(Some("Ariel"), Some((59.0, 100.0)), Duration::ZERO);
+        let high = hud
+            .frame(
+                &assets,
+                GameplayHudLiveData {
+                    character_name: Some("Ariel"),
+                    health: Some((59.0, 100.0)),
+                    channel: 0,
+                    map_name: None,
+                    attributes_enabled: true,
+                    skills_enabled: true,
+                },
+                None,
+                viewport(),
+                1.0,
+                None,
+            )
+            .unwrap();
+        assert_ne!(mid.skin_quads.len(), 0);
+        // Continuous clip must differentiate partial fills that share a segment count.
+        assert_ne!(
+            mid.skin_quads
+                .iter()
+                .map(|quad| (quad.corners, quad.uvs))
+                .collect::<Vec<_>>(),
+            high.skin_quads
+                .iter()
+                .map(|quad| (quad.corners, quad.uvs))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn gameplay_hud_preview_stays_isolated_from_live_labels() {
+        let mut runtime = AssetRuntime::new();
+        let assets = GameplayHudAssets::load(&mut runtime).unwrap();
+        let hud = GameplayHud::default();
+        let frame = hud
+            .frame(
+                &assets,
+                GameplayHudLiveData {
+                    character_name: Some("Ariel"),
+                    health: Some((42.0, 50.0)),
+                    channel: 0,
+                    map_name: Some("map.dev.start"),
+                    attributes_enabled: true,
+                    skills_enabled: true,
+                },
+                Some(GameplayHudPreviewData {
+                    profession: "Beginner",
+                    level: 12,
+                    hp: (92.0, 100.0),
+                    mp: (34.0, 60.0),
+                    stamina: (55.0, 80.0),
+                    xp: (1_280, 2_000),
+                }),
+                viewport(),
+                1.0,
+                None,
+            )
+            .unwrap();
+        let labels: Vec<&str> = frame
+            .texts
+            .iter()
+            .map(|text| text.content.0.as_str())
+            .collect();
+        assert!(labels.contains(&"LV."));
+        assert!(labels.contains(&"12"));
+        assert!(labels.contains(&"Beginner"));
+        assert!(labels.contains(&"MP"));
+        assert!(labels.contains(&"STA"));
+        assert!(labels.contains(&"EXP"));
+        assert!(labels.contains(&"MENU"));
+        assert!(labels.contains(&"SHORTCUT"));
+        assert!(labels.contains(&"Local"));
+        assert!(frame.skin_quads.len() <= 128);
+        assert!(frame.button_hits.iter().all(|(action, _, _)| {
+            matches!(
+                action,
+                GameplayHudAction::OpenAttributes
+                    | GameplayHudAction::OpenSkills
+                    | GameplayHudAction::OpenInventory
+                    | GameplayHudAction::OpenEquipment
+                    | GameplayHudAction::OpenSettings
+            )
+        }));
+        assert!(!frame.button_hits.is_empty());
+    }
+
+    #[test]
+    fn gameplay_hud_character_switch_resets_hp_visuals() {
+        let mut runtime = AssetRuntime::new();
+        let assets = GameplayHudAssets::load(&mut runtime).unwrap();
+        let mut hud = GameplayHud::default();
+        hud.tick_hp(Some("A"), Some((80.0, 100.0)), Duration::ZERO);
+        hud.tick_hp(
+            Some("A"),
+            Some((20.0, 100.0)),
+            Duration::from_millis(16),
+        );
+        let damaged = hud
+            .frame(
+                &assets,
+                GameplayHudLiveData {
+                    character_name: Some("A"),
+                    health: Some((20.0, 100.0)),
+                    channel: 0,
+                    map_name: None,
+                    attributes_enabled: true,
+                    skills_enabled: true,
+                },
+                None,
+                viewport(),
+                1.0,
+                None,
+            )
+            .unwrap();
+        hud.tick_hp(Some("B"), Some((100.0, 100.0)), Duration::ZERO);
+        let switched = hud
+            .frame(
+                &assets,
+                GameplayHudLiveData {
+                    character_name: Some("B"),
+                    health: Some((100.0, 100.0)),
+                    channel: 0,
+                    map_name: None,
+                    attributes_enabled: true,
+                    skills_enabled: true,
+                },
+                None,
+                viewport(),
+                1.0,
+                None,
+            )
+            .unwrap();
+        assert!(damaged.texts.iter().any(|text| text.content.0 == "[20 / 100]"));
+        assert!(switched.texts.iter().any(|text| text.content.0 == "[100 / 100]"));
+        assert_ne!(
+            damaged
+                .skin_quads
+                .iter()
+                .map(|quad| quad.corners)
+                .collect::<Vec<_>>(),
+            switched
+                .skin_quads
+                .iter()
+                .map(|quad| quad.corners)
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]

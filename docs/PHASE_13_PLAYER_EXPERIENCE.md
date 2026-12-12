@@ -79,16 +79,52 @@ Correctness repairs F1–F4 landed first, then player-UI modularization and pres
 | F4 Skills authority | No Punch while weapon equipped (including invalid mapping → Unavailable/Blocked); Dash cooldown Unknown / ~seconds, never invented Ready |
 | `player_ui/` modularization | Production windows owned under `apps/client/src/player_ui/` (`include!` split + `ui_panel` facade) |
 | Debug Health HUD | Removed from ordinary gameplay; production HUD is the HP surface |
-| Compact HUD + safe area | Full-width ~56u bottom bar, light HUD text, camera bottom safe band |
-| HP meter animation V1 | Auth numeric immediate; fill ~140ms; damage trail ~320ms; resets on character identity change |
+| Compact HUD + safe area | Full-width 48u production status rail; camera bottom safe band; no empty chat row in live play |
+| HP meter animation V1 | Auth numeric immediate; fill ~140ms; damage trail ~320ms via `hud_trail`; resets on character identity change |
 | Skills / Attributes typography | Skills rows advance by `measure_text` height; Attributes live layout compact without duplicate Character heading |
+| 13E.2 HUD Art Kit V1 | Approved kit integrated into `Graphic/ui/asset_manifest.json` and production `GameplayHud` |
+
+## HUD Art Kit V1 integration (13E.2)
+
+Kit source: [HUD_V1](../Graphic/ui/HUD_V1/README.md). Reference previews: [HUD-1280.png](../Graphic/ui/HUD_V1/HUD-1280.png), [HUD-1920.png](../Graphic/ui/HUD_V1/HUD-1920.png), [HUD-empty-1280.png](../Graphic/ui/HUD_V1/HUD-empty-1280.png).
+
+### Catalog
+
+All 34 HUD V1 logical IDs are merged into `Graphic/ui/asset_manifest.json` (version 2, `sliceLTRB` LTRB order preserved). File paths resolve as `HUD_V1/PNG/<file>.png` relative to `Graphic/ui/` (no duplicate PNG copies). The standalone `HUD.png` / `HUD.atlas.json` pair remains available for future atlas consumers; runtime uses individual PNGs through existing UI V2 loaders.
+
+### Integrated into production HUD
+
+| Role | Assets |
+|---|---|
+| Status rail | `hud_rail` |
+| Identity panels | `hud_dark` / `hud_dark_normal`, `hud_cream` |
+| Resource track + segments | `hud_track`, `hud_empty`, `hud_hp`, `hud_trail` |
+| Launcher chrome + icons | `hud_dark_{normal,hover,pressed,disabled}`, `hud_character/skills/inventory/equipment/settings_{32,64}` |
+
+### Reserved for diagnostics preview / future systems
+
+| Role | Assets |
+|---|---|
+| Chat rail / input | `hud_chat`, `hud_input`, `hud_down`, `hud_minus` |
+| Chat log / quickslots | `hud_log`, `hud_key` |
+| Extra meters | `hud_mp`, `hud_sta`, `hud_exp` |
+| Cream button family / visual MENU·SHORTCUT | `hud_cream_{normal,hover,pressed,disabled}` |
+
+### Live vs preview ownership
+
+- **Live:** character name, authoritative channel + map label, replica HP (numeric + animated fill/trail), five production window icon launchers (`C`/`K`/`I`/`O`/Settings). No invented level/profession/MP/STA/XP. No chat row.
+- **Preview (dev-diagnostics overlay only):** synthetic level/profession, MP/STA/EXP meters, chat rail/input/log, QWERASDF key tiles, non-interactive MENU/SHORTCUT chrome. Preview never opens windows by itself beyond the existing launcher actions.
+
+### Layout and animation
+
+- Production height 48 UI units, bottom-anchored, full width; preview expands upward (chat + upper band) without moving the bottom edge.
+- Segmented meters draw empty segments, then continuous-clipped trail/fill so 51% ≠ 59% visually.
+- `ResourceMeterAnimator` remains the sole HP presentation owner; no gameplay authority added.
+
+### Native visual evidence
+
+Automated catalog/layout/meter/input tests cover integration. Owner-local native capture still required for final art acceptance at 1280×720 / 1920×1080, diagnostics preview, damage/heal animation, feet-above-HUD, and Attributes/Skills windows. Do not treat compilation alone as native visual acceptance.
 
 ## Visual verification still required
 
-Native rendered acceptance for login/settings, transitions, channel switch, Punch animation, compact HUD (no top-left Health), Attributes, and Skills remains owner-local. Confirm with diagnostics closed: no obsolete Health HUD, player feet above the bottom bar at ordinary ground poses, Skills status not overlapping wrapped descriptions.
-
-## HUD art kit V1
-
-The [HUD art kit](../Graphic/ui/HUD_V1/README.md) contains 34 sprites, a UI V2 manifest fragment, atlas coordinates and editable sources. See the [1280 px preview](../Graphic/ui/HUD_V1/HUD-1280.png) and [1920 px preview](../Graphic/ui/HUD_V1/HUD-1920.png). These are layout examples with sample data.
-
-For future integration, reuse `apps/client/src/player_ui/hud.rs` and `resource_meter.rs`. Preserve the camera safe area, existing HP animation and live data bindings. The kit is staged separately from the active asset catalog. Keep unsupported controls and sample values out of gameplay.
+Native rendered acceptance for login/settings, transitions, channel switch, Punch animation, HUD Art Kit V1 skin (no top-left Health), Attributes, and Skills remains owner-local. Confirm with diagnostics closed: no obsolete Health HUD, player feet above the 48u status rail at ordinary ground poses, Skills status not overlapping wrapped descriptions.
