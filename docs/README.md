@@ -1,17 +1,15 @@
 # PURGATORY docs — current authority
 
-Rebaseline: **2026-10-03**.
+Current phase status rebaseline: **2026-12-13** (DEV).
 
 This directory contains both current contracts and historical development evidence.
 Do not treat every old Phase report as a statement about current `master`.
 
 ## Current snapshot
 
-- Root phase marker: `12.12C`.
-- Human-facing version: `0.12.A`.
-- Network protocol: **v34**.
-- Phase 12A, 12B, and 12C are accepted.
-- The separate **Phase 12 exit remains open**.
+- Root [`PHASE`](../PHASE) and [`VERSION`](../VERSION) describe the integrated revision.
+- Phase 12 is formally closed for engineering; production readiness remains unverified ([final closeout](PHASE_12_FINAL_CLOSEOUT.md)).
+- Phase 13 is the officially active development phase; implementation is on its dedicated branch pending acceptance ([entry](PHASE_13_ENTRY.md)).
 - PostgreSQL is the only game database.
 - Item Lab V1, Mob Lab drop authoring, and runtime monster loot are integrated.
 - The two CI jobs that regressed on 2026-10-03 were traced to tests depending on editable authored content. PR #127 isolated those fixtures; both canonical Quality and PostgreSQL jobs passed in run `37142280327`. The remaining Item Lab closure evidence is manual and stays explicit in [the Item Lab closeout audit](ITEM_LAB_CLOSEOUT_2026-10-03.md).
@@ -27,7 +25,8 @@ Do not treat every old Phase report as a statement about current `master`.
 6. [`QUALITY.md`](QUALITY.md) — repository quality, testing, ownership, and refactoring policy.
 7. [`TEST_GATES.md`](TEST_GATES.md) — validation evidence. Older entries keep the status that was true when they were recorded.
 8. [`PERSISTENCE_AND_AUTHORING_CONTRACT.md`](PERSISTENCE_AND_AUTHORING_CONTRACT.md) — current saving/authoring boundary.
-9. [`PHASE_12_POSTGRESQL_CONTINUITY_CONTRACT.md`](PHASE_12_POSTGRESQL_CONTINUITY_CONTRACT.md) and [`PHASE_12_ENTRY.md`](PHASE_12_ENTRY.md) — current Phase 12 contract and remaining exit boundary.
+9. [`PHASE_12_POSTGRESQL_CONTINUITY_CONTRACT.md`](PHASE_12_POSTGRESQL_CONTINUITY_CONTRACT.md) and [`PHASE_12_FINAL_CLOSEOUT.md`](PHASE_12_FINAL_CLOSEOUT.md) — accepted continuity foundation and deferred verification.
+9a. [`PHASE_13_ENTRY.md`](PHASE_13_ENTRY.md) — official active phase scope, evidence and acceptance boundary.
 10. [`WIKI.md`](WIKI.md) — compact orientation only; it deliberately does not replace the sources above.
 
 An **ADR (Architecture Decision Record)** records an important architectural decision and its rationale.
