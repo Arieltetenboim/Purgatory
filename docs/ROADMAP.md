@@ -8,7 +8,8 @@ The root [`PHASE`](../PHASE) file is the exact gameplay-phase marker. Parallel t
 
 - **ERA II — Combat & First Playable Loop**
 - **Phase 12 — Character Continuity: formally closed for engineering development**
-- **Root `PHASE`: `12.closeout`** (Phase 13 not started; not production-certified)
+- **Phase 13 — Player Experience Foundation: officially active; implementation on a dedicated branch, acceptance pending** ([entry](PHASE_13_ENTRY.md), [#145](https://github.com/Arieltetenboim/Purgatory/issues/145))
+- **Root `PHASE`: `12.closeout`** (last integrated gameplay checkpoint; Phase 13 not yet promoted; Phase 12 not production-certified)
 - **Version:** `12.1.24` on `DEV` (root [`VERSION`](../VERSION)); `master` is the separate PROD checkpoint — see [`VERSIONING.md`](VERSIONING.md).
 - **FORGE M:** M4 implementation merged; #75 remains open for manual two-Monster visual/runtime acceptance evidence before final M4/M5 closeout
 - **Character Lab:** current Hub-launched Template V1 / visual-pack authoring path is integrated
@@ -103,7 +104,7 @@ NPC facts, learned grants and item rewards use one atomic commit. See
 
 Owner-accepted engineering closure 2026-12-12:
 [`PHASE_12_FINAL_CLOSEOUT.md`](PHASE_12_FINAL_CLOSEOUT.md). Root `PHASE` is
-`12.closeout`. **Not** production-certified. Phase 13 has not started.
+`12.closeout` at engineering closure. **Not** production-certified. Phase 13 was subsequently opened on 2026-12-13; see its entry below.
 
 | Slice | Name | Status |
 |---|---|---|
@@ -115,9 +116,9 @@ Owner-accepted engineering closure 2026-12-12:
 12A is the accepted storage foundation, 12B the accepted save/load lifecycle,
 and 12C the accepted existing-gameplay integration. Normal-client reconnect,
 clean restart, committed-state crash recovery, and same-session HP/portal then
-item actions were observed. Phase 12 exit still requires owner-private
-baseline/resync and failure visibility, two-character isolation, database
-recovery/backup rehearsal, and measured-load review against the exit bar.
+item actions were observed. The former exit requirements for owner-private
+baseline/resync, failure visibility, isolation, backup/restore and measured
+load were reconciled by the owner in the final engineering closeout.
 Measured load evidence for the existing persistence path is recorded in C6
 and is not a capacity claim. The cooldown continuity policy is accepted in C7
 and implemented for player ability cooldowns in C7R, including admission-time
@@ -127,8 +128,7 @@ and [`PHASE_12_OPERATIONAL_RISKS.md`](PHASE_12_OPERATIONAL_RISKS.md). Future
 operator tooling lives in
 [`SERVER_ADMINISTRATION_ROADMAP.md`](SERVER_ADMINISTRATION_ROADMAP.md) and is
 not started in Phase 12. Live Quests, progression, currency, Trade and
-production authentication remain separately scoped. Do not call Phase 12 GREEN
-yet.
+production authentication remain separately scoped. Engineering closure does not imply production certification.
 C3 keeps owner-private ability grants on the same bounded retry used for
 inventory baselines. A grant baseline that cannot enter a full interact
 channel is retried with the current authoritative grant set.
@@ -181,6 +181,22 @@ recovery slot, player actions stop, and the session is not treated as
 synchronized until the retained outcomes and current inventory and ability
 baselines are delivered. A further outcome while that slot is occupied stops
 the session instead of discarding a retained outcome.
+
+## 13 — Player Experience Foundation — active; acceptance pending
+
+Officially opened 2026-12-13 under owner instruction. Build a usable normal-player experience on the accepted Phase 12 engineering foundation without moving gameplay authority into the UI. Scope, non-goals and acceptance: [`PHASE_13_ENTRY.md`](PHASE_13_ENTRY.md). Tracking: [#145](https://github.com/Arieltetenboim/Purgatory/issues/145).
+
+| Slice | Scope | Status |
+|---|---|---|
+| 13A | Production input and window routing | branch implementation reported; native acceptance open |
+| 13B | Destination readiness and transitions | branch implementation reported; acceptance open |
+| 13C | Production channel admission and change | branch implementation reported; acceptance open |
+| 13D | Authoritative basic attack selection | branch implementation reported; acceptance open |
+| 13E–13G | HUD, Attributes and Skills; HUD Art Kit V1 (13E.2) | branch implementation reported; native visual acceptance open |
+| Corrective pass | F1–F4, UI ownership and presentation fixes | automated branch pass recorded; integration acceptance open |
+| Exit | Native verification, relevant integration checks and owner approval | open |
+
+Implementation branch: `phase13/player-experience-foundation`; [inspected branch evidence](https://github.com/Arieltetenboim/Purgatory/blob/33fa00a291246ccaabb39318d513e94ee8a591b6/docs/PHASE_13_PLAYER_EXPERIENCE.md). `DEV` does not yet contain that implementation. Root `PHASE` stays `12.closeout` until explicit integration/promotion; no docs-only `VERSION` bump. No 13H is authorized by this entry. Historical master execution plan Phase 13 (Scalability Harness) is not the active Phase 13 definition; future scale work remains separately scoped.
 
 ---
 
