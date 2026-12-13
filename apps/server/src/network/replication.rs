@@ -369,6 +369,19 @@ pub struct ReplicationPipe {
     wake: watch::Sender<u64>,
 }
 
+/// Pop-only handle to a [`ReplicationPipe`]'s queue; see
+/// [`ReplicationPipe::drain`].
+pub struct ReplicationDrain {
+    slot: Arc<Mutex<ReplicationSlot>>,
+}
+
+impl ReplicationDrain {
+    #[must_use]
+    pub fn pop(&self) -> Option<QueuedFrame> {
+        self.slot.lock().ok()?.queue.pop_front()
+    }
+}
+
 impl ReplicationPipe {
     #[must_use]
     pub fn new() -> (Self, watch::Receiver<u64>) {
@@ -407,9 +420,22 @@ impl ReplicationPipe {
         before.saturating_sub(g.queue.len())
     }
 
+    /// Tests drain through the pipe; the connection task uses [`Self::drain`].
+    #[cfg(test)]
     #[must_use]
     pub fn pop(&self) -> Option<QueuedFrame> {
         self.slot.lock().ok()?.queue.pop_front()
+    }
+
+    /// The connection task's read side. It shares the queue but not the wake
+    /// sender, so the wake receiver reports `Err` once the simulation drops
+    /// every pipe clone (the binding left `World`). A connection that kept a
+    /// `ReplicationPipe` would keep the sender alive and never see that.
+    #[must_use]
+    pub fn drain(&self) -> ReplicationDrain {
+        ReplicationDrain {
+            slot: Arc::clone(&self.slot),
+        }
     }
 
     #[must_use]
@@ -2470,6 +2496,115 @@ mod tests {
             gone - u32::from(MAX_ENTITIES_PER_SNAPSHOT),
             "the remainder leaves on the next frame"
         );
+    }
+
+    #[test]
+    fn a_frame_never_carries_more_update_records_than_the_codec_accepts() {
+        // Companion to the Leave burst above: more Known subjects change in
+        // one tick than a frame may carry. The cap must hold, the surplus must
+        // stay pending, and the next frame must deliver it.
+        let mut world = World::footnote_test_stage();
+        if let Some(id) = world.player_id() {
+            world.despawn(id);
+        }
+        let floor = world.iter_platforms().next().unwrap();
+        let (t, s) = PlayerState::standing_on_at(floor.id, floor.top_surface(), 0.0);
+        let observer = world.spawn_player(t, s);
+        let cap = usize::from(MAX_ENTITIES_PER_SNAPSHOT);
+        let extra = 44usize;
+        let mut remotes = Vec::new();
+        for i in 0..(cap + extra) {
+            let x = 0.5 + 0.01 * i as f32;
+            let (t, s) = PlayerState::standing_on_at(floor.id, floor.top_surface(), x);
+            remotes.push(world.spawn_player(t, s));
+        }
+        let (pipe, _rx) = ReplicationPipe::new();
+        // The production known-set cap (at most 192) sits below the record
+        // cap, so the record cap is a backstop; lift the known cap to reach it
+        // (with room for the stage's own entities).
+        let mut state = ObserverReplicationState::with_known_cap(cap + extra + 16);
+        let mut fanout = InterestFanoutIndex::new();
+        let budget = MAX_GAMEPLAY_SNAPSHOT_BYTES as usize;
+        let mut sequence = 1u32;
+        let mut tick = 1u64;
+        while remotes
+            .iter()
+            .any(|id| !matches!(state.entities.get(id), Some(Life::Known { .. })))
+        {
+            assert!(sequence < 20, "every remote must become Known");
+            let _ = publish_budget(
+                &mut state,
+                &pipe,
+                &mut world,
+                &mut fanout,
+                observer,
+                sequence,
+                tick,
+                budget,
+            );
+            sequence += 1;
+            tick += 1;
+        }
+        drain_pipe(&pipe);
+
+        // Every Known subject moves at once, so each has a pending Update.
+        for id in &remotes {
+            let mut moved = world.transform_of(*id).unwrap();
+            moved.position[0] += 0.5;
+            world.set_transform(*id, moved);
+        }
+        let mut delivered = std::collections::HashSet::new();
+        let mut first_frame_updates = None;
+        let mut deferred_first = 0u32;
+        for _ in 0..4 {
+            let stats = publish_budget(
+                &mut state,
+                &pipe,
+                &mut world,
+                &mut fanout,
+                observer,
+                sequence,
+                tick,
+                budget,
+            );
+            sequence += 1;
+            tick += 1;
+            let Some(frame) = pipe.pop() else {
+                continue;
+            };
+            let frame = decode_replication_frame(&frame.payload).unwrap();
+            assert!(
+                frame.records.len() <= cap,
+                "a frame carried {} records, over the cap of {cap}",
+                frame.records.len()
+            );
+            let mut updates = 0usize;
+            for record in &frame.records {
+                if let ReplicationRecord::Update { entity_id, .. } = record {
+                    updates += 1;
+                    delivered.insert(*entity_id);
+                }
+            }
+            if first_frame_updates.is_none() {
+                first_frame_updates = Some(updates);
+                deferred_first = stats.budget_deferred_updates;
+            }
+        }
+        assert_eq!(
+            first_frame_updates,
+            Some(cap),
+            "the first frame must fill to the record cap"
+        );
+        assert!(
+            deferred_first >= extra as u32,
+            "the surplus must be counted as deferred, got {deferred_first}"
+        );
+        for id in &remotes {
+            assert!(
+                delivered.contains(&to_wire_id(*id)),
+                "the Update for {id:?} was dropped instead of deferred"
+            );
+        }
     }
 
     #[test]

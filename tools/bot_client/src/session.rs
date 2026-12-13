@@ -65,7 +65,7 @@ pub struct BotSession {
     pub local_entity: Option<WireEntityId>,
     pub previous_local_entity: Option<WireEntityId>,
     pub last_disconnect: Option<DisconnectReasonCode>,
-    /// Server detail text from the last `Disconnect`, for example `dev-commands`.
+    /// Server detail text from the last `Disconnect`, when the server sent any.
     pub last_disconnect_detail: Option<String>,
     pub visible_portals: Vec<WireEntityId>,
     pub replica: ReplicaView,
@@ -491,8 +491,11 @@ impl BotSession {
     }
 
     /// Human-readable cause of the last server `Disconnect`, including the
-    /// server's detail text (for example `unexpected message (dev-commands)`
-    /// when a DEV command reached a server built without `dev-commands`).
+    /// server's detail text when it sent one. The server sends a detail only
+    /// for some reasons: `Malformed` carries `identity` on a failed character
+    /// lookup, `PreGameTimeout` carries none.
+    /// (A server built without `dev-commands` refuses DEV commands without
+    /// an answer and does not disconnect, ADR-0075.)
     #[must_use]
     pub fn disconnect_summary(&self) -> String {
         match (&self.last_disconnect, &self.last_disconnect_detail) {
@@ -576,14 +579,22 @@ mod tests {
     }
 
     #[test]
-    fn disconnect_summary_names_the_dev_commands_gate() {
+    fn disconnect_summary_names_the_reason_and_any_detail() {
         let mut session = BotSession::new(1, BotProfile::Idle, 0);
         assert_eq!(session.disconnect_summary(), "connection closed");
-        session.last_disconnect = Some(DisconnectReasonCode::UnexpectedMessage);
-        session.last_disconnect_detail = Some("dev-commands".into());
+        // The server closes an idle pre-game connection with this reason
+        // and no detail text (ADR-0080).
+        session.last_disconnect = Some(DisconnectReasonCode::PreGameTimeout);
         assert_eq!(
             session.disconnect_summary(),
-            format!("{} (dev-commands)", DisconnectReasonCode::UnexpectedMessage)
+            DisconnectReasonCode::PreGameTimeout.to_string()
+        );
+        // A refused character lookup carries the detail `identity`.
+        session.last_disconnect = Some(DisconnectReasonCode::Malformed);
+        session.last_disconnect_detail = Some("identity".into());
+        assert_eq!(
+            session.disconnect_summary(),
+            format!("{} (identity)", DisconnectReasonCode::Malformed)
         );
     }
 }

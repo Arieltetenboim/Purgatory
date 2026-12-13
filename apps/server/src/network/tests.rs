@@ -692,6 +692,113 @@ async fn live_v10_hello_dev_local_receives_welcome() {
     server.shutdown();
 }
 
+/// Enter a legacy player and return its connection id with the control
+/// streams, so a test can end the session from the simulation side.
+async fn enter_legacy_player(
+    server: &TestServer,
+    sim: &Mutex<GameplaySim>,
+    login: &str,
+) -> (
+    quinn::Connection,
+    SendStream,
+    RecvStream,
+    ConnectionId,
+    purgatory_common::CharacterId,
+) {
+    let persist = server.persist.as_ref().expect("gameplay persist");
+    let parsed = DevLogin::parse(login).expect("login");
+    persist
+        .provision_dev_user(parsed.clone())
+        .await
+        .expect("provision");
+    let character_id = match persist.create_character(parsed, "Hero".into()).await {
+        purgatory_protocol::CreateCharacterResult::Created { roster } => {
+            roster.first().expect("created character").character_id
+        }
+        other => panic!("legacy test character: {other:?}"),
+    };
+    let client = connect(server.addr).await;
+    let (mut send, mut recv) = client.conn.open_bi().await.expect("bi");
+    write_hello_login(&mut send, PROTOCOL_VERSION, "enter", login).await;
+    let id = match timeout(Duration::from_secs(5), read_server_control(&mut recv)).await {
+        Ok(Ok(ServerControl::Welcome(welcome))) => welcome.connection_id,
+        other => panic!("expected welcome, got {other:?}"),
+    };
+    assert!(wait_attached(sim, id).await);
+    (client.conn, send, recv, id, character_id)
+}
+
+/// Like [`expect_disconnect`], but skips the gameplay events (inventory,
+/// grants) a live session queues before the close.
+async fn expect_disconnect_after_events(recv: &mut RecvStream, code: DisconnectReasonCode) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        match tokio::time::timeout_at(deadline, read_server_control(recv)).await {
+            Ok(Ok(ServerControl::Disconnect(reason))) => {
+                assert_eq!(reason.code, code);
+                return;
+            }
+            Ok(Ok(_event)) => {}
+            Ok(Err(err)) => {
+                assert_app_close(&err, code);
+                return;
+            }
+            Err(_) => panic!("expected disconnect {code:?}, got none in time"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_binding_unlinked_without_a_notice_ends_the_session_with_server_shutdown() {
+    // The connection task holds only the read side of its replication pipe,
+    // so the wake channel closes when the simulation drops the binding. The
+    // `replication_closed` exit used to be dead: the task's own pipe clone kept
+    // the sender open.
+    let (server, sim) = spawn_gameplay().await;
+    let (_conn, _send, mut recv, id, _character) =
+        enter_legacy_player(&server, &sim, "alice").await;
+    lock_sim(&sim).owner.detach(id);
+    expect_disconnect_after_events(&mut recv, DisconnectReasonCode::ServerShutdown).await;
+    assert!(
+        wait_until(|| !server.contains(id), Duration::from_secs(3)).await,
+        "the session must leave the table after the unlink"
+    );
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn a_supersede_notice_queued_before_the_unlink_still_reaches_the_peer() {
+    // `complete_reconnect_stop` queues the notice and unlinks in one call, so
+    // the pipe closes with the notice still waiting. The peer must see
+    // AlreadyConnected, not ServerShutdown.
+    let (server, sim) = spawn_gameplay().await;
+    let (_conn, _send, mut recv, id, character_id) =
+        enter_legacy_player(&server, &sim, "alice").await;
+    {
+        let mut g = lock_sim(&sim);
+        g.owner.set_authority(
+            id,
+            purgatory_persistence::LeaseAuthority {
+                login: DevLogin::parse("alice").expect("login"),
+                character_id,
+                generation: 1,
+            },
+        );
+        let (frozen, _authority, _snapshot) = g
+            .owner
+            .freeze_for_reconnect(character_id)
+            .expect("freeze for reconnect");
+        assert_eq!(frozen, id);
+        let undelivered = g
+            .owner
+            .complete_reconnect_stop(id, true)
+            .expect("complete reconnect stop");
+        assert!(undelivered.is_none(), "the notice fits the event queue");
+    }
+    expect_disconnect_after_events(&mut recv, DisconnectReasonCode::AlreadyConnected).await;
+    server.shutdown();
+}
+
 #[tokio::test]
 async fn readiness_probe_is_not_a_playable_account() {
     let (server, _sim) = spawn_gameplay().await;

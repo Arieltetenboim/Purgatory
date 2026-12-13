@@ -1209,6 +1209,34 @@ impl GameplayTx {
         rx.await.map_err(|_| ())
     }
 
+    /// Non-blocking thaw for Drop guards: queue `CompleteReconnectStop` with
+    /// `saved: false` and no reply. Idempotent in the owner: a binding that is
+    /// gone or no longer frozen answers `Occupied`, which nobody reads.
+    pub fn try_thaw_reconnect(&self, connection_id: ConnectionId) -> bool {
+        let (reply, _unread) = tokio::sync::oneshot::channel();
+        self.lifecycle
+            .try_send(LifecycleCmd::CompleteReconnectStop {
+                connection_id,
+                saved: false,
+                reply,
+            })
+            .is_ok()
+    }
+
+    /// Awaited form of [`Self::try_thaw_reconnect`], for when the lifecycle
+    /// queue was full.
+    pub async fn send_thaw_reconnect(&self, connection_id: ConnectionId) -> bool {
+        let (reply, _unread) = tokio::sync::oneshot::channel();
+        self.lifecycle
+            .send(LifecycleCmd::CompleteReconnectStop {
+                connection_id,
+                saved: false,
+                reply,
+            })
+            .await
+            .is_ok()
+    }
+
     pub async fn complete_reconnect_stop(
         &self,
         connection_id: ConnectionId,
@@ -3405,6 +3433,15 @@ impl GameplayOwner {
         debug_assert!(self.input_mailboxes.is_empty());
         self.input_mailboxes = mailboxes;
         deepest
+    }
+
+    /// Whether a same-process reconnect has frozen this connection (tests).
+    #[cfg(test)]
+    #[must_use]
+    pub fn is_reconnect_frozen(&self, connection_id: ConnectionId) -> bool {
+        self.bindings
+            .get(&connection_id)
+            .is_some_and(|binding| binding.reconnect_frozen)
     }
 
     /// Number of bound input mailboxes (tests).

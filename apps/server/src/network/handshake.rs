@@ -20,7 +20,7 @@ use super::connection_lifecycle::ConnectionLifecycleBook;
 use super::gameplay::EnterError;
 use super::gameplay::{GameplayTx, InputUpdate};
 use super::network_pressure::NetworkPressureBook;
-use super::replication::ReplicationPipe;
+use super::replication::{ReplicationDrain, ReplicationPipe};
 use super::session::{ConnectionSession, SessionLease};
 use super::stats::ServerNetStats;
 
@@ -271,19 +271,15 @@ pub(crate) async fn handle_incoming(incoming: quinn::Incoming, ctx: super::Incom
                     }
                 };
                 let (pipe, wake_rx) = ReplicationPipe::new();
+                let drain = pipe.drain();
                 let (interact_tx, interact_rx) = tokio::sync::mpsc::channel(16);
                 match tx
-                    .enter(
-                        connection_id,
-                        character,
-                        Some(pipe.clone()),
-                        Some(interact_tx),
-                    )
+                    .enter(connection_id, character, Some(pipe), Some(interact_tx))
                     .await
                 {
                     Ok(Ok(())) => {
                         occupancy = Some(OccupancyLease::new(tx.clone(), connection_id));
-                        snap_rx = Some((pipe, wake_rx, interact_rx));
+                        snap_rx = Some((drain, wake_rx, interact_rx));
                     }
                     Ok(Err(EnterError::Occupied)) => {
                         lifecycle.note_enter_fail();
@@ -321,15 +317,16 @@ pub(crate) async fn handle_incoming(incoming: quinn::Incoming, ctx: super::Incom
             }
             (None, Some(tx)) => {
                 let (pipe, wake_rx) = ReplicationPipe::new();
+                let drain = pipe.drain();
                 let (interact_tx, interact_rx) = tokio::sync::mpsc::channel(16);
-                if !tx.attach_with_snapshots(connection_id, Some(pipe.clone()), Some(interact_tx)) {
+                if !tx.attach_with_snapshots(connection_id, Some(pipe), Some(interact_tx)) {
                     stats
                         .lifecycle_handoff_dropped
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 } else {
                     occupancy = Some(OccupancyLease::new(tx.clone(), connection_id));
                 }
-                snap_rx = Some((pipe, wake_rx, interact_rx));
+                snap_rx = Some((drain, wake_rx, interact_rx));
             }
             _ => {}
         }
@@ -492,6 +489,49 @@ impl Drop for OccupancyLease {
     }
 }
 
+/// Thaws the old session of a same-process reconnect if the reconnecting task
+/// is dropped between the owner's freeze reply and its own
+/// `CompleteReconnectStop` (for example while the handoff save is in flight).
+/// Without it the old binding stays frozen, taking no player actions, until
+/// its connection ends. The thaw is `saved: false`: a save that did commit
+/// before the drop is not adopted by the thawed binding (it keeps its older
+/// revision), which is the cost of not leaving the character frozen.
+struct ReconnectThaw {
+    tx: GameplayTx,
+    old_connection: purgatory_protocol::ConnectionId,
+    armed: bool,
+}
+
+impl ReconnectThaw {
+    fn new(tx: GameplayTx, old_connection: purgatory_protocol::ConnectionId) -> Self {
+        Self {
+            tx,
+            old_connection,
+            armed: true,
+        }
+    }
+
+    /// The stop command was delivered; the owner now decides the outcome.
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ReconnectThaw {
+    fn drop(&mut self) {
+        if !self.armed || self.tx.try_thaw_reconnect(self.old_connection) {
+            return;
+        }
+        let tx = self.tx.clone();
+        let old = self.old_connection;
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = tx.send_thaw_reconnect(old).await;
+            });
+        }
+    }
+}
+
 struct LiveSession {
     connection: Connection,
     send: SendStream,
@@ -501,7 +541,7 @@ struct LiveSession {
     abuse_cfg: NetworkAbuseConfig,
     stats: Arc<ServerNetStats>,
     gameplay: Option<GameplayTx>,
-    replication: Option<(ReplicationPipe, tokio::sync::watch::Receiver<u64>)>,
+    replication: Option<(ReplicationDrain, tokio::sync::watch::Receiver<u64>)>,
     interact_rx: Option<tokio::sync::mpsc::Receiver<ServerControl>>,
     occupancy: Option<OccupancyLease>,
     login: DevLogin,
@@ -611,7 +651,7 @@ async fn activate_owned_character(
     arrival: Option<(u64, i64)>,
 ) -> Result<
     (
-        ReplicationPipe,
+        ReplicationDrain,
         tokio::sync::watch::Receiver<u64>,
         tokio::sync::mpsc::Receiver<ServerControl>,
         Option<(
@@ -673,11 +713,15 @@ async fn activate_owned_character(
                 Err(EnterError::Pending | EnterError::Occupied) => return Err(R::Occupied),
                 Err(_) => return Err(R::GameplayEnterFailure),
             };
+            // From here to the stop command, a dropped task thaws the old
+            // session instead of leaving it frozen.
+            let mut thaw = ReconnectThaw::new(tx.clone(), old_connection);
             let saved = worker.save_leased(snapshot, Some(old.clone())).await;
             let stopped = tx
                 .complete_reconnect_stop(old_connection, saved.is_ok())
-                .await
-                .map_err(|_| R::GameplayEnterFailure)?;
+                .await;
+            thaw.disarm();
+            let stopped = stopped.map_err(|_| R::GameplayEnterFailure)?;
             // Only a committed save unlinks the old session; a failed one
             // thaws it and there is nothing to close.
             if saved.is_ok()
@@ -748,6 +792,9 @@ async fn activate_owned_character(
         return Err(R::StorageFailure);
     }
     let (pipe, wake) = ReplicationPipe::new();
+    // The connection keeps only the drain: the simulation's clone is the one
+    // sender, so the wake receiver closes when the binding leaves `World`.
+    let drain = pipe.drain();
     let (interact_tx, rx) = tokio::sync::mpsc::channel(16);
     match tx
         .enter_restored(
@@ -755,7 +802,7 @@ async fn activate_owned_character(
             owned,
             authority.clone(),
             deadline,
-            Some(pipe.clone()),
+            Some(pipe),
             Some(interact_tx),
         )
         .await
@@ -786,7 +833,7 @@ async fn activate_owned_character(
                 }
                 None => None,
             };
-            Ok((pipe, wake, rx, leased))
+            Ok((drain, wake, rx, leased))
         }
         Ok(Err(EnterError::Occupied | EnterError::Pending)) => {
             release_unused_lease(worker, authority).await;
@@ -1151,13 +1198,13 @@ async fn serve_connection(live: LiveSession) {
                                     )
                                     .await
                                     {
-                                        Ok((pipe, wake, rx, leased)) => {
+                                        Ok((drain, wake, rx, leased)) => {
                                             if ticket.is_some() {
                                                 channel.transfers_in.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                             }
                                             channel_change_after = tokio::time::Instant::now() + super::channel::CHANNEL_CHANGE_COOLDOWN;
                                             occupancy = Some(OccupancyLease::new(tx.clone(), id));
-                                            replication = Some((pipe, wake));
+                                            replication = Some((drain, wake));
                                             interact_rx = Some(rx);
                                             active = true;
                                             uni_opened = false;
@@ -2019,7 +2066,24 @@ async fn serve_connection(live: LiveSession) {
                 }
             } => {
                 if changed.is_none() {
+                    // The simulation dropped this connection's binding (an
+                    // unlink, or the simulation is stopping). A supersede
+                    // notice sent just before the unlink is still queued on
+                    // the interact channel and this arm is polled first:
+                    // deliver it so the peer sees AlreadyConnected. With no
+                    // notice, tell the peer the server ended the session.
+                    let queued = interact_rx.as_mut().and_then(|rx| rx.try_recv().ok());
+                    if let Some(batch) = queued
+                        .map(|event| coalesce_server_events(event, interact_rx.as_mut()))
+                        && batch.superseded
+                    {
+                        exit = "superseded";
+                        close_superseded(&connection, &mut send, &batch).await;
+                        break;
+                    }
                     exit = "replication_closed";
+                    let reason = DisconnectReason::new(DisconnectReasonCode::ServerShutdown, "");
+                    disconnect_flushed(&connection, &mut send, &reason).await;
                     break;
                 }
                 let Some((pipe, _)) = replication.as_ref() else {
@@ -2075,18 +2139,7 @@ async fn serve_connection(live: LiveSession) {
                             // a peer that stopped reading must not keep the
                             // connection open on a character it lost.
                             exit = "superseded";
-                            if let Some(bytes) = &batch.bytes {
-                                let _ = tokio::time::timeout(
-                                    SUPERSEDE_WRITE_TIMEOUT,
-                                    send.write_all(bytes),
-                                )
-                                .await;
-                            }
-                            let _ = send.finish();
-                            connection.close(
-                                DisconnectReasonCode::AlreadyConnected.as_u8().into(),
-                                DisconnectReasonCode::AlreadyConnected.as_str().as_bytes(),
-                            );
+                            close_superseded(&connection, &mut send, &batch).await;
                             break;
                         }
                         let written = match &batch.bytes {
@@ -2235,6 +2288,19 @@ fn coalesce_server_events(
         bytes: encoded.then_some(bytes),
         superseded: false,
     }
+}
+
+/// Write a supersede batch (bounded), finish the stream and close with
+/// `AlreadyConnected`.
+async fn close_superseded(connection: &Connection, send: &mut SendStream, batch: &EventBatch) {
+    if let Some(bytes) = &batch.bytes {
+        let _ = tokio::time::timeout(SUPERSEDE_WRITE_TIMEOUT, send.write_all(bytes)).await;
+    }
+    let _ = send.finish();
+    connection.close(
+        DisconnectReasonCode::AlreadyConnected.as_u8().into(),
+        DisconnectReasonCode::AlreadyConnected.as_str().as_bytes(),
+    );
 }
 
 /// Append one framed control message. False if it could not be encoded.
@@ -2803,6 +2869,66 @@ mod admission_race {
         assert_eq!(left, 4);
     }
 
+    /// 2344504 (review branch), in this branch's form: the reconnecting task
+    /// is dropped after it read the freeze reply, while the handoff save is in
+    /// flight and before `CompleteReconnectStop`. The old session must thaw.
+    #[tokio::test]
+    async fn a_reconnect_task_dropped_after_the_freeze_reply_thaws_the_old_session() {
+        let worker = PersistenceHandle::spawn_fixture().unwrap();
+        let login = DevLogin::parse("dev.local").unwrap();
+        let character_id = CharacterId::from_raw(9);
+        let (tx, mut life_rx, mut input_rx) = gameplay_channels(8, 8);
+        let mut owner = GameplayOwner::new();
+        let old = ConnectionId::from_raw(1);
+        let (_old_rx, sessions, _closed) = superseded_fixture(&mut owner, character_id, old);
+        worker.script_next_admit(SessionAdmission::Held);
+        let channel_live = Arc::new(AtomicBool::new(true));
+        let mut admission = Box::pin(activate_owned_character(
+            &worker,
+            &tx,
+            &login,
+            ConnectionId::from_raw(2),
+            character_id,
+            &channel_live,
+            &sessions,
+            None,
+        ));
+
+        // Poll until the owner has frozen the old session and the task has
+        // read that reply; then stop polling before it can complete the stop.
+        let mut frozen = false;
+        for _ in 0..200 {
+            owner.drain(&mut life_rx, &mut input_rx);
+            let finished = std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(admission.as_mut().poll(cx).is_ready())
+            })
+            .await;
+            assert!(!finished, "the admission must still be waiting on the save");
+            if owner.is_reconnect_frozen(old) {
+                frozen = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+            tokio::task::yield_now().await;
+        }
+        assert!(frozen, "the old session was never frozen");
+
+        drop(admission);
+        owner.drain(&mut life_rx, &mut input_rx);
+        assert!(
+            owner.entity_of(old).is_some(),
+            "the old session is still in World"
+        );
+        assert!(
+            !owner.is_reconnect_frozen(old),
+            "the old session must thaw, not stay frozen"
+        );
+        assert!(
+            owner.freeze_for_reconnect(character_id).is_ok(),
+            "a later reconnect can freeze it again"
+        );
+    }
+
     fn equipped_restore(
         character_id: CharacterId,
         content: purgatory_common::ContentId,
@@ -2862,7 +2988,7 @@ mod admission_race {
 
     type AdmissionOutcome = Result<
         (
-            crate::network::replication::ReplicationPipe,
+            crate::network::replication::ReplicationDrain,
             tokio::sync::watch::Receiver<u64>,
             tokio::sync::mpsc::Receiver<purgatory_protocol::ServerControl>,
             Option<(LeaseAuthority, LocalLeaseDeadline)>,
