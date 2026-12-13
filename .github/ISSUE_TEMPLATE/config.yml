@@ -1,0 +1,3 @@
+# Chooser for new issues. Markdown templates in this directory supply Bug, Feature, and Investigation.
+# Blank issues stay available for notes that do not fit those three.
+blank_issues_enabled: true
