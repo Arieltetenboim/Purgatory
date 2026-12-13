@@ -5,23 +5,26 @@ Tracks the phases of the MMO overhaul plan
 `DEV` at `9d97763`. Review findings are cited by their number in the
 2026-12-11 review (B = blocker, F = Bugbot finding, M = performance item).
 
-## Summary (2026-12-12)
+## Summary (2026-12-13)
 
-The owner stopped the overhaul after Phase 3. Phases 0–3 are committed locally on this branch (not pushed, not merged); the plan stays in [`PURGATORY_MMO_OVERHAUL_PLAN.md`](PURGATORY_MMO_OVERHAUL_PLAN.md) with a status note, and the review it builds on is [`PURGATORY_REVIEW_2026-12-11.md`](PURGATORY_REVIEW_2026-12-11.md). Open questions and what Phase 4 should start from are under "Next steps / open questions" at the end of this file. On 2026-12-13 the review-fix branch `fix/review-2026-12-11` was merged in (`VERSION` 12.4.2); see "Merge of fix/review-2026-12-11".
+**Handoff.** The authoritative plan for continuing the overhaul is [`PURGATORY_MMO_OVERHAUL_PLAN.md`](PURGATORY_MMO_OVERHAUL_PLAN.md) (rewritten 2026-12-13): status per phase, the remaining work as numbered tasks (§6), the owner questions with recommended defaults (§7), and how to work on this branch (§3). This file stays the evidence log: every gate run, review item and deviation. Record new work here under the task id from the plan.
 
-| Phase | Status | Gate result | Key unverified |
-| --- | --- | --- | --- |
-| 0 Hardening | Done, plus review fixes | `check.sh` green; PostgreSQL suites green | Windows, Linux and CI; Hub-launched DEV_ADMIN token by hand; full F5 reconnect against PostgreSQL |
-| 1 Make one zone scale | Done, plus review fixes | 300 bots on one map, one machine, loopback: tick p99 12.5 / 9.1 ms (target ≤ 25 ms), no observer starved | The plan's gate needs bots on two remote machines over a real network; not run |
-| 2 Accounts, auth, transport security | Done, plus review fixes | `check.sh` green; PostgreSQL suites green; local pentest checklist passed | Login screen not run in a window; shipping start-up refusals only read; Windows and CI |
-| 3 Channel processes and World Director | Done, plus review fixes | 12 min soak: 1831 changes, p95 29.8 ms, 0 items duplicated or lost; chaos kill: 0 duplicated or lost; review-fix soak (3 min) in "Phase 3 review fixes" | **1 h soak not run** (gate asks for 1 h); client channel change not run in a window; account-ticket change not run live |
-| 4 Persistence at world scale | Not started | — | — |
-| 5 Social layer | Not started | — | — |
-| 6 Instances and channels | Not started (Phase 3 delivered player channels; private instances and lockouts remain) | — | — |
-| 7 Progression and economy | Not started | — | — |
-| 8 Operations, GM tools, anti-cheat, client polish | Not started | — | — |
-| 9 Scale proof and closed beta | Not started | — | — |
-| Parallel content track ("Slice Zero") | Not started | — | — |
+The owner stopped the overhaul after Phase 3. Phases 0–3 are committed locally on this branch (not pushed, not merged). The review the plan builds on is [`PURGATORY_REVIEW_2026-12-11.md`](PURGATORY_REVIEW_2026-12-11.md). On 2026-12-13 the review-fix branch `fix/review-2026-12-11` was merged in (`VERSION` 12.4.2); see "Merge of fix/review-2026-12-11".
+
+| Phase | Status | Gate result | Key unverified | Remaining (plan §6) |
+| --- | --- | --- | --- | --- |
+| 0 Hardening | Done, plus review fixes | `check.sh` green; PostgreSQL suites green | Windows, Linux and CI; Hub-launched DEV_ADMIN token by hand; full F5 reconnect against PostgreSQL; review commit `2344504` not ported | L-02, L-04..L-07 |
+| 1 Make one zone scale (one map in a channel) | Done, plus review fixes | 300 bots on one map, one machine, loopback: tick p99 12.5 / 9.1 ms (target ≤ 25 ms), no observer starved; 0 unexpected disconnects after the fixes | The plan's gate needs bots on two remote machines over a real network; not run | L-08, L-09 |
+| 2 Accounts, auth, transport security | Done, plus review fixes | `check.sh` green; PostgreSQL suites green; local pentest checklist passed | Login screen not run in a window; shipping start-up refusals only read; Windows and CI | L-10; P4-08, P4-09; P6-03, P6-04; P8-06 |
+| 3 Channel processes and World Director | Done, plus review fixes | 12 min soak: 1831 changes, p95 29.8 ms, 0 items duplicated or lost; chaos kill: 0 duplicated or lost; scripted soaks 180 s and 3 × 120 s passed (plan §5) | **1 h soak not run** (owner deferred it); `--kill-channel` through the script not run (expected to fail its new checks); post-merge p95 tail (113 / 140 ms) not attributed; client channel change not run in a window; account-login channel change not run live | L-11..L-17 |
+| Merge of `fix/review-2026-12-11` | Done | `check.sh` 15/15 (3362 passed); PostgreSQL 46 / 22 / 1 / 1; 2 × 120 s soak, ledger identical | merged CI workflow not run or parsed | L-02, L-13 |
+| 4 Persistence at world scale | Partial: item mint epoch moved out of the simulation by the merge (`f0fc57a`); everything else not started | — | — | P4-01..P4-11 |
+| 5 Social layer | Not started | — | — | P5-01..P5-09 |
+| 6 Instances and channels | Partial: Phase 3 delivered player channels and a minimal picker; private instances, lockouts, channel select and screen order remain | — | — | P6-01..P6-07 |
+| 7 Progression and economy | Not started | — | — | P7-01..P7-09 |
+| 8 Operations, GM tools, anti-cheat, client polish | Partial: foundations only (shipping builds and marker gate, CI workflow, per-process metrics) | — | — | P8-01..P8-09 |
+| 9 Scale proof and closed beta | Not started | — | — | P9-01..P9-05 |
+| Parallel content track ("Slice Zero") | Not started | — | — | C-01..C-07 |
 
 ## Phase 0: Hardening
 
@@ -660,7 +663,7 @@ macOS (Darwin 27), cargo 1.100.1, PostgreSQL 18 (Homebrew), 2026-12-13, on the m
 
 ## Next steps / open questions
 
-Collected from every phase above (2026-12-12). Nothing here is decided; each needs the owner or a later phase.
+Collected from every phase above (2026-12-12). Nothing here is decided; each needs the owner or a later phase. Since 2026-12-13 the consolidated list, with recommended defaults and task ids, is in the plan's §6 and §7; this section is kept as the record it was built from.
 
 ### Owner questions
 

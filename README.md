@@ -4,6 +4,8 @@ Custom-built native 2D side-scrolling MMORPG in Rust.
 
 Built from scratch around a server-authoritative simulation, native desktop client, QUIC networking, shared content, persistence, animation, and development tooling.
 
+> **MMO overhaul handoff (branch `feat/mmo-overhaul`):** start with [`docs/PURGATORY_MMO_OVERHAUL_PLAN.md`](docs/PURGATORY_MMO_OVERHAUL_PLAN.md), the authoritative plan with status, numbered tasks and owner questions; evidence is in [`docs/MMO_OVERHAUL_PROGRESS.md`](docs/MMO_OVERHAUL_PROGRESS.md).
+
 This README is intentionally small. It is the project entry point, not the project history. The documentation authority/index is [`docs/README.md`](docs/README.md), and the compact project orientation is [`docs/WIKI.md`](docs/WIKI.md).
 
 ## Current
