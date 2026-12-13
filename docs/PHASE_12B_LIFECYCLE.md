@@ -27,7 +27,7 @@ Same-process reconnect (current order, ADR-0076; before 2026-12-11 the old bindi
 4. `supersede` checks that generation and loads the owned restore in the same transaction.
 5. Only then spawn the new session.
 
-If `supersede` fails after step 3, the character is saved but in no session; the new connection is refused and the next login succeeds once the old generation's lease expires. If the connecting task is gone before the owner answers step 1, the owner thaws the old binding itself. If the task were dropped after it read that answer but before step 3, the old binding would stay frozen until its connection ends; production code never cancels a connection task mid-admission, so that case is noted, not guarded (see "Merge of fix/review-2026-12-11" in [`MMO_OVERHAUL_PROGRESS.md`](MMO_OVERHAUL_PROGRESS.md)).
+If `supersede` fails after step 3, the character is saved but in no session; the new connection is refused and the next login succeeds once the old generation's lease expires. If the connecting task is gone before the owner answers step 1, the owner thaws the old binding itself. If the task is dropped after it read that answer but before step 3 is delivered, a drop guard (`ReconnectThaw` in `handshake.rs`) queues `CompleteReconnectStop { saved: false }`, so the old binding thaws instead of staying frozen until its connection ends. A handoff save that did commit before the drop is not adopted by the thawed binding (it keeps its older revision, so its next save may be refused as stale); this is accepted over leaving the character frozen (see "Merge of fix/review-2026-12-11" in [`MMO_OVERHAUL_PROGRESS.md`](MMO_OVERHAUL_PROGRESS.md)).
 
 A second process cannot perform step 1. Its `admit` stays held until the holder releases the lease or the lease expires. Two database rejections are not treated as two inactive copies: the new session does not become active while the old lease is live.
 
@@ -100,7 +100,7 @@ Gameplay tests, without a database:
 - `reconnect_freeze_keeps_the_character_until_the_save_settles`
 - `logout_during_a_failed_reconnect_save_still_detaches`
 - `logout_with_pending_durable_hands_back_the_snapshot_after_settle`
-- `held_reconnect_with_a_full_old_queue_delivers_the_close_last`, `held_reconnect_force_closes_an_old_connection_that_never_drains` (connection level, `handshake.rs`)
+- `held_reconnect_with_a_full_old_queue_delivers_the_close_last`, `held_reconnect_force_closes_an_old_connection_that_never_drains` (connection level, `handshake.rs`), `a_reconnect_task_dropped_after_the_freeze_reply_thaws_the_old_session` (the drop guard, `handshake.rs`), `a_dropped_freeze_reply_thaws_the_old_session` (owner side, `gameplay.rs`)
 - `postgres_12c_logout_after_a_pending_drop_releases_the_lease` (PostgreSQL, `--ignored`)
 - `committed_revision_is_visible_on_the_next_snapshot`
 - `lost_authority_rejects_gameplay_input`

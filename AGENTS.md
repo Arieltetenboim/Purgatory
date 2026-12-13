@@ -4,7 +4,7 @@ This repository is **PURGATORY**: a custom-built native 2D side-scrolling MMORPG
 
 Repository **code and documentation** are authoritative. Do not invent project facts.
 
-**MMO overhaul handoff:** on `feat/mmo-overhaul`, [`docs/PURGATORY_MMO_OVERHAUL_PLAN.md`](docs/PURGATORY_MMO_OVERHAUL_PLAN.md) is the authoritative plan. Read its §3 (how to work on this branch) before any overhaul task, take tasks from §6 one at a time, and stop on the triggers in §3.10.
+**MMO overhaul handoff:** on `feat/mmo-overhaul`, [`docs/PURGATORY_MMO_OVERHAUL_PLAN.md`](docs/PURGATORY_MMO_OVERHAUL_PLAN.md) is the authoritative plan. Read its §3 (how to work on this branch) before any overhaul task, take tasks from §6 one at a time, and stop on the triggers in §3.10. The L tasks (§6.L) may be taken freely; starting any §6.4–6.9 or §6.C task needs explicit owner instruction (`.cursor/rules/50-phase-boundaries.mdc`).
 
 Permanent project rules: [`.cursor/rules/`](.cursor/rules/). Follow them. Do not copy them here.
 

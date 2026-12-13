@@ -42,8 +42,8 @@
 ## 0. How to use this plan
 
 1. Read §3 once. It is the setup, the rules of this codebase and the review loop.
-2. Pick the **lowest-numbered open task** in §6 whose prerequisites are done. Do the L tasks before Phase 4 unless the owner says otherwise.
-3. Do **one task at a time**. Each task lists what to read, what to touch, the steps, the tests, the gate and what to write in the progress doc.
+2. Pick the **lowest-numbered open task** in §6 whose prerequisites are done. **The L tasks (§6.L) may be taken freely, without further instruction.** **Starting any task in §6.4–6.9 or §6.C needs an explicit instruction from the owner** for that phase or task: the repository rule `.cursor/rules/50-phase-boundaries.mdc` says not to start the next phase until instructed, and the plan listing a task is not that instruction. Do the L tasks before Phase 4 unless the owner says otherwise.
+3. Do **one task at a time**. A task written out in full lists what to read, what to touch, the steps, the tests, the gate and what to write in the progress doc. **Tasks marked "Placeholder" (see §6) are short stubs: write a full task spec, and the ADR or owner input it names, before starting them.** 36 tasks are placeholders (counted 2026-12-13); the list is in §6.
 4. If a task says **"ADR first"**, write the ADR in [`DECISIONS.md`](DECISIONS.md) and get it accepted by the owner before writing code (§3.9).
 5. If you hit a **stop-and-ask trigger** (§3.10), stop and ask the owner. Do not guess.
 6. After each task: run its gate, record the result in [`MMO_OVERHAUL_PROGRESS.md`](MMO_OVERHAUL_PROGRESS.md), commit. After each phase: independent review, fixes, re-run the gate, bump `VERSION`.
@@ -171,12 +171,28 @@ Linux and Windows have not been used for this overhaul. Windows is the project's
 - Use one throwaway database per task, named `purgatory_<task>_<yyyymmdd>`, and drop it at the end.
 - Write database URLs into the environment only. Never print them in logs, commit them, or paste them into docs (`PURGATORY_*_URL` values may hold passwords).
 
+Every recipe below sets URLs in the environment and then **checks them**. After exporting any `PURGATORY_*_URL`, prove that it points at the throwaway database and not at `Purgatory_dev` (the harnesses refuse `Purgatory_dev` for tests, but a game-database URL is not checked until the server connects):
+
+```sh
+check_scratch() {   # usage: check_scratch "$URL" [more URLs]; fails on an empty URL or Purgatory_dev
+  local url db
+  for url in "$@"; do
+    [ -n "$url" ] || { echo "empty database URL" >&2; return 1; }
+    db="$(psql "$url" -qAt -c 'SELECT current_database()')" || return 1
+    case "$(printf '%s' "$db" | tr '[:upper:]' '[:lower:]')" in
+      ""|purgatory_dev) echo "refusing database $db" >&2; return 1 ;;
+    esac
+  done
+}
+```
+
 **PostgreSQL test suites** (they create and drop their own `p12a_*` schemas inside an empty database):
 
 ```sh
 DB=purgatory_<task>_$(date +%Y%m%d)
 createdb "$DB"
 export PURGATORY_TEST_DATABASE_URL="postgres://$USER@localhost:5432/$DB"
+check_scratch "$PURGATORY_TEST_DATABASE_URL" || return 1   # or `exit 1` in a script
 cargo test --locked -p purgatory-persistence --lib postgres_tests -- --ignored --test-threads=1
 cargo test --locked -p purgatory-server --bin purgatory-server postgres_12c -- --ignored --test-threads=1
 cargo test --locked -p purgatory-server --test postgres_startup -- --ignored --test-threads=1
@@ -188,12 +204,20 @@ Expected at `3add486` (merge gate, 2026-12-13): **46, 22, 1 and 1 passed**, 0 fa
 
 **A bootstrapped game database** (needed by `scripts/channel_soak.sh`, `scripts/start_world.sh` and load runs). There is no in-repo command that bootstraps a database whose name is not `Purgatory_dev`: `purgatory-server --database-create` only accepts `Purgatory_dev` (`apps/server/src/main.rs`, `LOCAL_DEV_DATABASE`). Task **L-01** adds one. Until then, use the workaround the merge gate used: a scratch crate **outside the repository** that calls `PersistenceService::bootstrap_from_env()`.
 
+Run it **from the repository root**: the configuration code locates the workspace by the `PHASE` file next to `Cargo.toml`, searching from the current directory and then from the executable's directory, and the recipe uses `$PWD` as the repository path.
+
 ```sh
+cd <repository root>                       # the directory that holds PHASE and Cargo.toml
+# A stale value from an earlier shell would still be used by the bootstrap (it prefers
+# a migration URL over the runtime URL), so clear both first:
+unset PURGATORY_DATABASE_MIGRATION_URL PURGATORY_DATABASE_ADMIN_URL
 SOAK_DB=purgatory_soak_$(date +%Y%m%d)
 createdb "$SOAK_DB"
 export PURGATORY_DATABASE_URL="postgres://$USER@localhost:5432/$SOAK_DB"
 export PURGATORY_DATABASE_SCHEMA=purgatory_game
 export PURGATORY_DEPLOYMENT_ID=p-soak          # 1-64 of A-Z a-z 0-9 . _ -
+# Verify every URL the run will use (runtime, and the owner/SQL URL if you export one):
+check_scratch "$PURGATORY_DATABASE_URL" || return 1   # or `exit 1` in a script
 REPO="$PWD"; BOOT="$(mktemp -d)/pg-bootstrap"; mkdir -p "$BOOT/src"
 cat >"$BOOT/Cargo.toml" <<EOF
 [package]
@@ -208,13 +232,46 @@ echo 'fn main() { purgatory_persistence::PersistenceService::bootstrap_from_env(
 cargo run --manifest-path "$BOOT/Cargo.toml" --release
 ```
 
-The recipe is reconstructed from the merge notes in the progress doc; this exact script was not re-run while writing this plan. The scratch crate resolves its own `Cargo.lock`, so dependency versions can differ from the repository's.
+**This recipe was run on 2026-12-13** (macOS, PostgreSQL 18.7, scratch database `purgatory_soak_20261213`, since dropped): the scratch crate built in about 17 s and printed `bootstrapped`, and the game tables (`dev_users`, `characters`, `character_leases`, `channel_generations`, ...) existed afterwards. It worked as written. Two things to know:
+
+- **A second run on the same database fails**: `bootstrap_empty` returns `Conflict { reason: "database is already bootstrapped" }` and the scratch crate panics on `expect`. By then the run has already applied any pending migrations and grants (`connect_prepared` with `create = true` runs those first), so the panic is not a failure of the database. Run it once per database; for a database that exists, see task **L-19** (operator migrate command).
+- If `PURGATORY_DATABASE_URL` is unset the configuration falls back to `config/local/database.env`, which names `Purgatory_dev` (deployment id `purgatory-dev`). That is why `check_scratch` comes before the bootstrap, and why nothing in this plan may rely on that file.
+- The scratch crate resolves its own `Cargo.lock`, so dependency versions can differ from the repository's.
 
 ### 3.3 Long runs, load runs and leases
 
 - **Keep the machine awake** for any run over a few minutes: `caffeinate -dims <command>`. A Phase 3 chaos run was invalidated because the Mac slept for 16 minutes: every channel lost its generation and its leases.
 - **Leases outlive a stopped server by up to 60 s** (`CHARACTER_LEASE_EXPIRY`). A killed channel's generation also lives 60 s (`CHANNEL_GENERATION_EXPIRY`) and a restart before that is refused by design. Wait **75 s** between load runs on the same database (the soak script waits for leases itself).
-- **Reset bot health between `purgatory-load` runs.** Bots reuse characters; NPCs kill many of them, and dead characters do not move, which makes a run look faster than it is. Before every run: `psql "$PURGATORY_DATABASE_URL" -c "update purgatory_game.characters set current_health = NULL"`. Phase 1 discarded four runs for this reason.
+- **Reset bot health between `purgatory-load` runs.** Bots reuse characters; NPCs kill many of them, and dead characters do not move, which makes a run look faster than it is. Reset **only the bot logins, and only on a throwaway database**: the statement below refuses `Purgatory_dev` itself and touches only characters whose owner login starts with the run's prefix (`r<run-id>.`). Phase 1 discarded four runs for this reason.
+
+  ```sh
+  psql "$PURGATORY_DATABASE_URL" -v ON_ERROR_STOP=1 -v run=p1g -v schema=purgatory_game <<'SQL'
+  SELECT lower(current_database()) = 'purgatory_dev' AS is_dev \gset
+  \if :is_dev
+    DO $$ BEGIN RAISE EXCEPTION 'refusing Purgatory_dev'; END $$;
+  \endif
+  SET search_path TO :"schema";
+  UPDATE characters SET current_health = NULL WHERE starts_with(owner_login, 'r' || :'run' || '.');
+  SQL
+  ```
+
+  The guard was tested on 2026-12-13: with the guard's database name set to the scratch database the statement exits 3 with `refusing Purgatory_dev`; a normal run exits 0. (`purgatory-channel-soak` uses `<prefix>.NNNN` logins instead of `r<run-id>.NNNN`; use its prefix in `starts_with` instead.)
+- **Provision load logins into `dev_users` on a scratch database.** `purgatory-server --database-add-user` works on **`Purgatory_dev` only** (it checks `LOCAL_DEV_DATABASE`), and the runtime database role cannot insert into `dev_users`, so use the owner/superuser connection, as `scripts/channel_soak.sh` does with its `PROVISION_SQL`. `purgatory-load` logins are `r<run-id>.<NNNN>`; the run id is lowercased, at most 8 characters of `[a-z0-9_]`. Run id and count must match the `--run-id` and `--count` you pass to `purgatory-load`:
+
+  ```sh
+  psql "$PURGATORY_DATABASE_URL" -v ON_ERROR_STOP=1 -v run=p1g -v count=300 -v schema=purgatory_game <<'SQL'
+  SELECT lower(current_database()) = 'purgatory_dev' AS is_dev \gset
+  \if :is_dev
+    DO $$ BEGIN RAISE EXCEPTION 'refusing Purgatory_dev'; END $$;
+  \endif
+  SET search_path TO :"schema";
+  INSERT INTO dev_users (login)
+  SELECT 'r' || :'run' || '.' || lpad(n::text, 4, '0') FROM generate_series(0, :count - 1) AS n
+  ON CONFLICT DO NOTHING;
+  SQL
+  ```
+
+  Tested on 2026-12-13 on a scratch database (inserts `rp1g.0000`...; the guard refuses `Purgatory_dev`). For a multi-machine run, give **each machine its own `--run-id`** (for example `m1`, `m2`) with its own `--count` slice (for example 150 each), so two machines never log in as the same character, and point each at the server with `--server <addr:port>`.
 - Read the "Notes on these runs" list under Phase 1 in the progress doc before trusting any load number.
 - Load bots (`purgatory-load`, `purgatory-channel-soak`) use **development logins**, so they need a server built with default features (`dev-login`). A token mode for bots is task P9-01.
 
@@ -269,7 +326,9 @@ grep -E "^test result:" /tmp/check.log | awk '{p+=$4; f+=$6; i+=$8} END {print p
 
 **Content.** Monster drops and items are written through Mob Lab and Item Lab (the authoring journal and catalog lock). Hand-editing those JSON files bypasses the journal; if you do it, run `cargo run --locked -p purgatory-content-validator -q` and say so in the commit.
 
-**Ports.** Auth `127.0.0.1:7780`, Director `127.0.0.1:7790`, channel N `127.0.0.1:5001 + 10*(N-1)`, metrics on the channel port + 1. **DEV_ADMIN's default port is also 7790** (`DEFAULT_DEV_ADMIN_PORT`, `crates/common/src/dev_admin.rs`); see task L-03.
+**Ports.** Auth `127.0.0.1:7780`, Director `127.0.0.1:7790`, channel N `127.0.0.1:5001 + 10*(N-1)`, metrics on the channel port + 1. **Those channel ports are not the defaults of the server binary**: `purgatory-server` binds `127.0.0.1:5001` and metrics port `5002` unless `PURGATORY_BIND_ADDR` (`ip:port`) and `PURGATORY_METRICS_PORT` are set, so **every channel process on one host needs its own `PURGATORY_BIND_ADDR` and `PURGATORY_METRICS_PORT`**; the defaults collide. `scripts/start_world.sh` and `scripts/channel_soak.sh` set them per channel; a hand-started second channel must too. **DEV_ADMIN's default port is also 7790** (`DEFAULT_DEV_ADMIN_PORT`, `crates/common/src/dev_admin.rs`, overridden by `PURGATORY_DEV_ADMIN_PORT`); it opens only in builds with the `dev-admin` feature and only when `PURGATORY_DEV_ADMIN_TOKEN` is a valid token (at least 32 bytes), so a channel without the token does not bind it. See task L-03.
+
+**New workspace members change `Cargo.lock`.** Adding a crate to the workspace (`tools/persist_bench`, `apps/social`, ...) or a dependency changes `Cargo.lock`. The gate runs every cargo step with `--locked` and fails instead of rewriting it. After adding a member or dependency, run `cargo check --workspace` (without `--locked`) once, **review the `Cargo.lock` diff, and commit it with the change** that caused it.
 
 ### 3.6 Review loop (used for every phase so far)
 
@@ -308,7 +367,8 @@ ADRs are in [`DECISIONS.md`](DECISIONS.md). The next free number is **ADR-0085**
 - an item ledger differs, or any duplication or loss is observed, even once;
 - a product or game-design choice is needed (screen order, UI, economy numbers, content);
 - anything would touch `Purgatory_dev`, push to a remote, or delete data that is not a throwaway database you created;
-- an open owner question in §7 blocks the task.
+- an open owner question in §7 blocks the task;
+- you are about to start a task in §6.4–6.9 or §6.C and the owner has not told you, in this session, to start that phase or task (L tasks need no such instruction; `.cursor/rules/50-phase-boundaries.mdc`).
 
 ---
 
@@ -322,7 +382,7 @@ Legend: **Done** (built and gated, with known unverified items), **Partial**, **
 - **Commits.** `5fe6713`, `29e9ae8`, `768df94`, `4d6a49b`, `5fdb1c8`, `06f0adf`, `3cdb694`; review fixes `9ef16bb`. VERSION 12.1.16. Protocol v35 (no wire change).
 - **ADRs.** ADR-0075 (cancel-safe edges, developer features), ADR-0076 (save before letting go). ADR-0084 is the review branch's version of 0075, superseded at the merge.
 - **Tested.** `./scripts/check.sh` green on macOS (2692 passed at `06f0adf`); PostgreSQL suites 39 / 21 / 1 passed. Drip tests for framing (the server one failed before the fix); F3 and F6 tests failed before their fixes; F4 proven against PostgreSQL.
-- **Not verified.** Windows, Linux, GitHub Actions, `scripts/check.ps1`; the Hub-launched DEV_ADMIN token by hand; the full F5 reconnect path through `activate_owned_character` against PostgreSQL (owner-level tests only); a dedicated bot framing test; the macOS smooth-capture ignored test; review-branch commit `2344504` (reconnect-hold drop guard) was not ported.
+- **Not verified.** Windows, Linux, GitHub Actions, `scripts/check.ps1`; the Hub-launched DEV_ADMIN token by hand; the full F5 reconnect path through `activate_owned_character` against PostgreSQL (owner-level tests only); a dedicated bot framing test; the macOS smooth-capture ignored test; review-branch commit `2344504` (reconnect-hold drop guard) was not ported by the merge; it was ported afterwards on 2026-12-13 (L-05, code and unit test only, not run against PostgreSQL).
 - **Remaining.** L-02, L-04, L-05, L-06, L-07.
 
 ### Phase 1: make one map scale — **Done** (plan gate not met: remote machines)
@@ -355,12 +415,12 @@ Legend: **Done** (built and gated, with known unverified items), **Partial**, **
 
 ### Merge of `fix/review-2026-12-11` — **Done**
 
-34 review-branch commits merged with `--no-ff` at `3add486`; per-commit outcome in the progress doc. Kept: client and bot `stream_reader.rs`, item mint epoch injected by the server (`f0fc57a`, review F8), TLS for non-loopback PostgreSQL (`cfa938b`), shipping client clippy in the gate, CI `workflow_dispatch`, Dev Hub on macOS, lab localhost guards. Not ported: `2344504` (see L-05). Gate: `check.sh` 15/15, 3362 passed; PostgreSQL 46/22/1/1; two 120 s soaks passed with a higher tail (§5).
+34 review-branch commits merged with `--no-ff` at `3add486`; per-commit outcome in the progress doc. Kept: client and bot `stream_reader.rs`, item mint epoch injected by the server (`f0fc57a`, review F8), TLS for non-loopback PostgreSQL (`cfa938b`), shipping client clippy in the gate, CI `workflow_dispatch`, Dev Hub on macOS, lab localhost guards. Not ported by the merge: `2344504`; ported on 2026-12-13 (L-05). Also found on 2026-12-13: the merged `fb96a3e` `replication_closed` exit in `handshake.rs` never fired (the connection held a clone of the replication wake sender, so the channel never closed); fixed with a drain handle that holds no sender, and tests (progress doc). Gate: `check.sh` 15/15, 3362 passed; PostgreSQL 46/22/1/1; two 120 s soaks passed with a higher tail (§5).
 
 ### Phase 4: persistence at world scale — **Partial** (one item done by the merge)
 
 - **Built.** Only the item mint epoch moved out of the simulation (`World::with_item_mint_epoch`, `network::item_mint_epoch()` in `apps/server/src/network/mod.rs`), from review commit `f0fc57a`. Item id **range reservation** per channel generation already existed before the overhaul (`reserve_item_ids`, migration `0003_item_id_reservations`, up to 256 ids per call).
-- **Not built.** ID blocks without the global lock, a renewal lane, a worker pool, prepared statements, write-behind policy, PITR and restore drill, an operator migration command, the auth role split.
+- **Not built.** ID blocks without the global lock, a renewal lane, a worker pool, prepared statements, write-behind policy, PITR and restore drill, an operator migration command (L-19), the auth role split.
 - **Tasks.** P4-01..P4-11.
 
 ### Phase 5: social layer — **Not started**. Tasks P5-01..P5-09.
@@ -433,13 +493,13 @@ All on one Mac (Apple M5, 10 cores), loopback, release builds, PostgreSQL 18 scr
 
 1. **The 1-hour soak has not been run.** The plan's gate asks for one hour. The owner decided not to run it now. Task **L-11** (about 70 minutes with set-up and lease waits).
 2. **`--kill-channel` with the new result checks is untested** and, by reading the code, will fail: after a kill, bots get `Occupied` and ticket timeouts, which the bot counts as `login_failures` and `errors` (`tools/bot_client/src/channel_soak.rs`), and the script fails any run with either. Task **L-12** changes the checks for chaos runs, then runs it.
-3. **The p95 tail after the merge** (113 and 140 ms against 25–30 ms before) is not attributed. The machine was loaded; the merged bot stream reader (`tools/bot_client/src/stream_reader.rs`) is not ruled out. Task **L-13** (A/B on an idle machine).
+3. **The p95 tail after the merge** (113 and 140 ms against 25–30 ms before) is not attributed. The machine was loaded (load average 19.8 on 10 cores in the second run). **The merged bot stream reader is not a suspect**: `tools/bot_client/src/channel_soak.rs` reads and writes control frames with `read_server_control` and `write_client_control` directly and does not use `stream_reader.rs`. Two things are unchecked: whether a quiet machine reproduces the tail, and whether the database host was non-loopback (then TLS is forced since `cfa938b` and every database round trip costs more). Task **L-13** (A/B on an idle machine, with the database host recorded).
 
 ---
 
 ## 6. Remaining work as tasks
 
-Task template: **Goal · Prerequisites · Read · Touch · Decided / ADR · Steps · Pitfalls · Tests · Gate · Record · Size.** "Gate: standard" means `./scripts/check.sh` green (§3.4); "+PG" means also the four PostgreSQL suites (§3.2); "+soak" means `scripts/channel_soak.sh --scratch-database --duration 180s` ends with `PURGATORY channel soak OK`.
+Task template: **Goal · Prerequisites · Read · Touch · Decided / ADR · Steps · Pitfalls · Tests · Gate · Record · Size.** Tasks written out in full follow it. **36 tasks are only short stubs and are marked "Placeholder"**: P4-07, P5-06..09, P6-05..07, P7-02..09, P8-01..09, P9-01..05, C-01, C-06, C-07 and L-15..17. A placeholder says what to do, not how: before starting one, write a full task spec in the template above (and the ADR or the owner input it names), and put it in this file. "Gate: standard" means `./scripts/check.sh` green (§3.4); "+PG" means also the four PostgreSQL suites (§3.2); "+soak" means `scripts/channel_soak.sh --scratch-database --duration 180s` ends with `PURGATORY channel soak OK`.
 
 ### 6.L Leftovers from Phases 0–3
 
@@ -453,17 +513,19 @@ Do these before Phase 4. They are ordered so the tooling ones come first.
 - **Touch.** `apps/server/src/main.rs` (new flag), or a new bin in `tools/` if the server should not grow; docs `POSTGRESQL_LOCAL_RUN.md`, this plan §3.2.
 - **Decided.** It must refuse `Purgatory_dev` (any case), it reads the same env vars as the server (`PURGATORY_DATABASE_URL`, optional `PURGATORY_DATABASE_MIGRATION_URL`, `PURGATORY_DATABASE_SCHEMA`, `PURGATORY_DEPLOYMENT_ID`), it never prints URLs (`redact_connection_text`). Recommended flag: `purgatory-server --database-bootstrap-scratch`. No ADR needed (tooling).
 - **Steps.** Add the flag in `database_admin_command`; call `PersistenceService::bootstrap_from_env()`; ask the server `SELECT current_database()` and refuse `purgatory_dev` case-insensitively before writing; print `PURGATORY database bootstrapped schema=<schema> deployment=<id>`.
+- **Second run (verified 2026-12-13).** `bootstrap_from_env()` on an already bootstrapped database first applies pending migrations and grants, then fails with `Conflict { reason: "database is already bootstrapped" }` (that is what made the scratch crate panic on a second run). The new command must treat exactly that conflict as success, as the existing `--database-create` does (`crates/persistence/src/admin.rs` maps it to `AdminOutcome::AlreadyInitialized`): print `PURGATORY database already bootstrapped; migrations and grants are current`, exit 0. Any other error stays an error. Do not make a bootstrapped database a silent no-op for the migration step: the command is also how an operator brings an existing database forward, until L-19 splits that out.
 - **Pitfalls.** `bootstrap` with a migration URL requires distinct runtime and migration roles. Do not let the Hub's dev-runtime process list (`crates/dev_runtime/src/process.rs` lists the `--database-*` flags) treat the new flag as a Hub flag unless intended.
-- **Tests.** Unit test that the name guard refuses `Purgatory_dev` / `PURGATORY_DEV`; PostgreSQL test (`--ignored`) that it bootstraps an empty database and that a second run is a no-op migrate.
+- **Tests.** Unit test that the name guard refuses `Purgatory_dev` / `PURGATORY_DEV`; PostgreSQL test (`--ignored`) that it bootstraps an empty database, and that a **second run exits success with the "already bootstrapped" notice after applying any pending migration** (test it on a database whose `schema_migrations` lacks the newest migration), not that it is a no-op.
 - **Gate.** Standard +PG; then bootstrap a fresh database with the new flag and run the soak once (+soak).
 - **Record.** Phase 3 leftovers section in the progress doc; replace the scratch-crate recipe in §3.2.
 
 #### L-02 CI: validate the workflow and add the auth PostgreSQL test — S (owner needed to run CI)
 
 - **Goal.** The merged `.github/workflows/quality.yml` is valid and its PostgreSQL job runs all four suites.
+- **When CI runs (checked in the file).** The workflow triggers only on a **push to `master` or `DEV`**, a **pull request into `master` or `DEV`**, or `workflow_dispatch`. Pushing `feat/mmo-overhaul` on its own does **not** start it. To get a run before the merge: open a pull request from the branch into `DEV` (CI runs on the PR), or start it by hand with `workflow_dispatch` on the branch (GitHub offers manual runs only for a workflow file that exists on the default branch). Both need a push and an owner decision (Q2).
 - **Read.** `.github/workflows/quality.yml`.
 - **Touch.** Same file.
-- **Steps.** Add a step `cargo test --locked -p purgatory-auth postgres -- --ignored --nocapture --test-threads=1` to job `postgres_12a` (verified missing at `3add486`). Validate the YAML locally (`python3 -c "import yaml,sys; yaml.safe_load(open(sys.argv[1]))" .github/workflows/quality.yml` if PyYAML is installed, or `actionlint`). Running CI needs a push: **ask the owner** (Q2).
+- **Steps.** Add a step `cargo test --locked -p purgatory-auth postgres -- --ignored --nocapture --test-threads=1` to job `postgres_12a` (verified missing at `3add486`). Validate the YAML locally (`python3 -c "import yaml,sys; yaml.safe_load(open(sys.argv[1]))" .github/workflows/quality.yml` if PyYAML is installed, or `actionlint`). Running CI needs a push and a pull request or a manual dispatch (see "When CI runs"): **ask the owner** (Q2).
 - **Tests / Gate.** YAML parses; standard gate unaffected.
 - **Record.** Phase 0 "Unverified" follow-up.
 
@@ -473,6 +535,7 @@ Do these before Phase 4. They are ordered so the tooling ones come first.
 - **Read.** `crates/common/src/dev_admin.rs` (`DEFAULT_DEV_ADMIN_PORT` = 7790), `apps/world_director/src/config.rs` (`DEFAULT_BIND` = `127.0.0.1:7790`), `apps/server/src/network/dev_admin.rs`, `crates/dev_runtime/src/session.rs`, `scripts/start_world.sh`, `scripts/channel_soak.sh`.
 - **Decided / ADR.** Changing a default port is an operator-visible change; record it as an amendment to ADR-0082 (or ADR-0075). Recommended: keep DEV_ADMIN at 7790 (the Hub already uses it) and move the Director default to **7791**, updating both scripts, `world_link` callers, tests and README.
 - **Steps.** Change the constant, grep every `7790` (`grep -rn 7790 apps crates tools scripts docs README.md`), update. Optionally derive DEV_ADMIN port from the channel id when `PURGATORY_CHANNEL_ID` > 1.
+- **What binds when.** DEV_ADMIN's port is read from `PURGATORY_DEV_ADMIN_PORT` (default 7790) and the listener opens **only** in a `dev-admin` build **and** when `PURGATORY_DEV_ADMIN_TOKEN` holds a valid token (at least 32 bytes); without the token it prints `DEV_ADMIN disabled` and binds nothing. So the clash needs a token, and `scripts/start_world.sh` and `scripts/channel_soak.sh` (no token) do not trigger it today. A Hub-launched channel with a token does. Any fix must keep the token gate. Several channels with a token on one host each need their own `PURGATORY_DEV_ADMIN_PORT` (and, as for every channel, their own `PURGATORY_BIND_ADDR` and `PURGATORY_METRICS_PORT`, §3.5).
 - **Pitfalls.** Tests in `apps/auth/src/config.rs` and `apps/server/src/network/channel.rs` use `7790` literally.
 - **Tests.** Existing config tests updated; a test that the Director default differs from `DEFAULT_DEV_ADMIN_PORT`.
 - **Gate.** Standard +soak.
@@ -484,11 +547,12 @@ Do these before Phase 4. They are ordered so the tooling ones come first.
 - **Read.** `scripts/check.sh` comment on `client-shipping`; `apps/client/src/ui_panel.rs` test `settings_v2_assets_resolve_by_logical_name`.
 - **Steps.** Run `cargo test --locked -p purgatory-client --no-default-features` and see what fails today (not re-checked after the merge). Find the root cause of each failure (likely an asset lookup that only exists with `dev-diagnostics`). Fix the code or gate the test with `#[cfg(feature = ...)]` only if the behaviour really is development-only. Add a gate step `client-shipping-tests` to `check.sh`, `check.ps1` and `apps/dev_hub/src/ui/gate_pipeline.rs` with the same id.
 - **Pitfalls.** Do not weaken the test to get green. The three gate lists must match.
-- **Gate.** Standard (now 16 steps). Then fix `.cursor/rules/30-testing-and-quality.mdc`, which already says "16 steps" while `check.sh` has 15 (verified at `3add486`).
+- **Gate.** Standard (now 16 steps). `.cursor/rules/30-testing-and-quality.mdc` said "16 steps" while `check.sh` had 15; it was corrected to 15 on 2026-12-13. When this task adds the step, change the rules file to **16** in the same commit.
 - **Size.** S if the failure is one test, M otherwise.
 
-#### L-05 Reconnect-hold drop guard (review commit `2344504`) — S
+#### L-05 Reconnect-hold drop guard (review commit `2344504`) — S (code done 2026-12-13; one limit open)
 
+- **Status.** The guard is ported: `ReconnectThaw` in `apps/server/src/network/handshake.rs` (a drop guard in `activate_owned_character` that sends `CompleteReconnectStop { saved: false }` if the task dies after the freeze reply), `GameplayTx::try_thaw_reconnect` in `gameplay.rs`, test `a_reconnect_task_dropped_after_the_freeze_reply_thaws_the_old_session`. **What is still open:** if the drop comes after the save committed, the thawed binding does not adopt the saved revision (the guard cannot know the outcome); its next durable command hits a revision conflict and the character relogs in. The bounded loss is documented in `PHASE_12B_LIFECYCLE.md`. Closing it means carrying the save outcome into the guard (below). The text that follows is the original task.
 - **Goal.** If the reconnecting task is dropped after reading the freeze answer and before `CompleteReconnectStop`, the old binding must not stay frozen until its connection ends.
 - **Read.** Progress doc, merge table row `2344504`; `apps/server/src/network/handshake.rs` (`activate_owned_character`), `gameplay.rs` (`freeze_for_reconnect`, `complete_reconnect_stop`), test `a_dropped_freeze_reply_thaws_the_old_session`.
 - **Decided.** A drop guard that sends `CompleteReconnectStop { saved: false }` when dropped un-defused. **Pitfall from the merge notes:** a thaw after a committed save must adopt the saved revision, so the guard must carry the save outcome once the save has committed (or send `saved: true` with the revision).
@@ -505,7 +569,21 @@ Do these before Phase 4. They are ordered so the tooling ones come first.
 #### L-07 Manual smokes on Windows and in a window — M (owner's machine)
 
 - **Goal.** Close the "not run in a window" items: Hub-launched DEV_ADMIN token and Server Commands; login screen with an account; channel change, loading dialog and `C` picker; `scripts/check.ps1`.
-- **Steps.** Windows: run `./scripts/check.ps1`; start the server from the Hub and use Server Commands. macOS: start `scripts/start_world.sh --channels 3` with `PURGATORY_AUTH_SIGNING_KEY_FILE` set (generate with `purgatory-auth --generate-key <path>`), register an account through the client, log in, press `C`, change channel twice, log out.
+- **Steps.** Windows: run `./scripts/check.ps1`; start the server from the Hub and use Server Commands. macOS: set up the environment below, run `scripts/start_world.sh --channels 3`, register an account through the client, log in, press `C`, change channel twice, log out.
+- **Environment for the macOS world (verified by reading `scripts/start_world.sh` and `apps/auth/src/main.rs`; the script itself was not run).**
+  1. Use a **§3.2 scratch database**, bootstrapped: export `PURGATORY_DATABASE_URL`, `PURGATORY_DATABASE_SCHEMA=purgatory_game`, `PURGATORY_DEPLOYMENT_ID` and run `check_scratch`. **Never rely on `config/local/database.env`**: it points at `Purgatory_dev` (deployment `purgatory-dev`), and the server and auth service fall back to it when `PURGATORY_DATABASE_URL` is unset.
+  2. Create the auth signing key once, then export both halves. `start_world.sh` builds `purgatory-auth` and starts it **only if `PURGATORY_AUTH_SIGNING_KEY_FILE` is set**, and it **never generates the key and never exports `PURGATORY_AUTH_PUBLIC_KEYS`**:
+
+     ```sh
+     cargo build --locked -p purgatory-auth
+     target/debug/purgatory-auth --generate-key "$HOME/.purgatory-auth-test.pem"    # prints PURGATORY_AUTH_PUBLIC_KEYS=<key id>:<key>; mode 0600, not in the repository
+     export PURGATORY_AUTH_SIGNING_KEY_FILE="$HOME/.purgatory-auth-test.pem"
+     export "$(target/debug/purgatory-auth --public-key | grep '^PURGATORY_AUTH_PUBLIC_KEYS=')"
+     ```
+
+     `--public-key` needs `PURGATORY_AUTH_SIGNING_KEY_FILE` in the environment. Without `PURGATORY_AUTH_PUBLIC_KEYS` a channel cannot verify session tokens, so account logins fail even though the script starts everything. Use the same deployment id for the channels and the auth service: the token's audience is the deployment id.
+  3. `PURGATORY_DEPLOYMENT_ID` must be exported to the channels as well (the same value as in step 1). The script exports the Director variables and a per-channel `PURGATORY_BIND_ADDR` and `PURGATORY_METRICS_PORT` itself.
+  The key generation and `--public-key` calls were run on 2026-12-13 (the key is written with mode 0600 and the public key is 46 characters); the world start was not.
 - **Record.** A dated smoke table in the progress doc (what was clicked, what was seen). Screenshots stay out of Git unless the owner wants them.
 - **Stop and ask** if any step shows a different behaviour than the progress doc describes.
 
@@ -513,7 +591,7 @@ Do these before Phase 4. They are ordered so the tooling ones come first.
 
 - **Goal.** 300 bots from two other machines over a real network against one channel; tick p99 ≤ 25 ms; no observer starved.
 - **Prerequisites.** Two machines; the server reachable on UDP 5001; TLS: bots skip verification (test tool), but the server must listen on a non-loopback address (`PURGATORY_BIND_ADDR=0.0.0.0:5001`).
-- **Steps.** Use the Phase 1 run commands (progress doc) with `--count 150` per machine; health reset and 75 s wait before each run; collect `tick_histogram.json` and use `python3 tools/tick_histogram_window.py <artifacts> --from 20 --to 120`.
+- **Steps.** Use the Phase 1 run commands (progress doc) on a **§3.2 scratch database**. (1) Provision the logins with the **psql recipe in §3.3**: `purgatory-server --database-add-user` works on `Purgatory_dev` only, so it is not an option here. (2) Give **each machine its own `--run-id`** (for example `m1` and `m2`; at most 8 characters of `[a-z0-9_]`) and `--count 150`, so the two machines log in as different characters (`r<run-id>.NNNN`), and provision both run ids. (3) Point each bot machine at the channel with `--server <address>:5001`. (4) Before each run, reset health with the guarded §3.3 statement for each run id, then wait 75 s; collect `tick_histogram.json` and use `python3 tools/tick_histogram_window.py <artifacts> --from 20 --to 120`.
 - **Decided.** Can be folded into P9-02 if the owner prefers (Q19).
 
 #### L-09 Bot drains every ready control frame — S
@@ -552,7 +630,7 @@ Do these before Phase 4. They are ordered so the tooling ones come first.
 #### L-13 Attribute the post-merge p95 tail — S
 
 - **Goal.** Find whether the merge made channel changes slower.
-- **Steps.** On an idle machine (load average under 2), run the 180 s soak three times on `3add486` and three times on `b376626` (the last pre-merge commit; build it in a separate worktree). Compare p50/p95/p99. If the merged build is slower, bisect between the two bot readers (`tools/bot_client/src/stream_reader.rs`) by swapping only the bot binary.
+- **Steps.** On an idle machine (load average under 2), run the 180 s soak three times on `3add486` and three times on `b376626` (the last pre-merge commit; build it in a separate worktree). Compare p50/p95/p99. If the merged build is slower, bisect by commit between `b376626` and `3add486` on the server side (the soak bot does not use `stream_reader.rs`, so swapping the bot reader is not a variable). Record the database host: a non-loopback host forces TLS (`cfa938b`) and costs every database round trip more, which the two post-merge runs may have had.
 - **Record.** The six runs in §5 and the progress doc. **Stop and ask** if the merged server (not the bot) is slower.
 
 #### L-14 Account login channel change, live — S
@@ -564,16 +642,20 @@ Do these before Phase 4. They are ordered so the tooling ones come first.
 
 #### L-15 Director restart during a soak — S
 
+- **Placeholder — write a full task spec (and ADR/owner input) before starting.**
 - **Goal.** Show channels keep running and changes resume after a Director restart.
-- **Steps.** Add `--kill-director-at S` to `scripts/channel_soak.sh` (kill -9, restart after 3 s); expected: refusals during the gap, no `TransferFailed`, ledger identical.
+- **Steps.** Add `--kill-director-at S` to `scripts/channel_soak.sh` (kill -9, restart after 3 s); expected: refusals during the gap, ledger identical.
+- **`TransferFailed` is allowed, bounded.** A request that is in flight when the Director dies can leave the move done and the answer lost; the source then renews, gets `LeaseLost`, closes the client with `TransferFailed`, and the bot logs in again (that is a **recovery**). So accept `transfer_failed_disconnects` **up to the `recoveries` count** (each one is matched by a recovery), with an **identical ledger**; more `TransferFailed` than recoveries, or any ledger difference, fails. **The script's check must be relaxed for this mode:** today it fails any run with `transfer_failed_disconnects != 0` unless `--kill-channel` is given (the `kill_channel == 0` condition in the Python result check in `scripts/channel_soak.sh`), so a `--kill-director-at` run would fail as written.
 
 #### L-16 Heartbeat stop against a live expired generation — S
 
+- **Placeholder — write a full task spec (and ADR/owner input) before starting.**
 - **Goal.** Prove `heartbeat_loop` stops and the Director marks the channel down when a real generation is lost (e.g. by stopping the channel's PostgreSQL connection or advancing time past `CHANNEL_GENERATION_EXPIRY`).
 - **Read.** `apps/server/src/network/channel.rs` (`heartbeat_loop`), test `heartbeats_stop_once_the_channel_generation_is_lost`.
 
 #### L-17 Private-instance `busy` test — S
 
+- **Placeholder — write a full task spec (and ADR/owner input) before starting.**
 - **Goal.** Test that `freeze_for_transfer` refuses a player at a non-default `InstanceId`.
 - **Read.** `gameplay.rs` `freeze_for_transfer`; tests that already build an address with `InstanceId::from_raw(2)` (`gameplay.rs`, `snapshot.rs`).
 - **Tests.** `a_player_in_a_private_instance_cannot_change_channel`.
@@ -582,7 +664,16 @@ Do these before Phase 4. They are ordered so the tooling ones come first.
 
 - **Goal.** Land the overhaul on `DEV`.
 - **Prerequisites.** Owner decision (Q2); L-02 run on CI; L-07 smokes; L-11 if the owner wants the 1 h gate first.
-- **Pitfalls.** Existing databases need migration 6 before a Phase 3 server starts. Development databases created before Phase 2 have characters without `account_id` (development logins still work). Write the migration note in the merge commit.
+- **Pitfalls.** Existing databases need migration 6 before a Phase 3 server starts, and nothing applies it at server start (migrations run only in the bootstrap path): use the operator migrate command of **L-19** (until then, a bootstrap run on the existing database applies pending migrations before it reports "already bootstrapped"; do that on a copy first). Development databases created before Phase 2 have characters without `account_id` (development logins still work). Write the migration note in the merge commit.
+
+#### L-19 Operator migrate command for an existing database — S
+
+- **Goal.** One in-repo command that brings an **existing** game database forward (apply pending migrations and re-apply runtime grants) without touching its data and without the "already bootstrapped" conflict. Needed by P4-03 and P4-08 (new migrations on a database that is already in use) and by L-18 (existing databases need migration 6).
+- **Prerequisites.** L-01 (shares the connection and refuse-`Purgatory_dev` code; do both in one place).
+- **Read.** `crates/persistence/src/postgres.rs` (`MIGRATIONS`, `connect_prepared`, `grant_runtime`), `crates/persistence/src/service.rs`, ADR-0073 (roles: owner/migration role versus runtime role).
+- **Decided.** Recommended flag `purgatory-server --database-migrate`: connects with the migration URL if set (otherwise the runtime URL), applies pending migrations in order, re-applies grants, prints `PURGATORY database migrated schema=<schema> applied=<n> current=<version>`; refuses a database that is not bootstrapped (nothing to migrate) and never creates one. Unlike L-01's bootstrap flag it **may be used on a real database**, so it must print what it will apply and stop on a body mismatch with the build (the byte-for-byte rule, §3.5). Whether it may run on `Purgatory_dev` is an owner decision; the default is to refuse it like the other scratch tools. No ADR needed for the command itself; the migrations it applies carry their own.
+- **Tests.** PostgreSQL (`--ignored`): a database at migration N-1 is migrated to N with its rows intact; a second run applies nothing and exits 0; an un-bootstrapped database is refused; a tampered migration body is refused.
+- **Gate.** Standard +PG.
 
 ### 6.4 Phase 4: persistence at world scale
 
@@ -622,6 +713,8 @@ Start with P4-01 (measure) and P4-02 (ADR); the rest depends on them.
 - **Goal.** Lease renewal and channel generation renewal cannot be starved by saves or slow commands. (A starved renewal stops a whole channel.)
 - **Read.** `persist.rs` (`run_worker`, `renew_lease`, `renew_channel` handle methods), `handshake.rs` (renewal timer using `CHARACTER_LEASE_RENEWAL`), `mod.rs` (channel renewal timer using `CHANNEL_GENERATION_RENEWAL`), `crates/persistence/src/lifecycle.rs` (`renew`, `renew_channel`).
 - **Decided / ADR.** ADR-0086 (worker topology, shared with P4-05). Recommended: a second thread with its **own** PostgreSQL connection that serves only `renew_lease` and `renew_channel`; everything else stays on the main worker. Renewals are compare-and-sets on the generation, so running them on another connection is safe.
+- **Amendments this needs.** **ADR-0070** (the PostgreSQL client stays on the persistence worker: a second thread and connection per channel changes that topology and the connection count per process) and **ADR-0071** (lease expiry 60 s and renewal every 10 s, and the rule that a same-process reconnect takes the next generation only after the old save commits: renewal moving to its own connection must keep both true; state the deadline the lane promises). List both in the ADR-0086 text.
+- **What the lane does not fix.** It removes **queueing behind saves** in the worker's single command queue. It does **not** remove **row-lock waits inside PostgreSQL**: `renew` first takes `FOR UPDATE` on the character's lease row (`lock_lease`), and `renew_channel` updates the `channel_generations` row, which every ground-drop write holds `FOR UPDATE` through `lock_live_channel`. A renewal on the lane connection still waits behind a transaction on the main connection that holds that row. Give the lane statements a `lock_timeout` (shorter than the renewal margin) and test the blocked case; do not claim "cannot be starved" without it.
 - **Pitfalls.** `release` must stay ordered after the final save, so keep release on the main worker. The unclear-Director path in `change_channel` uses one renewal to learn whether the lease moved; it must still go through the lane and get a definite answer. Opening a second connection doubles connections per channel; check `max_connections` for N channels.
 - **Tests.** A test that a stalled main worker (blocked command) does not delay renewal past its deadline (paused time + scripted persistence, pattern in `channel.rs` tests); PostgreSQL test that renewals on the lane connection fence correctly after `move_lease`.
 - **Gate.** Standard +PG +soak.
@@ -629,6 +722,7 @@ Start with P4-01 (measure) and P4-02 (ADR); the rest depends on them.
 #### P4-05 Persistence worker pool — L (after P4-04, ADR-0086)
 
 - **Goal.** Saves and durable commands for different characters run in parallel.
+- **Amendments this needs.** **ADR-0070** (one persistence worker and its connection per channel process becomes K workers) and **ADR-0071** (with K workers the ordering "a reconnect takes the next generation only after the old save commits" must hold **across** workers: the save goes to the character's worker, admission to worker 0, so admission has to wait for that worker's save to commit; say how). List both in ADR-0086.
 - **Decided (recommended in ADR-0086).** K workers (start with 4), each with its own connection; commands for one character always go to the same worker (hash of `CharacterId`), so per-character order and revision checks are unchanged; channel-scope operations (claim, id reservation, admission, roster) stay on worker 0.
 - **Pitfalls.** `SharedSaveState` coalescing is per worker today; keep "latest per character" correct across the shard function. A durable command that touches **two** characters (trade, mail in Phase 7) breaks the "one character, one worker" rule: route it to the worker of the lower `CharacterId` and lock both rows in id order inside one transaction. Shutdown must drain every worker before releasing leases (`PURGATORY_PERSISTENCE_SHUTDOWN_TIMEOUT_MS`).
 - **Tests.** Order preserved per character under interleaving; shutdown drains all; PostgreSQL concurrency test.
@@ -644,6 +738,7 @@ Start with P4-01 (measure) and P4-02 (ADR); the rest depends on them.
 
 #### P4-07 Write-behind policy — S (ADR first; may need the owner)
 
+- **Placeholder — write a full task spec (and ADR/owner input) before starting.**
 - **Goal.** Decide what is saved on a cadence versus synchronously.
 - **Facts.** Positions are not durable (ADR-0044; a channel change lands at the map's restore point). `current_health` is durable (migration 4). Items, facts and grants are synchronous durable commands.
 - **Recommended.** Keep ADR-0044; keep items, currency, quests synchronous; save health and other non-economic state on the existing snapshot path at a fixed cadence only if P4-01 shows saves dominate. Write an ADR only if something changes. **Ask the owner** if positions should become durable (Q21).
@@ -668,7 +763,9 @@ Start with P4-01 (measure) and P4-02 (ADR); the rest depends on them.
 
 - **Goal.** Players of a killed channel are not locked out for up to 60 s.
 - **Options (ADR first, amend ADR-0083).** (a) **Recommended:** an operator command `purgatory-server --release-channel N` (or a Director endpoint) that, after confirming channel N's generation is not renewed, expires its generation and every lease with `holder_channel = N`. (b) Shorter lease expiry (more renewal traffic; less margin for a slow worker).
+- **Amendments this needs.** **ADR-0083** (operator release) and **ADR-0071** (the lease expiry that makes a dead channel's leases usable after 60 s is the contract this command shortens; record what the command may skip and what it may not). Option (b) amends **ADR-0071** directly (expiry and renewal values).
 - **Pitfalls.** Releasing a live channel's leases would let two processes write one character; the command must first prove the generation is dead (not renewed for longer than the renewal interval) and fence it.
+- **The proof of "dead" is weaker than it sounds.** "Not renewed for longer than the interval" is a statement about time, not about the process: a channel that is paused (stopped, a frozen VM, a long stall) or cut off from PostgreSQL stops renewing but is **alive** and can resume. The command can only fence its **durable** writes (the generation compare-and-set makes every later write fail with `LeaseLost`); it cannot stop the live process from continuing to simulate, accept players and hold unsaved state until it notices. So a false "dead" costs that channel's unsaved non-durable state and gives the players a double-play window, not item loss, **provided** the fencing holds. Record this in the ADR, require an operator confirmation that the process is really gone (or stopped by the operator) before the command runs, and keep the risk row in §10.
 - **Also in this task (separate commits, measure first):** `InterestFanoutIndex::clear_observer` is O(subjects); NPC contact damage checks every player in the world; one known-set budget is shared by NPCs and players. Change only with a 300-bot before/after run.
 
 #### P4-11 Backups, PITR and a restore drill — M (owner input: Q10)
@@ -721,19 +818,23 @@ Goal: chat, whisper, party, friends, presence and a basic guild shared across ch
 
 #### P5-06 Friends and presence — M
 
+- **Placeholder — write a full task spec (and ADR/owner input) before starting.**
 - **Decided.** Friends are durable (new migration, `friends` table with both character ids, created through social or a durable command); presence from the Director (`/v1/presence/{login}`) or pushed by channels to social on enter/leave.
 - **Pitfalls.** Presence must not reveal a character's channel to non-friends (privacy).
 
 #### P5-07 Guild (basic) — M/L
 
+- **Placeholder — write a full task spec (and ADR/owner input) before starting.**
 - Tables `guilds`, `guild_members` (migration), create, invite, leave, guild chat scope. Durable writes through the persistence crate.
 
 #### P5-08 Moderation — M (owner Q22)
 
+- **Placeholder — write a full task spec (and ADR/owner input) before starting.**
 - Mute, report, per-sender rate limits, a word filter list in content; reports stored durably with retention. GM actions wait for P8-04 (audited GM console).
 
 #### P5-09 Chat load test — M
 
+- **Placeholder — write a full task spec (and ADR/owner input) before starting.**
 - **Goal.** The phase gate: 2,000 bots chatting across 3+ channels.
 - **Touch.** A chat mode in `tools/bot_client` (new scenario), a script like `scripts/channel_soak.sh` that checks delivery counts.
 - **Pitfalls.** 2,000 bots on one machine is beyond what Phase 1 measured; split across machines or accept a smaller local number and record it as such.
@@ -757,6 +858,7 @@ Goal: party-owned private instances inside a channel process, lockouts, the owne
 
 - **Goal.** The owner's order: account → character select → channel select.
 - **Options.** (a) **Recommended:** `apps/auth` serves the roster (read) and character creation; creation needs content for the default spawn, which ADR-0079 named as the reason not to do it in Phase 2, so the ADR must say how auth gets that content (shared `crates/content` loader, read-only). (b) The Director as lobby (it is loopback-only and not client-facing today, so it would need a public TLS endpoint).
+- **Conflict with ADR-0079 to resolve in the ADR.** ADR-0079's **Rejected** list says moving the roster and character creation into the auth service "now" was rejected, and names the Director ("Phase 3's Director is the natural lobby") as the place it belongs. Option (a) therefore **reverses that note**; the ADR must say so and amend ADR-0079, not ignore it. **Why (a) is still recommended:** the Director holds the channel-ticket signing key and the service token and is loopback-only by ADR-0082; making it client-facing would put the key that signs every channel ticket behind a public endpoint and mix the player-facing and service trust domains, whereas `apps/auth` is already the client-facing HTTPS service with its own limits and lockout. If the owner prefers to follow ADR-0079 as written, take (b) and add the public TLS endpoint and a split of the signing key (client-facing lobby process versus ticket signer) to this task. Q4 asks the owner to choose.
 - **Pitfalls.** The pre-game session on the channel (ADR-0066) stays valid for development logins.
 
 #### P6-04 Channel select screen and a designed picker — M
@@ -767,14 +869,17 @@ Goal: party-owned private instances inside a channel process, lockouts, the owne
 
 #### P6-05 Instance lockouts — M (owner Q16)
 
+- **Placeholder — write a full task spec (and ADR/owner input) before starting.**
 - Durable lockouts per character and dungeon (migration), checked on entry; reset rule from content.
 
 #### P6-06 Channel count and start-up — S (owner Q15)
 
+- **Placeholder — write a full task spec (and ADR/owner input) before starting.**
 - **Recommended default.** A fixed, configured number of channels started by the operator (`scripts/start_world.sh`, later containers). Dynamic channels are out of scope unless the owner asks.
 
 #### P6-07 Party dungeon entry — M
 
+- **Placeholder — write a full task spec (and ADR/owner input) before starting.**
 - Depends on P5-05 and P6-02. A party leader opens an instance; members on the same channel enter; members on another channel must change channel first (no cross-channel instance join).
 
 ### 6.7 Phase 7: progression and economy
@@ -788,34 +893,42 @@ Goal: XP, levels, currency, quests, shops, trade, mail, and audits that prove no
 
 #### P7-02 XP and levels — L
 
+- **Placeholder — write a full task spec (and ADR/owner input) before starting.**
 - Simulation-owned rewards (server-authoritative; clients never send XP). Durable through `DurableCommand`. Protocol: owner-private progression message (v40+).
 
 #### P7-03 Currency — L
 
+- **Placeholder — write a full task spec (and ADR/owner input) before starting.**
 - Migration (`currency_ledger`, balance), durable command variants, protocol messages, client display.
 
 #### P7-04 Quest V1 — L
 
+- **Placeholder — write a full task spec (and ADR/owner input) before starting.**
 - Build on [`QUEST_DOMAIN_READINESS.md`](QUEST_DOMAIN_READINESS.md) and the existing narrative facts and actions (`set_fact`, `give_item`, `remove_item` in `crates/content/src/dialogue.rs`; server `narrative.rs`). Shares work with C-05.
 
 #### P7-05 NPC shops — M
 
+- **Placeholder — write a full task spec (and ADR/owner input) before starting.**
 - Buy and sell as one durable command (currency and item in one transaction). Prices in content.
 
 #### P7-06 Player trade (same channel and map) — L
 
+- **Placeholder — write a full task spec (and ADR/owner input) before starting.**
 - Both item sets and currency move in **one transaction** that locks both characters in id order (see P4-05 pitfall). Refused across channels. Both players must confirm the final state; any change resets confirmations.
 
 #### P7-07 Mail with attachments — L
 
+- **Placeholder — write a full task spec (and ADR/owner input) before starting.**
 - Escrow table; items leave the sender's inventory in the same transaction that creates the mail; the recipient's claim moves them in. Mail works across channels (it is in the database).
 
 #### P7-08 Market or auction — XL (later; owner Q11)
 
+- **Placeholder — write a full task spec (and ADR/owner input) before starting.**
 - Escrow listings; split into tasks after P7-07.
 
 #### P7-09 Economy telemetry and the duplication audit — M
 
+- **Placeholder — write a full task spec (and ADR/owner input) before starting.**
 - A job (script or bin) that checks: every live item has one owner location; per-day created and destroyed counts; currency ledger sums equal balances. Extend the §5 ledger to currency. The phase gate runs it after a 24 h soak.
 
 ### 6.8 Phase 8: operations, GM tools, anti-cheat, client polish
@@ -824,38 +937,47 @@ Goal: a world can be deployed from scratch by scripts, observed and administered
 
 #### P8-01 ADR: hosting and deployment target — M (owner Q10, Q12)
 
+- **Placeholder — write a full task spec (and ADR/owner input) before starting.**
 - Recommended default: one Linux VM for auth, Director, social and channels, and a managed PostgreSQL 18 with PITR; containers for every service; UDP/QUIC port plan (one port per channel).
 
 #### P8-02 Container images and compose — L
 
+- **Placeholder — write a full task spec (and ADR/owner input) before starting.**
 - Images for auth, Director, channel server, social and a migration/bootstrap job; one `docker compose` for a local full world. **Shipping builds** (`--no-default-features`) in images.
 
 #### P8-03 Observability — L
 
+- **Placeholder — write a full task spec (and ADR/owner input) before starting.**
 - Metrics per process (the server already exports metrics on `PURGATORY_METRICS_PORT`; see `metrics_export.rs`): tick, players, bytes, database latency, renewal lag, Director move latency; logs centralised; alerts on renewal lag and channel down.
 
 #### P8-04 Audited GM console — L (ADR first)
 
+- **Placeholder — write a full task spec (and ADR/owner input) before starting.**
 - Replace player `Dev*` messages and DEV_ADMIN for production with authenticated GM commands (account role `gm`), every action written to `gm_audit_log`. Development features stay for development builds.
 
 #### P8-05 TLS for service links — M
 
+- **Placeholder — write a full task spec (and ADR/owner input) before starting.**
 - The Director link (and social) on another host need TLS or mTLS (ADR-0082 consequence). `crates/world_link` refuses non-loopback `http://` today; keep that and add `https://` with a private CA.
 
 #### P8-06 Public TLS roots for the client — S (owner Q6)
 
+- **Placeholder — write a full task spec (and ADR/owner input) before starting.**
 - Add `webpki-roots` (a new dependency: amend ADR-0080) when a public certificate is used.
 
 #### P8-07 Server-side anti-cheat — L
 
+- **Placeholder — write a full task spec (and ADR/owner input) before starting.**
 - Extend FOOTNOTE movement validation; action rate checks; anomaly logs for gold, item and XP spikes (feeds P7-09).
 
 #### P8-08 Client release and design tokens — L
 
+- **Placeholder — write a full task spec (and ADR/owner input) before starting.**
 - Release build without diagnostics (already the shipping feature set), Windows and macOS packages, auto-update, crash reporter; from the design review: a `ui_tokens` module used by Rust UI, focus and controller navigation, contrast fixes.
 
 #### P8-09 Dev Hub: multi-channel world — M
 
+- **Placeholder — write a full task spec (and ADR/owner input) before starting.**
 - Start auth, Director and N channels from the Hub (Windows and macOS), so the Phase 3 deviation "Dev Hub not extended" closes.
 
 ### 6.9 Phase 9: scale proof and closed beta
@@ -864,22 +986,27 @@ Goal: the §1 targets are met, or revised with evidence. **Gate:** the target ta
 
 #### P9-01 Token-based bots — M
 
+- **Placeholder — write a full task spec (and ADR/owner input) before starting.**
 - Bots register and log in through `apps/auth` and use session tokens, so load runs work on shipping-feature servers. Needed by L-14 too.
 
 #### P9-02 Distributed bot farm — L
 
+- **Placeholder — write a full task spec (and ADR/owner input) before starting.**
 - 3–5 machines; a coordinator script; results merged per run (includes L-08).
 
 #### P9-03 Mixed-behaviour scenarios — L
 
+- **Placeholder — write a full task spec (and ADR/owner input) before starting.**
 - Channel changes, chat, trades, dungeons and combat at target ratios.
 
 #### P9-04 24 h soak at target load — M (+24 h wall time)
 
+- **Placeholder — write a full task spec (and ADR/owner input) before starting.**
 - Ledger and economy audit before and after (P7-09).
 
 #### P9-05 Closed beta — owner-run
 
+- **Placeholder — write a full task spec (and ADR/owner input) before starting.**
 - 50 → 500 players, feedback loop, tuning pass.
 
 ### 6.C Content track ("Slice Zero")
@@ -888,6 +1015,7 @@ Goal (from the product review): a stranger can play 15–30 minutes. It blocks n
 
 #### C-01 Canonical Welcome design — owner (Q17)
 
+- **Placeholder — write a full task spec (and ADR/owner input) before starting.**
 - `docs/FIRST_PLAYABLE_SLICE.md` and `docs/WELCOME_AREA_ARC.md` disagree. Recommended: `WELCOME_AREA_ARC.md` is canonical and the other gets a banner pointing to it. Do not start C-02 before this is answered.
 
 #### C-02 Place the four Welcome NPCs — S
@@ -913,10 +1041,12 @@ Goal (from the product review): a stranger can play 15–30 minutes. It blocks n
 
 #### C-06 One visible reward — S
 
+- **Placeholder — write a full task spec (and ADR/owner input) before starting.**
 - A `give_item` action at the end of the Watchman chain with a non-`debug.*` item (Item Lab).
 
 #### C-07 The three open manual smokes in one sitting — M (owner)
 
+- **Placeholder — write a full task spec (and ADR/owner input) before starting.**
 - FORGE M4 #75 two-monster visual smoke, the Item Lab end-to-end smoke, the death and respawn two-client acceptance. Record in their own docs.
 
 ---
@@ -928,9 +1058,9 @@ Nothing below is decided. The default is what this plan recommends if the owner 
 | # | Question | Recommended default | Blocks |
 |---|---|---|---|
 | Q1 | Run the 1 h channel soak, or accept 12 min + chaos as the Phase 3 gate? (Owner chose not to run it now.) | Run it once before merging to `DEV` (L-11, about 70 min). | L-18 |
-| Q2 | When to push `feat/mmo-overhaul`, run CI, and merge into `DEV`? | After L-01..L-07 and L-12; push to run CI first, merge after a green CI. | L-02, L-18 |
+| Q2 | When to push `feat/mmo-overhaul`, run CI, and merge into `DEV`? | After L-01..L-07 and L-12; open a pull request into `DEV` (or dispatch the workflow by hand) to run CI first: **a push of the branch alone does not run CI** (§6.L L-02), merge after a green CI. | L-02, L-18 |
 | Q3 | Channel picker UI: keep the minimal `C` dialog or a designed window? | Designed window that shares the select-screen component (P6-04). | P6-04 |
-| Q4 | Screen order: account → character → channel. Where does the roster live? | Auth service serves roster and creation (P6-03), with an ADR. | P6-03 |
+| Q4 | Screen order: account → character → channel. Where does the roster live? | Auth service serves roster and creation (P6-03), with an ADR that amends ADR-0079's "Director is the natural lobby" note. | P6-03 |
 | Q5 | Dedicated auth database role? | Yes (P4-08). | P4-08 |
 | Q6 | Public TLS roots (`webpki-roots`) in the client? | Only when a public certificate is used (P8-06). | P8-06 |
 | Q7 | Character part lab JS test: is the data or the test right (`humanoid_v0` `lower_arm_back.r` 0 vs 0.5)? | No default: the rig owner decides. Test stays out of the gate. | gate completeness |
@@ -994,9 +1124,11 @@ Still to write (numbers are suggestions; take the next free one):
 | Proposed | Topic | Task |
 |---|---|---|
 | ADR-0085 | Item id allocation and the scope of the durable lock | P4-02 |
-| ADR-0086 | Persistence worker topology: renewal lane and worker pool | P4-04, P4-05 |
-| ADR-0079 amendment | Dedicated auth database role | P4-08 |
-| ADR-0083 amendment | Operator release of a dead channel's leases | P4-10 |
+| ADR-0086 | Persistence worker topology: renewal lane and worker pool. Lists the two amendments below. | P4-04, P4-05 |
+| ADR-0070 amendment | The PostgreSQL client stays on the persistence worker: a renewal-lane thread and connection (P4-04), then K workers (P4-05), and the connection count per process | P4-04, P4-05 |
+| ADR-0071 amendment | Lease timing (60 s expiry, 10 s renewal) and "a same-process reconnect takes the next generation only after the old save commits": the renewal lane's deadline, ordering across K workers, and (if option b of P4-10 is taken) new expiry values | P4-04, P4-05, P4-10 |
+| ADR-0083 amendment | Operator release of a dead channel's leases, including the weaker proof of "dead" | P4-10 |
+| ADR-0079 amendment | Dedicated auth database role (P4-08); and the roster and creation placement versus the "Director is the natural lobby" note (P6-03) | P4-08, P6-03 |
 | ADR-0082 amendment | Director default port | L-03 |
 | new | Social service and cross-channel bus; chat retention | P5-01, P5-08 |
 | new | Private instances in a channel process | P6-01 |
@@ -1014,9 +1146,11 @@ Still to write (numbers are suggestions; take the next free one):
 |---|---|
 | Item duplication or loss in a channel change or crash | Lease generation compare-and-set, save before the move, no second save; item ledger in every soak; the economy audit gate (P7-09). Any ledger difference is a stop-and-ask. |
 | One durable row lock serializes every channel (`durable_meta`) | P4-01 measures it; P4-02/03 remove it. |
-| A starved lease renewal stops a whole channel | Renewal lane (P4-04). |
+| A starved lease renewal stops a whole channel | Renewal lane (P4-04): removes queueing behind saves, not row-lock waits (see the next rows). |
 | The Director is a single process | It rebuilds from heartbeats and the database within one interval; players keep playing while it is down (only changes and the live list pause). A standby is not built. |
 | A killed channel locks its players out for up to 60 s | P4-10. |
+| Operator release treats a paused or partitioned channel as dead (the proof is "not renewed for the interval", a time-based inference) | Durable writes are fenced by the generation, so the cost is that channel's unsaved state and a double-play window, not item loss, if fencing holds. P4-10 requires operator confirmation that the process is gone before the command runs, and a test that a resumed old process's writes fail with `LeaseLost`. |
+| The renewal lane (P4-04) still waits on PostgreSQL row locks held by saves or ground writes | `lock_timeout` on lane statements, a test of the blocked case; do not describe the lane as starvation-proof. |
 | Scope swallows the game | Content track runs in parallel; a closed alpha is possible on one channel after Phase 2. |
 | Solo developer bandwidth | Stop and reassess after each phase gate; tasks are small on purpose. |
 | Single-threaded `GameplayOwner` | Scale by channels; per-instance owners only if profiling demands it. |
@@ -1037,19 +1171,22 @@ Still to write (numbers are suggestions; take the next free one):
 
 ## 12. How this document was checked
 
-Checked on 2026-12-13 at `3add486`, by reading files and running `git` and `grep` (no build or test was run while writing this plan):
+Checked on 2026-12-13 at `3add486`, by reading files and running `git` and `grep`. A second pass the same day (after the merge review) re-checked the items below marked "re-checked", ran the §3.2 bootstrap recipe and the `purgatory-auth` key commands, and edited the text.
 
-- Every commit hash cited here and in the progress doc resolves with `git cat-file -e` (58 distinct hashes in this file; every hash in the progress doc as well).
+- Every commit hash cited in backticks resolves with `git cat-file -e` (**59** distinct hashes in this file, recounted after the second pass by extracting every backticked 7 to 40 digit hex token and de-duplicating; 51 in the progress doc, all of which resolve).
 - Every repository path cited in backticks exists, except the ones marked **(new)**, which a task creates. Markdown links resolve.
 - Environment variable names match string literals in the code (`grep` over `apps`, `crates`, `tools`).
 - ADR-0075..ADR-0084 exist; migrations `0001`..`0006` exist; `PROTOCOL_VERSION` is 37; `VERSION` is 12.4.2; highest message tag 52; highest disconnect reason 10; `current_protocol_version_is_37` exists.
-- Found while checking: the Director and DEV_ADMIN both default to port 7790 (L-03); the CI PostgreSQL job does not run the auth PostgreSQL test (L-02); `.cursor/rules/30-testing-and-quality.mdc` says the gate has 16 steps while `scripts/check.sh` has 15 (L-04); `apply_command` locks `durable_meta` for every durable command (P4-02); no production code creates a non-default `InstanceId` (Phase 6).
+- Found while checking: the Director and DEV_ADMIN both default to port 7790 (L-03); the CI PostgreSQL job does not run the auth PostgreSQL test (L-02); `.cursor/rules/30-testing-and-quality.mdc` said the gate has 16 steps while `scripts/check.sh` has 15 (L-04; the rules file was corrected to 15); `apply_command` locks `durable_meta` for every durable command (P4-02); no production code creates a non-default `InstanceId` (Phase 6).
+- Re-checked on the second pass (read from the code): the CI triggers in `.github/workflows/quality.yml` (push or pull request to `master` or `DEV`, and `workflow_dispatch`); `start_world.sh` does not export `PURGATORY_AUTH_PUBLIC_KEYS` and does not generate the auth key; the defaults of `PURGATORY_BIND_ADDR`, `PURGATORY_METRICS_PORT` and `PURGATORY_DEV_ADMIN_PORT`, and the token gate on DEV_ADMIN; the second-run `Conflict` of the bootstrap; `channel_soak.rs` does not use `stream_reader.rs`; the row locks taken by `renew`, `renew_channel` and `lock_live_channel`.
+- **Run on the second pass:** the §3.2 bootstrap recipe on a scratch database (it worked; a second run panics with the "already bootstrapped" conflict, now documented); the psql provision, reset and `Purgatory_dev` guard statements of §3.3 (guard exit code 3, normal exit 0); `check_scratch` against a scratch URL, an empty URL, and a missing database; `purgatory-auth --generate-key` and `--public-key`; the full gate (`./scripts/check.sh`, see the progress doc for the result).
 
-**Not verified while writing:**
+**Not verified:**
 
-- The §3.2 scratch-crate bootstrap recipe was reconstructed from the merge notes and not re-run.
 - `brew services start postgresql@18` and Homebrew's default local trust authentication are assumed, not checked on a fresh machine.
-- The prediction in §5 that `--kill-channel` will fail the new checks comes from reading the bot and script code; it was not run.
+- `scripts/start_world.sh` itself was not run with the L-07 environment; only its source and the key commands were checked.
+- The prediction in §5 that `--kill-channel` will fail the new checks comes from reading the bot and script code; it was not run. The L-15 description of when `TransferFailed` occurs is read from the code, not observed.
+- GitHub's rule that manual `workflow_dispatch` runs need the workflow on the default branch is from GitHub's documentation, not tried here.
 - The number of changes expected in a 1 h soak is an extrapolation.
 - All size estimates are guesses.
-- Gate numbers quoted from the progress doc were not re-run.
+- Gate numbers quoted from the progress doc that this pass did not re-run (the PostgreSQL suites, soaks) are as recorded there.
