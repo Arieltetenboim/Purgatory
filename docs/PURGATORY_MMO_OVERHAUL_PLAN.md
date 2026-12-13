@@ -192,7 +192,7 @@ check_scratch() {   # usage: check_scratch "$URL" [more URLs]; fails on an empty
 DB=purgatory_<task>_$(date +%Y%m%d)
 createdb "$DB"
 export PURGATORY_TEST_DATABASE_URL="postgres://$USER@localhost:5432/$DB"
-check_scratch "$PURGATORY_TEST_DATABASE_URL" || return 1   # or `exit 1` in a script
+check_scratch "$PURGATORY_TEST_DATABASE_URL" || { echo "refused"; exit 1; }   # in an interactive shell, chain the next command with && instead
 cargo test --locked -p purgatory-persistence --lib postgres_tests -- --ignored --test-threads=1
 cargo test --locked -p purgatory-server --bin purgatory-server postgres_12c -- --ignored --test-threads=1
 cargo test --locked -p purgatory-server --test postgres_startup -- --ignored --test-threads=1
@@ -217,7 +217,7 @@ export PURGATORY_DATABASE_URL="postgres://$USER@localhost:5432/$SOAK_DB"
 export PURGATORY_DATABASE_SCHEMA=purgatory_game
 export PURGATORY_DEPLOYMENT_ID=p-soak          # 1-64 of A-Z a-z 0-9 . _ -
 # Verify every URL the run will use (runtime, and the owner/SQL URL if you export one):
-check_scratch "$PURGATORY_DATABASE_URL" || return 1   # or `exit 1` in a script
+check_scratch "$PURGATORY_DATABASE_URL" || { echo "refused"; exit 1; }   # in an interactive shell, chain the next command with && instead
 REPO="$PWD"; BOOT="$(mktemp -d)/pg-bootstrap"; mkdir -p "$BOOT/src"
 cat >"$BOOT/Cargo.toml" <<EOF
 [package]
@@ -266,7 +266,7 @@ cargo run --manifest-path "$BOOT/Cargo.toml" --release
   \endif
   SET search_path TO :"schema";
   INSERT INTO dev_users (login)
-  SELECT 'r' || :'run' || '.' || lpad(n::text, 4, '0') FROM generate_series(0, :count - 1) AS n
+  SELECT 'r' || :'run' || '.' || lpad(n::text, 4, '0') FROM generate_series(1, :count) AS n
   ON CONFLICT DO NOTHING;
   SQL
   ```
@@ -674,6 +674,16 @@ Do these before Phase 4. They are ordered so the tooling ones come first.
 - **Decided.** Recommended flag `purgatory-server --database-migrate`: connects with the migration URL if set (otherwise the runtime URL), applies pending migrations in order, re-applies grants, prints `PURGATORY database migrated schema=<schema> applied=<n> current=<version>`; refuses a database that is not bootstrapped (nothing to migrate) and never creates one. Unlike L-01's bootstrap flag it **may be used on a real database**, so it must print what it will apply and stop on a body mismatch with the build (the byte-for-byte rule, §3.5). Whether it may run on `Purgatory_dev` is an owner decision; the default is to refuse it like the other scratch tools. No ADR needed for the command itself; the migrations it applies carry their own.
 - **Tests.** PostgreSQL (`--ignored`): a database at migration N-1 is migrated to N with its rows intact; a second run applies nothing and exits 0; an un-bootstrapped database is refused; a tampered migration body is refused.
 - **Gate.** Standard +PG.
+
+#### L-20 Final-review leftovers in the reconnect exit path — S
+
+Found by the last review on 2026-12-13 (fix commit `751e8a2`). None is a data-loss bug; each needs a test before and after.
+1. **Supersede with a full old queue reports `ServerShutdown`.** In `apps/server/src/network/handshake.rs`, the `replication_closed` arm closes the old connection with `ServerShutdown` when the 16-slot interact queue was full at supersede time, because the `AlreadyConnected` notice is still waiting in `supervise_supersede`. Fix: when the arm finds no queued notice, keep reading the interact channel (bounded by `SUPERSEDE_DELIVERY_TIMEOUT`) until a `Disconnect` arrives or the channel ends. Test with a real replication pipe and a full queue (the existing `held_reconnect_with_a_full_old_queue_delivers_the_close_last` enters with `replication: None` and cannot see this).
+2. **`ReconnectThaw` does not adopt a committed save.** If the reconnecting task is dropped after `save_leased` returned `Ok`, the thawed binding keeps the old revision, and equip, pickup and drop are refused as `StateBlocked` until the player logs in again. Fix: record the saved revision in the guard and thaw with it, as `complete_transfer_stop(.., Some(saved_revision))` does. Correct `docs/PHASE_12B_LIFECYCLE.md` and the progress doc, which understate this.
+3. **The thaw carries no freeze token.** `reconnect_frozen` is shared with `freeze_for_transfer`, so in a microsecond window a stale guard thaw could clear a newer freeze. Fix: give each freeze a token and only thaw on a matching token.
+4. **Bot `session.rs` doc** says the server sends `Malformed` with detail `identity`; only the `#[cfg(test)]` legacy path does. Fix the comment and test.
+
+Gate: `./scripts/check.sh`, the server PostgreSQL suite (§3.2), and a 180 s `scripts/channel_soak.sh --scratch-database` run (none has run since `751e8a2` changed the connection exit path).
 
 ### 6.4 Phase 4: persistence at world scale
 
