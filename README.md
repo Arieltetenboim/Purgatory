@@ -10,7 +10,7 @@ This README is intentionally small. It is the project entry point, not the proje
 
 - **Version:** `12.1.24` (root [`VERSION`](VERSION); see [`docs/VERSIONING.md`](docs/VERSIONING.md))
 - **Branches:** `DEV` = newest development; `master` = PROD stable cut (see [`VERSIONING.md`](docs/VERSIONING.md))
-- **Phase:** `12.closeout` — Phase 12 formally closed for engineering development; not production-certified; Phase 13 not started
+- **Phase:** Phase 13 — Player Experience Foundation officially active ([scope and acceptance](docs/PHASE_13_ENTRY.md), [#145](https://github.com/Arieltetenboim/Purgatory/issues/145)); implementation branch pending acceptance. Root `PHASE` remains `12.closeout`, the last integrated gameplay checkpoint; Phase 12 is engineering-closed, not production-certified.
 - **FORGE M:** M4 implementation is merged; GitHub Issue #75 remains open for the recorded manual two-Monster visual smoke and final M4/M5 closeout evidence
 - **FORGE N:** NPC authoring/runtime N10a-N10f complete and merged
 - **Character Lab:** Hub launch, Humanoid v0 contract export, Template V1 (2048×2048) import/validation/conversion, and the current visual-pack/atlas path are present
@@ -140,7 +140,7 @@ Authoritative detail: [`docs/VERSIONING.md`](docs/VERSIONING.md) and ADR-0074.
 - `DEV` is the active development branch. Start feature/fix work from `DEV` and merge back into `DEV`.
 - `master` is PROD: the latest stable cut, advanced only by merging from `DEV` when accepted.
 - Until the first distinct stable cut, `master` matches `DEV`.
-- Root `VERSION` is the human-facing `MAJOR.MINOR.PATCH` label (currently `12.1.21`), shared by client and server builds.
+- Root `VERSION` is the human-facing `MAJOR.MINOR.PATCH` label (see root [`VERSION`](VERSION)), shared by client and server builds.
 - Bump `VERSION` for capability merges, contract changes, important observable fixes, and PROD cuts — not for docs-only, formatting-only, or one-line mechanical edits.
 - Feature/fix/salvage branches are temporary. Delete them after useful work is on `DEV` or explicitly rejected.
 - Cargo package `version` fields remain technical SemVer and stay independent of the human-facing label. Wire `PROTOCOL_VERSION` is independent of both.
