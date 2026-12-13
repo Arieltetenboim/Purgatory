@@ -3151,6 +3151,7 @@ impl ClientApp {
         };
 
         let mut quads = Vec::new();
+        #[cfg_attr(not(feature = "dev-diagnostics"), allow(unused_mut))]
         let mut mesh_splices: Vec<crate::renderer::MeshSplice> = Vec::new();
         if !on_connection {
             self.interp.sample(Instant::now());

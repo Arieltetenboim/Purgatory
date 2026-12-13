@@ -27,17 +27,22 @@ Crate graph (from `docs/ARCHITECTURE.md` and crate manifests):
 
 ```text
 common → simulation → server
+simulation → client / bot_client / content / map_lab  (client: local simulation/presentation; content: shared ability/interactable types)
 common → protocol → client / server / bot_client
-common → content → server / client / content_validator
-common → persistence → server
+common → content → server / client / content_validator / map_lab
+common → persistence → server / dev_runtime / auth / world_director
+common → auth_token → server / auth / world_director  (session tokens and channel tickets; ADR-0079, ADR-0083)
+world_link → server / auth / world_director  (Director HTTP link types and loopback client; ADR-0082)
 common → dev_runtime → dev_hub
 dev_hub → skeleton  (Humanoid v0 authoring-template export only; not a runtime path)
 skeleton  (presentation math; client debug draw in S2; must not enter simulation/server/protocol)
 animation → skeleton  (clip sampling only; client and animation_lab may depend; must not enter simulation/server/protocol)
+character_presentation → skeleton  (Master V1 retarget + CPU LBS; client and animation_lab consume it)
 animation_lab → animation + skeleton + character_presentation  (eframe authoring; Hub-launched; must not enter simulation/server/protocol/client)
+map_lab → common + content + simulation  (standalone eframe map calibration tool; no crate depends on it)
 ```
 
-The client also depends on `purgatory-simulation` for local simulation/presentation where currently required by the repository. That dependency does not make the client authoritative and does not by itself require client prediction. S2: `client → skeleton` for debug presentation only. A1: `client → animation` for clip sampling only.
+The client also depends on `purgatory-simulation` for local simulation/presentation where currently required by the repository. That dependency does not make the client authoritative and does not by itself require client prediction. S2: `client → skeleton` for debug presentation only. A1: `client → animation` for clip sampling only. `client → character_presentation` for shared Master V1 retarget + CPU LBS.
 
 - `purgatory-skeleton` must not depend on `winit`, `wgpu`, `egui`, Quinn, Tokio, `purgatory-simulation`, `purgatory-server`, `purgatory-protocol`, or `purgatory-client`. Simulation, server, protocol, common, and `purgatory-dev-runtime` must not depend on `purgatory-skeleton`. `purgatory-dev-hub` may depend on it for the Humanoid v0 authoring-template exporter only.
 - `purgatory-animation` may depend only on `purgatory-skeleton`. It must not depend on `winit`, `wgpu`, `egui`, Quinn, Tokio, simulation, server, protocol, content, common, or client. Simulation, server, protocol, and common must not depend on `purgatory-animation`.
@@ -48,7 +53,7 @@ The client also depends on `purgatory-simulation` for local simulation/presentat
 - `purgatory-server` must not depend on `winit`, `wgpu`, `egui`, or `purgatory-client`.
 - `purgatory-protocol` stays free of Quinn and Tokio. The game protocol is logically separate from transport (ADR-0008, ADR-0021).
 - Quinn/QUIC belongs in network-facing binaries (`apps/server`, `apps/client`, `tools/bot_client`), not in simulation or content.
-- egui crates may be used by `purgatory-client` (in-window overlay; not eframe), `purgatory-dev-hub` (provisional eframe), and `purgatory-animation-lab` (standalone eframe). They must not enter simulation, server, protocol, content, common, `purgatory-skeleton`, `purgatory-animation`, or `purgatory-dev-runtime`.
+- egui crates may be used by `purgatory-client` (in-window overlay; not eframe), `purgatory-dev-hub` (provisional eframe), `purgatory-animation-lab` (standalone eframe), and `purgatory-map-lab` (standalone eframe). They must not enter simulation, server, protocol, content, common, `purgatory-skeleton`, `purgatory-animation`, or `purgatory-dev-runtime`.
 - Tokio handles asynchronous network and service I/O. Authoritative simulation uses `SimulationClock` in `crates/simulation`. Gameplay rules must not read wall-clock sources for tick identity. The outer loop supplies elapsed `Duration`.
 - The render loop must not `.block_on` network I/O. Async tasks must not call `World::tick`. Connection tasks must not lock or tick `World`. Packet arrival must not mutate `World`.
 - All client network input is untrusted. Parse and validate before session insert or gameplay handoff. No network parser may panic on arbitrary bytes.

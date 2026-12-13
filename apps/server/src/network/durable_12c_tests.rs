@@ -1774,6 +1774,46 @@
     }
 
     #[test]
+    fn a_duplicate_reserved_id_is_discarded_and_the_drop_uses_the_next_id() {
+        // Review-fix branch (2aa8cc6), ported at the merge: a reserved id that
+        // is already live in World is the id's fault, not the drop's. The id
+        // is discarded and the same drop takes the next one instead of being
+        // abandoned.
+        let mut owner = GameplayOwner::new();
+        let connection = ConnectionId::from_raw(212);
+        owner.attach(connection);
+        let actor = owner.entity_of(connection).unwrap();
+        let killer = CharacterId::from_raw(212);
+        let address = owner.world().address_of(actor).unwrap();
+        let taken = purgatory_common::ItemInstanceId::from_raw(82_800);
+        owner
+            .world_mut()
+            .restore_inventory_item(actor, taken, sword(), 1, 1, 0)
+            .unwrap();
+        let next = purgatory_common::ItemInstanceId::from_raw(82_801);
+        owner.id_pool.push_back(taken);
+        owner.id_pool.push_back(next);
+        owner.pending_loot.push_back(PendingMonsterLoot {
+            killer,
+            address,
+            position: [0.0, 1.0],
+            remaining: vec![purgatory_content::RolledMonsterDrop {
+                item: sword(),
+                quantity: 1,
+            }],
+        });
+        owner.flush_pending_monster_loot();
+        assert_eq!(owner.pending_loot_len(), 0);
+        assert_eq!(owner.loot_abandoned_count(), 0, "the drop was not abandoned");
+        assert!(owner.world().world_drop_entity_for_item(next).is_some());
+        assert!(
+            !owner.id_pool.contains(&taken),
+            "an id that is already live in World is not put back in the pool"
+        );
+        assert!(owner.world().inventory_contains(actor, taken));
+    }
+
+    #[test]
     fn removing_one_ground_item_does_not_scan_its_deadline_bucket() {
         let mut owner = GameplayOwner::new();
         fund_ids(&mut owner, 83_000, 64);

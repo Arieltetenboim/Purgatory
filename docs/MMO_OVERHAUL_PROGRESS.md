@@ -7,7 +7,7 @@ Tracks the phases of the MMO overhaul plan
 
 ## Summary (2026-12-12)
 
-The owner stopped the overhaul after Phase 3. Phases 0–3 are committed locally on this branch (not pushed, not merged); the plan stays in [`PURGATORY_MMO_OVERHAUL_PLAN.md`](PURGATORY_MMO_OVERHAUL_PLAN.md) with a status note, and the review it builds on is [`PURGATORY_REVIEW_2026-12-11.md`](PURGATORY_REVIEW_2026-12-11.md). Open questions and what Phase 4 should start from are under "Next steps / open questions" at the end of this file.
+The owner stopped the overhaul after Phase 3. Phases 0–3 are committed locally on this branch (not pushed, not merged); the plan stays in [`PURGATORY_MMO_OVERHAUL_PLAN.md`](PURGATORY_MMO_OVERHAUL_PLAN.md) with a status note, and the review it builds on is [`PURGATORY_REVIEW_2026-12-11.md`](PURGATORY_REVIEW_2026-12-11.md). Open questions and what Phase 4 should start from are under "Next steps / open questions" at the end of this file. On 2026-12-13 the review-fix branch `fix/review-2026-12-11` was merged in (`VERSION` 12.4.2); see "Merge of fix/review-2026-12-11".
 
 | Phase | Status | Gate result | Key unverified |
 | --- | --- | --- | --- |
@@ -598,6 +598,66 @@ Checked (2026-12-12, throwaway database `purgatory_soakfix_20261212`, dropped af
 - The dialogue and dead checks are tested at the owner level; the private-instance check is covered only by reading the code (no test puts a player in a non-default instance).
 - Windows (`scripts/check.ps1`), Linux and CI were not run.
 
+## Merge of fix/review-2026-12-11 (2026-12-13)
+
+`fix/review-2026-12-11` (34 commits on `DEV` `9d97763`, tip `2344504`) fixed the findings of [`PURGATORY_REVIEW_2026-12-11.md`](PURGATORY_REVIEW_2026-12-11.md) on a separate line. It was merged into this branch with `git merge --no-ff`. This branch's architecture is the base (protocol v37, channels, accounts, mailboxes, known-set caps); every review fix this branch did not already cover was ported. Where both branches fixed the same bug, one implementation was kept. `VERSION` is `12.4.2` (one patch above both). The review branch's ADR-0075 is now **ADR-0084** and is marked superseded by this branch's ADR-0075.
+
+Outcome per review-branch commit (oldest first). "Superseded" means this branch already fixed the same finding and its fix was kept; the review's code for it was not taken.
+
+| Review commit | What it did | Outcome |
+| --- | --- | --- |
+| `075ea34` | Client tests compile on macOS | Superseded by this branch's own macOS fix (`smooth_capture` stays `#[cfg(test)]` with the `with_any_thread` split). |
+| `223dcd5` | Density diagnostics write to `$PURGATORY_ARTIFACT_DIR` or the temp dir | Kept (`smooth_arm.rs` taken from the review). |
+| `4f5d51c` | Docs: protocol v35 / version references | Merged; every current-version line now says v37 and `12.4.2`. |
+| `1c01e31` | Docs: DEV/master policy, non-Cargo tools | Kept. |
+| `997ad40` | Docs: stale architecture paragraphs, gate note | Merged into `ARCHITECTURE.md` with this branch's R5A text. |
+| `bc82dec` | Cursor rules: gate points at scripts, crate graph | Merged; crate graph gained this branch's `auth_token`, `world_link`, `auth` and `world_director` edges. |
+| `9c3dbcf` | Merge commit | — |
+| `ffb6a74` | FOOTNOTE platform index per address | Superseded by `9a4e816` (per-address platform list). The review's test `platforms_past_sixty_four_per_address_still_collide` was kept and passes on this branch's index. |
+| `f0fc57a` | Item mint epoch out of the simulation | Kept and ported: `World::with_item_mint_epoch`, `ItemRuntimeState::with_mint_epoch`, `network::item_mint_epoch()` used by the gameplay owner. |
+| `b7de60b` | Merge commit | — |
+| `a757571` | Replication record and trailer caps | Superseded by `4d6a49b` (256-record cap, break on full, size once). The review's burst tests were not ported. |
+| `d33c49d` | Replication env read once | Superseded by `4d6a49b`. |
+| `8c8448e` | CI: DEV trigger, dispatch, concurrency, permissions, macOS and Windows jobs | Merged into this branch's OS matrix: `workflow_dispatch` added, non-Linux legs `continue-on-error`. The separate macOS and Windows jobs were not added (the matrix already runs them). |
+| `5997203` | Gate: NPC Lab and load-analysis tests, HUB_GATE markers, `network_soak.sh` executable | Merged: `check.sh` uses the review's `gate_step` wrapper with this branch's 15 steps (NPC Lab and load analyzer were already in them). |
+| `7b10147` | Developer Hub on macOS | Kept. Gate pipeline list stays at this branch's 15 steps. |
+| `cf6ea97` | Lab localhost guards | Kept (`tools/lab_http_guard.py` and tests). |
+| `cf86020` | Safer `.bat` helpers | Kept. |
+| `882c120` | Merge commit | — |
+| `2f29271` | Capacity artifact writes off the tick thread | Superseded by this branch's artifact writer thread. Ported on top: interest-locality, fan-out and workload snapshots are built only on the tick that writes (`TickDomainAccounting::push_with`, test `snapshots_are_refreshed_only_on_the_tick_that_writes`). |
+| `53e7f09` | `VecDeque` tick sample ring | Kept in `metrics_export.rs`; ported to the `tick_domains.rs` ring. |
+| `f958a42` | Shipping client build restored and gated | Merged: the gate's `client-shipping` step is now `cargo clippy --locked -p purgatory-client --no-default-features --all-targets -- -D warnings` (it was build-only). |
+| `c91cb8e` | Merge commit | — |
+| `4349c61` | Server cancel-safe control reads, `dev-commands` gate, 600 s pre-game idle, probe rate limit | Superseded by `29e9ae8` (B1 reader task, Dev gate that refuses and counts instead of disconnecting) and `5b14ca1` (180 s pre-game deadline, ADR-0080). Docs that described the review's disconnect and 600 s timeout were rewritten. |
+| `d5f27e8` | DEV_ADMIN bounded lines, close on invalid request | Superseded by `29e9ae8` and `9ef16bb` (token on the first line, `dev-admin` feature, bounded reads). |
+| `fc1021d` | DEV spawn caps count live entities | Superseded by `768df94` (prune plus a per-connection cap of 16). |
+| `d0e06ac` | Client cancel-safe reads | Merged: the review's `network/stream_reader.rs` (7 unit tests) replaced this branch's client reader; control read-ahead set to 1 as in ADR-0075. |
+| `101b1db` | Merge commit | — |
+| `2aa8cc6` | Stuck ground and loot entries | F3 (ground expiry) superseded by `768df94`. F6 duplicate id ported: a reserved id already live in `World` is discarded and the same drop retries with the next id (test `a_duplicate_reserved_id_is_discarded_and_the_drop_uses_the_next_id`). |
+| `cfa938b` | TLS for non-loopback PostgreSQL | Kept (`crates/persistence/src/postgres.rs`, the only PostgreSQL connector, so it covers server, auth and tools). |
+| `834f85e` | Bot cancel-safe reads | Merged: the review's `tools/bot_client/src/stream_reader.rs` replaced this branch's bot reader; control read-ahead 1. |
+| `fb96a3e` | Deferred logout releases the lease; reconnect unlinks after supersede | Superseded by `768df94` and ADR-0076 (freeze, save, then remove; logout waits up to 20 s for pending work). The review's handshake close on a closed gameplay channel is covered by this branch's `replication_closed` exit, which ends the session when the binding leaves `World`; the difference is that this branch's close carries no `ServerShutdown` code. |
+| `4d51e43` | Docs for the review branch | Merged; passages that described the review's reconnect hold, Dev disconnect, 600 s timeout, 11-step gate and `tick_total_run.json` were rewritten to this branch's behaviour. |
+| `d301c59` | Bugbot fixes | Client re-exports and NPC Lab path kept. The reconnect-hold abort was ported in this branch's form: if the reconnecting task is gone before the owner answers `FreezeForReconnect`, the owner thaws the binding (test `a_dropped_freeze_reply_thaws_the_old_session`). Its `VERSION` bump is replaced by `12.4.2`. |
+| `2344504` | Release a reconnect hold if the task drops after the reply | Not ported. This branch's equivalent window (task dropped after reading the freeze answer, before `CompleteReconnectStop`) leaves the binding frozen until its connection ends. Production code does not cancel a connection task mid-admission, so it is recorded here, not guarded. A drop guard that sends `CompleteReconnectStop { saved: false }` would close it; note that a thaw after a committed save would not adopt the saved revision. |
+
+### Conflicts and how they were resolved
+
+- Taken from this branch: `apps/server` (Cargo.toml, abuse, dev_admin, durable tests, durable owner methods, gameplay, handshake, mod, replication, replication policy, tests, tick domains; `config.rs` reset), `crates/simulation` (`world.rs`, `runtime.rs`, `footnote/controller.rs`, `spatial.rs`), `crates/protocol/tests/wire_golden.rs` (v37 goldens), `tools/mob_lab/test_server.py`, `AGENTS.md`, `docs/VERSIONING.md`, `docs/README.md`, `docs/PERFORMANCE_BUDGETS.md`, `apps/client/src/renderer/gpu.rs`.
+- Taken from the review: `smooth_arm.rs`, `docs/WIKI.md` (with the v37 note), `metrics_export.rs` ring.
+- Combined: `VERSION`, `README.md`, `docs/ROADMAP.md`, `docs/PROTOCOL.md`, `docs/ARCHITECTURE.md`, `docs/DECISIONS.md` (ADR-0084; the review's ADR-0071 amendment rewritten to ADR-0076's order), the three cursor rules, `scripts/check.sh`, `scripts/check.ps1`, `apps/dev_hub/src/ui/gate_pipeline.rs`, `.github/workflows/quality.yml`, client `network/runtime.rs` and bot `session.rs` (review reader modules under this branch's API).
+
+### Gate result
+
+macOS (Darwin 27), cargo 1.100.1, PostgreSQL 18 (Homebrew), 2026-12-13, on the merged tree before the merge commit.
+
+- `./scripts/check.sh`: exit 0, "PURGATORY quality gate OK", all 15 steps PASS; 3362 passed, 0 failed, 119 ignored summed over the cargo test binaries; shipping markers clean for server and client. The first run failed at `client-shipping`: now that the shipping client is linted, clippy flagged `impl Default for FrontendUi` as derivable (this branch's Phase 2 code; derivable only when `dev-login` is off). It carries `#[allow(clippy::derivable_impls)]` with the reason, and the second run passed.
+- `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings`: clean.
+- PostgreSQL, throwaway database `purgatory_merge_test_20261213` (not `Purgatory_dev`), `-- --ignored --test-threads=1`: persistence `--lib postgres_tests` 46 passed; server `postgres_12c` 22 passed; server `--test postgres_startup` 1 passed; `purgatory-auth postgres` 1 passed.
+- Channel soak, throwaway database `purgatory_merge_soak_20261213` (schema `purgatory_game`, initialized with `PersistenceService::bootstrap_from_env` from a scratch crate outside the repository, because `--database-create` accepts only `Purgatory_dev`), `scripts/channel_soak.sh --scratch-database --duration 120s`, run twice: both exit 0, 298 channel changes of 298, 0 refused, 0 `TransferFailed`, 0 login failures, 0 errors, about 1635 equips accepted, 54 live items before and after, 0 leases left: **0 items duplicated or lost**. Transfer p50 24.8 / 23.2 ms, p95 112.8 / 139.6 ms, p99 228.8 / 655.1 ms, max 358 / 1002 ms. The p50 matches the Phase 3 runs (21.2 ms); the tail is much higher than the Phase 3 180 s run (p95 25.3 ms). The machine was loaded by unrelated processes (load average 19.8 on 10 cores at the start of the second run), and no A/B run against the pre-merge bot was made, so the tail is **not attributed**: machine load is the likely cause, and the adopted bot stream reader is not ruled out.
+- Not run: Windows (`check.ps1`), GitHub Actions (the merged `quality.yml` was not validated by a YAML parser or by a CI run), a `purgatory-server --no-default-features` run against a live client, the 1 h soak.
+
+
 ## Next steps / open questions
 
 Collected from every phase above (2026-12-12). Nothing here is decided; each needs the owner or a later phase.
@@ -610,7 +670,7 @@ Collected from every phase above (2026-12-12). Nothing here is decided; each nee
 - **Dedicated auth database role.** The auth service and the game server share one runtime role: a compromised game server can write sessions and refresh tokens and read password hashes (ADR-0079 residual risk). A separate auth role closes this.
 - **Public TLS roots.** The client trusts only `PURGATORY_TLS_CA_FILE`; `webpki-roots` (a new dependency) for publicly issued certificates was deferred to deployment.
 - **Character part lab test data vs test.** The lab's JS test fails on `DEV` (`humanoid_v0` `lower_arm_back.r` is 0, the test expects 0.5) and is kept out of the gate until the owner says whether the data or the test is right.
-- **Shipping client lint.** The `--no-default-features` client has five unused-import / unused-`mut` warnings and one failing test (`ui_panel::tests::settings_v2_assets_resolve_by_logical_name`), both on `DEV`; the gate only builds it. Fix and lint it, or keep building only?
+- **Shipping client tests.** Since the merge of `fix/review-2026-12-11` the gate lints the `--no-default-features` client with clippy (`-D warnings`). Its tests are not run; `ui_panel::tests::settings_v2_assets_resolve_by_logical_name` failed there on `DEV` (not re-checked after the merge).
 - **Plan §10 questions** (unanswered): target scale of the first public test (100, 1,000 or 5,000), hosting budget and provider, free-to-play economy scope, who runs operations.
 
 ### Not run yet (any phase)

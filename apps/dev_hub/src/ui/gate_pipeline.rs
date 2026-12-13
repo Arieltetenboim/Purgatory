@@ -47,7 +47,7 @@ pub fn show(ui: &mut egui::Ui, log_path: &Path) {
     card(ui, "Quality Gate Pipeline", |ui| {
         ui.colored_label(
             theme::muted(),
-            "Live progress from scripts/check.ps1. The detailed output stays in Logs → Quality Gate.",
+            "Live progress from the quality gate script (check.ps1 / check.sh). The detailed output stays in Logs → Quality Gate.",
         );
         if let Some(message) = launch_failure {
             ui.add_space(6.0);

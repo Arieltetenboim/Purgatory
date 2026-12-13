@@ -8,7 +8,7 @@ This README is intentionally small. It is the project entry point, not the proje
 
 ## Current
 
-- **Version:** `12.4.1` (root [`VERSION`](VERSION); see [`docs/VERSIONING.md`](docs/VERSIONING.md))
+- **Version:** `12.4.2` (root [`VERSION`](VERSION); see [`docs/VERSIONING.md`](docs/VERSIONING.md))
 - **Branches:** `DEV` = newest development; `master` = PROD stable cut. `master` trails `DEV`; `git log master..DEV` shows what is not yet promoted.
 - **Phase:** `12.12C` — 12A, 12B, and 12C are accepted; the separate Phase 12 exit remains open
 - **FORGE M:** M4 implementation is merged; GitHub Issue #75 remains open for the recorded manual two-Monster visual smoke and final M4/M5 closeout evidence
@@ -19,7 +19,7 @@ This README is intentionally small. It is the project entry point, not the proje
 - **Main gameplay:** Phase 12 — Character Continuity; accepted [lifecycle](docs/PHASE_12B_LIFECYCLE.md) and [gameplay commands](docs/PHASE_12C_GAMEPLAY.md), under the [PostgreSQL contract](docs/PHASE_12_POSTGRESQL_CONTINUITY_CONTRACT.md). Continuity, isolation, recovery, and measured-load exit gates remain open.
 - **Item Lab V1:** merged with Mob Lab drop authoring and runtime loot. The owner's practice-sword smoke works after icon import. PR #127 isolated the editable-content test fixtures; both the canonical Quality and PostgreSQL CI jobs passed on the repair. Full Item Lab acceptance remains open only for the remaining recorded manual smoke/chooser evidence. See [the current audit](docs/ITEM_LAB_CLOSEOUT_2026-10-03.md).
 - **Dash / learned ability:** authoritative Dash + NPC `GrantAbility` integration restored; Shift activates Dash after it has been granted
-- **Protocol:** v37 (the docs state it once, in [`docs/PROTOCOL.md`](docs/PROTOCOL.md))
+- **Protocol:** v37 (authoritative: [`docs/PROTOCOL.md`](docs/PROTOCOL.md#version))
 - **Simulation:** server authoritative
 - **Client:** native `winit` + `wgpu`
 - **Networking:** QUIC via Quinn
@@ -50,6 +50,23 @@ Fallback developer shell:
 ```text
 DEV.BAT
 ```
+
+### macOS
+
+Windows is the primary host. macOS (Apple silicon) works for building, running and the quality gate (the CI macOS job is still non-blocking). The `.BAT` / `.vbs` launchers are Windows-only, so run everything with `cargo` and `python3`.
+
+- Toolchain: install `rustup` (for example `brew install rustup`), then run `rustup show` in the repository root; it installs the channel and components from [`rust-toolchain.toml`](rust-toolchain.toml).
+- PostgreSQL: `brew install postgresql@18`, then follow the macOS notes in [`docs/POSTGRESQL_LOCAL_RUN.md`](docs/POSTGRESQL_LOCAL_RUN.md).
+- Run the pieces from the repository root:
+
+```bash
+cargo run -p purgatory-server
+cargo run -p purgatory-client
+cargo run -p purgatory-dev-hub
+```
+
+- Python labs (Mob Lab, Item Lab, NPC Lab) run with `python3 tools/<lab>/server.py --root . --port <port> --open`. Ports: NPC Lab 8765, Mob Lab 8766, Item Lab 8767. Item Lab has no `--root` option, and NPC Lab's current entry point is `tools/npc_lab/server_n6.py`; see each lab's README. Developer Hub starts them for you (it needs `python3` on `PATH`).
+- Quality gate: `./scripts/check.sh`.
 
 ### Direct client
 
@@ -92,6 +109,8 @@ does not parse TMX/TSX at runtime.
 
 ## Project map
 
+Entries are Cargo workspace members except those marked **non-Cargo** (Python or browser/JS tools launched by Developer Hub or scripts; see the `members` list in [`Cargo.toml`](Cargo.toml)).
+
 | Path | Role |
 |---|---|
 | `apps/client` | Native game client |
@@ -108,13 +127,15 @@ does not parse TMX/TSX at runtime.
 | `crates/world_link` | Director link message types and client |
 | `crates/skeleton` | Character skeleton and pose math |
 | `crates/animation` | Animation runtime |
+| `crates/character_presentation` | Shared Master V1 retarget and CPU skinning (client and Animation Lab) |
 | `crates/dev_runtime` | Developer Hub orchestration |
 | `tools/animation_lab` | Animation authoring/debug tool |
 | `tools/map_lab` | Visual map compilation/calibration tool |
-| `tools/Character part lab` | Character Lab authoring/conversion tool |
-| `tools/mob_lab` | Monster authoring / creature-manifest tool |
-| `tools/item_lab` | Item presentation, metadata, icons, and drop-source inspection |
-| `tools/npc_lab` | NPC authoring/test tool |
+| `tools/Character part lab` | Character Lab authoring/conversion tool (**non-Cargo**: browser HTML/JS) |
+| `tools/asset_slicer` | Asset slicing helper (**non-Cargo**: browser HTML/JS) |
+| `tools/mob_lab` | Monster authoring / creature-manifest tool (**non-Cargo**: Python) |
+| `tools/item_lab` | Item presentation, metadata, icons, and drop-source inspection (**non-Cargo**: Python) |
+| `tools/npc_lab` | NPC authoring/test tool (**non-Cargo**: Python) |
 | `tools/bot_client` | Headless load-testing client |
 | `tools/content_validator` | Content validation |
 
@@ -152,7 +173,7 @@ Authoritative detail: [`docs/VERSIONING.md`](docs/VERSIONING.md) and ADR-0074.
 - `DEV` is the active development branch. Start feature/fix work from `DEV` and merge back into `DEV`.
 - `master` is PROD: the latest stable cut, advanced only by merging from `DEV` when accepted.
 - `master` trails `DEV` between stable cuts; it is not assumed to match `DEV`.
-- Root `VERSION` is the human-facing `MAJOR.MINOR.PATCH` label (currently `12.4.1`), shared by client and server builds.
+- Root `VERSION` is the human-facing `MAJOR.MINOR.PATCH` label (currently `12.4.2`), shared by client and server builds.
 - Bump `VERSION` for capability merges, contract changes, important observable fixes, and PROD cuts — not for docs-only, formatting-only, or one-line mechanical edits.
 - Feature/fix/salvage branches are temporary. Delete them after useful work is on `DEV` or explicitly rejected.
 - Cargo package `version` fields remain technical SemVer and stay independent of the human-facing label. Wire `PROTOCOL_VERSION` is independent of both.
@@ -198,7 +219,7 @@ The detailed validation policy and extended network/load gates live in the docs 
 - Rust stable via `rustup` — see [`rust-toolchain.toml`](rust-toolchain.toml)
 - `rustfmt`
 - `clippy`
-- Windows is the primary development host
+- Windows is the primary development host; macOS also works (see [macOS](#macos))
 
 ---
 

@@ -1266,19 +1266,32 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             return CommandOutcome::Ignored;
         }
         let py = find_in_path("python").or_else(|| find_in_path("py"));
+        // macOS/Linux ship `python3`; on Windows `python3` is often a Store stub.
+        #[cfg(not(windows))]
+        let py = py.or_else(|| find_in_path("python3"));
         let Some(py) = py else {
             self.log_hub("Python not found on PATH for analyzer");
             return CommandOutcome::Ignored;
         };
-        let cmd = format!(
-            "\"{}\" \"{}\" \"{}\" & echo. & echo Analyzer finished. & pause",
-            py.display(),
-            analyzer.display(),
-            dir.display()
+        #[cfg(windows)]
+        let (program, args) = {
+            let cmd = format!(
+                "\"{}\" \"{}\" \"{}\" & echo. & echo Analyzer finished. & pause",
+                py.display(),
+                analyzer.display(),
+                dir.display()
+            );
+            (PathBuf::from("cmd.exe"), vec!["/k".to_string(), cmd])
+        };
+        #[cfg(not(windows))]
+        let (program, args) = logged_unix_command(
+            &self.paths.dev_log_dir().join("analyze.log"),
+            &py,
+            &[analyzer.as_path(), dir.as_path()],
         );
         let spec = SpawnSpec {
-            program: PathBuf::from("cmd.exe"),
-            args: vec!["/k".to_string(), cmd],
+            program,
+            args,
             cwd: self.paths.root.clone(),
             env: self.child_env(),
             env_remove: inherited_database_keys(),
@@ -1565,12 +1578,18 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
         }
         let gate = self.paths.check_script();
         if !gate.is_file() {
-            self.log_hub("scripts/check.ps1 missing");
+            self.log_hub(&format!(
+                "scripts/{} missing",
+                gate.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("check script")
+            ));
             return CommandOutcome::Ignored;
         }
-        let spec = SpawnSpec {
-            program: PathBuf::from("powershell.exe"),
-            args: vec![
+        #[cfg(windows)]
+        let (program, args) = (
+            PathBuf::from("powershell.exe"),
+            vec![
                 "-NoProfile".to_string(),
                 "-ExecutionPolicy".to_string(),
                 "Bypass".to_string(),
@@ -1578,6 +1597,18 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
                 "-File".to_string(),
                 gate.display().to_string(),
             ],
+        );
+        // No console window to show on macOS/Linux: run check.sh with its
+        // output captured in the same log the Logs tab and pipeline read.
+        #[cfg(not(windows))]
+        let (program, args) = logged_unix_command(
+            &self.paths.dev_log_dir().join("quality-gate.log"),
+            std::path::Path::new("bash"),
+            &[gate.as_path()],
+        );
+        let spec = SpawnSpec {
+            program,
+            args,
             cwd: self.paths.root.clone(),
             env: self.child_env(),
             env_remove: inherited_database_keys(),
@@ -1681,8 +1712,16 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             return CommandOutcome::Ignored;
         }
         // Exit with the script (no -NoExit) so Hub can clear ladder isolation when the gate ends.
+        // The gate is a PowerShell script: Windows PowerShell on Windows,
+        // PowerShell 7 (`pwsh`) elsewhere. A missing `pwsh` surfaces as the
+        // "failed to start" log line below.
+        let powershell = if cfg!(windows) {
+            "powershell.exe"
+        } else {
+            "pwsh"
+        };
         let spec = SpawnSpec {
-            program: PathBuf::from("powershell.exe"),
+            program: PathBuf::from(powershell),
             args: vec![
                 "-NoProfile".to_string(),
                 "-ExecutionPolicy".to_string(),
@@ -3240,10 +3279,34 @@ fn open_explorer(path: &std::path::Path) {
     {
         let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(path).spawn();
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         let _ = std::process::Command::new("xdg-open").arg(path).spawn();
     }
+}
+
+/// `sh -c` wrapper that runs `program args...` with stdout and stderr
+/// truncated into `log`, for Hub-launched jobs that have no console window on
+/// macOS/Linux.
+#[cfg(not(windows))]
+fn logged_unix_command(
+    log: &std::path::Path,
+    program: &std::path::Path,
+    args: &[&std::path::Path],
+) -> (PathBuf, Vec<String>) {
+    let mut sh_args = vec![
+        "-c".to_string(),
+        r#"log="$1"; shift; exec "$@" >"$log" 2>&1"#.to_string(),
+        "sh".to_string(),
+        log.display().to_string(),
+        program.display().to_string(),
+    ];
+    sh_args.extend(args.iter().map(|arg| arg.display().to_string()));
+    (PathBuf::from("sh"), sh_args)
 }
 
 fn exe_appears_locked(path: &std::path::Path) -> bool {
@@ -4665,10 +4728,10 @@ PURGATORY_DATABASE_ADMIN_USER=postgres
     #[test]
     fn quality_gate_spawns_visible() {
         let (mut session, now) = harness("qg", FakeProcessBackend::new(), FakeHealthSource::none());
-        // Create fake check.ps1
-        let scripts = session.paths.root.join("scripts");
-        fs::create_dir_all(&scripts).unwrap();
-        fs::write(scripts.join("check.ps1"), "echo ok\n").unwrap();
+        // Create the platform's fake gate script (check.ps1 / check.sh).
+        let gate = session.paths.check_script();
+        fs::create_dir_all(gate.parent().unwrap()).unwrap();
+        fs::write(&gate, "echo ok\n").unwrap();
         assert_eq!(
             session.command(HubCommand::QualityGate, now),
             CommandOutcome::Accepted
@@ -4678,7 +4741,7 @@ PURGATORY_DATABASE_ADMIN_USER=postgres
                 .backend
                 .spawn_log
                 .iter()
-                .any(|s| s.contains("visible") && s.contains("check.ps1"))
+                .any(|s| s.contains("visible") && s.contains("check."))
         );
     }
 

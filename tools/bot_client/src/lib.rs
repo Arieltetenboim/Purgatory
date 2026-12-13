@@ -20,6 +20,7 @@ pub mod roles;
 pub mod scenario;
 pub mod server_metrics;
 pub mod session;
+mod stream_reader;
 
 pub use behavior::{BotAction, BotBehavior, BotProfile};
 pub use cert::DevOnlySkipServerVerification;

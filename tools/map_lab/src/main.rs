@@ -432,9 +432,29 @@ impl MapLabApp {
             };
         }
 
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
         {
-            self.status = "OPEN ERROR\nOpen in Tiled currently supports Windows only".to_owned();
+            // `open` returns once the launch request is accepted, not when
+            // Tiled exits, so waiting on it does not block the UI.
+            self.status = match std::process::Command::new("open")
+                .args(["-a", "Tiled"])
+                .arg(&tmx)
+                .output()
+            {
+                Ok(output) if output.status.success() => {
+                    format!("OPENED IN TILED\n{}", tmx.display())
+                }
+                _ => format!(
+                    "OPEN ERROR\nCould not open Tiled (is Tiled.app installed?). Open the TMX manually:\n{}",
+                    tmx.display()
+                ),
+            };
+        }
+
+        #[cfg(all(not(windows), not(target_os = "macos")))]
+        {
+            self.status =
+                "OPEN ERROR\nOpen in Tiled currently supports Windows and macOS only".to_owned();
         }
     }
 

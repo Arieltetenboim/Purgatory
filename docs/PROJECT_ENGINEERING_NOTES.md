@@ -26,6 +26,7 @@ It is **not** the phase authority. Current execution order lives in [`ROADMAP.md
 - The debug overlay should be gameplay-transparent by default: opening it must not freeze simulation or disable normal movement/jump.
 - Keyboard suppression should occur only while an editable egui control actually owns keyboard focus.
 - D4 moved privileged diagnostics behind compile-time feature `dev-diagnostics`; shipping-style `--no-default-features` excludes those diagnostics by compilation rather than hiding them at runtime.
+- The server has the matching compile-time gates `dev-commands` and `dev-admin` (default on; ADR-0075): a build without `dev-commands` refuses Dev* control messages (counted, rate limited), and a build without `dev-admin` never opens the DEV_ADMIN listener, which in any build needs a per-launch token as its first line. The DEV NPC/Monster spawn caps (64, at most 16 per connection) count live entities.
 - External diagnostics / observer tooling remains a later direction rather than something silently mixed into the game client.
 
 ## Player movement speed debug tooling

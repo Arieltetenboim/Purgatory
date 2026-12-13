@@ -147,16 +147,11 @@ def recover_authoring(repo_root: Path) -> list[str]:
             notes.append(f"discarded uncommitted journal {directory.name}")
             continue
         files = manifest.get("files") or []
-        observed = []
         for entry in files:
             current = _read(_abs(repo_root, entry["path"]))
             before = _named(directory, entry.get("before"))
             after = _named(directory, entry.get("after"))
-            if current == after:
-                observed.append("after")
-            elif current == before:
-                observed.append("before")
-            else:
+            if current != after and current != before:
                 raise AuthoringRepair(
                     f"authoring recovery refused {entry['path']}: its bytes match "
                     f"neither the saved original nor the unpublished edit in {directory.name}"

@@ -1545,8 +1545,15 @@ impl GameplayOwner {
                 Ok(item)
             }
             // Phase 0, F6: only an id that `World` already holds is spent.
-            // Every other failure leaves the id unused, so it goes back.
-            Err(err @ ItemRuntimeError::DuplicateInstance(_)) => Err(err),
+            // Every other failure leaves the id unused, so it goes back. The
+            // duplicate is an unspent gap in the reserved range and is never
+            // reused.
+            Err(ItemRuntimeError::DuplicateInstance(duplicate)) => {
+                eprintln!(
+                    "PURGATORY reserved item id discarded: already live in World item={duplicate}"
+                );
+                Err(ItemRuntimeError::DuplicateInstance(duplicate))
+            }
             Err(err) => {
                 self.id_pool.push_front(item);
                 Err(err)
@@ -1731,6 +1738,13 @@ impl GameplayOwner {
                         );
                         blocked = true;
                         break;
+                    }
+                    Err(ItemRuntimeError::DuplicateInstance(_)) => {
+                        // The id was the problem, not the drop: it was
+                        // discarded, and the same drop retries with the next
+                        // pooled id. An empty pool ends in SpawnFailed above.
+                        // (Ported from the review-fix branch, 2aa8cc6.)
+                        continue;
                     }
                     Err(error) => {
                         // Phase 0, F6: this drop cannot succeed on a retry, so

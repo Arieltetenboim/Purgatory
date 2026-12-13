@@ -34,9 +34,12 @@ deferred and closed queue states and counts write failures, but has no per-save
 success/failure acknowledgement; its deferred map can grow with distinct
 CharacterIds, and failed writes are logged after removing the pending snapshot.
 Shutdown ignores its timeout/result. None of these paths proves a successful
-character save. `ItemInstanceId` minting currently mixes wall-clock time and
-process ID into an epoch, then increments a counter; it does not prove global
-non-reuse across restarts. These are implementation gates, not guarantees to
+character save. `ItemInstanceId` minting is `(epoch << 32) | counter`. The
+simulation no longer reads the wall clock or process ID: `World::new()` uses
+fixed epoch 1, and the server composition root injects
+`network::item_mint_epoch()` (wall clock mixed with process ID) through
+`World::with_item_mint_epoch`. That epoch does not prove global non-reuse
+across restarts; durable non-reuse comes from the reserved id ranges. These are implementation gates, not guarantees to
 infer from the closed prerequisite issues.
 
 `World::despawn` currently removes world-drop records for a despawned entity,

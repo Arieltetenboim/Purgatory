@@ -432,6 +432,21 @@ impl World {
         Self::default()
     }
 
+    /// Empty world whose [`Self::mint_item_instance_id`] uses `epoch` as the
+    /// high 32 bits of every minted id (`0` is coerced to `1`).
+    ///
+    /// [`Self::new`] uses a fixed epoch so the simulation stays free of wall
+    /// clock and process state. The server composition root supplies an
+    /// unpredictable epoch here so ids minted by different processes do not
+    /// collide with ids already persisted.
+    #[must_use]
+    pub fn with_item_mint_epoch(epoch: u32) -> Self {
+        Self {
+            item_runtime: ItemRuntimeState::with_mint_epoch(epoch),
+            ..Self::default()
+        }
+    }
+
     #[must_use]
     pub fn bounds(&self) -> WorldBounds {
         self.bounds

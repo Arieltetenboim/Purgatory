@@ -132,6 +132,20 @@ pub(crate) fn install_crypto_provider() -> Result<(), String> {
     Ok(())
 }
 
+/// Entropy for `World::with_item_mint_epoch`: wall clock mixed with the process
+/// id. Lives here (composition root) because the simulation crate must not
+/// read the clock. Durable non-reuse across restarts comes from the reserved
+/// id ranges, not from this epoch.
+fn item_mint_epoch() -> u32 {
+    let nanos = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(duration) => duration.as_nanos(),
+        Err(_) => 1,
+    };
+    let mixed = nanos ^ (u128::from(std::process::id()) << 32);
+    let folded = (mixed as u64) ^ ((mixed >> 64) as u64);
+    ((folded & 0xffff_ffff) as u32).max(1)
+}
+
 fn spawn_id_replenish(
     owner: &mut gameplay::GameplayOwner,
     persist: &persist::PersistenceHandle,
@@ -406,12 +420,9 @@ async fn run(config: ServerEndpointConfig) -> Result<(), String> {
                     samples.push(work, lateness);
                     domain.total = work;
                     domain.finalize(purgatory_common::capacity_detail_enabled());
-                    domains.push(domain);
-                    domains.note_interest_locality(owner.world_interest_locality());
-                    domains.note_replication_fanout(owner.replication_fanout_snapshot());
-                    domains.note_gameplay_workload(gameplay_workload_from_runtime(
-                        owner.runtime_stats(),
-                    ));
+                    // Artifact-only snapshots copy and sort rings: build them
+                    // only on the tick that hands a batch to the writer.
+                    domains.push_with(domain, |d| note_domain_snapshots(d, &owner));
                     // Drain between ticks so long snapshot work does not starve
                     // awaiting producers on the input handoff.
                     owner.drain(&mut life_rx, &mut input_rx);
@@ -516,6 +527,7 @@ async fn finish_shutdown(
             .summary(active, bound.inflight_tasks.load(Ordering::Relaxed), peak,)
     );
     owner.flush_persistent_snapshots();
+    note_domain_snapshots(domains, owner);
     domains.force_write();
     let run = domains.run_tick_percentiles();
     println!(
@@ -640,6 +652,12 @@ pub(crate) fn spawn_channel_renewal(
             let _ = gameplay.lose_all_authority().await;
         }
     });
+}
+
+fn note_domain_snapshots(domains: &mut TickDomainAccounting, owner: &gameplay::GameplayOwner) {
+    domains.note_interest_locality(owner.world_interest_locality());
+    domains.note_replication_fanout(owner.replication_fanout_snapshot());
+    domains.note_gameplay_workload(gameplay_workload_from_runtime(owner.runtime_stats()));
 }
 
 fn gameplay_workload_from_runtime(

@@ -1515,7 +1515,7 @@ impl GameplayOwner {
 
     #[must_use]
     pub fn with_registry(registry: ContentRegistry) -> Self {
-        let mut world = World::new();
+        let mut world = World::with_item_mint_epoch(super::item_mint_epoch());
         instantiate_startup_maps(&mut world, &registry);
         #[cfg(test)]
         install_map1_test_interaction_fixtures(&mut world, &registry);
@@ -3204,7 +3204,13 @@ impl GameplayOwner {
                     character_id,
                     reply,
                 } => {
-                    let _ = reply.send(self.freeze_for_reconnect(character_id));
+                    let frozen = self.freeze_for_reconnect(character_id);
+                    if let Err(Ok((connection_id, _, _))) = reply.send(frozen) {
+                        // The reconnecting task is gone, so nobody will save
+                        // this handoff or complete it: thaw the old session.
+                        // (Ported from the review-fix branch, d301c59.)
+                        let _ = self.complete_reconnect_stop(connection_id, false);
+                    }
                 }
                 LifecycleCmd::CompleteReconnectStop {
                     connection_id,
@@ -6917,6 +6923,41 @@ mod tests {
         assert_eq!(snapshot.persistence_revision, 5);
         assert!(owner.entity_of(connection).is_none());
         assert!(!owner.occupancy.contains_key(&character.character_id));
+    }
+
+    #[test]
+    fn a_dropped_freeze_reply_thaws_the_old_session() {
+        // Review-fix branch (d301c59), ported at the merge: if the
+        // reconnecting task is gone before the owner answers, nobody will save
+        // or complete the handoff, so the old session must not stay frozen.
+        let mut owner = GameplayOwner::new();
+        let character = PersistentCharacter::new_default(CharacterId::from_raw(7));
+        let connection = ConnectionId::from_raw(1);
+        owner
+            .enter(connection, character.clone(), None, None)
+            .unwrap();
+        owner.set_authority(connection, test_lease(character.character_id, 1));
+        let entity = owner.entity_of(connection).unwrap();
+        let (lifecycle_tx, mut lifecycle_rx) = tokio::sync::mpsc::channel(4);
+        let (_input_tx, mut input_rx) = tokio::sync::mpsc::channel(4);
+        let (reply, reply_rx) = tokio::sync::oneshot::channel();
+        drop(reply_rx);
+        lifecycle_tx
+            .try_send(LifecycleCmd::FreezeForReconnect {
+                character_id: character.character_id,
+                reply,
+            })
+            .unwrap();
+        owner.drain(&mut lifecycle_rx, &mut input_rx);
+        assert_eq!(owner.entity_of(connection), Some(entity));
+        assert!(
+            !owner.player_actions_blocked(connection),
+            "thawed: the player acts again"
+        );
+        assert!(
+            owner.freeze_for_reconnect(character.character_id).is_ok(),
+            "a later reconnect can freeze it again"
+        );
     }
 
     #[test]

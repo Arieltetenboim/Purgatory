@@ -5,6 +5,7 @@ on:
     branches: [ "master", "DEV" ]
   pull_request:
     branches: [ "master", "DEV" ]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -20,6 +21,10 @@ jobs:
   quality:
     name: Quality gate (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    # macOS and Windows run the same canonical gate but do not block a merge
+    # until each has been proven green on CI (review-fix branch, merged
+    # 2026-12-13). Drop continue-on-error once they are stable.
+    continue-on-error: ${{ matrix.os != 'ubuntu-latest' }}
     timeout-minutes: 90
     strategy:
       fail-fast: false

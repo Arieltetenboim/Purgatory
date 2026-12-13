@@ -43,8 +43,9 @@ Invoke-GateStep -Id "check" -Label "Cargo Check" -FilePath $cargo.Source -Argume
 Invoke-GateStep -Id "clippy" -Label "Clippy" -FilePath $cargo.Source -ArgumentList @("clippy", "--locked", "--workspace", "--all-targets", "--all-features", "--", "-D", "warnings")
 Invoke-GateStep -Id "tests" -Label "Workspace Tests" -FilePath $cargo.Source -ArgumentList @("test", "--locked", "--workspace")
 # Shipping builds drop the developer features (ADR-0060, ADR-0075). The
-# client is only built: see scripts/check.sh for why.
-Invoke-GateStep -Id "client-shipping" -Label "Shipping Client" -FilePath $cargo.Source -ArgumentList @("build", "--locked", "-p", "purgatory-client", "--no-default-features")
+# shipping client is linted with warnings denied (all targets); its tests are
+# not run (see scripts/check.sh).
+Invoke-GateStep -Id "client-shipping" -Label "Shipping Client" -FilePath $cargo.Source -ArgumentList @("clippy", "--locked", "-p", "purgatory-client", "--no-default-features", "--all-targets", "--", "-D", "warnings")
 Invoke-GateStep -Id "server-shipping" -Label "Shipping Server" -FilePath $cargo.Source -ArgumentList @("clippy", "--locked", "-p", "purgatory-server", "--no-default-features", "--all-targets", "--", "-D", "warnings")
 Invoke-GateStep -Id "server-shipping-tests" -Label "Shipping Server Tests" -FilePath $cargo.Source -ArgumentList @("test", "--locked", "-p", "purgatory-server", "--no-default-features")
 # Phase 2 (ADR-0079/0080): no development login, certificate or skip-verify in shipping builds.

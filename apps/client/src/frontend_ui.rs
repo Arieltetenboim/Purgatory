@@ -73,6 +73,9 @@ pub(crate) struct FrontendUi {
     allow_dev_login: bool,
 }
 
+// Derivable only in a shipping build, where `cfg!(... "dev-login")` is false;
+// a derive would turn development logins off in every build.
+#[allow(clippy::derivable_impls)]
 impl Default for FrontendUi {
     fn default() -> Self {
         Self {

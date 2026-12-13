@@ -23,9 +23,8 @@ use purgatory_common::impairment::{
 
 use purgatory_protocol::{
     ALPN_PROTOCOL, ClientControl, HANDSHAKE_TIMEOUT, Hello, InputCommand, PING_INTERVAL,
-    PROTOCOL_VERSION, ReplicationFrame, ServerControl, ServerDatagram, decode_replication_frame,
-    decode_server_control, decode_server_datagram, encode_client_control, encode_client_datagram,
-    encode_frame, peek_frame_len, peek_gameplay_frame_len,
+    PROTOCOL_VERSION, ReplicationFrame, ServerControl, ServerDatagram, decode_server_datagram,
+    encode_client_control, encode_client_datagram, encode_frame,
 };
 
 use super::auth_client::{AuthEndpoint, AuthFailure};
@@ -33,6 +32,10 @@ use super::cert::ServerTrust;
 use super::config::ClientEndpointConfig;
 use super::failure::{NetworkFailureKind, TransportSymptom};
 use super::state::{ConnectionAttemptId, LoginRequest, NetworkCommand, NetworkEvent};
+use super::stream_reader::{
+    ControlRead, SnapshotRead, SnapshotReadError, StreamReader, spawn_control_reader,
+    spawn_replication_reader,
+};
 use purgatory_protocol::HelloCredential;
 
 const CMD_CAP: usize = 8;
@@ -1792,7 +1795,7 @@ async fn live_loop(
                 if let Some(reader) = snap_reader.as_mut() {
                     reader.next().await
                 } else {
-                    std::future::pending::<Result<ReplicationFrame, SnapshotReadError>>().await
+                    std::future::pending::<SnapshotRead>().await
                 }
             } => {
                 match snap {
@@ -1859,7 +1862,10 @@ async fn apply_pong(
         .await;
 }
 
-fn classify_connection_error(err: quinn::ConnectionError, verbose: bool) -> NetworkFailureKind {
+pub(super) fn classify_connection_error(
+    err: quinn::ConnectionError,
+    verbose: bool,
+) -> NetworkFailureKind {
     let symptom = match &err {
         quinn::ConnectionError::TimedOut => TransportSymptom::TimedOut,
         quinn::ConnectionError::ApplicationClosed(close) => {
@@ -1881,16 +1887,6 @@ fn classify_connection_error(err: quinn::ConnectionError, verbose: bool) -> Netw
         );
     }
     kind
-}
-
-fn classify_read_exact(err: quinn::ReadExactError, verbose: bool) -> NetworkFailureKind {
-    match err {
-        quinn::ReadExactError::FinishedEarly(_) => NetworkFailureKind::TransportLost,
-        quinn::ReadExactError::ReadError(quinn::ReadError::ConnectionLost(lost)) => {
-            classify_connection_error(lost, verbose)
-        }
-        quinn::ReadExactError::ReadError(_) => NetworkFailureKind::TransportLost,
-    }
 }
 
 fn apply_idle_timeout(transport: &mut TransportConfig, idle: std::time::Duration) {
@@ -2015,129 +2011,37 @@ async fn write_client_control(
         .map_err(|_| NetworkFailureKind::TransportLost)
 }
 
-async fn read_server_control(
-    recv: &mut RecvStream,
-    verbose: bool,
-) -> Result<ServerControl, NetworkFailureKind> {
-    let mut prefix = [0u8; 4];
-    recv.read_exact(&mut prefix)
-        .await
-        .map_err(|err| classify_read_exact(err, verbose))?;
-    let len = peek_frame_len(&prefix).map_err(|_| NetworkFailureKind::MalformedMessage)?;
-    let mut payload = vec![0u8; len as usize];
-    recv.read_exact(&mut payload)
-        .await
-        .map_err(|err| classify_read_exact(err, verbose))?;
-    decode_server_control(&payload).map_err(|_| NetworkFailureKind::MalformedMessage)
-}
-
-enum SnapshotReadError {
-    Closed,
-    Malformed,
-    FramingBroken,
-    Disconnected(NetworkFailureKind),
-}
-
-/// Decoded control frames the reader task may hold ahead of the session loop.
-const CONTROL_READ_AHEAD: usize = 1;
-/// Decoded replication frames the reader task may hold ahead of the session
-/// loop. The reader awaits when full, so QUIC flow control still applies and
-/// no Enter/Leave record is dropped.
-const REPLICATION_READ_AHEAD: usize = 8;
-
 /// Cancel-safe framing (Phase 0, B1; ADR-0075). Quinn's `read_exact` loses the
 /// bytes it already consumed when its future is dropped, and every session
-/// loop here is a `select!`. Each stream therefore gets one reader task that
-/// is the only code awaiting `read_exact`; the loops select on the cancel-safe
-/// `mpsc::Receiver::recv`. The task is aborted when the reader is dropped.
-struct StreamReader<T> {
-    rx: mpsc::Receiver<T>,
-    task: tokio::task::JoinHandle<()>,
-}
-
-impl<T> Drop for StreamReader<T> {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-type ServerControlReader = StreamReader<Result<ServerControl, NetworkFailureKind>>;
-type ReplicationReader = StreamReader<Result<ReplicationFrame, SnapshotReadError>>;
+/// loop here is a `select!`. Each stream therefore gets one reader task (see
+/// [`super::stream_reader`]) that is the only code awaiting `read_exact`; the
+/// loops select on the cancel-safe receiver. The task is aborted when the
+/// reader is dropped.
+type ServerControlReader = StreamReader<ControlRead>;
+type ReplicationReader = StreamReader<SnapshotRead>;
 
 impl ServerControlReader {
-    fn spawn(mut recv: RecvStream, verbose: bool) -> Self {
-        let (tx, rx) = mpsc::channel(CONTROL_READ_AHEAD);
-        let task = tokio::spawn(async move {
-            loop {
-                let msg = read_server_control(&mut recv, verbose).await;
-                // Every control read error ends the session, so stop reading.
-                let ended = msg.is_err();
-                if tx.send(msg).await.is_err() || ended {
-                    break;
-                }
-            }
-        });
-        Self { rx, task }
+    fn spawn(recv: RecvStream, verbose: bool) -> Self {
+        spawn_control_reader(recv, verbose)
     }
 
     /// Cancel-safe. A reader that ended without reporting reads as lost.
-    async fn next(&mut self) -> Result<ServerControl, NetworkFailureKind> {
-        self.rx
-            .recv()
+    async fn next(&mut self) -> ControlRead {
+        self.recv()
             .await
             .unwrap_or(Err(NetworkFailureKind::TransportLost))
     }
 }
 
 impl ReplicationReader {
-    fn spawn(mut recv: RecvStream, verbose: bool) -> Self {
-        let (tx, rx) = mpsc::channel(REPLICATION_READ_AHEAD);
-        let task = tokio::spawn(async move {
-            loop {
-                let frame = read_replication_frame(&mut recv, verbose).await;
-                // A malformed payload consumed exactly one whole frame, so the
-                // stream is still aligned. Every other error ends the stream.
-                let aligned = matches!(frame, Ok(_) | Err(SnapshotReadError::Malformed));
-                if tx.send(frame).await.is_err() || !aligned {
-                    break;
-                }
-            }
-        });
-        Self { rx, task }
+    fn spawn(recv: RecvStream, verbose: bool) -> Self {
+        spawn_replication_reader(recv, verbose)
     }
 
     /// Cancel-safe. A reader that ended without reporting reads as closed.
-    async fn next(&mut self) -> Result<ReplicationFrame, SnapshotReadError> {
-        self.rx
-            .recv()
-            .await
-            .unwrap_or(Err(SnapshotReadError::Closed))
+    async fn next(&mut self) -> SnapshotRead {
+        self.recv().await.unwrap_or(Err(SnapshotReadError::Closed))
     }
-}
-
-async fn read_replication_frame(
-    recv: &mut RecvStream,
-    verbose: bool,
-) -> Result<ReplicationFrame, SnapshotReadError> {
-    let mut prefix = [0u8; 4];
-    recv.read_exact(&mut prefix)
-        .await
-        .map_err(|err| match classify_read_exact(err, verbose) {
-            NetworkFailureKind::TransportLost => SnapshotReadError::Closed,
-            kind => SnapshotReadError::Disconnected(kind),
-        })?;
-    let len = match peek_gameplay_frame_len(&prefix) {
-        Ok(len) => len,
-        Err(_) => return Err(SnapshotReadError::FramingBroken),
-    };
-    let mut payload = vec![0u8; len as usize];
-    recv.read_exact(&mut payload)
-        .await
-        .map_err(|err| match classify_read_exact(err, verbose) {
-            NetworkFailureKind::TransportLost => SnapshotReadError::Closed,
-            kind => SnapshotReadError::Disconnected(kind),
-        })?;
-    decode_replication_frame(&payload).map_err(|_| SnapshotReadError::Malformed)
 }
 
 #[cfg(test)]
@@ -2146,6 +2050,7 @@ mod tests {
     use std::time::Duration;
 
     use crate::replica::{FrameDecision, ReplicatedWorld};
+    use purgatory_protocol::peek_frame_len;
     use purgatory_protocol::{
         ConnectionId, PlatformSupportId, ReplicatedKind, ReplicationFrame, ReplicationRecord,
         SnapshotEntity, Welcome, WireEntityId, encode_gameplay_frame, encode_replication_frame,

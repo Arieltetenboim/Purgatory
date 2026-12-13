@@ -10,6 +10,7 @@
 //! `tick_histogram.json` reports a real p99 instead of the window's
 //! second-largest sample.
 
+use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -222,7 +223,7 @@ fn us(d: Duration) -> u64 {
 
 #[derive(Debug)]
 pub struct TickDomainAccounting {
-    ring: Vec<TickDomainSample>,
+    ring: VecDeque<TickDomainSample>,
     cap: usize,
     tick_count: u64,
     tick_overrun_count: u64,
@@ -283,7 +284,7 @@ impl TickDomainAccounting {
             .unwrap_or_else(purgatory_common::logical_cpu_count)
             .max(1);
         Self {
-            ring: Vec::with_capacity(RING_CAP),
+            ring: VecDeque::with_capacity(RING_CAP),
             cap: RING_CAP,
             tick_count: 0,
             tick_overrun_count: 0,
@@ -359,7 +360,17 @@ impl TickDomainAccounting {
         self.tick_overrun_count = self.tick_overrun_count.saturating_add(1);
     }
 
+    #[cfg(test)]
     pub fn push(&mut self, sample: TickDomainSample) {
+        self.push_with(sample, |_| {});
+    }
+
+    /// Like [`Self::push`], but runs `refresh` first on a tick that writes
+    /// artifacts. The artifact-only snapshots (interest locality, fan-out,
+    /// workload) copy and sort rings, so they are built only when a batch is
+    /// about to be handed to the writer, not on every tick. (Ported from the
+    /// review-fix branch, 2f29271.)
+    pub fn push_with(&mut self, sample: TickDomainSample, refresh: impl FnOnce(&mut Self)) {
         self.tick_count = self.tick_count.saturating_add(1);
         let budget = Duration::from_nanos(CAPACITY_TICK_BUDGET_NS);
         if sample.total > budget {
@@ -375,10 +386,15 @@ impl TickDomainAccounting {
         self.run_histogram.record(total_us);
         self.interval_histogram.record(total_us);
         if self.ring.len() >= self.cap {
-            self.ring.remove(0);
+            self.ring.pop_front();
         }
-        self.ring.push(sample);
-        self.maybe_write(false);
+        self.ring.push_back(sample);
+        // One clock read decides both the refresh and the write, so a batch
+        // is never written with snapshots from an earlier interval.
+        if self.write_due(Instant::now()) {
+            refresh(self);
+            self.write_now(false);
+        }
     }
 
     /// Whole-run tick percentiles (every tick since start).
@@ -394,21 +410,26 @@ impl TickDomainAccounting {
     }
 
     pub fn force_write(&mut self) {
-        self.maybe_write(true);
+        self.write_now(true);
     }
 
-    fn maybe_write(&mut self, force: bool) {
+    /// Whether an artifact write is due at `now` (an artifact directory is
+    /// set and the write interval has passed).
+    fn write_due(&self, now: Instant) -> bool {
+        self.artifact_dir.is_some()
+            && self
+                .last_write
+                .is_none_or(|t| now.saturating_duration_since(t) >= WRITE_INTERVAL)
+    }
+
+    /// Builds and hands one artifact batch to the writer now. Callers decide
+    /// whether a write is due ([`Self::write_due`]) or forced (shutdown);
+    /// `force` also waits for the writer to finish the batch.
+    fn write_now(&mut self, force: bool) {
         let Some(dir) = self.artifact_dir.clone() else {
             return;
         };
         let now = Instant::now();
-        if !force
-            && self
-                .last_write
-                .is_some_and(|t| now.saturating_duration_since(t) < WRITE_INTERVAL)
-        {
-            return;
-        }
         self.last_write = Some(now);
         self.refresh_resources();
         let domains = self.snapshot_domains();
@@ -813,7 +834,7 @@ impl TickDomainAccounting {
 }
 
 fn percentile_field(
-    ring: &[TickDomainSample],
+    ring: &VecDeque<TickDomainSample>,
     pick: impl Fn(&TickDomainSample) -> Duration,
 ) -> DomainTimingMs {
     if ring.is_empty() {
@@ -1048,6 +1069,35 @@ mod tests {
         assert!(!writer.submit_and_wait(Vec::new(), Duration::from_millis(50)));
         assert!(start.elapsed() < Duration::from_secs(2));
         assert_eq!(writer.dropped_batches, 0, "it was queued, not dropped");
+    }
+
+    #[test]
+    fn snapshots_are_refreshed_only_on_the_tick_that_writes() {
+        // Review-fix branch (2f29271), ported at the merge.
+        let mut acc = TickDomainAccounting::new();
+        let mut refreshes = 0;
+        // No artifact directory: nothing is written, nothing is refreshed.
+        acc.artifact_dir = None;
+        acc.push_with(TickDomainSample::default(), |_| refreshes += 1);
+        assert_eq!(refreshes, 0);
+
+        acc.artifact_dir = Some(std::env::temp_dir().join("purgatory-tick-refresh-unused"));
+        let (writer, rx) = stuck_writer(4);
+        acc.writer = Some(writer);
+        for _ in 0..5 {
+            acc.push_with(TickDomainSample::default(), |_| refreshes += 1);
+        }
+        assert_eq!(
+            refreshes, 1,
+            "only the first push fell outside the interval"
+        );
+        assert!(rx.try_recv().is_ok(), "that push handed a batch over");
+        assert!(rx.try_recv().is_err(), "and only that one");
+
+        acc.last_write = None;
+        acc.push_with(TickDomainSample::default(), |_| refreshes += 1);
+        assert_eq!(refreshes, 2);
+        assert_eq!(acc.ring.len(), 7);
     }
 
     #[test]
