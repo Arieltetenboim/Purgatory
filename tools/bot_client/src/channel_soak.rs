@@ -670,10 +670,7 @@ fn observe(message: ServerControl, live: &mut Live, stats: &Mutex<SoakStats>) ->
             );
             None
         }
-        ServerControl::Equipment(purgatory_protocol::ServerEquipment::Rejected {
-            seq,
-            reason,
-        }) => {
+        ServerControl::Equipment(purgatory_protocol::ServerEquipment::Rejected { seq, reason }) => {
             apply_equipment_result(
                 &mut live.item,
                 &mut live.equip_inflight,
