@@ -4,7 +4,8 @@ Current-status reading rule: this file preserves historical gate entries with th
 
 ## 2026-12-14 — integration/#159 soak + PostgreSQL evidence (ADR-0087 PENDING CoS)
 
-- Branch head at evidence collection: `6787757` (subsequent docs-only evidence commit may follow). Scratch PostgreSQL **16.16** on the agent host (not `Purgatory_dev`).
+- Branch head at evidence collection: `6787757`; evidence docs commit `8a4af68`. Scratch PostgreSQL **16.16** on the agent host (not `Purgatory_dev`).
+- **Local full gate** (`./scripts/check.sh`, clean env without `PURGATORY_*` database URLs): **PASS** all steps (`target/evidence/local-full-gate-6787757.log`).
 - **Normal 3-channel soak** (`target/channel-soak/normal-6787757`): **PASS**. 18 bots / 180 s / 3 channels. Transfers **454/454**, transfer p50 **20.211** ms p95 **25.757** ms, equips accepted **2472**, errors **0** (equip `InvalidRequest` **0**), ledger **54** live items identical, fixed lease checker **0**.
 - **Forced-restart chaos** (`target/channel-soak/chaos-kill2-6787757`, `--kill-channel 2 --kill-at 30`): settlement evidence **PASS**; soak *script* exits 1 because `login_failures`/`enter_Occupied` during the kill window still fail the Python gate (expected under ADR-0075 until claim). Channel 2 logged `auto-settled orphans=6` (ADR-0087). Transfers **310**/389, recoveries **12**, equip rejects **0**, ledger identical **54**, final continuity all `settled`, fixed checker **0**. CoS focus characters 1/4/15/16 were on channel 2 at pre-kill; character 6 was on channel 1; all five were `settled` with checker 0 after stop. See ADR-0087 evidence mapping in [`DECISIONS.md`](DECISIONS.md).
 - **PostgreSQL fresh** (`purgatory_12a_test`): persistence `postgres_tests` ignored **50/0**, server `postgres_12c` **50/0**, `postgres_startup` **2/0** (`target/evidence/pg-fresh-6787757.log`).
