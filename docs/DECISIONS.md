@@ -661,16 +661,14 @@ Persistence impact. Apply 0007 accounts and 0008 channel leases after DEV migrat
 
   **(a) Takeover is fenced by lease generation.** Each settle step updates only `WHERE generation = $prior` (and holder / continuity / expiry predicates). A concurrent writer that already advanced generation causes `updated != 1` / `LeaseLost`.
 
-  Evidence (updated under CoS blockers on `cursor/cos-0087-blockers-345e`):
+  Evidence (CoS blockers head `f89a7b7`, `VERSION` 12.4.5):
   - Implementation: `lifecycle::auto_settle_orphaned_channel_leases` (generation CAS + cooldown preserve matching operator `replace_ability_cooldowns_recovery`).
-  - Tests: `channel_claim_auto_settles_expired_orphans_once`, `concurrent_channel_claims_settle_orphan_once` (exactly one Claimed, gen +2), `auto_settle_makes_crashed_holder_ops_lease_lost` (crashed store kept alive; renew/save/commit/release/reclaim → LeaseLost, no item writes), `auto_settle_multiple_recovering_and_other_channel_untouched`, `channel_claim_does_not_auto_settle_unexpired_live_leases`.
+  - Tests: `channel_claim_auto_settles_expired_orphans_once`, `concurrent_channel_claims_settle_orphan_once` (exactly one Claimed, gen +2), `auto_settle_makes_crashed_holder_ops_lease_lost` (crashed store kept alive; renew/save/commit/release/reclaim → LeaseLost, no item writes), `auto_settle_multiple_recovering_and_other_channel_untouched`, `channel_claim_does_not_auto_settle_unexpired_live_leases`. Persistence ignored suite **53 passed / 0 failed** (`target/evidence/pg-fresh-f89a7b7.log`).
 
   **(b) Settlement is idempotent and runs exactly once.** Step (1) advances generation and sets `recovering`; step (2) requires that exact recovering generation. A second settle attempt on an already-settled row matches zero rows.
 
   Evidence:
   - Concurrent claim + reclaim tests; chaos run logs `character_ids=[...]` once on claim; final leases all `settled`; fixed checker 0.
 
-  **(c) Forced-restart chaos gate exits 0 with auto-path evidence.** `scripts/channel_soak.sh --scratch-database --kill-channel 2` dumps `holders_at_kill`, allows Occupied/quic only inside kill→claim+grace, asserts zero `error_events` after that, and asserts auto-settled `character_ids` equal holders on the killed channel at kill. Character **6** (and any other non-holder of the killed channel) is **not** auto-path evidence — unresolved on another live channel until clean logout. Characters that only show `settled` after soak stop are not counted as ADR-0087 auto-settle proof.
-
-  Prior exploratory run (`target/channel-soak/chaos-kill2-6787757`) informed the gate: `enter_Occupied` + `quic_timeout` during downtime; `failed_transfers ≈ refused{channel down}+ticket_failures` while the generation is down — expected, not settlement bugs. Re-run after blockers for exit 0 + settled-ID list.
+  **(c) Forced-restart chaos gate exits 0 with auto-path evidence.** Run dir `target/channel-soak/chaos-kill2-cos-f89a7b7` (`--kill-channel 2 --kill-at 30`): script **exit 0**. Holders at kill on channel 2 = auto-settled set = **characters 2, 4, 7, 8, 13, 16** (log `character_ids=[16,7,8,13,2,4]`). Windowed Occupied/quic only; after-window `error_events` = 0. `quic_timeout=48` and failed transfers **79** (`channel down` 67 + ticket_failures 6 + connection_lost 5) are expected during the dead generation, not settlement bugs. Character **6** was not a channel-2 holder at kill — not auto-path evidence. Ledger **54** identical; checker **0**.
 
