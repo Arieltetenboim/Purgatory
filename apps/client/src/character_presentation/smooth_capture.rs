@@ -77,10 +77,16 @@ struct CaptureApp {
 #[test]
 #[ignore = "opens a window and writes in-engine screenshots"]
 fn capture_smooth_arm_frames() {
+    // winit has no `with_any_thread` on macOS; there the event loop must be
+    // created on the main thread, so run this ignored test with
+    // `--test-threads=1` on a display-capable session.
+    #[cfg(not(target_os = "macos"))]
     let event_loop = EventLoop::builder()
         .with_any_thread(true)
         .build()
         .expect("event loop");
+    #[cfg(target_os = "macos")]
+    let event_loop = EventLoop::builder().build().expect("event loop");
     let mut app = CaptureApp::prepare().expect("capture setup");
     event_loop.run_app(&mut app).expect("event loop run");
     if let Some(error) = app.error {

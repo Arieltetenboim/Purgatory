@@ -1,0 +1,294 @@
+//! Who a `Hello` is (ADR-0079).
+//!
+//! A session token is verified with the account service's public keys
+//! (`PURGATORY_AUTH_PUBLIC_KEYS`), then admitted once through persistence:
+//! the account and session must be live and the token id unused. A
+//! development login is accepted only when the server allows it (the
+//! `dev-login` feature) and the name is a development user that is not an
+//! account. The game below this point keeps using the login name.
+//!
+//! A channel ticket (protocol v37, ADR-0083) is verified with the World
+//! Director's public keys (`PURGATORY_DIRECTOR_PUBLIC_KEYS`) and must name
+//! this channel. An account ticket is admitted once through the same
+//! account-store check as a session token (its `jti` is recorded); a
+//! development ticket needs a server that allows development logins. The
+//! lease itself is taken over at `EnterCharacter` (`admit_transfer`).
+
+use std::sync::Arc;
+
+use purgatory_auth_token::{CLOCK_SKEW_SECS, VerifyingKeys, unix_now};
+use purgatory_common::DevLogin;
+use purgatory_persistence::accounts::{SessionTokenAdmission, TokenAdmission};
+use purgatory_protocol::{DisconnectReason, DisconnectReasonCode, Hello, HelloCredential};
+
+use super::abuse::NetworkAbuseConfig;
+use super::persist::PersistenceHandle;
+
+/// Reserved readiness login and the build prefix it must come with.
+pub(crate) const READINESS_PROBE_LOGIN: &str = "dev.probe";
+pub(crate) const READINESS_PROBE_BUILD_PREFIX: &str = "purgatory-probe";
+
+/// Public keys from `PURGATORY_AUTH_PUBLIC_KEYS`, or `None` when unset.
+/// Tokens are accepted only for this world: their `aud` must be the
+/// deployment id of the database this server opens (`PURGATORY_DEPLOYMENT_ID`,
+/// or the local configuration file), which token admission needs anyway.
+pub(crate) fn keys_from_env() -> Result<Option<Arc<VerifyingKeys>>, String> {
+    match std::env::var("PURGATORY_AUTH_PUBLIC_KEYS") {
+        Ok(list) if !list.trim().is_empty() => {
+            let audience = purgatory_persistence::PostgresSettings::from_env()
+                .map_err(|err| format!("PURGATORY_AUTH_PUBLIC_KEYS: {err}"))?
+                .ok_or(
+                    "PURGATORY_AUTH_PUBLIC_KEYS needs a PostgreSQL deployment: tokens are admitted \
+                     through the account store and must name PURGATORY_DEPLOYMENT_ID",
+                )?
+                .deployment_id;
+            VerifyingKeys::parse_list(&list, &audience)
+                .map(|keys| Some(Arc::new(keys)))
+                .map_err(|err| format!("PURGATORY_AUTH_PUBLIC_KEYS: {err}"))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// The identity a connection proved.
+pub(crate) struct Identity {
+    pub login: DevLogin,
+    pub readiness_probe: bool,
+    /// How it was proved, for the log line.
+    pub method: &'static str,
+    /// Account id, or 0 for a development login.
+    pub account_id: u64,
+    /// Session id hex, or empty for a development login.
+    pub session_id: String,
+    /// A channel ticket's moved lease, taken over at `EnterCharacter`.
+    pub arrival: Option<Arrival>,
+}
+
+/// The lease a channel ticket moved to this channel.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Arrival {
+    pub character_id: purgatory_common::CharacterId,
+    pub generation: u64,
+}
+
+/// Director public keys from `PURGATORY_DIRECTOR_PUBLIC_KEYS`, for this
+/// deployment, or `None` when unset (channel tickets are then refused).
+pub(crate) fn ticket_keys_from_env() -> Result<Option<Arc<VerifyingKeys>>, String> {
+    match std::env::var("PURGATORY_DIRECTOR_PUBLIC_KEYS") {
+        Ok(list) if !list.trim().is_empty() => {
+            let audience = purgatory_persistence::PostgresSettings::from_env()
+                .map_err(|err| format!("PURGATORY_DIRECTOR_PUBLIC_KEYS: {err}"))?
+                .ok_or("PURGATORY_DIRECTOR_PUBLIC_KEYS needs a PostgreSQL deployment")?
+                .deployment_id;
+            VerifyingKeys::parse_list(&list, &audience)
+                .map(|keys| Some(Arc::new(keys)))
+                .map_err(|err| format!("PURGATORY_DIRECTOR_PUBLIC_KEYS: {err}"))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// What a channel needs to admit a ticket: the Director's keys and its own id.
+#[derive(Clone, Copy)]
+pub(crate) struct TicketCheck<'a> {
+    pub keys: &'a VerifyingKeys,
+    pub channel_id: u32,
+}
+
+/// A refusal: the reason sent to the client, and whether storage failed
+/// (closed as a server problem instead).
+pub(crate) enum Refusal {
+    Reject(DisconnectReason),
+    StorageUnavailable(String),
+}
+
+fn unauthenticated(detail: &str) -> Refusal {
+    Refusal::Reject(DisconnectReason::new(
+        DisconnectReasonCode::Unauthenticated,
+        detail,
+    ))
+}
+
+fn parse_hex16(text: &str) -> Option<[u8; 16]> {
+    if text.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (index, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(text.get(index * 2..index * 2 + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
+/// Decide who `hello` is. `hello` already passed `validate_hello`.
+pub(crate) async fn resolve(
+    hello: &Hello,
+    abuse: &NetworkAbuseConfig,
+    keys: Option<&VerifyingKeys>,
+    tickets: Option<TicketCheck<'_>>,
+    persist: Option<&PersistenceHandle>,
+) -> Result<Identity, Refusal> {
+    match &hello.credential {
+        HelloCredential::SessionToken(token) => {
+            let Some(keys) = keys else {
+                return Err(unauthenticated("token login is not configured"));
+            };
+            let now = unix_now();
+            let claims = keys
+                .verify_session(token, now)
+                .map_err(|err| unauthenticated(err.as_str()))?;
+            let login = DevLogin::parse(&claims.login).map_err(|_| unauthenticated("claims"))?;
+            let (Some(session_id), Some(token_id)) =
+                (parse_hex16(&claims.sid), parse_hex16(&claims.jti))
+            else {
+                return Err(unauthenticated("claims"));
+            };
+            let Some(worker) = persist else {
+                return Err(Refusal::StorageUnavailable(
+                    "token login needs the account store".into(),
+                ));
+            };
+            let request = SessionTokenAdmission {
+                account_id: claims.sub,
+                login: login.clone(),
+                session_id,
+                token_id,
+                keep_until: claims.exp.saturating_add(CLOCK_SKEW_SECS),
+            };
+            match worker.admit_session_token(request, now).await {
+                Ok(TokenAdmission::Admitted) => Ok(Identity {
+                    login,
+                    readiness_probe: false,
+                    method: "session_token",
+                    account_id: claims.sub,
+                    session_id: claims.sid,
+                    arrival: None,
+                }),
+                Ok(refused) => Err(unauthenticated(refused.as_str())),
+                Err(err) => Err(Refusal::StorageUnavailable(err.to_string())),
+            }
+        }
+        HelloCredential::TransferTicket(ticket) => {
+            let Some(check) = tickets else {
+                return Err(unauthenticated("channel tickets are not configured"));
+            };
+            let now = unix_now();
+            let claims = check
+                .keys
+                .verify_ticket(ticket, now)
+                .map_err(|err| unauthenticated(err.as_str()))?;
+            if claims.ch != check.channel_id {
+                return Err(unauthenticated("ticket is for another channel"));
+            }
+            let login = DevLogin::parse(&claims.login).map_err(|_| unauthenticated("claims"))?;
+            let Some(worker) = persist else {
+                return Err(Refusal::StorageUnavailable(
+                    "channel tickets need the database".into(),
+                ));
+            };
+            if claims.is_development() {
+                if !abuse.allow_dev_login {
+                    return Err(unauthenticated("development login is disabled"));
+                }
+                match worker.dev_login_allowed(login.clone()).await {
+                    Ok(true) => {}
+                    Ok(false) => return Err(unauthenticated("dev_login")),
+                    Err(err) => return Err(Refusal::StorageUnavailable(err.to_string())),
+                }
+            } else {
+                // Live account and session, ticket id recorded once.
+                let (Some(session_id), Some(token_id)) =
+                    (parse_hex16(&claims.sid), parse_hex16(&claims.jti))
+                else {
+                    return Err(unauthenticated("claims"));
+                };
+                let request = SessionTokenAdmission {
+                    account_id: claims.sub,
+                    login: login.clone(),
+                    session_id,
+                    token_id,
+                    keep_until: claims.exp.saturating_add(CLOCK_SKEW_SECS),
+                };
+                match worker.admit_session_token(request, now).await {
+                    Ok(TokenAdmission::Admitted) => {}
+                    Ok(refused) => return Err(unauthenticated(refused.as_str())),
+                    Err(err) => return Err(Refusal::StorageUnavailable(err.to_string())),
+                }
+            }
+            Ok(Identity {
+                login,
+                readiness_probe: false,
+                method: "channel_ticket",
+                account_id: claims.sub,
+                session_id: claims.sid,
+                arrival: Some(Arrival {
+                    character_id: purgatory_common::CharacterId::from_raw(claims.chr),
+                    generation: claims.generation,
+                }),
+            })
+        }
+        HelloCredential::DevLogin(text) => {
+            if !abuse.allow_dev_login {
+                return Err(unauthenticated("development login is disabled"));
+            }
+            let login = DevLogin::parse(text).map_err(|_| {
+                Refusal::Reject(DisconnectReason::new(
+                    DisconnectReasonCode::Malformed,
+                    "dev_login",
+                ))
+            })?;
+            let readiness_probe = login.as_str() == READINESS_PROBE_LOGIN
+                && hello.client_build.starts_with(READINESS_PROBE_BUILD_PREFIX);
+            if login.as_str() == READINESS_PROBE_LOGIN && !readiness_probe {
+                return Err(Refusal::Reject(DisconnectReason::new(
+                    DisconnectReasonCode::UnknownUser,
+                    "dev_login",
+                )));
+            }
+            if let Some(worker) = persist.filter(|_| !readiness_probe) {
+                match worker.dev_login_allowed(login.clone()).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Err(Refusal::Reject(DisconnectReason::new(
+                            DisconnectReasonCode::UnknownUser,
+                            "dev_login",
+                        )));
+                    }
+                    Err(err) => return Err(Refusal::StorageUnavailable(err.to_string())),
+                }
+            }
+            Ok(Identity {
+                login,
+                readiness_probe,
+                method: if readiness_probe {
+                    "readiness_probe"
+                } else {
+                    "dev_login"
+                },
+                account_id: 0,
+                session_id: String::new(),
+                arrival: None,
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex_ids_parse_only_at_full_width() {
+        assert_eq!(parse_hex16(&"ab".repeat(16)), Some([0xab; 16]));
+        assert_eq!(parse_hex16("ab"), None);
+        assert_eq!(parse_hex16(&"zz".repeat(16)), None);
+        assert_eq!(parse_hex16(&"é".repeat(16)), None);
+    }
+
+    #[test]
+    fn development_login_is_on_in_test_binaries_only_through_the_config() {
+        // The shipping guarantee (feature off => refused) is checked on the
+        // built binary by scripts/check.sh; tests flip the field directly.
+        const { assert!(NetworkAbuseConfig::DEV.allow_dev_login) };
+    }
+}

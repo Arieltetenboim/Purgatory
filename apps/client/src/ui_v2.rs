@@ -454,6 +454,42 @@ mod tests {
     }
 
     #[test]
+    fn hud_v1_assets_resolve_under_graphic_ui_without_collisions() {
+        let mut runtime = AssetRuntime::new();
+        let mut loader = ClientAssetLoader::new(&mut runtime);
+        let bytes = loader.read_relative(MANIFEST_RELATIVE).unwrap();
+        let catalog = parse_ui_v2_catalog(std::str::from_utf8(&bytes).unwrap()).unwrap();
+        for name in [
+            "hud_rail",
+            "hud_track",
+            "hud_hp",
+            "hud_empty",
+            "hud_trail",
+            "hud_character_32",
+            "hud_settings_64",
+            "hud_chat",
+            "hud_log",
+            "hud_key",
+        ] {
+            let info = catalog.get(name).unwrap();
+            assert!(info.width > 0 && info.height > 0, "{name}");
+            if name.ends_with("_32")
+                || name.ends_with("_64")
+                || name == "hud_down"
+                || name == "hud_minus"
+            {
+                let image = load_ui_v2_image(&mut loader, &catalog, name).unwrap();
+                assert_eq!(image.size_px, [info.width, info.height], "{name}");
+            } else {
+                let slice = load_ui_v2_nine_slice(&mut loader, &catalog, name).unwrap();
+                assert_eq!(slice.size_px, [info.width, info.height], "{name}");
+            }
+        }
+        assert!(catalog.get("hud_rail").is_ok());
+        assert_eq!(catalog.assets.len(), 161);
+    }
+
+    #[test]
     fn checkout_panel_window_png_matches_manifest_dimensions() {
         let mut runtime = AssetRuntime::new();
         let mut loader = ClientAssetLoader::new(&mut runtime);

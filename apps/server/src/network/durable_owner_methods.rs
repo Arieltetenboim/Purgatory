@@ -867,14 +867,14 @@ impl GameplayOwner {
                         next,
                     } => {
                         if let Some(tx) = tx {
-                            let _ = tx.try_send(ServerControl::DialogueChoiceAccepted(
+                            let _ = self.deliver_result(&tx, ServerControl::DialogueChoiceAccepted(
                                 ServerDialogueChoiceAccepted {
                                     session_id: accepted.session_id,
                                     beat_index: accepted.beat_index.raw(),
                                     choice_index,
                                 },
                             ));
-                            let _ = tx.try_send(ServerControl::DialogueLine(dialogue_line(next)));
+                            let _ = self.deliver_result(&tx, ServerControl::DialogueLine(dialogue_line(next)));
                         }
                     }
                     ChoiceResult::Complete {
@@ -882,7 +882,7 @@ impl GameplayOwner {
                         choice_index,
                     } => {
                         if let Some(tx) = &tx {
-                            let _ = tx.try_send(ServerControl::DialogueChoiceAccepted(
+                            let _ = self.deliver_result(tx, ServerControl::DialogueChoiceAccepted(
                                 ServerDialogueChoiceAccepted {
                                     session_id: accepted.session_id,
                                     beat_index: accepted.beat_index.raw(),
@@ -896,7 +896,7 @@ impl GameplayOwner {
                         );
                         self.finish_dialogue(actor);
                         if let Some(tx) = &tx {
-                            let _ = tx.try_send(ServerControl::Interact(ServerInteract::Closed {
+                            let _ = self.deliver_result(tx, ServerControl::Interact(ServerInteract::Closed {
                                 session_id: accepted.session_id,
                                 reason: InteractCloseReason::Requested,
                             }));
@@ -911,7 +911,7 @@ impl GameplayOwner {
                             );
                             self.finish_dialogue(actor);
                             if let Some(tx) = &tx {
-                                let _ = tx.try_send(ServerControl::Interact(ServerInteract::Closed {
+                                let _ = self.deliver_result(tx, ServerControl::Interact(ServerInteract::Closed {
                                     session_id,
                                     reason: InteractCloseReason::Requested,
                                 }));
@@ -941,7 +941,7 @@ impl GameplayOwner {
                 );
                 self.finish_dialogue(actor);
                 if let Some(tx) = tx {
-                    let _ = tx.try_send(ServerControl::Interact(ServerInteract::Closed {
+                    let _ = self.deliver_result(&tx, ServerControl::Interact(ServerInteract::Closed {
                         session_id: *session_id,
                         reason: InteractCloseReason::Requested,
                     }));
@@ -1227,6 +1227,17 @@ impl GameplayOwner {
                 vec![item],
             )
         };
+        // Overlapping equipment while another durable command is still open is
+        // InvalidRequest (soak treats this as a client sequencing error, not a
+        // transition/lease StateBlocked).
+        if self
+            .bindings
+            .get(&connection_id)
+            .is_some_and(|binding| binding.pending_durable > 0)
+        {
+            self.reject_equipment(connection_id, seq, EquipmentRejectReason::InvalidRequest);
+            return;
+        }
         if !self.begin_durable(connection_id) {
             self.reject_equipment(connection_id, seq, EquipmentRejectReason::StateBlocked);
             return;
@@ -1548,11 +1559,20 @@ impl GameplayOwner {
                 self.track_ground(item, origin);
                 Ok(item)
             }
-            Err(ItemRuntimeError::SpawnFailed) => {
-                self.id_pool.push_front(item);
-                Err(ItemRuntimeError::SpawnFailed)
+            // Phase 0, F6: only an id that `World` already holds is spent.
+            // Every other failure leaves the id unused, so it goes back. The
+            // duplicate is an unspent gap in the reserved range and is never
+            // reused.
+            Err(ItemRuntimeError::DuplicateInstance(duplicate)) => {
+                eprintln!(
+                    "PURGATORY reserved item id discarded: already live in World item={duplicate}"
+                );
+                Err(ItemRuntimeError::DuplicateInstance(duplicate))
             }
-            Err(err) => Err(err),
+            Err(err) => {
+                self.id_pool.push_front(item);
+                Err(err)
+            }
         }
     }
 
@@ -1734,15 +1754,22 @@ impl GameplayOwner {
                         blocked = true;
                         break;
                     }
+                    Err(ItemRuntimeError::DuplicateInstance(_)) => {
+                        // The id was the problem, not the drop: it was
+                        // discarded, and the same drop retries with the next
+                        // pooled id. An empty pool ends in SpawnFailed above.
+                        // (Ported from the review-fix branch, 2aa8cc6.)
+                        continue;
+                    }
                     Err(error) => {
-                        self.loot_allocation_deferred =
-                            self.loot_allocation_deferred.saturating_add(1);
+                        // Phase 0, F6: this drop cannot succeed on a retry, so
+                        // it is abandoned and the rest of the queue moves on.
+                        self.pending_loot[index].remaining.remove(0);
+                        self.loot_abandoned = self.loot_abandoned.saturating_add(1);
                         println!(
-                            "MONSTER_LOOT deferred killer={killer} remaining={} reason={error:?}",
-                            self.pending_loot[index].remaining.len()
+                            "MONSTER_LOOT abandoned killer={killer} definition={} quantity={} reason={error:?}",
+                            drop.item, drop.quantity
                         );
-                        blocked = true;
-                        break;
                     }
                 }
             }
@@ -1825,25 +1852,44 @@ impl GameplayOwner {
             return;
         }
         self.ground_wake_ops = 0;
+        // Phase 0, F3: each deferred item is looked at once per wake, and the
+        // deferred queue gets at most half the batch before due items. A
+        // reserved item re-deferred to the back used to be popped again and
+        // again, so one pending pickup starved every other ground expiry.
+        let mut deferred_left = self.ground_deferred.len();
+        let mut deferred_first = deferred_left.min(GROUND_RETIRE_BATCH / 2);
         while (self.ground_wake_ops as usize) < GROUND_RETIRE_BATCH {
-            let item = if let Some(item) = self.ground_deferred.pop_front() {
-                self.ground_wake_ops = self.ground_wake_ops.saturating_add(1);
-                if !self.ground_deferred_member.remove(&item) {
-                    continue;
-                }
-                item
+            let from_deferred = if deferred_first > 0 {
+                deferred_first -= 1;
+                true
             } else if let Some(item) = self.pop_due_ground() {
                 self.ground_wake_ops = self.ground_wake_ops.saturating_add(1);
-                item
+                self.retire_or_defer(item);
+                continue;
             } else {
+                deferred_left > 0
+            };
+            if !from_deferred {
+                break;
+            }
+            let Some(item) = self.ground_deferred.pop_front() else {
                 break;
             };
-            if self.reserved_items.contains(&item) {
-                self.defer_ground(item);
+            deferred_left = deferred_left.saturating_sub(1);
+            self.ground_wake_ops = self.ground_wake_ops.saturating_add(1);
+            if !self.ground_deferred_member.remove(&item) {
                 continue;
             }
-            let _ = self.expire_one(item);
+            self.retire_or_defer(item);
         }
+    }
+
+    fn retire_or_defer(&mut self, item: purgatory_common::ItemInstanceId) {
+        if self.reserved_items.contains(&item) {
+            self.defer_ground(item);
+            return;
+        }
+        let _ = self.expire_one(item);
     }
 
     fn defer_ground(&mut self, item: purgatory_common::ItemInstanceId) {

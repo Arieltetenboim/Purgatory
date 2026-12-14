@@ -30,11 +30,12 @@ pub use content_catalog::{
     MONSTER_DEV_MIXED_DROPS, MONSTER_MOSS_CRAB, MONSTER_RED_SLIME, MONSTER_SHROOM,
     NPC_WELCOME_TRAVELER_STAYED, WORLD_OBJECT_CHEST, WORLD_OBJECT_MAP_B_SWITCH,
     WORLD_OBJECT_MAP1_PORTAL_001, WORLD_OBJECT_MAP2_PORTAL_001, WORLD_OBJECT_SWITCH,
-    allocated_id_for_label, label_for_allocated_id,
+    allocated_id_for_label, label_for_allocated_id, weapon_basic_attack,
 };
 pub use dev_admin::{
-    DEFAULT_DEV_ADMIN_PORT, DEV_ADMIN_MAX_LINE_BYTES, DEV_ADMIN_PORT_ENV, DevAdminContentEntry,
-    DevAdminMapEntry, DevAdminPlayer, DevAdminRequest, DevAdminResponse, DevAdminSnapshot,
+    DEFAULT_DEV_ADMIN_PORT, DEV_ADMIN_MAX_LINE_BYTES, DEV_ADMIN_MIN_TOKEN_BYTES,
+    DEV_ADMIN_PORT_ENV, DEV_ADMIN_TOKEN_ENV, DevAdminAuth, DevAdminContentEntry, DevAdminMapEntry,
+    DevAdminPlayer, DevAdminRequest, DevAdminResponse, DevAdminSnapshot, DevAdminToken,
 };
 pub use identity::{
     AuthoredIdError, CHARACTER_NAME_MAX_LEN, CHARACTER_NAME_MIN_LEN, CONTENT_ABILITY_END,
@@ -99,10 +100,19 @@ mod tests {
     fn version_is_major_minor_patch() {
         let parts: Vec<_> = version().split('.').collect();
         assert_eq!(parts.len(), 3, "VERSION must be MAJOR.MINOR.PATCH");
-        for part in parts {
+        for part in &parts {
             assert!(
                 !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()),
                 "VERSION segment {part:?} must be decimal digits"
+            );
+        }
+        // When PHASE is a bare phase number, VERSION major must match it
+        // (docs/VERSIONING.md: MAJOR = development Phase).
+        let phase = phase();
+        if !phase.is_empty() && phase.chars().all(|c| c.is_ascii_digit()) {
+            assert_eq!(
+                parts[0], phase,
+                "VERSION major must match numeric PHASE marker"
             );
         }
     }

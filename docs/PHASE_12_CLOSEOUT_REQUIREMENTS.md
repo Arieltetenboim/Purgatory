@@ -32,7 +32,7 @@ certification. See [`PHASE_12_FINAL_CLOSEOUT.md`](PHASE_12_FINAL_CLOSEOUT.md).
 | Pending absolute deadlines preserved on outage recovery | Automated |
 | Clean shutdown settles sessions | Automated + shutdown path |
 | Committed economic state protected under recovering | Automated |
-| Startup never auto-clears unresolved markers | Contract + startup log |
+| Startup never auto-clears unresolved markers (claim-scoped ADR-0087 exception) | Contract + startup log |
 
 ## Deferred (future gates — not PASS)
 

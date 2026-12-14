@@ -17,6 +17,18 @@ pub enum NetworkFailureKind {
     ServerShutdown,
     AlreadyConnected,
     UnknownUser,
+    /// The channel refused the session token or development login (v36).
+    Unauthenticated,
+    /// Character select took longer than the server's pre-game deadline (v36).
+    PreGameTimeout,
+    /// A channel change could not be confirmed; log in again (v37).
+    TransferFailed,
+    /// The account service refused the name and password (local, ADR-0079).
+    LoginRejected,
+    /// The account service could not be reached or answered unexpectedly.
+    AuthUnavailable,
+    /// No trusted certificate is configured for this server (ADR-0080).
+    TlsNotConfigured,
     ClientRequestedDisconnect,
     LocalShutdown,
     InternalNetworkError,
@@ -51,6 +63,9 @@ impl NetworkFailureKind {
             DisconnectReasonCode::ServerShutdown => Self::ServerShutdown,
             DisconnectReasonCode::AlreadyConnected => Self::AlreadyConnected,
             DisconnectReasonCode::UnknownUser => Self::UnknownUser,
+            DisconnectReasonCode::Unauthenticated => Self::Unauthenticated,
+            DisconnectReasonCode::PreGameTimeout => Self::PreGameTimeout,
+            DisconnectReasonCode::TransferFailed => Self::TransferFailed,
         }
     }
 
@@ -79,8 +94,14 @@ impl NetworkFailureKind {
             | Self::ProtocolRejected
             | Self::ServerShutdown
             | Self::AlreadyConnected
-            | Self::UnknownUser => FailureOrigin::Wire,
+            | Self::UnknownUser
+            | Self::Unauthenticated
+            | Self::PreGameTimeout
+            | Self::TransferFailed => FailureOrigin::Wire,
             Self::ConnectFailed
+            | Self::LoginRejected
+            | Self::AuthUnavailable
+            | Self::TlsNotConfigured
             | Self::TransportLost
             | Self::IdleTimeout
             | Self::ClientRequestedDisconnect
@@ -100,6 +121,9 @@ impl NetworkFailureKind {
             | Self::IdleTimeout
             | Self::ServerShutdown
             | Self::HandshakeTimeout
+            | Self::PreGameTimeout
+            | Self::TransferFailed
+            | Self::AuthUnavailable
             | Self::InternalNetworkError => true,
             Self::VersionMismatch
             | Self::MalformedMessage
@@ -107,6 +131,9 @@ impl NetworkFailureKind {
             | Self::ProtocolRejected
             | Self::AlreadyConnected
             | Self::UnknownUser
+            | Self::Unauthenticated
+            | Self::LoginRejected
+            | Self::TlsNotConfigured
             | Self::ClientRequestedDisconnect
             | Self::LocalShutdown => false,
         }
@@ -134,6 +161,12 @@ impl NetworkFailureKind {
             Self::ServerShutdown => "Server shutting down",
             Self::AlreadyConnected => "Already connected",
             Self::UnknownUser => "Unknown username",
+            Self::Unauthenticated => "Session not accepted; log in again",
+            Self::PreGameTimeout => "Timed out at character select",
+            Self::TransferFailed => "Channel change failed; log in again",
+            Self::LoginRejected => "Login refused",
+            Self::AuthUnavailable => "Account service unavailable",
+            Self::TlsNotConfigured => "Server certificate not trusted",
             Self::ClientRequestedDisconnect | Self::LocalShutdown => "Disconnected",
         }
     }
@@ -152,6 +185,12 @@ impl NetworkFailureKind {
             Self::ServerShutdown => "ServerShutdown",
             Self::AlreadyConnected => "AlreadyConnected",
             Self::UnknownUser => "UnknownUser",
+            Self::Unauthenticated => "Unauthenticated",
+            Self::PreGameTimeout => "PreGameTimeout",
+            Self::TransferFailed => "TransferFailed",
+            Self::LoginRejected => "LoginRejected",
+            Self::AuthUnavailable => "AuthUnavailable",
+            Self::TlsNotConfigured => "TlsNotConfigured",
             Self::ClientRequestedDisconnect => "ClientRequestedDisconnect",
             Self::LocalShutdown => "LocalShutdown",
             Self::InternalNetworkError => "InternalNetworkError",

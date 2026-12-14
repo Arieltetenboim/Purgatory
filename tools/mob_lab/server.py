@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import lab_http_guard
 from authoring_catalog import CatalogWriteLock
 from authoring_save import (
     AuthoringConflict,
@@ -901,6 +902,42 @@ def list_item_choices(repo_root: Path) -> list[dict[str, Any]]:
     return rows
 
 
+def item_lab_launch_command(
+    repo_root: Path, windows: bool | None = None
+) -> tuple[list[str], dict[str, Any]]:
+    """Command line and Popen kwargs that start Item Lab without a browser tab.
+
+    Windows keeps the PowerShell launcher in its own console. Elsewhere run the
+    server directly: ``creationflags`` is Windows-only and raises ValueError on
+    POSIX, so a detached session is requested instead.
+    """
+    if windows is None:
+        windows = os.name == "nt"
+    if windows:
+        launcher = repo_root / "tools" / "item_lab" / "run.ps1"
+        if not launcher.is_file():
+            raise RuntimeError(f"Item Lab launcher was not found: {launcher}")
+        return (
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(launcher),
+                "-NoBrowser",
+            ],
+            {"creationflags": 0x00000010},
+        )
+    server_py = repo_root / "tools" / "item_lab" / "server.py"
+    if not server_py.is_file():
+        raise RuntimeError(f"Item Lab server was not found: {server_py}")
+    return (
+        [sys.executable, str(server_py), "--port", "8767"],
+        {"start_new_session": True},
+    )
+
+
 def ensure_item_lab(repo_root: Path) -> str:
     import time
     import urllib.request
@@ -936,28 +973,14 @@ def ensure_item_lab(repo_root: Path) -> str:
             "Port 8767 is in use by something other than the current Item Lab. "
             "Close that process before opening Item Lab."
         )
-    launcher = repo_root / "tools" / "item_lab" / "run.ps1"
-    if not launcher.is_file():
-        raise RuntimeError(f"Item Lab launcher was not found: {launcher}")
-    subprocess.Popen(
-        [
-            "powershell.exe",
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            str(launcher),
-            "-NoBrowser",
-        ],
-        cwd=repo_root,
-        creationflags=0x00000010,
-    )
+    argv, popen_kwargs = item_lab_launch_command(repo_root)
+    subprocess.Popen(argv, cwd=repo_root, **popen_kwargs)
     for _ in range(40):
         time.sleep(0.25)
         health = read_health()
         if matches(health):
             return page
-    raise RuntimeError("Item Lab did not become ready. Check its PowerShell window.")
+    raise RuntimeError("Item Lab did not become ready. Check its console window or output.")
 
 
 class MobLabHandler(SimpleHTTPRequestHandler):
@@ -966,6 +989,15 @@ class MobLabHandler(SimpleHTTPRequestHandler):
 
     def __init__(self, *args: Any, directory: str | None = None, **kwargs: Any) -> None:
         super().__init__(*args, directory=directory, **kwargs)
+
+    # Set by main() only when the operator passes --allow-remote.
+    allow_remote = False
+
+    def parse_request(self) -> bool:
+        # Host / Origin / Content-Type guard for every request.
+        if not super().parse_request():
+            return False
+        return not lab_http_guard.guard_request(self)
 
     def log_message(self, fmt: str, *args: Any) -> None:
         print(f"MOB_LAB|{self.address_string()}|{fmt % args}")
@@ -985,7 +1017,7 @@ class MobLabHandler(SimpleHTTPRequestHandler):
         self.wfile.write(encoded)
 
     def _read_json_body(self) -> Any:
-        length = int(self.headers.get("Content-Length", "0"))
+        length = lab_http_guard.parse_content_length(self.headers)
         raw = self.rfile.read(length)
         return json.loads(raw.decode("utf-8"))
 
@@ -1399,7 +1431,16 @@ def main() -> int:
     parser.add_argument("--host", default=HOST)
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--open", action="store_true")
+    parser.add_argument(
+        "--allow-remote",
+        action="store_true",
+        help="Allow binding a non-loopback --host (unauthenticated; writes repository content)",
+    )
     args = parser.parse_args()
+    try:
+        lab_http_guard.check_bind_host(args.host, args.allow_remote)
+    except ValueError as exc:
+        raise SystemExit(str(exc))
 
     repo_root = args.root.resolve()
     web_root = repo_root / "tools" / "mob_lab" / "web"
@@ -1416,6 +1457,7 @@ def main() -> int:
 
     MobLabHandler.repo_root = repo_root
     MobLabHandler.definitions_root = definitions_root
+    MobLabHandler.allow_remote = args.allow_remote
     handler = lambda *hargs, **hkwargs: MobLabHandler(
         *hargs, directory=str(web_root), **hkwargs
     )

@@ -7,7 +7,6 @@ use egui_wgpu::{Renderer as EguiRenderer, RendererOptions, ScreenDescriptor};
 use egui_winit::State;
 use purgatory_common::ContentId;
 use purgatory_content::ContentRegistry;
-use purgatory_protocol::ReplicatedHealth;
 use winit::event::{ElementState, KeyEvent, WindowEvent};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::Window;
@@ -206,19 +205,14 @@ impl DebugOverlay {
         draw_debug_window(ctx, frame, visible, tab, ui_state, resources, actions);
     }
 
-    /// Diagnostic egui frame and existing gameplay HUD.
+    /// Diagnostic egui frame. Player health belongs on the production HUD, not here.
     pub fn submit_frame(
         &mut self,
         window: &Window,
         pass: OverlayPass<'_>,
         frame: &DiagnosticsFrame,
-        gameplay_health: Option<ReplicatedHealth>,
     ) -> (Vec<wgpu::CommandBuffer>, Vec<DebugCommand>) {
-        if !self.visible
-            && !has_persistent_dev_warnings(&self.ui)
-            && !self.ui.center_toast_live()
-            && gameplay_health.is_none()
-        {
+        if !self.visible && !has_persistent_dev_warnings(&self.ui) && !self.ui.center_toast_live() {
             return (Vec::new(), Vec::new());
         }
 
@@ -236,9 +230,6 @@ impl DebugOverlay {
         let npc_spawn_options = &self.npc_spawn_options;
         let monster_spawn_options = &self.monster_spawn_options;
         let mut full_output = self.ctx.run_ui(raw_input, |egui_ctx| {
-            if let Some(health) = gameplay_health {
-                draw_gameplay_hud(egui_ctx, health, &mut actions);
-            }
             if visible {
                 Self::paint(
                     egui_ctx,
@@ -320,38 +311,6 @@ impl DebugOverlay {
 
         (extra, actions)
     }
-}
-
-fn draw_gameplay_hud(
-    ctx: &Context,
-    health: purgatory_protocol::ReplicatedHealth,
-    _actions: &mut Vec<DebugCommand>,
-) {
-    egui::Area::new(egui::Id::new("purgatory-gameplay-hud"))
-        .anchor(egui::Align2::LEFT_TOP, [16.0, 16.0])
-        .order(egui::Order::Foreground)
-        .show(ctx, |ui| {
-            egui::Frame::new()
-                .fill(egui::Color32::from_rgba_unmultiplied(10, 12, 16, 220))
-                .inner_margin(egui::Margin::symmetric(10, 8))
-                .show(ui, |ui| {
-                    ui.label(format!(
-                        "Health: {:.0} / {:.0}",
-                        health.current.max(0.0),
-                        health.max.max(0.0)
-                    ));
-                    let fraction = if health.max > 0.0 {
-                        (health.current / health.max).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    ui.add(
-                        egui::ProgressBar::new(fraction)
-                            .desired_width(180.0)
-                            .fill(egui::Color32::from_rgb(70, 190, 95)),
-                    );
-                });
-        });
 }
 
 #[must_use]
@@ -680,12 +639,14 @@ fn draw_center_toast(ctx: &Context, ui_state: &DebugUiState) {
         });
 }
 
-fn draw_channel_buttons(ui: &mut egui::Ui, frame: &DiagnosticsFrame, ui_state: &mut DebugUiState) {
-    for ch in 0..=purgatory_protocol::DEV_CHANNEL_MAX {
-        let selected = frame.world.observer_channel == ch;
+/// Channel processes 1..=N (ADR-0081): a click sends `ChangeChannel`, the
+/// same request as the in-game picker (`C`). The in-process DevSetChannel
+/// is no longer sent by the client.
+fn draw_channel_buttons(ui: &mut egui::Ui, _frame: &DiagnosticsFrame, ui_state: &mut DebugUiState) {
+    for ch in 1..=crate::channel_ui::channel_count_from_env().min(9) {
         if ui
-            .selectable_label(selected, format!("[{ch}]"))
-            .on_hover_text("DEV: request server-authoritative Channel change (DevSetChannel)")
+            .selectable_label(false, format!("[{ch}]"))
+            .on_hover_text("DEV: move to channel process (ChangeChannel)")
             .clicked()
         {
             ui_state.request_channel = Some(ch);
@@ -3020,7 +2981,7 @@ fn draw_network_tab(ui: &mut egui::Ui, frame: &DiagnosticsFrame, ui_state: &mut 
             ui.label(format!("EWMA: {}", format_rtt_ms(net.rtt_ewma)));
             ui.small("Measured Ping/Pong RTT. Unimpaired. Not artificial delay.");
             ui.small("DEV ONLY: self-signed cert + skip-verify. Authoritative snapshots; remotes interpolated; local predicted.");
-            ui.small("Channel [0]/[1]: compact chrome beside Map / Channel / Instance. Same DevSetChannel path.");
+            ui.small("Channel [1]..[N]: compact chrome beside Map / Channel / Instance. Sends ChangeChannel (same as C in game).");
             ui.horizontal(|ui| {
                 if net.client_screen != "Connection" {
                     ui.add_enabled_ui(net.can_connect, |ui| {

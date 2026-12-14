@@ -1,6 +1,73 @@
 # Test gates
 
-Current-status reading rule: this file preserves historical gate entries with the status that was true when they were recorded. For current project sequencing use [`README.md`](README.md), [`ROADMAP.md`](ROADMAP.md), and root `PHASE`.
+Current-status reading rule: this file preserves historical gate entries with the status that was true when they were recorded. For current project sequencing use [`README.md`](README.md), [`ROADMAP.md`](ROADMAP.md), and root `PHASE`. The current gate is whatever `scripts/check.sh` / `scripts/check.ps1` run; early entries (for example Gate 0D) list the smaller gate that existed at that time.
+
+## 2026-12-14 — ADR-0087 accepted (CoS sign-off at `fcc2c6a`; PR #159)
+
+- Sign-off head `fcc2c6a`; follow-ups head `3ecb172` (`VERSION` **12.4.6**). Scratch PostgreSQL **16.16** (not `Purgatory_dev`).
+- **Local full gate** (blockers head): **PASS** (`/tmp/full-gate-cos.log`).
+- **Forced-restart chaos** (`target/channel-soak/chaos-kill2-cos-a87b42d` on follow-ups): script **exit 0**. Window **[30000, 112000] ms** (kill_at=30s, observed restart=97s, grace=15s). Holders at kill = auto-settled = **[2, 4, 7, 8, 13, 16]**. `error_events` all inside window (min 35968); `transfer_fail_events` 79 = failed_transfers. **78-vs-79**: 67 `channel down` + 6 ticket + 5 connection_lost + **1 no_reply** = 79. Ledger **54**; checker **0**.
+- Companion normal soak (earlier): `normal-6787757` — **454/454**, equips **2472**, errors **0**.
+- **PostgreSQL fresh**: persistence ignored **53/0** on blockers head (`target/evidence/pg-fresh-f89a7b7.log`).
+
+## 2026-12-14 — integration/#159 soak + PostgreSQL evidence (historical; ADR-0087 now accepted)
+
+- Branch head at evidence collection: `6787757`; evidence docs commit `8a4af68`. Scratch PostgreSQL **16.16** on the agent host (not `Purgatory_dev`).
+- **Local full gate** (`./scripts/check.sh`, clean env without `PURGATORY_*` database URLs): **PASS** all steps (`target/evidence/local-full-gate-6787757.log`).
+- **Normal 3-channel soak** (`target/channel-soak/normal-6787757`): **PASS**. 18 bots / 180 s / 3 channels. Transfers **454/454**, transfer p50 **20.211** ms p95 **25.757** ms, equips accepted **2472**, errors **0** (equip `InvalidRequest` **0**), ledger **54** live items identical, fixed lease checker **0**.
+- **Forced-restart chaos** (`target/channel-soak/chaos-kill2-6787757`, `--kill-channel 2 --kill-at 30`): settlement evidence **PASS**; soak *script* exits 1 because `login_failures`/`enter_Occupied` during the kill window still fail the Python gate (expected under ADR-0075 until claim). Channel 2 logged `auto-settled orphans=6` (ADR-0087). Transfers **310**/389, recoveries **12**, equip rejects **0**, ledger identical **54**, final continuity all `settled`, fixed checker **0**. CoS focus characters 1/4/15/16 were on channel 2 at pre-kill; character 6 was on channel 1; all five were `settled` with checker 0 after stop. See ADR-0087 evidence mapping in [`DECISIONS.md`](DECISIONS.md).
+- **PostgreSQL fresh** (`purgatory_12a_test`): persistence `postgres_tests` ignored **50/0**, server `postgres_12c` **50/0**, `postgres_startup` **2/0** (`target/evidence/pg-fresh-6787757.log`).
+- **PostgreSQL upgrade-from-DEV**: installed migrations **0001–0006**, then `bootstrap_from_env` applied **0007–0008** on `purgatory_upgrade_from_dev`. Persistence ignored **50/0**; server `postgres_12c` **50/0**; `postgres_startup` **2/0** (`target/evidence/pg-upgrade-*.log`).
+
+## 2026-12-13 — merge of `fix/review-2026-12-11` into `feat/mmo-overhaul`
+
+- The gate after the merge has 15 steps (`fmt`, `check`, `clippy`, `tests`, `client-shipping` (now `cargo clippy --locked -p purgatory-client --no-default-features --all-targets -- -D warnings`, which replaces the review branch's separate `clippy-shipping` step), `server-shipping`, `server-shipping-tests`, `shipping-markers`, `mob-lab`, `item-lab`, `npc-lab`, `load-analyzer`, `authoring-chart`, `asset-slicer`, `content`). The entry below is the review branch's own run and describes its 11-step gate, its Dev* disconnect, and its 600 s pre-game idle timeout, none of which survived the merge (see "Merge of fix/review-2026-12-11" in [`MMO_OVERHAUL_PROGRESS.md`](MMO_OVERHAUL_PROGRESS.md) for the per-commit outcome and the gate results).
+
+## 2026-12-11 — review-fix branch `fix/review-2026-12-11`, macOS gate run
+
+- Status: **pass** for `./scripts/check.sh` on the branch: all 11 steps PASS on macOS arm64 with `rustc 1.100.1` (result as reported by the session that ran it; this documentation update did not re-run it).
+- Steps, in order (step ids as printed in the `HUB_GATE|...` markers): `fmt`, `check`, `clippy`, `clippy-shipping` (`cargo clippy -p purgatory-client --no-default-features --all-targets -- -D warnings`), `tests` (`cargo test --workspace`), `mob-lab`, `item-lab`, `npc-lab`, `load-analysis` (`tools/test_analyze_load_run.py`), `authoring-chart`, `content`. `clippy-shipping`, `npc-lab` and `load-analysis` are new in the gate on this branch; `scripts/check.ps1` has the same steps.
+- Gate changes on this branch: `check.sh` emits `HUB_GATE|START|PASS|FAIL|DONE` markers that Developer Hub's gate pipeline reads (it now lists 11 steps), and Developer Hub runs `check.sh` on non-Windows hosts. CI `quality.yml` triggers on `master` and `DEV`, can be started manually, cancels superseded runs, has read-only permissions and job timeouts, and adds non-blocking `macos-latest` and `windows-latest` jobs that run the same gate.
+- Not covered by this run: the PostgreSQL 12A/12B/12C ignored tests (separate CI job), a `purgatory-server --no-default-features` build (the gate builds the server with default features, including `dev-commands`; ADR-0085), and manual native-client and multiplayer observation. macOS and Windows quality-gate jobs are blocking on the platform matrix (#158, 14/12).
+- Client test artifacts: the density diagnostics test (`selected_density_raster_matches_the_dense_art`, `apps/client/src/character_presentation/smooth_arm.rs`) writes its PNGs to `$PURGATORY_ARTIFACT_DIR/character-density` when that environment variable is set, otherwise to `character-density` under the OS temp directory (it previously wrote to a fixed `/opt/cursor/artifacts` path). The window-capture test module `smooth_capture` compiles on every host (`with_any_thread` is used off macOS only, because winit 0.30 does not provide it there), and its one test is `#[ignore]`d: it opens a window, so it runs only with `--ignored` on a machine with a display. On macOS winit needs the main-thread event loop and libtest runs tests on worker threads, so that test is not expected to pass there.
+- Documentation for the behavior changes on this branch: ADR-0085, `ARCHITECTURE.md` (cancel-safe stream framing, pre-game idle timeout), `PERFORMANCE_BUDGETS.md`, `PHASE_12B_LIFECYCLE.md`, `POSTGRESQL_HOST_MOVE.md`.
+
+## Choosing a gate
+
+For a local edit, select the profile covering the changed owner. Combine profiles when a change crosses owners. Use `full` before integrating changes to shared interfaces, workspace dependencies, or gate infrastructure. A bare command retains the full integration run. Pull requests to DEV select profiles for recognized character-client or standalone tool paths. A mixed change includes all matching profiles. Any unclassified path selects full integration plus PostgreSQL. Pull requests to master and pushes to master always run both integration jobs.
+
+```powershell
+./scripts/check.ps1 --list
+./scripts/check.ps1 --plan character
+./scripts/check.ps1 character-lab
+./scripts/check.ps1 character items
+```
+
+On Linux or macOS use `./scripts/check.sh` with the same arguments. On Windows the Developer Hub Dashboard's **Quality Gate** menu runs a single profile and shows its planned steps. The CLI accepts multiple profiles and runs each shared step once. Node.js runs the catalog, Cargo runs Rust steps, and Python 3 runs the Python suites. Python discovery and filtered Rust runs fail when they execute zero tests.
+
+| Profile | Choose it for |
+| --- | --- |
+| `character-lab` | Character Lab assembly, atlas generation, template conversion and preview/export parity. Fast JavaScript-only check. |
+| `character` | Rig, animation, Animation Lab, character presentation, client character assets and skeleton debugging. Includes Character Lab. Inspect the in-game result for art or pose changes. |
+| `character-visual` | Export five dense/selected arm raster pairs to `$PURGATORY_ARTIFACT_DIR/character-density/` for visual review. Export success confirms file generation. The regular character gate tests numeric mesh and texture-coordinate tolerances. |
+| `assets` | Asset Slicer geometry and export. Combine with `character` when a change affects both tools. |
+| `items`, `mobs`, `npcs` | Item Lab and Mob Lab include their shared drop chart. NPC Lab checks its own authoring, pools and preview. Add `content` for changed authored files. |
+| `gameplay`, `network`, `persistence` | Simulation and server, protocol and network consumers, or offline storage and server tests respectively. For changes to wire behavior in the client, also select `client`. |
+| `client`, `hub`, `maps` | Entire client, Developer Hub and dev runtime, or Map Lab. |
+| `content`, `load` | Content schema plus validation of repository data, or offline load-report analysis. Plot coverage requires Matplotlib. |
+| `full` | Workspace formatting, default-feature compilation, strict all-feature Clippy, shipping builds and marker checks, all regular Cargo tests, authoring suites, load-report tests and content validation. |
+| `postgres` | Storage, durable gameplay commands, real server startup and account admission. Requires a disposable test database in `PURGATORY_TEST_DATABASE_URL` and a free UDP port 5001 for the real server startup check. |
+| `network-soak` | Extended localhost server churn and client shutdown tests. Existing network soak scripts delegate to this profile. |
+
+**Performance and manual checks.** Run `scripts/phase_78_gate.ps1` for release-mode capacity or replication-budget changes. It owns workload selection, thresholds and baseline handling. GPU captures and visual review remain explicit checks. A character placement change may need Character Lab, the client and a visual check; an equipment persistence change calls for gameplay, persistence and PostgreSQL.
+
+**Audit decisions.** Formatting, default-feature compilation and all-feature lint cover different configurations. Workspace tests check behavior and the content validator checks authored inputs. Retain these steps for integration. Run the previously omitted Character Lab, Asset Slicer, NPC Lab and load-analysis suites in their own profiles and in full. Scope extended network runs to the relevant ignored network tests. Treat rest-pose coordinates as editable data and test inherited rotation with an explicit rotated fixture.
+
+The executable catalog is [quality-gates.json](../scripts/quality-gates.json). Use `--plan` to inspect the selected steps without running them.
+
+## Historical evidence
+
+The dated entries below record results at their original revisions. For the current phase, see the root [PHASE](../PHASE) and [roadmap](ROADMAP.md).
 
 ## 2026-10-03 — editable-content fixture regression repair
 
@@ -847,4 +914,13 @@ with zero save failures.
 - Quality gate actually run on 2026-10-01 after this cut: `./scripts/check.ps1` **PASS** (`PURGATORY quality gate OK`, exit 0, about 196s). Unrelated local map and art edits were set aside for that run and restored afterward. Disposable PostgreSQL suites were not run: `PURGATORY_TEST_DATABASE_URL` is unset. Those ignored tests must not target `Purgatory_dev`. Hub database-panel clicks and a normal-client login were not exercised in this run.
 - Quality gate and disposable PostgreSQL actually run on 2026-10-01 after the runtime-role, probe, and Reset fixes: `./scripts/check.ps1` **PASS** (`PURGATORY quality gate OK`, exit 0, about 221s). Disposable suites used a Docker PostgreSQL 18 on `127.0.0.1:5433`, database `purgatory_12a_test`, not `Purgatory_dev`. `cargo test -p purgatory-persistence --lib postgres_tests -- --ignored --test-threads=1`: **37 passed, 0 failed**. `cargo test -p purgatory-server --bin purgatory-server postgres_12c -- --ignored --test-threads=1`: **15 passed, 0 failed**. `disposable_database_create_reset_and_failed_recreate`: **1 passed**. The normal client UI remains the Phase 12 exit check.
 - Quality gate and disposable PostgreSQL actually run on 2026-10-01 after the same-session snapshot revision fix: `./scripts/check.ps1` **PASS** (`PURGATORY quality gate OK`, exit 0, about 131s). Unrelated local map edits were set aside for that run and restored afterward. Server bin tests were 364 passed and 28 ignored. Persistence lib tests were 24 passed and 40 ignored. Simulation lib tests were 431 passed. Disposable suites used Docker PostgreSQL 18 container `purgatory-12c-revision` on `127.0.0.1:5433`, database `purgatory_12a_test`, not `Purgatory_dev`. `cargo test -p purgatory-persistence --lib postgres_tests -- --ignored --test-threads=1`: **39 passed, 0 failed** in 48.70s. `cargo test -p purgatory-server --bin purgatory-server postgres_12c -- --ignored --test-threads=1`: **19 passed, 0 failed** in 17.01s, including `postgres_12c_same_session_snapshot_then_equip_and_drop`. `disposable_database_create_reset_and_failed_recreate`: **1 passed** in 2.77s. The process-level startup test was not repeated because UDP 5001 was already held. The container was removed. `Purgatory_dev` was not created, reset, or connected to. Phase 12C remains in review for one same-session client check.
+
+## Phase 13 branch corrective pass (player experience foundation)
+
+- Status: **pass** (automated gate on branch `phase13/player-experience-foundation`; Phase 13 not promoted)
+- Date: 2026-12-12
+- Command/test: `./scripts/check.ps1` **PASS** (fmt, check, clippy `-D warnings`, workspace tests, mob-lab, item-lab, authoring-chart, content validation)
+- Scope recorded: F1–F4 correctness repairs; `player_ui` modularization; obsolete debug Health HUD removal; compact HUD + camera bottom safe area; HP meter animation V1; Skills wrap/`measure_text` layout; Attributes live typography. Evidence notes: [`PHASE_13_PLAYER_EXPERIENCE.md`](PHASE_13_PLAYER_EXPERIENCE.md).
+- Manual / runtime still required: native visual check with diagnostics closed (no top-left Health HUD, compact bottom bar, Skills status vs wrapped descriptions, player above HUD on ordinary ground).
+- `PHASE` unchanged: `12.closeout`. Human-facing `VERSION` bumped to `12.1.29` on this branch (HUD Art Kit V1 production integration).
 

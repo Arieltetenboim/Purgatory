@@ -6,6 +6,7 @@
 //! held commands may be acknowledged without individual physics steps.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use purgatory_common::{
@@ -67,6 +68,9 @@ const DEV_JUMP_MIN_HUNDREDTHS: u16 = 100;
 const DEV_JUMP_MAX_HUNDREDTHS: u16 = 3_000;
 const DEV_SPAWNED_NPC_CAP: usize = 64;
 const DEV_SPAWNED_MONSTER_CAP: usize = 64;
+/// Share of each DEV spawn cap one connection may hold (review #11), so one
+/// client cannot use up the whole cap for everyone.
+const DEV_SPAWNED_PER_CONNECTION_CAP: usize = 16;
 /// Prevent rapid close/reopen churn without making one player's dialogue lock
 /// the NPC for other players. The authoritative server runs at 30 Hz.
 const DIALOGUE_REOPEN_COOLDOWN_TICKS: u64 = TICK_RATE_HZ as u64 / 2;
@@ -421,6 +425,13 @@ enum OwnerPrivateNotice {
     Item(ServerItem),
     Equipment(ServerEquipment),
     Interact(ServerInteract),
+    ChannelChangeRejected(purgatory_protocol::ChangeChannelRejection),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ChannelChangeSource {
+    Production,
+    Dev,
 }
 
 pub struct PlayerBinding {
@@ -476,6 +487,10 @@ pub struct PlayerBinding {
     commit_uncertain: bool,
     pending_durable: u32,
     detach_when_idle: bool,
+    /// A same-process reconnect took this character's handoff snapshot and is
+    /// saving it (Phase 0, F5). Player control and new durable commands stop
+    /// until the save settles; a failed save thaws the binding.
+    reconnect_frozen: bool,
 }
 
 /// One character's snapshot handoffs that the worker has not reported yet.
@@ -632,6 +647,8 @@ pub struct GameplayOwner {
     /// `World` owns the entities; this list only enforces the tool cap.
     dev_spawned_npcs: Vec<EntityId>,
     dev_spawned_monsters: Vec<EntityId>,
+    /// Which connection asked for each DEV spawn, for the per-connection cap.
+    dev_spawn_requester: HashMap<EntityId, ConnectionId>,
     load_pressure: super::load_pressure::LoadPressure,
     /// Shared entity → Known-observer reverse index (6G.7B).
     interest_fanout: InterestFanoutIndex,
@@ -688,7 +705,31 @@ pub struct GameplayOwner {
     loot_manifested: u64,
     loot_allocation_deferred: u64,
     loot_abandoned: u64,
+    /// Per-connection input mailboxes (Phase 1, review M6), drained after the
+    /// shared input queue in connection-id order. A mailbox goes away when
+    /// its connection drops the last sender.
+    input_mailboxes: BTreeMap<ConnectionId, tokio::sync::mpsc::Receiver<InputUpdate>>,
+    /// Deepest input queue (the shared queue or any one connection's
+    /// mailbox) found at the start of the last [`Self::drain`]. Feeds the
+    /// `input_queue_current` / `input_queue_max` stats, which before Phase 1's
+    /// review fixes saw only the shared queue and so read 0 once input moved
+    /// to per-connection mailboxes.
+    input_depth_at_drain: u64,
+    /// Results the client waits for (pickup, inventory, equipment, ability,
+    /// interact, dialogue) that found the connection's interact channel full
+    /// and were dropped. Atomic so the `&self` send helpers can count.
+    interact_results_dropped: AtomicU64,
+    /// Presentation one-shots not queued because the connection already held
+    /// its share of them (see [`ONESHOT_QUEUE_BUDGET`]), or the channel was full.
+    oneshots_dropped: AtomicU64,
 }
+
+/// Most presentation one-shots that may wait in one connection's interact
+/// channel at once. The channel holds 16 messages shared with the results the
+/// client waits for; a one-shot is cosmetic and short-lived, so it may use only
+/// this many slots and is dropped (and counted) beyond that. A burst of them
+/// can then never fill the channel and displace a pickup or dialogue result.
+const ONESHOT_QUEUE_BUDGET: usize = 4;
 
 /// Ordinary ground stays visible for 200 seconds. Monster loot is exclusive to
 /// the killer until 40 seconds have elapsed.
@@ -767,6 +808,19 @@ fn load_placement_from_env() -> LoadPlacement {
     }
 }
 
+/// The old connection's event sender, returned by a reconnect when its queue
+/// was full and the supersede message could not be queued. The caller delivers
+/// [`superseded_disconnect`] through it with an awaited send.
+pub type UndeliveredSupersede = Option<tokio::sync::mpsc::Sender<ServerControl>>;
+
+/// What the old connection of a same-process reconnect is told before it closes.
+pub fn superseded_disconnect() -> ServerControl {
+    ServerControl::Disconnect(purgatory_protocol::DisconnectReason::new(
+        purgatory_protocol::DisconnectReasonCode::AlreadyConnected,
+        "superseded",
+    ))
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EnterError {
     Occupied,
@@ -778,6 +832,12 @@ pub enum EnterError {
 }
 
 pub enum LifecycleCmd {
+    /// Hand the owner this connection's input mailbox (Phase 1, review M6).
+    /// Sent before any input, on the same FIFO as Attach and Enter.
+    BindInput {
+        connection_id: ConnectionId,
+        input: tokio::sync::mpsc::Receiver<InputUpdate>,
+    },
     Attach {
         connection_id: ConnectionId,
         replication: Option<ReplicationPipe>,
@@ -799,8 +859,26 @@ pub enum LifecycleCmd {
     LoseAuthority {
         connection_id: ConnectionId,
     },
-    StopForReconnect {
+    FreezeForReconnect {
         character_id: CharacterId,
+        reply: tokio::sync::oneshot::Sender<
+            Result<
+                (
+                    ConnectionId,
+                    purgatory_persistence::LeaseAuthority,
+                    PersistentCharacterSnapshot,
+                ),
+                EnterError,
+            >,
+        >,
+    },
+    CompleteReconnectStop {
+        connection_id: ConnectionId,
+        saved: bool,
+        reply: tokio::sync::oneshot::Sender<Result<UndeliveredSupersede, EnterError>>,
+    },
+    FreezeForTransfer {
+        connection_id: ConnectionId,
         reply: tokio::sync::oneshot::Sender<
             Result<
                 (
@@ -810,6 +888,12 @@ pub enum LifecycleCmd {
                 EnterError,
             >,
         >,
+    },
+    CompleteTransferStop {
+        connection_id: ConnectionId,
+        moved: bool,
+        saved_revision: Option<u64>,
+        reply: tokio::sync::oneshot::Sender<Result<(), EnterError>>,
     },
     PrepareLogout {
         connection_id: ConnectionId,
@@ -844,6 +928,7 @@ pub enum LifecycleCmd {
     EnterRestored {
         connection_id: ConnectionId,
         owned: purgatory_persistence::OwnedRestore,
+        runtime_channel: ChannelId,
         authority: Option<purgatory_persistence::LeaseAuthority>,
         lease_deadline: Option<super::lease_clock::LocalLeaseDeadline>,
         replication: Option<ReplicationPipe>,
@@ -938,6 +1023,10 @@ pub enum InputUpdate {
         connection_id: ConnectionId,
         channel: u32,
     },
+    ChangeChannel {
+        connection_id: ConnectionId,
+        channel: u32,
+    },
     DevSetSpeed {
         connection_id: ConnectionId,
         speed: Option<u16>,
@@ -1004,7 +1093,30 @@ pub struct GameplayTx {
     pub input: tokio::sync::mpsc::Sender<InputUpdate>,
 }
 
+/// Capacity of one connection's input mailbox (Phase 1, review M6). The
+/// owner drains every mailbox each tick, so a client within its input rate
+/// limit never fills it unless the tick stalls.
+pub const CONNECTION_INPUT_MAILBOX_CAP: usize = 64;
+
 impl GameplayTx {
+    /// Bind a fresh input mailbox for `connection_id` and return senders that
+    /// route this connection's input there instead of the shared queue.
+    /// `None` when the owner is gone.
+    pub async fn with_connection_mailbox(&self, connection_id: ConnectionId) -> Option<Self> {
+        let (input, rx) = tokio::sync::mpsc::channel(CONNECTION_INPUT_MAILBOX_CAP);
+        self.lifecycle
+            .send(LifecycleCmd::BindInput {
+                connection_id,
+                input: rx,
+            })
+            .await
+            .ok()?;
+        Some(Self {
+            lifecycle: self.lifecycle.clone(),
+            input,
+        })
+    }
+
     #[allow(dead_code)]
     pub fn attach(&self, connection_id: ConnectionId) {
         self.attach_with_snapshots(connection_id, None, None);
@@ -1063,10 +1175,12 @@ impl GameplayTx {
         rx.await.map_err(|_| ())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn enter_restored(
         &self,
         connection_id: ConnectionId,
         owned: purgatory_persistence::OwnedRestore,
+        runtime_channel: ChannelId,
         authority: Option<purgatory_persistence::LeaseAuthority>,
         lease_deadline: Option<super::lease_clock::LocalLeaseDeadline>,
         replication: Option<ReplicationPipe>,
@@ -1077,6 +1191,7 @@ impl GameplayTx {
             .send(LifecycleCmd::EnterRestored {
                 connection_id,
                 owned,
+                runtime_channel,
                 authority,
                 lease_deadline,
                 replication,
@@ -1124,9 +1239,81 @@ impl GameplayTx {
         rx.await.map_err(|_| ())
     }
 
-    pub async fn stop_for_reconnect(
+    pub async fn freeze_for_reconnect(
         &self,
         character_id: CharacterId,
+    ) -> Result<
+        Result<
+            (
+                ConnectionId,
+                purgatory_persistence::LeaseAuthority,
+                PersistentCharacterSnapshot,
+            ),
+            EnterError,
+        >,
+        (),
+    > {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.lifecycle
+            .send(LifecycleCmd::FreezeForReconnect {
+                character_id,
+                reply,
+            })
+            .await
+            .map_err(|_| ())?;
+        rx.await.map_err(|_| ())
+    }
+
+    /// Non-blocking thaw for Drop guards: queue `CompleteReconnectStop` with
+    /// `saved: false` and no reply. Idempotent in the owner: a binding that is
+    /// gone or no longer frozen answers `Occupied`, which nobody reads.
+    pub fn try_thaw_reconnect(&self, connection_id: ConnectionId) -> bool {
+        let (reply, _unread) = tokio::sync::oneshot::channel();
+        self.lifecycle
+            .try_send(LifecycleCmd::CompleteReconnectStop {
+                connection_id,
+                saved: false,
+                reply,
+            })
+            .is_ok()
+    }
+
+    /// Awaited form of [`Self::try_thaw_reconnect`], for when the lifecycle
+    /// queue was full.
+    pub async fn send_thaw_reconnect(&self, connection_id: ConnectionId) -> bool {
+        let (reply, _unread) = tokio::sync::oneshot::channel();
+        self.lifecycle
+            .send(LifecycleCmd::CompleteReconnectStop {
+                connection_id,
+                saved: false,
+                reply,
+            })
+            .await
+            .is_ok()
+    }
+
+    pub async fn complete_reconnect_stop(
+        &self,
+        connection_id: ConnectionId,
+        saved: bool,
+    ) -> Result<Result<UndeliveredSupersede, EnterError>, ()> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.lifecycle
+            .send(LifecycleCmd::CompleteReconnectStop {
+                connection_id,
+                saved,
+                reply,
+            })
+            .await
+            .map_err(|_| ())?;
+        rx.await.map_err(|_| ())
+    }
+
+    /// Channel change, first half (ADR-0081): freeze this connection's
+    /// character and take its handoff snapshot.
+    pub async fn freeze_for_transfer(
+        &self,
+        connection_id: ConnectionId,
     ) -> Result<
         Result<
             (
@@ -1139,8 +1326,30 @@ impl GameplayTx {
     > {
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.lifecycle
-            .send(LifecycleCmd::StopForReconnect {
-                character_id,
+            .send(LifecycleCmd::FreezeForTransfer {
+                connection_id,
+                reply,
+            })
+            .await
+            .map_err(|_| ())?;
+        rx.await.map_err(|_| ())
+    }
+
+    /// Channel change, second half: remove the character without a save
+    /// (`moved`) or thaw it, adopting `saved_revision` when the handoff save
+    /// committed.
+    pub async fn complete_transfer_stop(
+        &self,
+        connection_id: ConnectionId,
+        moved: bool,
+        saved_revision: Option<u64>,
+    ) -> Result<Result<(), EnterError>, ()> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.lifecycle
+            .send(LifecycleCmd::CompleteTransferStop {
+                connection_id,
+                moved,
+                saved_revision,
                 reply,
             })
             .await
@@ -1225,7 +1434,8 @@ impl GameplayTx {
             .is_ok()
     }
 
-    /// Non-blocking probe (tests / diagnostics). Production path uses [`Self::send_input`].
+    /// Non-blocking probe (tests / diagnostics). Production goes through
+    /// `handshake::hand_off_input` on the connection's own mailbox.
     #[allow(dead_code)]
     pub fn try_input(&self, connection_id: ConnectionId, command: InputCommand) -> bool {
         self.input
@@ -1243,121 +1453,20 @@ impl GameplayTx {
             .is_ok()
     }
 
-    /// Authoritative gameplay input must not be silently discarded: sequences are
-    /// contiguous and `jump_pressed` is an edge. Await backpressure instead of
-    /// `try_send` drop (which would open a Gap and soft-brick the session).
-    pub async fn send_input(&self, connection_id: ConnectionId, command: InputCommand) -> bool {
-        self.input
-            .send(InputUpdate::Command {
-                connection_id,
-                command,
-            })
-            .await
-            .is_ok()
-    }
-
-    pub async fn send_held_cancel(&self, connection_id: ConnectionId) -> bool {
-        self.input
-            .send(InputUpdate::HeldCancel { connection_id })
-            .await
-            .is_ok()
-    }
-
-    pub async fn send_interact_open(
-        &self,
-        connection_id: ConnectionId,
-        target: WireEntityId,
-    ) -> bool {
-        self.input
-            .send(InputUpdate::InteractOpen {
-                connection_id,
-                target,
-            })
-            .await
-            .is_ok()
-    }
-
-    pub async fn send_interact_close(&self, connection_id: ConnectionId, session_id: u32) -> bool {
-        self.input
-            .send(InputUpdate::InteractClose {
-                connection_id,
-                session_id,
-            })
-            .await
-            .is_ok()
-    }
-
-    pub async fn send_dialogue_advance(
-        &self,
-        connection_id: ConnectionId,
-        request: DialogueAdvance,
-    ) -> bool {
-        self.input
-            .send(InputUpdate::DialogueAdvance {
-                connection_id,
-                request,
-            })
-            .await
-            .is_ok()
-    }
-
-    pub async fn send_dialogue_choose(
-        &self,
-        connection_id: ConnectionId,
-        request: DialogueChoose,
-    ) -> bool {
-        self.input
-            .send(InputUpdate::DialogueChoose {
-                connection_id,
-                request,
-            })
-            .await
-            .is_ok()
-    }
-
-    pub async fn send_portal_activate(
-        &self,
-        connection_id: ConnectionId,
-        target: WireEntityId,
-    ) -> bool {
-        self.input
-            .send(InputUpdate::PortalActivate {
-                connection_id,
-                target,
-            })
-            .await
-            .is_ok()
-    }
+    // Authoritative gameplay input must not be silently discarded: sequences
+    // are contiguous and `jump_pressed` is an edge. The connection task hands
+    // every control-stream update (input, interact, dialogue, equipment,
+    // abilities, dev commands) to its own mailbox with `try_send` and, when
+    // that mailbox is full, keeps the update and pauses its control reader
+    // instead of dropping it or awaiting inside its select loop (Phase 1,
+    // review M6; `handshake::hand_off_input`). The `send_*` methods below are
+    // for the DEV_ADMIN listener, which has no connection mailbox.
 
     pub async fn send_dev_set_channel(&self, connection_id: ConnectionId, channel: u32) -> bool {
         self.input
             .send(InputUpdate::DevSetChannel {
                 connection_id,
                 channel,
-            })
-            .await
-            .is_ok()
-    }
-
-    pub async fn send_dev_set_speed(
-        &self,
-        connection_id: ConnectionId,
-        speed: Option<u16>,
-    ) -> bool {
-        self.input
-            .send(InputUpdate::DevSetSpeed {
-                connection_id,
-                speed,
-            })
-            .await
-            .is_ok()
-    }
-
-    pub async fn send_dev_set_jump(&self, connection_id: ConnectionId, jump: Option<u16>) -> bool {
-        self.input
-            .send(InputUpdate::DevSetJump {
-                connection_id,
-                jump,
             })
             .await
             .is_ok()
@@ -1443,40 +1552,6 @@ impl GameplayTx {
             .map_err(|_| "gameplay owner dropped command reply".to_string())?
     }
 
-    pub async fn send_equip(&self, connection_id: ConnectionId, request: EquipRequest) -> bool {
-        self.input
-            .send(InputUpdate::Equip {
-                connection_id,
-                request,
-            })
-            .await
-            .is_ok()
-    }
-
-    pub async fn send_unequip(&self, connection_id: ConnectionId, request: UnequipRequest) -> bool {
-        self.input
-            .send(InputUpdate::Unequip {
-                connection_id,
-                request,
-            })
-            .await
-            .is_ok()
-    }
-
-    pub async fn send_dev_presentation_oneshot(
-        &self,
-        connection_id: ConnectionId,
-        kind: u8,
-    ) -> bool {
-        self.input
-            .send(InputUpdate::DevPresentationOneShot {
-                connection_id,
-                kind,
-            })
-            .await
-            .is_ok()
-    }
-
     pub async fn send_dev_reset_player(&self, connection_id: ConnectionId) -> bool {
         self.input
             .send(InputUpdate::DevResetPlayer { connection_id })
@@ -1509,47 +1584,6 @@ impl GameplayTx {
         result
             .await
             .map_err(|_| "gameplay owner dropped command reply".to_string())?
-    }
-
-    pub async fn send_respawn(&self, connection_id: ConnectionId) -> bool {
-        self.input
-            .send(InputUpdate::Respawn { connection_id })
-            .await
-            .is_ok()
-    }
-
-    pub async fn send_ability_activate(
-        &self,
-        connection_id: ConnectionId,
-        request: AbilityActivateRequest,
-    ) -> bool {
-        self.input
-            .send(InputUpdate::AbilityActivate {
-                connection_id,
-                request,
-            })
-            .await
-            .is_ok()
-    }
-
-    pub async fn send_pickup(&self, connection_id: ConnectionId, request: PickupRequest) -> bool {
-        self.input
-            .send(InputUpdate::Pickup {
-                connection_id,
-                request,
-            })
-            .await
-            .is_ok()
-    }
-
-    pub async fn send_drop(&self, connection_id: ConnectionId, request: DropRequest) -> bool {
-        self.input
-            .send(InputUpdate::Drop {
-                connection_id,
-                request,
-            })
-            .await
-            .is_ok()
     }
 }
 
@@ -1603,7 +1637,7 @@ impl GameplayOwner {
 
     #[must_use]
     pub fn with_registry(registry: ContentRegistry) -> Self {
-        let mut world = World::new();
+        let mut world = World::with_item_mint_epoch(super::item_mint_epoch());
         instantiate_startup_maps(&mut world, &registry);
         #[cfg(test)]
         install_map1_test_interaction_fixtures(&mut world, &registry);
@@ -1655,6 +1689,7 @@ impl GameplayOwner {
             runtime_probe: RuntimeProbe::from_env(),
             dev_spawned_npcs: Vec::new(),
             dev_spawned_monsters: Vec::new(),
+            dev_spawn_requester: HashMap::new(),
             load_pressure: super::load_pressure::LoadPressure::from_process_env(),
             interest_fanout: InterestFanoutIndex::new(),
             replication_fanout_accounting: ReplicationFanoutAccounting::default(),
@@ -1693,6 +1728,10 @@ impl GameplayOwner {
             loot_manifested: 0,
             loot_allocation_deferred: 0,
             loot_abandoned: 0,
+            input_mailboxes: BTreeMap::new(),
+            input_depth_at_drain: 0,
+            interact_results_dropped: AtomicU64::new(0),
+            oneshots_dropped: AtomicU64::new(0),
         }
     }
 
@@ -1874,13 +1913,21 @@ impl GameplayOwner {
         replication: Option<ReplicationPipe>,
         interact: Option<tokio::sync::mpsc::Sender<ServerControl>>,
     ) -> Result<(), EnterError> {
-        self.enter_placed(connection_id, character, replication, interact, true)
+        self.enter_placed(
+            connection_id,
+            character,
+            ChannelId::DEFAULT,
+            replication,
+            interact,
+            true,
+        )
     }
 
     fn enter_placed(
         &mut self,
         connection_id: ConnectionId,
         character: PersistentCharacter,
+        runtime_channel: ChannelId,
         replication: Option<ReplicationPipe>,
         interact: Option<tokio::sync::mpsc::Sender<ServerControl>>,
         seed_welcome: bool,
@@ -1899,6 +1946,7 @@ impl GameplayOwner {
             self.occupancy.remove(&character_id);
             return Err(EnterError::RestoreFailed);
         };
+        let address = WorldAddress::new(address.map, runtime_channel, address.instance);
         let plan = match map_plan(&self.registry, &logical.map_authored, address) {
             Ok(plan) => plan,
             Err(_) => {
@@ -2048,6 +2096,7 @@ impl GameplayOwner {
                 commit_uncertain: false,
                 pending_durable: 0,
                 detach_when_idle: false,
+                reconnect_frozen: false,
             },
         );
         self.player_entity_spawned = self.player_entity_spawned.saturating_add(1);
@@ -2125,6 +2174,9 @@ impl GameplayOwner {
             OwnerPrivateNotice::Item(event) => ServerControl::Item(event),
             OwnerPrivateNotice::Equipment(event) => ServerControl::Equipment(event),
             OwnerPrivateNotice::Interact(event) => ServerControl::Interact(event),
+            OwnerPrivateNotice::ChannelChangeRejected(reason) => {
+                ServerControl::ChangeChannelRejected(reason)
+            }
         }
     }
 
@@ -2260,7 +2312,8 @@ impl GameplayOwner {
                         OwnerPrivateNotice::Equipment(_) => {
                             println!("8C_EQUIP response dropped (interact channel full or closed)");
                         }
-                        OwnerPrivateNotice::Interact(_) => {}
+                        OwnerPrivateNotice::Interact(_)
+                        | OwnerPrivateNotice::ChannelChangeRejected(_) => {}
                     }
                 }
                 self.enqueue_owner_notice(connection_id, notice);
@@ -2450,8 +2503,31 @@ impl GameplayOwner {
                 || binding.reconcile_required
                 || binding.commit_uncertain
                 || binding.owner_delivery_overflowed
+                || binding.reconnect_frozen
                 || Self::deadline_expired(binding.lease_deadline)
         })
+    }
+
+    fn resolve_requested_ability_id(
+        &self,
+        actor: EntityId,
+        requested_ability_id: ContentId,
+    ) -> Result<ContentId, AbilityCommandReject> {
+        if requested_ability_id != live_basic_strike_id() {
+            return Ok(requested_ability_id);
+        }
+        let Some(weapon_definition) = self.world.equipment_slot(actor, EquipmentSlot::Weapon)
+        else {
+            return Ok(requested_ability_id);
+        };
+        let Some(weapon_ability_id) = purgatory_common::weapon_basic_attack(weapon_definition)
+        else {
+            eprintln!(
+                "13D_PUNCH basic attack mapping missing actor={actor} weapon={weapon_definition}"
+            );
+            return Err(AbilityCommandReject::UnknownAbility);
+        };
+        Ok(weapon_ability_id)
     }
 
     fn control_ended(channel_expired: bool, binding: &PlayerBinding) -> bool {
@@ -2460,6 +2536,7 @@ impl GameplayOwner {
             || binding.reconcile_required
             || binding.commit_uncertain
             || binding.owner_delivery_overflowed
+            || binding.reconnect_frozen
             || Self::deadline_expired(binding.lease_deadline)
     }
 
@@ -2514,6 +2591,14 @@ impl GameplayOwner {
         }
     }
 
+    /// The revision the next durable command of this connection expects.
+    #[cfg(test)]
+    pub(crate) fn committed_revision_of(&self, connection_id: ConnectionId) -> Option<u64> {
+        self.bindings
+            .get(&connection_id)
+            .map(|binding| binding.committed_revision)
+    }
+
     pub fn begin_durable(&mut self, connection_id: ConnectionId) -> bool {
         if Self::deadline_expired(self.channel_deadline) {
             return false;
@@ -2522,6 +2607,7 @@ impl GameplayOwner {
             return false;
         };
         if binding.authority_lost
+            || binding.reconnect_frozen
             || binding.pending_durable > 0
             || Self::deadline_expired(binding.lease_deadline)
         {
@@ -2550,34 +2636,119 @@ impl GameplayOwner {
         }
     }
 
-    /// Remove a leased character from `World` before a same-process reconnect
-    /// may take a new generation. Does not write a save. The caller awaits the
-    /// returned snapshot, then supersedes. A different process cannot call this.
-    pub fn stop_for_reconnect(
+    /// First half of a same-process reconnect (Phase 0, F5). Takes the old
+    /// session's handoff snapshot and freezes that binding, but leaves the
+    /// character in `World`. The caller saves the snapshot under the old lease
+    /// and then calls [`Self::complete_reconnect_stop`]. Saving before the
+    /// character leaves `World` means a failed save loses nothing: the old
+    /// session thaws and keeps playing.
+    pub fn freeze_for_reconnect(
         &mut self,
         character_id: CharacterId,
     ) -> Result<
         (
+            ConnectionId,
             purgatory_persistence::LeaseAuthority,
             PersistentCharacterSnapshot,
         ),
         EnterError,
     > {
-        let handoff = self.stage_reconnect_handoff(character_id)?;
         let Some(connection_id) = self.occupancy.get(&character_id).copied() else {
             return Err(EnterError::Occupied);
         };
-        self.unlink(connection_id, false);
-        if self.occupancy.contains_key(&character_id) {
-            return Err(EnterError::Occupied);
+        {
+            let Some(binding) = self.bindings.get(&connection_id) else {
+                return Err(EnterError::Occupied);
+            };
+            if binding.pending_durable > 0 {
+                return Err(EnterError::Pending);
+            }
+            if binding.authority_lost || binding.reconnect_frozen {
+                return Err(EnterError::Occupied);
+            }
         }
-        Ok(handoff)
+        self.sync_live_health(connection_id);
+        let Some(binding) = self.bindings.get_mut(&connection_id) else {
+            return Err(EnterError::Occupied);
+        };
+        let Some(authority) = binding.authority.clone() else {
+            return Err(EnterError::Occupied);
+        };
+        let cooldowns = super::cooldown_continuity::capture_ability_cooldowns(
+            &self.world,
+            binding.entity,
+            super::cooldown_continuity::unix_now_ms(),
+        );
+        let Some(snapshot) = logout_snapshot(binding, Some(cooldowns)) else {
+            return Err(EnterError::Occupied);
+        };
+        binding.reconnect_frozen = true;
+        Ok((connection_id, authority, snapshot))
     }
 
-    /// Capture reconnect handoff without removing the runtime entity.
-    pub fn stage_reconnect_handoff(
+    /// Second half of a same-process reconnect. After a committed handoff save
+    /// the old session is told it was superseded and leaves `World` without a
+    /// second save. After a failed save the old session thaws instead.
+    ///
+    /// The owner cannot await, so it queues the supersede message with
+    /// `try_send`. If the old connection's event queue is full, the sender is
+    /// returned and the caller must deliver [`superseded_disconnect`] with an
+    /// awaited send; dropping the message would leave the old connection open
+    /// on a character it no longer owns.
+    pub fn complete_reconnect_stop(
         &mut self,
-        character_id: CharacterId,
+        connection_id: ConnectionId,
+        saved: bool,
+    ) -> Result<UndeliveredSupersede, EnterError> {
+        let Some(binding) = self.bindings.get_mut(&connection_id) else {
+            return Err(EnterError::Occupied);
+        };
+        if !binding.reconnect_frozen {
+            return Err(EnterError::Occupied);
+        }
+        if !saved {
+            binding.reconnect_frozen = false;
+            if binding.detach_when_idle {
+                // The old connection already ended while frozen. Queue its
+                // save as a plain detach would; the lease then expires.
+                self.unlink(connection_id, true);
+            }
+            return Ok(None);
+        }
+        let character_id = binding.character_id;
+        let mut undelivered = None;
+        if let Some(tx) = &binding.interact {
+            // The old connection task closes itself on this message.
+            match tx.try_send(superseded_disconnect()) {
+                Ok(()) => {}
+                // The task is already gone; there is nothing left to close.
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                    undelivered = Some(tx.clone());
+                }
+            }
+        }
+        // A frozen binding cannot start a durable command, so this unlink is
+        // not deferred.
+        self.unlink(connection_id, false);
+        if character_id.is_some_and(|id| self.occupancy.contains_key(&id)) {
+            return Err(EnterError::Occupied);
+        }
+        Ok(undelivered)
+    }
+
+    /// First half of a channel change (ADR-0081). Like
+    /// [`Self::freeze_for_reconnect`], but for this connection's own
+    /// character: the caller saves the snapshot under the lease, asks the
+    /// World Director to move the lease, then calls
+    /// [`Self::complete_transfer_stop`]. A frozen character takes no player
+    /// actions and starts no durable command.
+    ///
+    /// A dead character, one in a dialogue and one in a private instance
+    /// cannot change channel (`Occupied`, sent as `Busy`).
+    pub fn freeze_for_transfer(
+        &mut self,
+        connection_id: ConnectionId,
     ) -> Result<
         (
             purgatory_persistence::LeaseAuthority,
@@ -2585,17 +2756,43 @@ impl GameplayOwner {
         ),
         EnterError,
     > {
-        let Some(connection_id) = self.occupancy.get(&character_id).copied() else {
-            return Err(EnterError::Occupied);
-        };
-        let Some(binding) = self.bindings.get(&connection_id) else {
-            return Err(EnterError::Occupied);
-        };
-        if binding.pending_durable > 0 {
-            return Err(EnterError::Pending);
+        {
+            let Some(binding) = self.bindings.get(&connection_id) else {
+                return Err(EnterError::Occupied);
+            };
+            if binding.pending_durable > 0 {
+                return Err(EnterError::Pending);
+            }
+            if binding.authority_lost
+                || binding.reconnect_frozen
+                || binding.reconcile_required
+                || binding.commit_uncertain
+                || binding.detach_when_idle
+            {
+                return Err(EnterError::Occupied);
+            }
+            let actor = binding.entity;
+            let dead = self
+                .world
+                .health_of(actor)
+                .is_some_and(|health| health.is_dead());
+            let in_dialogue = self.dialogues.active(actor).is_some();
+            let in_instance = self.world.address_of(actor).is_some_and(|address| {
+                address.instance != purgatory_simulation::InstanceId::DEFAULT
+            });
+            if dead || in_dialogue || in_instance {
+                return Err(EnterError::Occupied);
+            }
         }
-        if binding.authority_lost {
+        if Self::deadline_expired(self.channel_deadline) {
+            return Err(EnterError::AuthorityLost);
+        }
+        self.sync_live_health(connection_id);
+        let Some(binding) = self.bindings.get_mut(&connection_id) else {
             return Err(EnterError::Occupied);
+        };
+        if Self::deadline_expired(binding.lease_deadline) {
+            return Err(EnterError::AuthorityLost);
         }
         let Some(authority) = binding.authority.clone() else {
             return Err(EnterError::Occupied);
@@ -2608,12 +2805,74 @@ impl GameplayOwner {
         let Some(snapshot) = logout_snapshot(binding, Some(cooldowns)) else {
             return Err(EnterError::Occupied);
         };
+        binding.reconnect_frozen = true;
+        Ok((authority, snapshot))
+    }
+
+    /// Second half of a channel change. `moved`: the lease now belongs to
+    /// the target channel, so the character leaves `World` without a second
+    /// save (any write would fail with `LeaseLost` anyway). Otherwise the
+    /// character thaws and keeps playing here.
+    ///
+    /// `saved_revision` is the revision the caller's handoff save committed
+    /// (the snapshot from [`Self::freeze_for_transfer`]), or `None` when it
+    /// did not commit. A thaw after a committed save adopts it like a save
+    /// report, so the next durable command expects the stored revision.
+    pub fn complete_transfer_stop(
+        &mut self,
+        connection_id: ConnectionId,
+        moved: bool,
+        saved_revision: Option<u64>,
+    ) -> Result<(), EnterError> {
+        let Some(binding) = self.bindings.get_mut(&connection_id) else {
+            return Err(EnterError::Occupied);
+        };
+        if !binding.reconnect_frozen {
+            return Err(EnterError::Occupied);
+        }
+        if moved {
+            // A frozen binding cannot start a durable command, so this unlink
+            // is not deferred.
+            self.unlink(connection_id, false);
+            return Ok(());
+        }
+        binding.reconnect_frozen = false;
+        if let Some(revision) = saved_revision {
+            if revision > binding.committed_revision {
+                binding.committed_revision = revision;
+            }
+            if revision > binding.persistence_revision {
+                binding.persistence_revision = revision;
+            }
+        }
+        if binding.detach_when_idle {
+            self.unlink(connection_id, true);
+        }
+        Ok(())
+    }
+
+    /// Remove a leased character from `World` without a save. Test helper for
+    /// the two-step reconnect above.
+    #[cfg(test)]
+    pub fn stop_for_reconnect(
+        &mut self,
+        character_id: CharacterId,
+    ) -> Result<
+        (
+            purgatory_persistence::LeaseAuthority,
+            PersistentCharacterSnapshot,
+        ),
+        EnterError,
+    > {
+        let (connection_id, authority, snapshot) = self.freeze_for_reconnect(character_id)?;
+        self.complete_reconnect_stop(connection_id, true)?;
         Ok((authority, snapshot))
     }
 
     /// Stop the session in `World`. A leased character returns its snapshot so
     /// the connection task can await the save and then release. File mode
-    /// keeps the queued save. Pending durable work stays in `World`.
+    /// keeps the queued save. Pending durable work stays in `World` and returns
+    /// `EnterError::Pending` without scheduling a detach.
     pub fn prepare_logout(
         &mut self,
         connection_id: ConnectionId,
@@ -2624,6 +2883,12 @@ impl GameplayOwner {
         )>,
         EnterError,
     > {
+        if let Some(binding) = self.bindings.get_mut(&connection_id)
+            && binding.reconnect_frozen
+        {
+            binding.detach_when_idle = true;
+            return Ok(None);
+        }
         match self.stage_logout_handoff(connection_id)? {
             Some(pair) => {
                 self.unlink(connection_id, false);
@@ -2653,14 +2918,19 @@ impl GameplayOwner {
         )>,
         EnterError,
     > {
+        if let Some(binding) = self.bindings.get_mut(&connection_id)
+            && binding.reconnect_frozen
+        {
+            binding.detach_when_idle = true;
+            return Ok(None);
+        }
         self.sync_live_health(connection_id);
         let Some(binding) = self.bindings.get(&connection_id) else {
             return Ok(None);
         };
         if binding.pending_durable > 0 {
-            if let Some(binding) = self.bindings.get_mut(&connection_id) {
-                binding.detach_when_idle = true;
-            }
+            // The waiting connection retains responsibility for save and release.
+            // Only the timeout path may request a deferred detach.
             return Err(EnterError::Pending);
         }
         let Some(authority) = binding.authority.clone() else {
@@ -2692,10 +2962,12 @@ impl GameplayOwner {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn enter_restored(
         &mut self,
         connection_id: ConnectionId,
         owned: purgatory_persistence::OwnedRestore,
+        runtime_channel: ChannelId,
         authority: Option<purgatory_persistence::LeaseAuthority>,
         replication: Option<ReplicationPipe>,
         interact: Option<tokio::sync::mpsc::Sender<ServerControl>>,
@@ -2708,6 +2980,7 @@ impl GameplayOwner {
         self.enter_placed(
             connection_id,
             character,
+            runtime_channel,
             replication,
             interact,
             authority.is_none(),
@@ -2886,10 +3159,13 @@ impl GameplayOwner {
                 .close_sessions_involving(binding.entity, InteractionCloseReason::Disconnected);
             if let Some(tx) = &binding.interact {
                 for (session, reason) in closed {
-                    let _ = tx.try_send(ServerControl::Interact(ServerInteract::Closed {
-                        session_id: session.id.get(),
-                        reason: map_close_reason(reason),
-                    }));
+                    let _ = self.deliver_result(
+                        tx,
+                        ServerControl::Interact(ServerInteract::Closed {
+                            session_id: session.id.get(),
+                            reason: map_close_reason(reason),
+                        }),
+                    );
                 }
             }
             self.interest_fanout.clear_observer(binding.entity);
@@ -3157,6 +3433,7 @@ impl GameplayOwner {
             | InputUpdate::DialogueChoose { connection_id, .. }
             | InputUpdate::PortalActivate { connection_id, .. }
             | InputUpdate::DevTransition { connection_id, .. }
+            | InputUpdate::ChangeChannel { connection_id, .. }
             | InputUpdate::DevSetChannel { connection_id, .. }
             | InputUpdate::DevSetSpeed { connection_id, .. }
             | InputUpdate::DevSetJump { connection_id, .. }
@@ -3189,6 +3466,7 @@ impl GameplayOwner {
                 | InputUpdate::DialogueChoose { .. }
                 | InputUpdate::PortalActivate { .. }
                 | InputUpdate::DevTransition { .. }
+                | InputUpdate::ChangeChannel { .. }
                 | InputUpdate::DevSetChannel { .. }
                 | InputUpdate::DevSetSpeed { .. }
                 | InputUpdate::DevSetJump { .. }
@@ -3239,6 +3517,10 @@ impl GameplayOwner {
                     );
                     let _ = reply.send(result);
                 }
+                InputUpdate::ChangeChannel {
+                    connection_id,
+                    channel,
+                } => self.handle_change_channel(connection_id, channel),
                 InputUpdate::DevSetChannel {
                     connection_id,
                     channel,
@@ -3371,6 +3653,7 @@ impl GameplayOwner {
             | InputUpdate::DialogueChoose { .. }
             | InputUpdate::PortalActivate { .. }
             | InputUpdate::DevTransition { .. }
+            | InputUpdate::ChangeChannel { .. }
             | InputUpdate::DevSetChannel { .. }
             | InputUpdate::DevSetSpeed { .. }
             | InputUpdate::DevSetJump { .. }
@@ -3400,6 +3683,12 @@ impl GameplayOwner {
     ) {
         while let Ok(cmd) = lifecycle.try_recv() {
             match cmd {
+                LifecycleCmd::BindInput {
+                    connection_id,
+                    input,
+                } => {
+                    self.input_mailboxes.insert(connection_id, input);
+                }
                 LifecycleCmd::Attach {
                     connection_id,
                     replication,
@@ -3428,11 +3717,42 @@ impl GameplayOwner {
                     authority,
                 } => self.set_authority(connection_id, authority),
                 LifecycleCmd::LoseAuthority { connection_id } => self.lose_authority(connection_id),
-                LifecycleCmd::StopForReconnect {
+                LifecycleCmd::FreezeForReconnect {
                     character_id,
                     reply,
                 } => {
-                    let _ = reply.send(self.stop_for_reconnect(character_id));
+                    let frozen = self.freeze_for_reconnect(character_id);
+                    if let Err(Ok((connection_id, _, _))) = reply.send(frozen) {
+                        // The reconnecting task is gone, so nobody will save
+                        // this handoff or complete it: thaw the old session.
+                        // (Ported from the review-fix branch, d301c59.)
+                        let _ = self.complete_reconnect_stop(connection_id, false);
+                    }
+                }
+                LifecycleCmd::CompleteReconnectStop {
+                    connection_id,
+                    saved,
+                    reply,
+                } => {
+                    let _ = reply.send(self.complete_reconnect_stop(connection_id, saved));
+                }
+                LifecycleCmd::FreezeForTransfer {
+                    connection_id,
+                    reply,
+                } => {
+                    let _ = reply.send(self.freeze_for_transfer(connection_id));
+                }
+                LifecycleCmd::CompleteTransferStop {
+                    connection_id,
+                    moved,
+                    saved_revision,
+                    reply,
+                } => {
+                    let _ = reply.send(self.complete_transfer_stop(
+                        connection_id,
+                        moved,
+                        saved_revision,
+                    ));
                 }
                 LifecycleCmd::PrepareLogout {
                     connection_id,
@@ -3455,6 +3775,7 @@ impl GameplayOwner {
                 LifecycleCmd::EnterRestored {
                     connection_id,
                     owned,
+                    runtime_channel,
                     authority,
                     lease_deadline,
                     replication,
@@ -3464,6 +3785,7 @@ impl GameplayOwner {
                     let result = self.enter_restored(
                         connection_id,
                         owned,
+                        runtime_channel,
                         authority,
                         replication,
                         interact,
@@ -3522,9 +3844,114 @@ impl GameplayOwner {
                 },
             }
         }
+        let shared_depth = input.len();
         while let Ok(update) = input.try_recv() {
             let _ = self.apply_input(update);
         }
+        let mailbox_depth = self.drain_input_mailboxes();
+        self.input_depth_at_drain = shared_depth.max(mailbox_depth) as u64;
+    }
+
+    /// Results dropped because a connection's interact channel was full.
+    #[must_use]
+    pub fn interact_results_dropped(&self) -> u64 {
+        self.interact_results_dropped.load(Ordering::Relaxed)
+    }
+
+    /// One-shots dropped by the per-connection budget or a full channel.
+    #[must_use]
+    pub fn oneshots_dropped(&self) -> u64 {
+        self.oneshots_dropped.load(Ordering::Relaxed)
+    }
+
+    /// Queue a result the client waits for. A full channel drops it and is
+    /// counted in [`Self::interact_results_dropped`]; a closed channel is a
+    /// connection that is going away and is not counted.
+    fn deliver_result(
+        &self,
+        tx: &tokio::sync::mpsc::Sender<ServerControl>,
+        event: ServerControl,
+    ) -> bool {
+        match tx.try_send(event) {
+            Ok(()) => true,
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                self.interact_results_dropped
+                    .fetch_add(1, Ordering::Relaxed);
+                false
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    }
+
+    /// Queue a presentation one-shot on the lossy path: at most
+    /// [`ONESHOT_QUEUE_BUDGET`] of them wait in the channel at once, so the
+    /// rest of its slots stay free for [`Self::deliver_result`].
+    fn deliver_oneshot(
+        &self,
+        tx: &tokio::sync::mpsc::Sender<ServerControl>,
+        event: ServerControl,
+    ) -> bool {
+        // Slots in use now. Results share them, so this counts them too and
+        // the budget only ever makes a one-shot drop earlier, never later.
+        let queued = tx.max_capacity().saturating_sub(tx.capacity());
+        let budget = ONESHOT_QUEUE_BUDGET.min(tx.max_capacity() / 2);
+        if queued >= budget || tx.try_send(event).is_err() {
+            self.oneshots_dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
+
+    /// Deepest input queue at the start of the last drain: the shared queue
+    /// or the fullest connection mailbox, whichever held more.
+    #[must_use]
+    pub fn input_depth_at_drain(&self) -> u64 {
+        self.input_depth_at_drain
+    }
+
+    /// Apply everything queued in each connection's mailbox. A mailbox holds
+    /// at most [`CONNECTION_INPUT_MAILBOX_CAP`] updates, so one connection's
+    /// share of a tick is bounded, and a full mailbox stalls only that
+    /// connection's control reader, never another connection or any
+    /// connection's outbound replication.
+    /// Returns the largest number of updates one mailbox held when its drain
+    /// began.
+    fn drain_input_mailboxes(&mut self) -> usize {
+        let mut mailboxes = std::mem::take(&mut self.input_mailboxes);
+        let mut deepest = 0usize;
+        mailboxes.retain(|_, rx| {
+            deepest = deepest.max(rx.len());
+            loop {
+                match rx.try_recv() {
+                    Ok(update) => {
+                        let _ = self.apply_input(update);
+                    }
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break true,
+                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break false,
+                }
+            }
+        });
+        // A BindInput applied during this drain cannot exist (lifecycle is
+        // drained first), so nothing in `self.input_mailboxes` is lost here.
+        debug_assert!(self.input_mailboxes.is_empty());
+        self.input_mailboxes = mailboxes;
+        deepest
+    }
+
+    /// Whether a same-process reconnect has frozen this connection (tests).
+    #[cfg(test)]
+    #[must_use]
+    pub fn is_reconnect_frozen(&self, connection_id: ConnectionId) -> bool {
+        self.bindings
+            .get(&connection_id)
+            .is_some_and(|binding| binding.reconnect_frozen)
+    }
+
+    /// Number of bound input mailboxes (tests).
+    #[cfg(test)]
+    #[must_use]
+    pub fn input_mailbox_count(&self) -> usize {
+        self.input_mailboxes.len()
     }
 
     /// 6G.6 capacity artifact: interest-invalidation locality snapshot.
@@ -4078,11 +4505,12 @@ impl GameplayOwner {
     }
 
     fn send_ability_result(
+        &self,
         tx: Option<&tokio::sync::mpsc::Sender<ServerControl>>,
         event: ServerAbility,
     ) {
         if let Some(tx) = tx
-            && tx.try_send(ServerControl::Ability(event)).is_err()
+            && !self.deliver_result(tx, ServerControl::Ability(event))
         {
             println!("9C_ABILITY response dropped (interact channel full or closed)");
         }
@@ -4098,6 +4526,7 @@ impl GameplayOwner {
         };
         let interact_tx = binding.interact.clone();
         let pending = std::mem::take(&mut binding.pending_abilities);
+        let mut events = Vec::with_capacity(pending.len());
         for request in pending {
             let event = ServerAbility::Rejected {
                 seq: request.seq,
@@ -4106,7 +4535,10 @@ impl GameplayOwner {
             if binding.last_ability_seq == Some(request.seq) {
                 binding.last_ability_result = Some(event);
             }
-            Self::send_ability_result(interact_tx.as_ref(), event);
+            events.push(event);
+        }
+        for event in events {
+            self.send_ability_result(interact_tx.as_ref(), event);
         }
     }
 
@@ -4125,12 +4557,12 @@ impl GameplayOwner {
         match SessionInput::classify(binding.last_ability_seq, request.seq) {
             SeqDecision::Duplicate => {
                 if let Some(event) = binding.last_ability_result {
-                    Self::send_ability_result(interact_tx.as_ref(), event);
+                    self.send_ability_result(interact_tx.as_ref(), event);
                 }
                 return;
             }
             SeqDecision::Stale => {
-                Self::send_ability_result(
+                self.send_ability_result(
                     interact_tx.as_ref(),
                     ServerAbility::Rejected {
                         seq: request.seq,
@@ -4140,7 +4572,7 @@ impl GameplayOwner {
                 return;
             }
             SeqDecision::Gap | SeqDecision::Overflow | SeqDecision::OldEpoch => {
-                Self::send_ability_result(
+                self.send_ability_result(
                     interact_tx.as_ref(),
                     ServerAbility::Rejected {
                         seq: request.seq,
@@ -4157,15 +4589,34 @@ impl GameplayOwner {
         let last_received = binding.input.last_received_seq.unwrap_or(0);
         let next_input = last_received.saturating_add(1);
         let pending_full = binding.pending_abilities.len() >= 8;
-        let duplicate_pending_ability = binding
-            .pending_abilities
-            .iter()
-            .any(|pending| pending.ability_id == request.ability_id);
+        let interact_tx = binding.interact.clone();
+        let actor = binding.entity;
+        let resolved_ability_id = match self.resolve_requested_ability_id(actor, request.ability_id)
+        {
+            Ok(id) => id,
+            Err(reason) => {
+                let event = ServerAbility::Rejected {
+                    seq: request.seq,
+                    reason,
+                };
+                if let Some(binding) = self.bindings.get_mut(&connection_id) {
+                    binding.last_ability_seq = Some(request.seq);
+                    binding.last_ability_result = Some(event);
+                }
+                self.send_ability_result(interact_tx.as_ref(), event);
+                return;
+            }
+        };
+        let duplicate_pending_ability = binding.pending_abilities.iter().any(|pending| {
+            self.resolve_requested_ability_id(actor, pending.ability_id)
+                .ok()
+                .unwrap_or(pending.ability_id)
+                == resolved_ability_id
+        });
         let dash_pending = binding
             .pending_abilities
             .iter()
             .any(|pending| pending.ability_id == live_dash_id());
-        let actor = binding.entity;
         let dash_action_active = self.world.active_action(actor).is_some_and(|action| {
             matches!(
                 action.kind,
@@ -4186,7 +4637,7 @@ impl GameplayOwner {
         {
             Some(AbilityCommandReject::Busy)
         } else {
-            match self.registry.ability_by_id(request.ability_id) {
+            match self.registry.ability_by_id(resolved_ability_id) {
                 None => Some(AbilityCommandReject::UnknownAbility),
                 Some(def) if !self.world.ability_granted(actor, def.id) => {
                     Some(AbilityCommandReject::NotGranted)
@@ -4209,7 +4660,7 @@ impl GameplayOwner {
                 binding.last_ability_seq = Some(request.seq);
                 binding.last_ability_result = Some(event);
             }
-            Self::send_ability_result(interact_tx.as_ref(), event);
+            self.send_ability_result(interact_tx.as_ref(), event);
             return;
         }
 
@@ -4241,7 +4692,7 @@ impl GameplayOwner {
         {
             binding.last_ability_result = Some(event);
         }
-        Self::send_ability_result(interact_tx.as_ref(), event);
+        self.send_ability_result(interact_tx.as_ref(), event);
         if matches!(event, ServerAbility::Accepted { .. }) {
             self.fanout_presentation_runtime_events();
         }
@@ -4430,9 +4881,10 @@ impl GameplayOwner {
                 return Err(AbilityCommandReject::StateBlocked);
             }
         };
+        let resolved_ability_id = self.resolve_requested_ability_id(actor, request.ability_id)?;
         let def = self
             .registry
-            .ability_by_id(request.ability_id)
+            .ability_by_id(resolved_ability_id)
             .cloned()
             .ok_or(AbilityCommandReject::UnknownAbility)?;
         if !self.world.ability_granted(actor, def.id) {
@@ -4531,10 +4983,13 @@ impl GameplayOwner {
                     reason.as_str()
                 );
                 if let Some(tx) = interact_tx {
-                    let _ = tx.try_send(ServerControl::Interact(ServerInteract::Rejected {
-                        target,
-                        reason: InteractRejectReason::Unavailable,
-                    }));
+                    let _ = self.deliver_result(
+                        &tx,
+                        ServerControl::Interact(ServerInteract::Rejected {
+                            target,
+                            reason: InteractRejectReason::Unavailable,
+                        }),
+                    );
                 }
                 return;
             }
@@ -4565,10 +5020,13 @@ impl GameplayOwner {
                 "N10_DIALOGUE rejected actor={actor} target={target} reason=reopen_cooldown remaining_ticks={remaining_ticks}"
             );
             if let Some(tx) = interact_tx {
-                let _ = tx.try_send(ServerControl::Interact(ServerInteract::Rejected {
-                    target,
-                    reason: InteractRejectReason::Unavailable,
-                }));
+                let _ = self.deliver_result(
+                    &tx,
+                    ServerControl::Interact(ServerInteract::Rejected {
+                        target,
+                        reason: InteractRejectReason::Unavailable,
+                    }),
+                );
             }
             return;
         }
@@ -4591,7 +5049,7 @@ impl GameplayOwner {
                 };
                 println!("6B_INTERACT response {event:?}");
                 if let Some(tx) = interact_tx {
-                    let _ = tx.try_send(ServerControl::Interact(event));
+                    let _ = self.deliver_result(&tx, ServerControl::Interact(event));
                 }
                 return;
             }
@@ -4615,7 +5073,7 @@ impl GameplayOwner {
                     };
                     println!("N10_DIALOGUE rejected actor={actor} target={target} reason=no_entry");
                     if let Some(tx) = interact_tx {
-                        let _ = tx.try_send(ServerControl::Interact(event));
+                        let _ = self.deliver_result(&tx, ServerControl::Interact(event));
                     }
                     return;
                 }
@@ -4637,14 +5095,14 @@ impl GameplayOwner {
         };
         println!("6B_INTERACT response {event:?}");
         if let Some(tx) = &interact_tx {
-            if tx.try_send(ServerControl::Interact(event)).is_err() {
+            if !self.deliver_result(tx, ServerControl::Interact(event)) {
                 println!("6B_INTERACT response dropped (interact channel full or closed)");
             }
         } else {
             println!("6B_INTERACT response dropped (no interact channel)");
         }
         if let (Some(tx), Some(line)) = (interact_tx, dialogue_line)
-            && tx.try_send(ServerControl::DialogueLine(line)).is_err()
+            && !self.deliver_result(&tx, ServerControl::DialogueLine(line))
         {
             println!("N10_DIALOGUE line dropped (interact channel full or closed)");
         }
@@ -4712,7 +5170,8 @@ impl GameplayOwner {
         match result {
             AdvanceResult::WaitingForChoice(active) => {
                 if let Some(tx) = tx {
-                    let _ = tx.try_send(ServerControl::DialogueLine(dialogue_line(active)));
+                    let _ = self
+                        .deliver_result(&tx, ServerControl::DialogueLine(dialogue_line(active)));
                 }
             }
             AdvanceResult::Complete(active) => {
@@ -4731,10 +5190,13 @@ impl GameplayOwner {
                 );
                 self.finish_dialogue(actor);
                 if let Some(tx) = tx {
-                    let _ = tx.try_send(ServerControl::Interact(ServerInteract::Closed {
-                        session_id: active.session_id,
-                        reason: InteractCloseReason::Requested,
-                    }));
+                    let _ = self.deliver_result(
+                        &tx,
+                        ServerControl::Interact(ServerInteract::Closed {
+                            session_id: active.session_id,
+                            reason: InteractCloseReason::Requested,
+                        }),
+                    );
                 }
             }
             AdvanceResult::Invalid => {}
@@ -4811,14 +5273,16 @@ impl GameplayOwner {
                 next,
             } => {
                 if let Some(tx) = tx {
-                    let _ = tx.try_send(ServerControl::DialogueChoiceAccepted(
-                        ServerDialogueChoiceAccepted {
+                    let _ = self.deliver_result(
+                        &tx,
+                        ServerControl::DialogueChoiceAccepted(ServerDialogueChoiceAccepted {
                             session_id: accepted.session_id,
                             beat_index: accepted.beat_index.raw(),
                             choice_index,
-                        },
-                    ));
-                    let _ = tx.try_send(ServerControl::DialogueLine(dialogue_line(next)));
+                        }),
+                    );
+                    let _ =
+                        self.deliver_result(&tx, ServerControl::DialogueLine(dialogue_line(next)));
                 }
             }
             ChoiceResult::Complete {
@@ -4826,22 +5290,26 @@ impl GameplayOwner {
                 choice_index,
             } => {
                 if let Some(tx) = tx {
-                    let _ = tx.try_send(ServerControl::DialogueChoiceAccepted(
-                        ServerDialogueChoiceAccepted {
+                    let _ = self.deliver_result(
+                        &tx,
+                        ServerControl::DialogueChoiceAccepted(ServerDialogueChoiceAccepted {
                             session_id: accepted.session_id,
                             beat_index: accepted.beat_index.raw(),
                             choice_index,
-                        },
-                    ));
+                        }),
+                    );
                     let _ = self.world.close_interaction(
                         actor,
                         purgatory_simulation::InteractionSessionId(accepted.session_id),
                     );
                     self.finish_dialogue(actor);
-                    let _ = tx.try_send(ServerControl::Interact(ServerInteract::Closed {
-                        session_id: accepted.session_id,
-                        reason: InteractCloseReason::Requested,
-                    }));
+                    let _ = self.deliver_result(
+                        &tx,
+                        ServerControl::Interact(ServerInteract::Closed {
+                            session_id: accepted.session_id,
+                            reason: InteractCloseReason::Requested,
+                        }),
+                    );
                 } else {
                     let _ = self.world.close_interaction(
                         actor,
@@ -4893,7 +5361,7 @@ impl GameplayOwner {
             "A5_ONESHOT start actor={actor} kind={:?} until_tick={until_tick}",
             started.kind
         );
-        self.broadcast_presentation_oneshot(event);
+        self.broadcast_presentation_oneshot(actor, event);
     }
 
     fn handle_dev_reset_player(&mut self, connection_id: ConnectionId) {
@@ -4957,12 +5425,57 @@ impl GameplayOwner {
         println!("RESPAWN actor={actor} connection={connection_id}");
     }
 
-    fn broadcast_presentation_oneshot(&self, event: ServerControl) {
+    /// Send a presentation one-shot to the actor's own connection and to
+    /// every observer that has the actor in its known set.
+    ///
+    /// Before the Phase 1 review fixes this went to every connection on the
+    /// server, whatever map or channel it was on: about 16,000 small control
+    /// messages a second with 300 bots on one map, in the runs where bot
+    /// connections failed with quinn's "too many gaps in stream buffer" (see
+    /// `docs/MMO_OVERHAUL_PROGRESS.md`). An observer that does not know the
+    /// actor has no replica to play the one-shot on.
+    fn broadcast_presentation_oneshot(&self, actor: EntityId, event: ServerControl) {
         for binding in self.bindings.values() {
+            if binding.entity != actor && !self.interest_fanout.knows(binding.entity, actor) {
+                continue;
+            }
             if let Some(tx) = binding.interact.as_ref()
-                && tx.try_send(event.clone()).is_err()
+                && !self.deliver_oneshot(tx, event.clone())
             {
                 println!("A5_ONESHOT fanout dropped (interact channel full or closed)");
+            }
+        }
+    }
+
+    /// Give `observer` the live one-shots of the entities its last publish
+    /// sent an Enter for (ADR-0078). A one-shot that started before the
+    /// actor entered the observer's known set was filtered out of
+    /// [`Self::broadcast_presentation_oneshot`]; the Enter record carries no
+    /// one-shot, so without this the observer would never see it.
+    fn deliver_live_oneshots_on_enter(
+        &self,
+        observer: EntityId,
+        tx: &tokio::sync::mpsc::Sender<ServerControl>,
+        entered: &[EntityId],
+    ) {
+        for &actor in entered {
+            if actor == observer {
+                // The actor's own connection always gets its one-shots.
+                continue;
+            }
+            let Some(live) = self.world.presentation_oneshot_of(actor) else {
+                continue;
+            };
+            let event = ServerControl::PresentationOneShot(ServerPresentationOneShot {
+                entity: WireEntityId {
+                    index: actor.index(),
+                    generation: actor.generation(),
+                },
+                kind: live.kind.as_u8(),
+                until_tick: u32::try_from(live.until_tick.get()).unwrap_or(u32::MAX),
+            });
+            if !self.deliver_oneshot(tx, event) {
+                println!("A5_ONESHOT enter delivery dropped (interact channel full or closed)");
             }
         }
     }
@@ -4990,7 +5503,7 @@ impl GameplayOwner {
                     println!(
                         "9D_PRESENTATION start actor={entity} kind={kind:?} until_tick={until}"
                     );
-                    self.broadcast_presentation_oneshot(wire);
+                    self.broadcast_presentation_oneshot(entity, wire);
                 }
                 RuntimeEvent::PresentationOneShotCleared { entity } => {
                     let wire = ServerControl::PresentationOneShot(ServerPresentationOneShot {
@@ -5002,7 +5515,7 @@ impl GameplayOwner {
                         until_tick: 0,
                     });
                     println!("9D_PRESENTATION clear actor={entity}");
-                    self.broadcast_presentation_oneshot(wire);
+                    self.broadcast_presentation_oneshot(entity, wire);
                 }
                 RuntimeEvent::NpcDied { entity, killer } => {
                     self.plan_monster_loot(entity, killer);
@@ -5012,44 +5525,113 @@ impl GameplayOwner {
         }
     }
 
-    fn handle_dev_set_channel(&mut self, connection_id: ConnectionId, channel: u32) {
+    fn reject_channel_change(
+        &mut self,
+        connection_id: ConnectionId,
+        channel: u32,
+        reason: purgatory_protocol::ChangeChannelRejection,
+        source: ChannelChangeSource,
+        detail: &str,
+    ) {
+        println!(
+            "6D_CHANNEL reject connection={connection_id} channel={channel} source={source:?} reason={reason:?} detail={detail}"
+        );
+        if source == ChannelChangeSource::Production {
+            self.enqueue_owner_notice(
+                connection_id,
+                OwnerPrivateNotice::ChannelChangeRejected(reason),
+            );
+            self.flush_owner_notices(connection_id);
+        }
+    }
+
+    fn handle_change_channel_impl(
+        &mut self,
+        connection_id: ConnectionId,
+        channel: u32,
+        source: ChannelChangeSource,
+    ) {
         if channel > DEV_CHANNEL_MAX {
-            println!(
-                "6D_CHANNEL reject connection={connection_id} channel={channel} reason=invalid_channel max={DEV_CHANNEL_MAX}"
+            self.reject_channel_change(
+                connection_id,
+                channel,
+                purgatory_protocol::ChangeChannelRejection::UnknownChannel,
+                source,
+                "invalid_channel",
             );
             return;
         }
         let Some(binding) = self.bindings.get(&connection_id) else {
-            println!("6D_CHANNEL reject connection={connection_id} reason=no_binding");
+            self.reject_channel_change(
+                connection_id,
+                channel,
+                purgatory_protocol::ChangeChannelRejection::Unavailable,
+                source,
+                "no_binding",
+            );
             return;
         };
         if binding.input.input_gated() {
             let _ = self.command_actor(connection_id, CommandClass::DevChannel);
-            println!(
-                "6D_CHANNEL reject connection={connection_id} channel={channel} reason=input_gated"
+            self.reject_channel_change(
+                connection_id,
+                channel,
+                purgatory_protocol::ChangeChannelRejection::Busy,
+                source,
+                "input_gated",
             );
             return;
         }
         let actor = binding.entity;
         let Some(current) = self.world.address_of(actor) else {
-            println!("6D_CHANNEL reject connection={connection_id} reason=no_address");
+            self.reject_channel_change(
+                connection_id,
+                channel,
+                purgatory_protocol::ChangeChannelRejection::Unavailable,
+                source,
+                "no_address",
+            );
             return;
         };
         let dest = WorldAddress::new(current.map, ChannelId::from_raw(channel), current.instance);
         if dest == current {
-            println!("6D_CHANNEL no_op actor={actor} address={current} channel={channel}");
+            self.reject_channel_change(
+                connection_id,
+                channel,
+                purgatory_protocol::ChangeChannelRejection::UnknownChannel,
+                source,
+                "no_op",
+            );
             return;
         }
         let Some(map_def) = self.registry.map_by_map_id(dest.map) else {
-            println!("6D_CHANNEL reject actor={actor} dest={dest} reason=no_map");
+            self.reject_channel_change(
+                connection_id,
+                channel,
+                purgatory_protocol::ChangeChannelRejection::Unavailable,
+                source,
+                "no_map",
+            );
             return;
         };
         let Ok(plan) = map_plan(&self.registry, &map_def.authored_id, dest) else {
-            println!("6D_CHANNEL reject actor={actor} dest={dest} reason=map_plan");
+            self.reject_channel_change(
+                connection_id,
+                channel,
+                purgatory_protocol::ChangeChannelRejection::Unavailable,
+                source,
+                "map_plan",
+            );
             return;
         };
         if self.world.ensure_map(&plan).is_err() {
-            println!("6D_CHANNEL reject actor={actor} dest={dest} reason=ensure_map");
+            self.reject_channel_change(
+                connection_id,
+                channel,
+                purgatory_protocol::ChangeChannelRejection::Unavailable,
+                source,
+                "ensure_map",
+            );
             return;
         }
         let known_before = binding.interest.known_count();
@@ -5058,17 +5640,26 @@ impl GameplayOwner {
         let existing = self.world.interaction_session_of(actor);
         let pose = self.world.transform_of(actor).map(|t| t.position);
         if !self.world.set_address(actor, dest) {
-            println!("6D_CHANNEL reject actor={actor} dest={dest} reason=set_address");
+            self.reject_channel_change(
+                connection_id,
+                channel,
+                purgatory_protocol::ChangeChannelRejection::Unavailable,
+                source,
+                "set_address",
+            );
             return;
         }
         if existing.is_some() {
             self.clear_dialogue(actor);
         }
         if let (Some(tx), Some(session)) = (interact_tx, existing) {
-            let _ = tx.try_send(ServerControl::Interact(ServerInteract::Closed {
-                session_id: session.id.get(),
-                reason: InteractCloseReason::AddressChanged,
-            }));
+            let _ = self.deliver_result(
+                &tx,
+                ServerControl::Interact(ServerInteract::Closed {
+                    session_id: session.id.get(),
+                    reason: InteractCloseReason::AddressChanged,
+                }),
+            );
             println!(
                 "6D_CHANNEL session_closed actor={actor} session={} reason=AddressChanged",
                 session.id.get()
@@ -5099,7 +5690,13 @@ impl GameplayOwner {
                 pipe.purge_older_than(binding.interest.epoch);
             }
             if binding.input.bump_epoch().is_none() {
-                println!("6D_CHANNEL reject actor={actor} dest={dest} reason=epoch_wrap");
+                self.reject_channel_change(
+                    connection_id,
+                    channel,
+                    purgatory_protocol::ChangeChannelRejection::Unavailable,
+                    source,
+                    "epoch_wrap",
+                );
                 return;
             }
         }
@@ -5111,10 +5708,18 @@ impl GameplayOwner {
             .map(|b| b.interest.epoch)
             .unwrap_or(0);
         println!(
-            "6D_CHANNEL transition actor={actor} from={current} to={dest} epoch={epoch_before}->{epoch} known_cleared={known_before} pose=({:.3},{:.3})",
+            "6D_CHANNEL transition actor={actor} from={current} to={dest} source={source:?} epoch={epoch_before}->{epoch} known_cleared={known_before} pose=({:.3},{:.3})",
             pose.map(|p| p[0]).unwrap_or(f32::NAN),
             pose.map(|p| p[1]).unwrap_or(f32::NAN)
         );
+    }
+
+    fn handle_change_channel(&mut self, connection_id: ConnectionId, channel: u32) {
+        self.handle_change_channel_impl(connection_id, channel, ChannelChangeSource::Production);
+    }
+
+    fn handle_dev_set_channel(&mut self, connection_id: ConnectionId, channel: u32) {
+        self.handle_change_channel_impl(connection_id, channel, ChannelChangeSource::Dev);
     }
 
     fn handle_dev_set_speed(&mut self, connection_id: ConnectionId, speed: Option<u16>) {
@@ -5202,9 +5807,18 @@ impl GameplayOwner {
             );
             return;
         }
+        self.prune_dev_spawns();
         if self.dev_spawned_npcs.len() >= DEV_SPAWNED_NPC_CAP {
             println!(
                 "DEV_NPC_SPAWN reject connection={connection_id} npc={npc_content_id} reason=cap cap={DEV_SPAWNED_NPC_CAP}"
+            );
+            return;
+        }
+        if self.dev_spawns_by(connection_id, &self.dev_spawned_npcs)
+            >= DEV_SPAWNED_PER_CONNECTION_CAP
+        {
+            println!(
+                "DEV_NPC_SPAWN reject connection={connection_id} npc={npc_content_id} reason=connection_cap cap={DEV_SPAWNED_PER_CONNECTION_CAP}"
             );
             return;
         }
@@ -5222,12 +5836,32 @@ impl GameplayOwner {
             return;
         };
         self.dev_spawned_npcs.push(entity);
+        self.dev_spawn_requester.insert(entity, connection_id);
         println!(
             "DEV_NPC_SPAWN spawned connection={connection_id} actor={actor} entity={entity} npc={npc_content_id} address={address} position=({:.3},{:.3}) count={}",
             position[0],
             position[1],
             self.dev_spawned_npcs.len()
         );
+    }
+
+    /// Forget DEV spawns that are no longer in `World` (review #11). Before
+    /// this, the cap counted every spawn since the server started.
+    fn prune_dev_spawns(&mut self) {
+        let world = &self.world;
+        self.dev_spawned_npcs
+            .retain(|entity| world.contains(*entity));
+        self.dev_spawned_monsters
+            .retain(|entity| world.contains(*entity));
+        self.dev_spawn_requester
+            .retain(|entity, _| world.contains(*entity));
+    }
+
+    fn dev_spawns_by(&self, connection_id: ConnectionId, spawned: &[EntityId]) -> usize {
+        spawned
+            .iter()
+            .filter(|entity| self.dev_spawn_requester.get(entity) == Some(&connection_id))
+            .count()
     }
 
     fn handle_dev_spawn_monster(
@@ -5257,9 +5891,18 @@ impl GameplayOwner {
             );
             return;
         }
+        self.prune_dev_spawns();
         if self.dev_spawned_monsters.len() >= DEV_SPAWNED_MONSTER_CAP {
             println!(
                 "DEV_MONSTER_SPAWN reject connection={connection_id} monster={monster_content_id} reason=cap cap={DEV_SPAWNED_MONSTER_CAP}"
+            );
+            return;
+        }
+        if self.dev_spawns_by(connection_id, &self.dev_spawned_monsters)
+            >= DEV_SPAWNED_PER_CONNECTION_CAP
+        {
+            println!(
+                "DEV_MONSTER_SPAWN reject connection={connection_id} monster={monster_content_id} reason=connection_cap cap={DEV_SPAWNED_PER_CONNECTION_CAP}"
             );
             return;
         }
@@ -5289,6 +5932,7 @@ impl GameplayOwner {
             return;
         };
         self.dev_spawned_monsters.push(entity);
+        self.dev_spawn_requester.insert(entity, connection_id);
         println!(
             "DEV_MONSTER_SPAWN spawned connection={connection_id} actor={actor} entity={entity} monster={monster_content_id} address={address} position=({:.3},{:.3}) count={}",
             spawn_position[0],
@@ -5428,10 +6072,13 @@ impl GameplayOwner {
                 .get(&connection_id)
                 .and_then(|binding| binding.interact.clone());
             if let Some(tx) = tx {
-                let _ = tx.try_send(ServerControl::Interact(ServerInteract::Closed {
-                    session_id: session.id.get(),
-                    reason: InteractCloseReason::Requested,
-                }));
+                let _ = self.deliver_result(
+                    &tx,
+                    ServerControl::Interact(ServerInteract::Closed {
+                        session_id: session.id.get(),
+                        reason: InteractCloseReason::Requested,
+                    }),
+                );
             }
         }
         self.clear_dialogue(actor);
@@ -5465,10 +6112,13 @@ impl GameplayOwner {
                 "6C_PORTAL rejected actor={actor} target={target} reason=input_gated locked={locked} addr={addr_before}"
             );
             if let Some(tx) = interact_tx {
-                let _ = tx.try_send(ServerControl::Interact(ServerInteract::Rejected {
-                    target,
-                    reason: InteractRejectReason::Unavailable,
-                }));
+                let _ = self.deliver_result(
+                    &tx,
+                    ServerControl::Interact(ServerInteract::Rejected {
+                        target,
+                        reason: InteractRejectReason::Unavailable,
+                    }),
+                );
             }
             return;
         }
@@ -5478,10 +6128,13 @@ impl GameplayOwner {
                 interact_reject_trace(reason)
             );
             if let Some(tx) = interact_tx {
-                let _ = tx.try_send(ServerControl::Interact(ServerInteract::Rejected {
-                    target,
-                    reason: map_reject(reason),
-                }));
+                let _ = self.deliver_result(
+                    &tx,
+                    ServerControl::Interact(ServerInteract::Rejected {
+                        target,
+                        reason: map_reject(reason),
+                    }),
+                );
             }
             return;
         }
@@ -5492,10 +6145,13 @@ impl GameplayOwner {
         else {
             println!("6C_PORTAL rejected actor={actor} target={target} reason=no_link");
             if let Some(tx) = interact_tx {
-                let _ = tx.try_send(ServerControl::Interact(ServerInteract::Rejected {
-                    target,
-                    reason: InteractRejectReason::Unavailable,
-                }));
+                let _ = self.deliver_result(
+                    &tx,
+                    ServerControl::Interact(ServerInteract::Rejected {
+                        target,
+                        reason: InteractRejectReason::Unavailable,
+                    }),
+                );
             }
             return;
         };
@@ -5530,10 +6186,13 @@ impl GameplayOwner {
                     self.clear_dialogue(actor);
                 }
                 if let (Some(tx), Some(session)) = (interact_tx, existing) {
-                    let _ = tx.try_send(ServerControl::Interact(ServerInteract::Closed {
-                        session_id: session.id.get(),
-                        reason: InteractCloseReason::AddressChanged,
-                    }));
+                    let _ = self.deliver_result(
+                        &tx,
+                        ServerControl::Interact(ServerInteract::Closed {
+                            session_id: session.id.get(),
+                            reason: InteractCloseReason::AddressChanged,
+                        }),
+                    );
                 }
                 let restore = RestoreIntent {
                     map_authored: tr.map_authored.clone(),
@@ -5556,10 +6215,13 @@ impl GameplayOwner {
                     interact_reject_trace(reason)
                 );
                 if let Some(tx) = interact_tx {
-                    let _ = tx.try_send(ServerControl::Interact(ServerInteract::Rejected {
-                        target,
-                        reason: map_reject(reason),
-                    }));
+                    let _ = self.deliver_result(
+                        &tx,
+                        ServerControl::Interact(ServerInteract::Rejected {
+                            target,
+                            reason: map_reject(reason),
+                        }),
+                    );
                 }
             }
         }
@@ -5595,7 +6257,7 @@ impl GameplayOwner {
         };
         println!("6B_INTERACT response {event:?}");
         if let Some(tx) = interact_tx {
-            let _ = tx.try_send(ServerControl::Interact(event));
+            let _ = self.deliver_result(&tx, ServerControl::Interact(event));
         }
     }
 
@@ -5639,10 +6301,13 @@ impl GameplayOwner {
             else {
                 continue;
             };
-            let _ = tx.try_send(ServerControl::Interact(ServerInteract::Closed {
-                session_id: session.id.get(),
-                reason: map_close_reason(reason),
-            }));
+            let _ = self.deliver_result(
+                &tx,
+                ServerControl::Interact(ServerInteract::Closed {
+                    session_id: session.id.get(),
+                    reason: map_close_reason(reason),
+                }),
+            );
         }
     }
 
@@ -5661,12 +6326,12 @@ impl GameplayOwner {
 
         // 6G.7B: dirty entity → interested observers before per-observer pack.
         let discover_t0 = std::time::Instant::now();
-        let dirty: Vec<_> = self.world.drain_replication_dirty().into_iter().collect();
+        let dirty = self.world.drain_replication_dirty();
         let mut dirty_entities = 0u32;
         let mut dirty_transform = 0u32;
         let mut dirty_health = 0u32;
         let mut interested = 0u32;
-        let entity_to_cid: HashMap<EntityId, ConnectionId> = self
+        let entity_to_cid: rustc_hash::FxHashMap<EntityId, ConnectionId> = self
             .bindings
             .iter()
             .map(|(cid, b)| (b.entity, *cid))
@@ -5706,6 +6371,13 @@ impl GameplayOwner {
         let policy_mode = self.replication_policy_mode;
         let population = self.population_class;
         let overrun_hint = self.tick_overrun_hint;
+        // Observers that were sent Enter records this publish, with the
+        // entities entered (ADR-0078).
+        let mut entered_by_observer: Vec<(
+            EntityId,
+            tokio::sync::mpsc::Sender<ServerControl>,
+            Vec<EntityId>,
+        )> = Vec::new();
         for cid in ids {
             // Phase 7.5A: attribute per-observer prep + post-frame counters to
             // enqueue (existing leaf) so detail remainder is not inflated by glue.
@@ -5766,6 +6438,11 @@ impl GameplayOwner {
                 .saturating_add(u64::from(stats.churn_reentry));
             self.aoi_update_bytes = self.aoi_update_bytes.saturating_add(u64::from(stats.bytes));
             self.last_observer_bytes.insert(cid, stats.bytes);
+            if stats.enters > 0
+                && let Some(tx) = binding.interact.clone()
+            {
+                entered_by_observer.push((binding.entity, tx, binding.interest.take_entered()));
+            }
             self.oldest_pending_ticks = self.oldest_pending_ticks.max(stats.oldest_pending_ticks);
             self.max_deferred_ticks = self.max_deferred_ticks.max(stats.oldest_pending_ticks);
             self.replication_queue_depth_max = self
@@ -5822,6 +6499,9 @@ impl GameplayOwner {
                 .saturating_add(stats.enqueue_us)
                 .saturating_add(prep_us)
                 .saturating_add(post_us);
+        }
+        for (observer, tx, entered) in &entered_by_observer {
+            self.deliver_live_oneshots_on_enter(*observer, tx, entered);
         }
         self.last_snapshot_entities = last_entities;
         self.observer_pending_updates = observer_pending_updates;
@@ -6110,6 +6790,104 @@ mod tests {
             down_held: down,
             portal_held: false,
         }
+    }
+
+    /// Phase 1 (review M6): a connection's mailbox is bound on the lifecycle
+    /// queue, drained every tick, and dropped once the connection's senders go.
+    #[tokio::test]
+    async fn connection_input_mailbox_is_drained_and_released() {
+        let (shared, mut life_rx, mut input_rx) = gameplay_channels(8, 8);
+        let mut owner = GameplayOwner::new();
+        let id = ConnectionId::from_raw(41);
+        owner.attach(id);
+        let own = shared
+            .with_connection_mailbox(id)
+            .await
+            .expect("owner alive");
+        for seq in 1..=3 {
+            own.input
+                .try_send(InputUpdate::Command {
+                    connection_id: id,
+                    command: cmd(seq, MoveAxis::Right, false, false),
+                })
+                .expect("mailbox has room");
+        }
+        let accepted_before = owner.input_accepted;
+        owner.drain(&mut life_rx, &mut input_rx);
+        assert_eq!(owner.input_mailbox_count(), 1);
+        assert_eq!(owner.input_accepted, accepted_before + 3);
+        assert_eq!(own.input.capacity(), CONNECTION_INPUT_MAILBOX_CAP);
+
+        // Another connection's full mailbox does not hold this one up.
+        let other = ConnectionId::from_raw(42);
+        owner.attach(other);
+        let flood = shared.with_connection_mailbox(other).await.unwrap();
+        while flood
+            .input
+            .try_send(InputUpdate::HeldCancel {
+                connection_id: other,
+            })
+            .is_ok()
+        {}
+        own.input
+            .try_send(InputUpdate::Command {
+                connection_id: id,
+                command: cmd(4, MoveAxis::Right, false, false),
+            })
+            .expect("own mailbox is independent of the flood");
+        owner.drain(&mut life_rx, &mut input_rx);
+        assert_eq!(owner.input_accepted, accepted_before + 4);
+
+        drop(own);
+        drop(flood);
+        owner.drain(&mut life_rx, &mut input_rx);
+        assert_eq!(owner.input_mailbox_count(), 0);
+    }
+
+    /// Review fix (Phase 0/1, B.3): the depth stat is the deepest of the
+    /// shared queue and any one connection's mailbox when a drain begins.
+    #[tokio::test]
+    async fn input_depth_at_drain_is_the_deepest_queue_when_the_drain_began() {
+        let (shared, mut life_rx, mut input_rx) = gameplay_channels(16, 16);
+        let mut owner = GameplayOwner::new();
+        assert_eq!(owner.input_depth_at_drain(), 0);
+        let a = ConnectionId::from_raw(51);
+        let b = ConnectionId::from_raw(52);
+        owner.attach(a);
+        owner.attach(b);
+        let box_a = shared.with_connection_mailbox(a).await.unwrap();
+        let box_b = shared.with_connection_mailbox(b).await.unwrap();
+        let queue = |tx: &GameplayTx, id: ConnectionId, count: u32| {
+            for seq in 1..=count {
+                tx.input
+                    .try_send(InputUpdate::Command {
+                        connection_id: id,
+                        command: cmd(seq, MoveAxis::Right, false, false),
+                    })
+                    .expect("queue has room");
+            }
+        };
+
+        // One mailbox holds 5: the depth is that mailbox's, not the sum.
+        queue(&box_a, a, 5);
+        owner.drain(&mut life_rx, &mut input_rx);
+        assert_eq!(owner.input_depth_at_drain(), 5);
+
+        // The fullest mailbox wins over a shallower one.
+        queue(&box_a, a, 3);
+        queue(&box_b, b, 7);
+        owner.drain(&mut life_rx, &mut input_rx);
+        assert_eq!(owner.input_depth_at_drain(), 7);
+
+        // A deeper shared queue wins over the mailboxes.
+        queue(&shared, a, 9);
+        queue(&box_b, b, 2);
+        owner.drain(&mut life_rx, &mut input_rx);
+        assert_eq!(owner.input_depth_at_drain(), 9);
+
+        // Everything was applied, so the next drain starts empty.
+        owner.drain(&mut life_rx, &mut input_rx);
+        assert_eq!(owner.input_depth_at_drain(), 0);
     }
 
     fn latch_cmd(epoch: u16, seq: u32, portal_held: bool) -> InputCommand {
@@ -6731,6 +7509,407 @@ mod tests {
     }
 
     #[test]
+    fn logout_with_pending_durable_hands_back_the_snapshot_after_settle() {
+        // Phase 0, F4: a pending logout no longer schedules a detach that
+        // saves without releasing. The caller retries and gets the handoff.
+        let mut owner = GameplayOwner::new();
+        let character = PersistentCharacter::new_default(CharacterId::from_raw(7));
+        let connection = ConnectionId::from_raw(1);
+        owner
+            .enter(connection, character.clone(), None, None)
+            .unwrap();
+        owner.set_authority(connection, test_lease(character.character_id, 2));
+        assert!(owner.begin_durable(connection));
+        assert_eq!(
+            owner.prepare_logout(connection).unwrap_err(),
+            EnterError::Pending
+        );
+        owner.finish_durable(connection, 4);
+        assert!(
+            owner.entity_of(connection).is_some(),
+            "a pending logout must not turn into a detach that skips the release"
+        );
+        let (authority, snapshot) = owner
+            .prepare_logout(connection)
+            .unwrap()
+            .expect("leased handoff");
+        assert_eq!(authority.generation, 2);
+        assert_eq!(snapshot.persistence_revision, 5);
+        assert!(owner.entity_of(connection).is_none());
+        assert!(!owner.occupancy.contains_key(&character.character_id));
+    }
+
+    #[test]
+    fn a_dropped_freeze_reply_thaws_the_old_session() {
+        // Review-fix branch (d301c59), ported at the merge: if the
+        // reconnecting task is gone before the owner answers, nobody will save
+        // or complete the handoff, so the old session must not stay frozen.
+        let mut owner = GameplayOwner::new();
+        let character = PersistentCharacter::new_default(CharacterId::from_raw(7));
+        let connection = ConnectionId::from_raw(1);
+        owner
+            .enter(connection, character.clone(), None, None)
+            .unwrap();
+        owner.set_authority(connection, test_lease(character.character_id, 1));
+        let entity = owner.entity_of(connection).unwrap();
+        let (lifecycle_tx, mut lifecycle_rx) = tokio::sync::mpsc::channel(4);
+        let (_input_tx, mut input_rx) = tokio::sync::mpsc::channel(4);
+        let (reply, reply_rx) = tokio::sync::oneshot::channel();
+        drop(reply_rx);
+        lifecycle_tx
+            .try_send(LifecycleCmd::FreezeForReconnect {
+                character_id: character.character_id,
+                reply,
+            })
+            .unwrap();
+        owner.drain(&mut lifecycle_rx, &mut input_rx);
+        assert_eq!(owner.entity_of(connection), Some(entity));
+        assert!(
+            !owner.player_actions_blocked(connection),
+            "thawed: the player acts again"
+        );
+        assert!(
+            owner.freeze_for_reconnect(character.character_id).is_ok(),
+            "a later reconnect can freeze it again"
+        );
+    }
+
+    #[test]
+    fn reconnect_freeze_keeps_the_character_until_the_save_settles() {
+        // Phase 0, F5: the handoff save happens before the old session leaves
+        // `World`, so a failed save loses nothing.
+        let mut owner = GameplayOwner::new();
+        let character = PersistentCharacter::new_default(CharacterId::from_raw(7));
+        let connection = ConnectionId::from_raw(1);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        owner
+            .enter(connection, character.clone(), None, Some(tx))
+            .unwrap();
+        owner.set_authority(connection, test_lease(character.character_id, 3));
+        let entity = owner.entity_of(connection).unwrap();
+
+        let (frozen, authority, snapshot) =
+            owner.freeze_for_reconnect(character.character_id).unwrap();
+        assert_eq!(frozen, connection);
+        assert_eq!(authority.generation, 3);
+        assert_eq!(
+            snapshot.persistence_revision,
+            character.persistence_revision.saturating_add(1)
+        );
+        assert!(owner.contains_entity(entity), "still in World while saving");
+        assert!(
+            !owner.begin_durable(connection),
+            "frozen stops new commands"
+        );
+        assert_eq!(
+            owner
+                .freeze_for_reconnect(character.character_id)
+                .unwrap_err(),
+            EnterError::Occupied,
+            "a second reconnect cannot take the same handoff"
+        );
+
+        owner.complete_reconnect_stop(connection, false).unwrap();
+        assert!(
+            owner.contains_entity(entity),
+            "a failed save thaws the session"
+        );
+        assert!(owner.begin_durable(connection));
+        owner.finish_durable(connection, 1);
+        while let Ok(message) = rx.try_recv() {
+            assert!(
+                !matches!(message, ServerControl::Disconnect(_)),
+                "a thawed session is not told to leave"
+            );
+        }
+
+        owner.freeze_for_reconnect(character.character_id).unwrap();
+        owner.complete_reconnect_stop(connection, true).unwrap();
+        assert!(!owner.contains_entity(entity));
+        assert!(!owner.occupancy.contains_key(&character.character_id));
+        let mut superseded = false;
+        while let Ok(message) = rx.try_recv() {
+            superseded |= matches!(message, ServerControl::Disconnect(_));
+        }
+        assert!(superseded, "the old connection is told to close");
+    }
+
+    #[test]
+    fn transfer_freeze_saves_then_leaves_without_a_second_save_or_thaws() {
+        // Phase 3 (ADR-0081): a channel change freezes the character, the
+        // caller saves and asks the Director, then the character either
+        // leaves World (moved) or thaws (refused).
+        let mut owner = GameplayOwner::new();
+        let character = PersistentCharacter::new_default(CharacterId::from_raw(7));
+        let connection = ConnectionId::from_raw(1);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        owner
+            .enter(connection, character.clone(), None, Some(tx))
+            .unwrap();
+        owner.set_authority(connection, test_lease(character.character_id, 3));
+        let entity = owner.entity_of(connection).unwrap();
+
+        assert!(owner.begin_durable(connection));
+        assert_eq!(
+            owner.freeze_for_transfer(connection).unwrap_err(),
+            EnterError::Pending,
+            "a pending durable command settles first"
+        );
+        owner.finish_durable(connection, 2);
+        let (authority, snapshot) = owner.freeze_for_transfer(connection).unwrap();
+        assert_eq!(authority.generation, 3);
+        assert_eq!(snapshot.persistence_revision, 3);
+        assert!(owner.contains_entity(entity), "still in World while saving");
+        assert!(
+            !owner.begin_durable(connection),
+            "frozen stops new commands"
+        );
+        assert_eq!(
+            owner.freeze_for_transfer(connection).unwrap_err(),
+            EnterError::Occupied,
+            "one change at a time"
+        );
+        assert_eq!(
+            owner
+                .freeze_for_reconnect(character.character_id)
+                .unwrap_err(),
+            EnterError::Occupied,
+            "a reconnect cannot take a character that is changing channel"
+        );
+
+        owner
+            .complete_transfer_stop(connection, false, None)
+            .unwrap();
+        assert!(owner.contains_entity(entity), "a refused change thaws");
+        assert!(owner.begin_durable(connection));
+        owner.finish_durable(connection, 3);
+
+        owner.freeze_for_transfer(connection).unwrap();
+        owner
+            .complete_transfer_stop(connection, true, None)
+            .unwrap();
+        assert!(!owner.contains_entity(entity));
+        assert!(!owner.occupancy.contains_key(&character.character_id));
+        assert!(
+            owner.prepare_logout(connection).unwrap().is_none(),
+            "a moved character has nothing left to save or release"
+        );
+        while let Ok(message) = rx.try_recv() {
+            assert!(
+                !matches!(message, ServerControl::Disconnect(_)),
+                "the moving connection closes itself; it is not superseded"
+            );
+        }
+        assert_eq!(
+            owner
+                .complete_transfer_stop(connection, true, None)
+                .unwrap_err(),
+            EnterError::Occupied
+        );
+    }
+
+    #[test]
+    fn a_thaw_after_a_committed_transfer_save_adopts_its_revision() {
+        // Phase 3 review: the handoff save commits revision r+1 before the
+        // Director answers. A refused or settled-as-not-moved change thaws;
+        // the next durable command must expect r+1, not r (StateBlocked).
+        let mut owner = GameplayOwner::new();
+        let character = PersistentCharacter::new_default(CharacterId::from_raw(9));
+        let connection = ConnectionId::from_raw(3);
+        owner
+            .enter(connection, character.clone(), None, None)
+            .unwrap();
+        owner.set_authority(connection, test_lease(character.character_id, 4));
+        assert!(owner.begin_durable(connection));
+        owner.finish_durable(connection, 2);
+
+        let (_, snapshot) = owner.freeze_for_transfer(connection).unwrap();
+        assert_eq!(snapshot.persistence_revision, 3);
+        owner
+            .complete_transfer_stop(connection, false, Some(snapshot.persistence_revision))
+            .unwrap();
+        let binding = &owner.bindings[&connection];
+        assert_eq!(
+            binding.committed_revision, 3,
+            "the saved revision is adopted"
+        );
+        assert_eq!(binding.persistence_revision, 3);
+        assert_eq!(
+            owner.durable_context(connection).unwrap().2,
+            3,
+            "the next durable command expects the stored revision"
+        );
+        let (_, next) = owner.freeze_for_transfer(connection).unwrap();
+        assert_eq!(next.persistence_revision, 4, "the next save follows it");
+
+        // A thaw after a failed save adopts nothing.
+        owner
+            .complete_transfer_stop(connection, false, None)
+            .unwrap();
+        assert_eq!(owner.bindings[&connection].committed_revision, 3);
+        // An older revision never lowers the committed one.
+        owner.freeze_for_transfer(connection).unwrap();
+        owner
+            .complete_transfer_stop(connection, false, Some(1))
+            .unwrap();
+        assert_eq!(owner.bindings[&connection].committed_revision, 3);
+    }
+
+    #[test]
+    fn a_dead_character_or_one_in_a_dialogue_cannot_change_channel() {
+        let mut owner = GameplayOwner::new();
+        let character = PersistentCharacter::new_default(CharacterId::from_raw(10));
+        let connection = ConnectionId::from_raw(4);
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        owner
+            .enter(connection, character.clone(), None, Some(tx))
+            .unwrap();
+        owner.set_authority(connection, test_lease(character.character_id, 1));
+        let actor = owner.entity_of(connection).unwrap();
+
+        move_player_to_content(&mut owner, connection, "npc.welcome.traveler_stayed");
+        let traveler = find_content(&owner, "npc.welcome.traveler_stayed");
+        owner.apply_input(InputUpdate::InteractOpen {
+            connection_id: connection,
+            target: wire_id(traveler),
+        });
+        assert!(owner.dialogues.active(actor).is_some(), "dialogue opened");
+        assert_eq!(
+            owner.freeze_for_transfer(connection).unwrap_err(),
+            EnterError::Occupied,
+            "a dialogue blocks a channel change"
+        );
+        owner.dialogues.forget_actor(actor);
+        let (_, _) = owner.freeze_for_transfer(connection).unwrap();
+        owner
+            .complete_transfer_stop(connection, false, None)
+            .unwrap();
+
+        let max = owner.world().health_of(actor).unwrap().max;
+        assert!(owner.world_mut().apply_damage(actor, max * 2.0));
+        assert!(owner.world().health_of(actor).unwrap().is_dead());
+        assert_eq!(
+            owner.freeze_for_transfer(connection).unwrap_err(),
+            EnterError::Occupied,
+            "a dead character cannot change channel"
+        );
+    }
+
+    #[test]
+    fn a_lost_lease_or_an_unfrozen_binding_cannot_transfer() {
+        let mut owner = GameplayOwner::new();
+        let character = PersistentCharacter::new_default(CharacterId::from_raw(8));
+        let connection = ConnectionId::from_raw(2);
+        owner
+            .enter(connection, character.clone(), None, None)
+            .unwrap();
+        assert_eq!(
+            owner.freeze_for_transfer(connection).unwrap_err(),
+            EnterError::Occupied,
+            "no lease, nothing to move"
+        );
+        owner.set_authority(connection, test_lease(character.character_id, 1));
+        assert_eq!(
+            owner
+                .complete_transfer_stop(connection, true, None)
+                .unwrap_err(),
+            EnterError::Occupied,
+            "only a frozen binding can be moved"
+        );
+        owner.lose_authority(connection);
+        assert_eq!(
+            owner.freeze_for_transfer(connection).unwrap_err(),
+            EnterError::Occupied
+        );
+        assert_eq!(
+            owner
+                .freeze_for_transfer(ConnectionId::from_raw(99))
+                .unwrap_err(),
+            EnterError::Occupied
+        );
+    }
+
+    #[test]
+    fn reconnect_hands_back_the_sender_when_the_old_queue_is_full() {
+        let mut owner = GameplayOwner::new();
+        let character = PersistentCharacter::new_default(CharacterId::from_raw(7));
+        let connection = ConnectionId::from_raw(1);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        owner
+            .enter(connection, character.clone(), None, Some(tx.clone()))
+            .unwrap();
+        owner.set_authority(connection, test_lease(character.character_id, 3));
+        // Drain whatever entry queued, then fill the queue with a message
+        // that cannot be mistaken for the supersede close.
+        while rx.try_recv().is_ok() {}
+        let marker = || {
+            ServerControl::EnterCharacterRejected(
+                purgatory_protocol::CharacterEnterRejection::NotOwned,
+            )
+        };
+        let mut filled = 0;
+        while tx.try_send(marker()).is_ok() {
+            filled += 1;
+        }
+        assert_eq!(filled, 2);
+        owner.freeze_for_reconnect(character.character_id).unwrap();
+        let undelivered = owner
+            .complete_reconnect_stop(connection, true)
+            .unwrap()
+            .expect("a full queue returns the sender to the caller");
+        assert!(!owner.occupancy.contains_key(&character.character_id));
+        drop(tx);
+        // The caller's awaited send completes once the old loop drains a slot.
+        let seen = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let send =
+                    tokio::spawn(async move { undelivered.send(superseded_disconnect()).await });
+                let mut seen = Vec::new();
+                while let Some(message) = rx.recv().await {
+                    seen.push(message);
+                }
+                send.await
+                    .unwrap()
+                    .expect("the awaited send reaches the old loop");
+                seen
+            });
+        assert_eq!(seen.len(), filled + 1, "markers then the close: {seen:?}");
+        assert!(
+            seen[..filled]
+                .iter()
+                .all(|message| matches!(message, ServerControl::EnterCharacterRejected(_))),
+            "the queued messages come first: {seen:?}"
+        );
+        assert!(
+            matches!(seen.last(), Some(ServerControl::Disconnect(reason))
+                if reason.code == purgatory_protocol::DisconnectReasonCode::AlreadyConnected),
+            "the supersede close is the last message the old loop sees: {seen:?}"
+        );
+    }
+
+    #[test]
+    fn logout_during_a_failed_reconnect_save_still_detaches() {
+        let mut owner = GameplayOwner::new();
+        let character = PersistentCharacter::new_default(CharacterId::from_raw(7));
+        let connection = ConnectionId::from_raw(1);
+        owner
+            .enter(connection, character.clone(), None, None)
+            .unwrap();
+        owner.set_authority(connection, test_lease(character.character_id, 3));
+        owner.freeze_for_reconnect(character.character_id).unwrap();
+        assert_eq!(owner.prepare_logout(connection), Ok(None));
+        assert!(
+            owner.entity_of(connection).is_some(),
+            "the reconnect owns it"
+        );
+        owner.complete_reconnect_stop(connection, false).unwrap();
+        assert!(owner.entity_of(connection).is_none());
+        assert!(!owner.occupancy.contains_key(&character.character_id));
+    }
+
+    #[test]
     fn same_process_reconnect_removes_the_old_entity_before_the_new_enter() {
         let mut owner = GameplayOwner::new();
         let character = PersistentCharacter::new_default(CharacterId::from_raw(7));
@@ -6828,6 +8007,7 @@ mod tests {
             .enter_restored(
                 connection,
                 owned_restore(character.clone()),
+                ChannelId::DEFAULT,
                 Some(test_lease(character.character_id, 1)),
                 None,
                 None,
@@ -6876,7 +8056,15 @@ mod tests {
         let (tx, life_rx, _input_rx) = gameplay_channels(8, 8);
         owner.set_channel_deadline(Some(lease_deadline_from_now()));
         owner
-            .enter_restored(connection, owned_restore(character), None, None, None, None)
+            .enter_restored(
+                connection,
+                owned_restore(character),
+                ChannelId::DEFAULT,
+                None,
+                None,
+                None,
+                None,
+            )
             .unwrap();
         assert_eq!(
             owner.apply_input(command_update(
@@ -6937,6 +8125,7 @@ mod tests {
             .enter_restored(
                 connection,
                 owned_restore(character.clone()),
+                ChannelId::DEFAULT,
                 Some(test_lease(character.character_id, 1)),
                 None,
                 None,
@@ -7091,7 +8280,15 @@ mod tests {
         owner.set_channel_deadline(Some(lease_deadline_from_now()));
         let character = PersistentCharacter::new_default(CharacterId::from_raw(24));
         owner
-            .enter_restored(connection, owned_restore(character), None, None, None, None)
+            .enter_restored(
+                connection,
+                owned_restore(character),
+                ChannelId::DEFAULT,
+                None,
+                None,
+                None,
+                None,
+            )
             .unwrap();
         let before = start_dash(&mut owner, connection);
         tx.lifecycle
@@ -7173,7 +8370,15 @@ mod tests {
         owner.set_channel_deadline(Some(lease_deadline_from_now()));
         let character = PersistentCharacter::new_default(CharacterId::from_raw(28));
         owner
-            .enter_restored(connection, owned_restore(character), None, None, None, None)
+            .enter_restored(
+                connection,
+                owned_restore(character),
+                ChannelId::DEFAULT,
+                None,
+                None,
+                None,
+                None,
+            )
             .unwrap();
         let dummy = arm_strike_for_next_tick(&mut owner, connection);
         tx.lifecycle
@@ -7247,6 +8452,7 @@ mod tests {
         let result = owner.enter_restored(
             connection,
             owned_restore(character),
+            ChannelId::DEFAULT,
             Some(test_lease(CharacterId::from_raw(14), 1)),
             Some(pipe.clone()),
             None,
@@ -7275,6 +8481,7 @@ mod tests {
         let result = owner.enter_restored(
             connection,
             owned_restore(character),
+            ChannelId::DEFAULT,
             None,
             Some(pipe.clone()),
             None,
@@ -7895,6 +9102,155 @@ mod tests {
         });
         assert_eq!(owner.world().address_of(actor), Some(addr));
         assert_eq!(owner.bindings.get(&id).unwrap().interest.epoch, epoch);
+    }
+
+    #[test]
+    fn production_change_channel_isolates_then_rejoins_and_preserves_pose() {
+        let mut owner = GameplayOwner::new();
+        let a = ConnectionId::from_raw(1);
+        let b = ConnectionId::from_raw(2);
+        owner.attach(a);
+        owner.attach(b);
+        let pipe_a = bind_pipe(&mut owner, a);
+        let pipe_b = bind_pipe(&mut owner, b);
+        assert!(owner.set_player_x(a, -8.0));
+        assert!(owner.set_player_x(b, -8.0));
+        let dt = purgatory_simulation::TICK_DURATION.as_secs_f32();
+        owner.simulate_tick(dt);
+        let mut view_a = ReplicaView::new();
+        let mut view_b = ReplicaView::new();
+        drain(&pipe_a, &mut view_a);
+        drain(&pipe_b, &mut view_b);
+        assert_eq!(view_a.player_count(), 2);
+        assert_eq!(view_b.player_count(), 2);
+
+        let entity_a = owner.entity_of(a).unwrap();
+        let entity_b = owner.entity_of(b).unwrap();
+        let pose_b = owner.world().transform_of(entity_b).unwrap().position;
+        let health_b = owner.world().health_of(entity_b).unwrap().current;
+        owner.apply_input(InputUpdate::ChangeChannel {
+            connection_id: b,
+            channel: 1,
+        });
+        assert_eq!(
+            owner.world().address_of(entity_b).unwrap().channel,
+            ChannelId::from_raw(1)
+        );
+        assert_eq!(
+            owner.world().transform_of(entity_b).unwrap().position,
+            pose_b
+        );
+        assert_eq!(owner.world().health_of(entity_b).unwrap().current, health_b);
+
+        owner.simulate_tick(dt);
+        drain(&pipe_a, &mut view_a);
+        drain(&pipe_b, &mut view_b);
+        assert_eq!(view_a.player_count(), 1);
+        assert_eq!(view_b.player_count(), 1);
+        assert_eq!(view_a.local_channel, 0);
+        assert_eq!(view_b.local_channel, 1);
+
+        let membership_ticks =
+            purgatory_simulation::membership_transition_input_lock_ticks().saturating_add(1);
+        for _ in 0..membership_ticks {
+            owner.simulate_tick(dt);
+            drain(&pipe_a, &mut view_a);
+            drain(&pipe_b, &mut view_b);
+        }
+        owner.apply_input(InputUpdate::ChangeChannel {
+            connection_id: a,
+            channel: 1,
+        });
+        owner.simulate_tick(dt);
+        drain(&pipe_a, &mut view_a);
+        drain(&pipe_b, &mut view_b);
+        assert_eq!(view_a.player_count(), 2);
+        assert_eq!(view_b.player_count(), 2);
+        assert_eq!(view_a.local_channel, 1);
+        assert_eq!(view_b.local_channel, 1);
+        assert_eq!(owner.entity_of(a), Some(entity_a));
+        assert_eq!(owner.entity_of(b), Some(entity_b));
+    }
+
+    #[test]
+    fn production_change_channel_rejects_invalid_busy_and_preserves_membership() {
+        let mut owner = GameplayOwner::new();
+        let id = ConnectionId::from_raw(1);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        owner.attach(id);
+        owner.bindings.get_mut(&id).unwrap().interact = Some(tx);
+        let actor = owner.entity_of(id).unwrap();
+        let addr = owner.world().address_of(actor).unwrap();
+        let epoch = owner.bindings.get(&id).unwrap().interest.epoch;
+
+        owner.apply_input(InputUpdate::ChangeChannel {
+            connection_id: id,
+            channel: 99,
+        });
+        assert_eq!(owner.world().address_of(actor), Some(addr));
+        assert_eq!(owner.bindings.get(&id).unwrap().interest.epoch, epoch);
+        match rx.try_recv().expect("invalid reject") {
+            ServerControl::ChangeChannelRejected(
+                purgatory_protocol::ChangeChannelRejection::UnknownChannel,
+            ) => {}
+            other => panic!("expected InvalidSelection, got {other:?}"),
+        }
+
+        owner.apply_input(InputUpdate::ChangeChannel {
+            connection_id: id,
+            channel: 1,
+        });
+        assert_eq!(
+            owner.world().address_of(actor).unwrap().channel,
+            ChannelId::from_raw(1)
+        );
+        assert!(owner.bindings.get(&id).unwrap().input.input_gated());
+        owner.apply_input(InputUpdate::ChangeChannel {
+            connection_id: id,
+            channel: 0,
+        });
+        assert_eq!(
+            owner.world().address_of(actor).unwrap().channel,
+            ChannelId::from_raw(1),
+            "busy reject must preserve current membership"
+        );
+        match rx.try_recv().expect("busy reject") {
+            ServerControl::ChangeChannelRejected(
+                purgatory_protocol::ChangeChannelRejection::Busy,
+            ) => {}
+            other => panic!("expected Busy, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn enter_restored_honors_requested_runtime_channel() {
+        let mut owner = GameplayOwner::new();
+        let character = PersistentCharacter::new_default(CharacterId::from_raw(42));
+        let restore_map = character.restore.map_authored.clone();
+        let connection = ConnectionId::from_raw(9);
+        let (pipe, _wake) = ReplicationPipe::new();
+        owner
+            .enter_restored(
+                connection,
+                owned_restore(character),
+                ChannelId::from_raw(2),
+                None,
+                Some(pipe),
+                None,
+                None,
+            )
+            .expect("enter restored");
+        let actor = owner.entity_of(connection).expect("spawned");
+        let address = owner.world().address_of(actor).expect("address");
+        assert_eq!(address.channel, ChannelId::from_raw(2));
+        assert_eq!(
+            owner
+                .registry
+                .map_by_map_id(address.map)
+                .map(|map| map.authored_id.as_str()),
+            Some(restore_map.as_str()),
+            "runtime channel must not rewrite durable restore map"
+        );
     }
 
     #[test]
@@ -9619,6 +10975,46 @@ mod tests {
     }
 
     #[test]
+    fn dev_spawn_cap_is_per_connection_and_prunes_departed_entities() {
+        // Review #11: one client could fill the global cap for everyone, and
+        // entities that left `World` still counted.
+        let mut owner = GameplayOwner::new();
+        let first = ConnectionId::from_raw(1);
+        let second = ConnectionId::from_raw(2);
+        owner.attach(first);
+        owner.attach(second);
+        let spawn = |owner: &mut GameplayOwner, connection_id| {
+            owner.apply_input(InputUpdate::DevSpawnMonster {
+                connection_id,
+                monster_content_id: MONSTER_MOSS_CRAB,
+            });
+        };
+        for _ in 0..DEV_SPAWNED_PER_CONNECTION_CAP + 4 {
+            spawn(&mut owner, first);
+        }
+        assert_eq!(
+            owner.dev_spawned_monsters.len(),
+            DEV_SPAWNED_PER_CONNECTION_CAP,
+            "one connection stops at its share"
+        );
+        spawn(&mut owner, second);
+        assert_eq!(
+            owner.dev_spawned_monsters.len(),
+            DEV_SPAWNED_PER_CONNECTION_CAP + 1,
+            "another connection can still spawn"
+        );
+        let gone = owner.dev_spawned_monsters[0];
+        assert!(owner.world_mut().despawn(gone));
+        spawn(&mut owner, first);
+        assert_eq!(
+            owner.dev_spawned_monsters.len(),
+            DEV_SPAWNED_PER_CONNECTION_CAP + 1,
+            "a despawned entity frees its slot"
+        );
+        assert!(!owner.dev_spawned_monsters.contains(&gone));
+    }
+
+    #[test]
     fn dev_spawn_npc_rejects_non_npc_content() {
         let mut owner = GameplayOwner::new();
         let connection = ConnectionId::from_raw(1);
@@ -11303,6 +12699,88 @@ mod tests {
     }
 
     #[test]
+    fn basic_attack_resolves_to_weapon_override_and_back_to_punch() {
+        let mut owner = GameplayOwner::new();
+        let id = ConnectionId::from_raw(1);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        owner.attach(id);
+        owner.bindings.get_mut(&id).unwrap().interact = Some(tx);
+        let actor = owner.entity_of(id).unwrap();
+
+        activate_strike(&mut owner, id, 1, None);
+        assert_eq!(recv_ability(&mut rx), ServerAbility::Accepted { seq: 1 });
+        assert_eq!(
+            owner.world().active_action(actor).unwrap().kind,
+            ActionKind::Ability {
+                id: basic_strike_id()
+            }
+        );
+        tick_ability(&mut owner, 16);
+
+        let sword = owned_debug_sword(&mut owner, actor);
+        owner
+            .world_mut()
+            .equip_item(actor, sword, EquipmentSlot::Weapon)
+            .expect("equip practice sword");
+        assert!(
+            owner
+                .world()
+                .ability_granted(actor, purgatory_common::ABILITY_PRACTICE_SWORD_STRIKE)
+        );
+
+        activate_strike(&mut owner, id, 2, None);
+        assert_eq!(recv_ability(&mut rx), ServerAbility::Accepted { seq: 2 });
+        assert_eq!(
+            owner.world().active_action(actor).unwrap().kind,
+            ActionKind::Ability {
+                id: purgatory_common::ABILITY_PRACTICE_SWORD_STRIKE
+            }
+        );
+        tick_ability(&mut owner, 16);
+
+        owner
+            .world_mut()
+            .unequip_item(actor, EquipmentSlot::Weapon)
+            .expect("unequip practice sword");
+        activate_strike(&mut owner, id, 3, None);
+        assert_eq!(recv_ability(&mut rx), ServerAbility::Accepted { seq: 3 });
+        assert_eq!(
+            owner.world().active_action(actor).unwrap().kind,
+            ActionKind::Ability {
+                id: basic_strike_id()
+            }
+        );
+    }
+
+    #[test]
+    fn invalid_weapon_basic_attack_mapping_rejects_without_punch_fallback() {
+        let mut owner = GameplayOwner::new();
+        let id = ConnectionId::from_raw(1);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        owner.attach(id);
+        owner.bindings.get_mut(&id).unwrap().interact = Some(tx);
+        let actor = owner.entity_of(id).unwrap();
+        assert!(owner.world_mut().set_equipment_slot(
+            actor,
+            EquipmentSlot::Weapon,
+            Some(purgatory_common::ITEM_TUNIC),
+        ));
+
+        activate_strike(&mut owner, id, 1, None);
+        assert_eq!(
+            recv_ability(&mut rx),
+            ServerAbility::Rejected {
+                seq: 1,
+                reason: AbilityCommandReject::UnknownAbility,
+            }
+        );
+        assert!(
+            owner.world().active_action(actor).is_none(),
+            "broken weapon mapping must not fall back to Punch"
+        );
+    }
+
+    #[test]
     fn learned_dash_grant_refreshes_owner_private_baseline_once() {
         let mut owner = GameplayOwner::new();
         let id = ConnectionId::from_raw(1);
@@ -11885,6 +13363,226 @@ mod tests {
             owner.world().presentation_oneshot_of(actor).map(|o| o.kind),
             Some(PresentationOneShotKind::Attack)
         );
+    }
+
+    /// Review fix (Phase 1, B1): a one-shot reaches the actor and the
+    /// observers that know it, not every connection on the server.
+    #[test]
+    fn presentation_oneshot_reaches_only_the_actor_and_its_observers() {
+        let mut owner = GameplayOwner::new();
+        let ids = [1, 2, 3].map(ConnectionId::from_raw);
+        let mut queues = Vec::new();
+        for id in ids {
+            let (tx, rx) = tokio::sync::mpsc::channel(8);
+            owner.attach(id);
+            owner.bindings.get_mut(&id).unwrap().interact = Some(tx);
+            queues.push(rx);
+        }
+        let [actor, watcher, stranger] = ids.map(|id| owner.entity_of(id).unwrap());
+        owner.interest_fanout.insert_known(watcher, actor);
+        owner.interest_fanout.insert_known(actor, stranger);
+        for rx in &mut queues {
+            while rx.try_recv().is_ok() {}
+        }
+        let event = ServerControl::PresentationOneShot(ServerPresentationOneShot {
+            entity: wire_id(actor),
+            kind: PresentationOneShotKind::Hurt.as_u8(),
+            until_tick: 9,
+        });
+        owner.broadcast_presentation_oneshot(actor, event);
+        let got: Vec<usize> = queues
+            .iter_mut()
+            .map(|rx| {
+                std::iter::from_fn(|| rx.try_recv().ok())
+                    .filter(|m| matches!(m, ServerControl::PresentationOneShot(_)))
+                    .count()
+            })
+            .collect();
+        assert_eq!(got, vec![1, 1, 0], "actor, watcher, stranger");
+    }
+
+    /// Review fix (Phase 2 review): a one-shot started in the tick the actor
+    /// appears somewhere new used to be filtered out, because the observer
+    /// did not know the actor yet when the one-shot fanned out, and the Enter
+    /// record carries no one-shot. Reproduced at owner level: no known-set
+    /// edge is seeded; the observer learns the actor through replication.
+    #[test]
+    fn respawn_recovery_reaches_an_observer_at_the_new_place_on_enter() {
+        let mut owner = GameplayOwner::new();
+        let observer = ConnectionId::from_raw(1);
+        let dead = ConnectionId::from_raw(2);
+        let (tx_observer, mut rx_observer) = tokio::sync::mpsc::channel(16);
+        let (tx_dead, mut rx_dead) = tokio::sync::mpsc::channel(16);
+        owner.attach(observer);
+        owner.attach(dead);
+        owner.bindings.get_mut(&observer).unwrap().interact = Some(tx_observer);
+        owner.bindings.get_mut(&dead).unwrap().interact = Some(tx_dead);
+        let pipe = bind_pipe(&mut owner, observer);
+        bind_pipe(&mut owner, dead);
+        let actor = owner.entity_of(dead).unwrap();
+        let wire = wire_id(actor);
+
+        // Both share a place at first. The player who will respawn then
+        // leaves for channel 1, so the observer drops it.
+        let dt = purgatory_simulation::TICK_DURATION.as_secs_f32();
+        let mut view = ReplicaView::new();
+        owner.simulate_tick(dt);
+        drain(&pipe, &mut view);
+        assert!(view.entities.contains_key(&wire));
+        owner.apply_input(InputUpdate::DevSetChannel {
+            connection_id: dead,
+            channel: 1,
+        });
+        expire_input_gate(&mut owner);
+        drain(&pipe, &mut view);
+        assert!(
+            !view.entities.contains_key(&wire),
+            "the setup needs the observer not to know the actor"
+        );
+        assert!(
+            !owner
+                .interest_fanout
+                .knows(owner.entity_of(observer).unwrap(), actor)
+        );
+        for rx in [&mut rx_observer, &mut rx_dead] {
+            while rx.try_recv().is_ok() {}
+        }
+
+        // Respawn starts the recovery one-shot, and the run of runtime events
+        // fans out while the observer still does not know the actor.
+        assert!(owner.world_mut().set_health(
+            actor,
+            Health {
+                current: 0.0,
+                max: PLAYER_HEALTH_MAX,
+            },
+        ));
+        owner.handle_respawn(dead);
+        assert_eq!(
+            owner.world().presentation_oneshot_of(actor).map(|o| o.kind),
+            Some(PresentationOneShotKind::RespawnRecovery),
+        );
+        owner.fanout_presentation_runtime_events();
+        let recoveries = |rx: &mut tokio::sync::mpsc::Receiver<ServerControl>| {
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .filter(|m| {
+                    matches!(m, ServerControl::PresentationOneShot(event)
+                        if event.entity == wire
+                            && event.kind == PresentationOneShotKind::RespawnRecovery.as_u8()
+                            && event.until_tick > 0)
+                })
+                .count()
+        };
+        assert_eq!(recoveries(&mut rx_dead), 1, "the actor's own connection");
+        assert_eq!(recoveries(&mut rx_observer), 0, "not known yet");
+
+        // The actor appears at the observer's place.
+        owner.apply_input(InputUpdate::DevSetChannel {
+            connection_id: dead,
+            channel: 0,
+        });
+        owner.simulate_tick(dt);
+        drain(&pipe, &mut view);
+        assert!(
+            view.entities.contains_key(&wire),
+            "the observer learned the actor through an Enter record"
+        );
+        assert_eq!(recoveries(&mut rx_observer), 1, "delivered once, on Enter");
+        assert_eq!(owner.oneshots_dropped(), 0);
+    }
+
+    /// A one-shot that ended before the Enter is not replayed to the
+    /// observer, and a later Enter of an idle actor sends nothing.
+    #[test]
+    fn enter_delivers_no_oneshot_for_an_actor_without_a_live_one() {
+        let mut owner = GameplayOwner::new();
+        let observer = ConnectionId::from_raw(1);
+        let other = ConnectionId::from_raw(2);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        owner.attach(observer);
+        owner.attach(other);
+        owner.bindings.get_mut(&observer).unwrap().interact = Some(tx);
+        bind_pipe(&mut owner, observer);
+        owner.simulate_tick(purgatory_simulation::TICK_DURATION.as_secs_f32());
+        let mut oneshots = 0;
+        while let Ok(msg) = rx.try_recv() {
+            if matches!(msg, ServerControl::PresentationOneShot(_)) {
+                oneshots += 1;
+            }
+        }
+        assert_eq!(oneshots, 0);
+    }
+
+    /// Review fix (Phase 2 review): one-shots have their own budget in the
+    /// interact channel, so a burst cannot displace a pickup, inventory or
+    /// other result the client waits for.
+    #[test]
+    fn a_burst_of_oneshots_cannot_displace_a_pickup_result() {
+        let mut owner = GameplayOwner::new();
+        let id = ConnectionId::from_raw(1);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        owner.attach(id);
+        owner.bindings.get_mut(&id).unwrap().interact = Some(tx.clone());
+        let actor = owner.entity_of(id).unwrap();
+        while rx.try_recv().is_ok() {}
+        let event = ServerControl::PresentationOneShot(ServerPresentationOneShot {
+            entity: wire_id(actor),
+            kind: PresentationOneShotKind::Hurt.as_u8(),
+            until_tick: 9,
+        });
+        for _ in 0..100 {
+            owner.broadcast_presentation_oneshot(actor, event.clone());
+        }
+        assert_eq!(owner.oneshots_dropped(), 100 - ONESHOT_QUEUE_BUDGET as u64);
+
+        owner.send_item_result(
+            id,
+            ServerItem::PickupAccepted {
+                seq: 7,
+                item_instance_id: purgatory_common::ItemInstanceId::from_raw(1),
+                slot: 0,
+            },
+        );
+        owner.send_inventory_snapshot(id);
+        let mut oneshots = 0;
+        let mut pickup = false;
+        let mut inventory = false;
+        while let Ok(msg) = rx.try_recv() {
+            match msg {
+                ServerControl::PresentationOneShot(_) => oneshots += 1,
+                ServerControl::Item(ServerItem::PickupAccepted { seq: 7, .. }) => pickup = true,
+                ServerControl::Inventory(_) => inventory = true,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert!(pickup, "the pickup result must arrive");
+        assert!(inventory, "the inventory result must arrive");
+        assert_eq!(oneshots, ONESHOT_QUEUE_BUDGET);
+        assert_eq!(owner.interact_results_dropped(), 0);
+    }
+
+    /// Results are never dropped for one-shots, but the channel can still
+    /// fill with results; that loss is counted, not silent.
+    #[test]
+    fn a_full_interact_channel_counts_the_dropped_result() {
+        let mut owner = GameplayOwner::new();
+        let id = ConnectionId::from_raw(1);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        owner.attach(id);
+        owner.bindings.get_mut(&id).unwrap().interact = Some(tx.clone());
+        while rx.try_recv().is_ok() {}
+        for seq in 0..3 {
+            owner.deliver_result(&tx, ServerControl::Item(ServerItem::DropAccepted { seq }));
+        }
+        assert_eq!(owner.interact_results_dropped(), 1);
+        assert_eq!(owner.oneshots_dropped(), 0);
+        // A closed channel is a leaving connection, not an overflow.
+        drop(rx);
+        owner.deliver_result(
+            &tx,
+            ServerControl::Item(ServerItem::DropAccepted { seq: 9 }),
+        );
+        assert_eq!(owner.interact_results_dropped(), 1);
     }
 
     #[test]

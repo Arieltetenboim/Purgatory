@@ -1,5 +1,6 @@
 use purgatory_common::{CharacterId, DevLogin, ItemInstanceId};
 
+use crate::accounts::{AccountStore, SessionTokenAdmission, TokenAdmission};
 use crate::character::{PersistentCharacter, PersistentCharacterSnapshot, SnapshotSaveOutcome};
 use crate::domain::{
     CharacterNarrativeState, DurableCommand, DurableCommandResult, DurableContentRules, ItemRecord,
@@ -9,8 +10,8 @@ use crate::identity::CharacterRosterEntry;
 #[cfg(test)]
 use crate::lifecycle::LeaseBarrier;
 use crate::lifecycle::{
-    Admission, ChannelClaim, CrashRecoveryRequest, LeaseAuthority, OwnedRestore, RecoveryAuthority,
-    UnresolvedLease,
+    Admission, ChannelClaim, CrashRecoveryRequest, LeaseAuthority, LeaseHolder, LeaseMove,
+    LeaseMoveOutcome, OwnedRestore, RecoveryAuthority, TransferAdmission, UnresolvedLease,
 };
 use crate::memory::MemoryStore;
 use crate::postgres::{PostgresSettings, PostgresStore};
@@ -41,7 +42,7 @@ pub struct PersistenceService {
 
 enum Backend {
     Postgres(Box<PostgresStore>),
-    Fixture(MemoryStore),
+    Fixture(Box<MemoryStore>),
 }
 
 fn missing_database_url() -> PersistError {
@@ -61,7 +62,7 @@ impl PersistenceService {
     /// In-memory roster for unit tests. Does not open a database or write files.
     pub fn unit_fixture() -> Self {
         Self {
-            backend: Backend::Fixture(MemoryStore::new()),
+            backend: Backend::Fixture(Box::new(MemoryStore::new())),
         }
     }
 
@@ -126,6 +127,43 @@ impl PersistenceService {
             Backend::Postgres(store) => store.user_registered(login),
             Backend::Fixture(store) => Ok(store.user_registered(login)),
         }
+    }
+
+    /// A development login (no password) may enter only when the name is a
+    /// development user and not a password account (ADR-0079).
+    pub fn dev_login_allowed(&mut self, login: &DevLogin) -> Result<bool, PersistError> {
+        if login.as_str() == crate::postgres::DEVELOPMENT_PROBE_LOGIN {
+            return Ok(false);
+        }
+        match &mut self.backend {
+            Backend::Postgres(store) => store.dev_login_allowed(login),
+            Backend::Fixture(store) => Ok(store.dev_login_allowed(login)),
+        }
+    }
+
+    /// Run account operations on this service's store: PostgreSQL on the
+    /// worker's connection, or the fixture's memory accounts.
+    pub fn with_accounts<T>(
+        &mut self,
+        body: impl FnOnce(&mut dyn AccountStore) -> Result<T, PersistError>,
+    ) -> Result<T, PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => body(&mut store.accounts()?),
+            Backend::Fixture(store) => {
+                let result = body(&mut store.accounts);
+                store.sync_account_logins();
+                result
+            }
+        }
+    }
+
+    /// Channel admission of a verified session token (ADR-0079).
+    pub fn admit_session_token(
+        &mut self,
+        request: &SessionTokenAdmission,
+        now: u64,
+    ) -> Result<TokenAdmission, PersistError> {
+        self.with_accounts(|accounts| accounts.admit_session_token(request, now))
     }
 
     /// Load roster slot zero for a registered user. Does not create a user or
@@ -263,6 +301,38 @@ impl PersistenceService {
     ) -> Result<(LeaseAuthority, OwnedRestore), PersistError> {
         match &mut self.backend {
             Backend::Postgres(store) => store.supersede(authority),
+            Backend::Fixture(_) => Err(fixture_has_no_durable_store("character leases")),
+        }
+    }
+
+    /// World Director lease move (ADR-0083). PostgreSQL only.
+    pub fn move_lease(&mut self, request: &LeaseMove) -> Result<LeaseMoveOutcome, PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => store.move_lease(request),
+            Backend::Fixture(_) => Err(fixture_has_no_durable_store("character leases")),
+        }
+    }
+
+    /// Target channel admission of a moved lease (ADR-0083). PostgreSQL only.
+    pub fn admit_transfer(
+        &mut self,
+        login: &DevLogin,
+        character_id: CharacterId,
+        generation: u64,
+        channel: i64,
+    ) -> Result<TransferAdmission, PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => {
+                store.admit_transfer(login, character_id, generation, channel)
+            }
+            Backend::Fixture(_) => Err(fixture_has_no_durable_store("character leases")),
+        }
+    }
+
+    /// Who holds `login`'s lease now. PostgreSQL only.
+    pub fn live_holder(&mut self, login: &DevLogin) -> Result<Option<LeaseHolder>, PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => store.live_holder(login),
             Backend::Fixture(_) => Err(fixture_has_no_durable_store("character leases")),
         }
     }
@@ -477,7 +547,22 @@ impl PersistenceService {
             return Err(PersistError::LeaseLost);
         }
         self.reclaim_outage_lease(authority)?;
-        if let Some(cooldowns) = snapshot.ability_cooldowns.as_ref() {
+        self.save_live_handoff(authority, snapshot)
+    }
+
+    /// Save a frozen, still live character without reclaiming an expired lease.
+    /// A refused transfer can thaw, so no retry may release this lease.
+    pub fn save_live_handoff(
+        &mut self,
+        authority: &LeaseAuthority,
+        snapshot: PersistentCharacterSnapshot,
+    ) -> Result<SnapshotSaveOutcome, PersistError> {
+        if authority.character_id != snapshot.character_id {
+            return Err(PersistError::LeaseLost);
+        }
+        if matches!(self.backend, Backend::Postgres(_))
+            && let Some(cooldowns) = snapshot.ability_cooldowns.as_ref()
+        {
             self.replace_ability_cooldowns_leased(snapshot.character_id, cooldowns, authority)?;
         }
         let outcome = self.save_snapshot_leased_outcome(snapshot, Some(authority))?;

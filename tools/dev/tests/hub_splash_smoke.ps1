@@ -128,6 +128,66 @@ Assert-True (Test-Path -LiteralPath (Join-Path $root "DEV_HUB_GUI.vbs")) "DEV_HU
 Assert-True (Test-Path -LiteralPath (Join-Path $root "tools\dev\hub_splash.ps1")) "hub_splash.ps1 exists"
 Assert-True (Test-Path -LiteralPath (Join-Path $root "DEV_HUB.BAT")) "DEV_HUB.BAT diagnostic fallback preserved"
 Assert-True (Test-Path -LiteralPath (Join-Path $root "tools\dev\splash\assets\dev_hub_splash_background.png")) "splash background asset present"
+Assert-True (Test-Path -LiteralPath (Join-Path $root "tools\dev\splash\assets\purgatory_brand_logo.gif")) "splash brand logo gif present"
+Assert-True (Test-Path -LiteralPath (Join-Path $root "tools\dev\splash\assets\purgatory_brand_logo.png")) "splash brand logo png fallback present"
+Assert-True (Test-Path -LiteralPath (Join-Path $root "tools\dev\splash\assets\activity_sigil_base.png")) "activity sigil asset present"
+
+# Canonical Activity Sigil static base: square ARGB with transparent corners.
+$sigilPath = Join-Path $root "tools\dev\splash\assets\activity_sigil_base.png"
+Add-Type -AssemblyName System.Drawing
+$sigil = $null
+try {
+    $sigil = [Drawing.Bitmap]::FromFile($sigilPath)
+    Assert-True ($sigil.Width -eq $sigil.Height) "activity_sigil_base.png is square"
+    Assert-True ($sigil.PixelFormat.ToString() -match "Argb") "activity_sigil_base.png is ARGB"
+    $corner = $sigil.GetPixel(0, 0)
+    Assert-True ($corner.A -eq 0) "activity_sigil_base.png corner alpha is transparent"
+    $hubSplash = Get-Content -LiteralPath (Join-Path $root "tools\dev\hub_splash.ps1") -Raw
+    Assert-True ($hubSplash -match "Draw-ActivitySigil") "hub_splash draws Activity Sigil"
+    Assert-True ($hubSplash -match "RevolutionSeconds\s*=\s*1\.8") "indeterminate revolution is elapsed-time 1.8s"
+    Assert-True ($hubSplash -match "Load-LogoAnimation") "hub_splash loads brand logo animation"
+    Assert-True ($hubSplash -match "Test-SplashBuildSucceeded") "hub_splash uses Cancel-safe build success check"
+    Assert-True ($hubSplash -notmatch "Draw-StateMedallion") "legacy procedural medallion removed"
+} finally {
+    if ($sigil) { $sigil.Dispose() }
+}
+
+
+. (Join-Path $root "tools\dev\splash\splash_logic.ps1")
+
+Assert-True ((Get-CompilePercent -Completed 0 -Total 10 -Finished $false) -eq 0) "zero completed is 0%"
+Assert-True ((Get-CompilePercent -Completed 5 -Total 10 -Finished $false) -eq 50) "half is 50%"
+Assert-True ((Get-CompilePercent -Completed 10 -Total 10 -Finished $false) -eq 99) "full count stays at 99 until finished"
+Assert-True ((Get-CompilePercent -Completed 10 -Total 10 -Finished $true) -eq 100) "build-finished is 100%"
+Assert-True ((Get-CompilePercent -Completed 0 -Total 0 -Finished $false) -eq -1) "unknown total stays indeterminate"
+Assert-True ((Get-CompilePercent -Completed 3 -Total 0 -Finished $true) -eq 100) "finished with unknown total is 100%"
+
+$phaseFile = (Get-Content -LiteralPath (Join-Path $root "PHASE") | Select-Object -First 1).Trim()
+$branchSample = "phase13/player-experience-foundation"
+$identity = Format-WorkspaceIdentityText -Version "12.1.29" -Phase $phaseFile -Branch $branchSample
+$identityExpected = "v12.1.29  ·  Phase $phaseFile  ·  $branchSample"
+Assert-True ($identity -eq $identityExpected) "identity is full version, PHASE file, and branch"
+Assert-True ($identity.Contains("Phase $phaseFile") -and $identity.Contains($branchSample)) "phase and branch are both kept"
+Assert-True ((Format-WorkspaceIdentityText -Version "" -Phase "" -Branch "") -eq "v?  ·  Phase ?  ·  detached") "blank identity uses placeholders"
+
+$treeNames = @(Get-CargoTreePackageNames -Lines @(
+    "purgatory-dev-hub v0.1.0 (C:\repo\apps\dev_hub)",
+    "eframe v0.36.1",
+    "ahash v0.8.12",
+    "ahash v0.8.12 (*)",
+    "warning: ignored"
+))
+Assert-True ($treeNames.Count -eq 3) "cargo tree lines dedupe to package names"
+Assert-True (($treeNames -contains "ahash") -and ($treeNames -contains "purgatory-dev-hub")) "cargo tree keeps package names"
+Assert-True ((Get-CompilerArtifactPackageName "ahash 0.8.12 (registry+https://github.com/rust-lang/crates.io-index)") -eq "ahash") "registry artifact id yields package name"
+Assert-True ((Get-CompilerArtifactPackageName "purgatory-dev-hub 0.1.0 (path+file:///C:/repo)") -eq "purgatory-dev-hub") "path artifact id yields package name"
+
+Assert-True (-not (Test-SplashBuildSucceeded -Cancelled $true -Closing $false -Attempt 1 -CurrentAttempt 1 -ExitCode 0)) "cancel plus cargo exit 0 is not success"
+Assert-True (-not (Test-SplashAttemptLive -Cancelled $true -Closing $false -Attempt 1 -CurrentAttempt 1)) "cancelled attempt must not start the Hub"
+Assert-True (-not (Test-SplashAttemptLive -Cancelled $false -Closing $true -Attempt 1 -CurrentAttempt 1)) "closing attempt must not start the Hub"
+Assert-True (-not (Test-SplashBuildSucceeded -Cancelled $false -Closing $false -Attempt 1 -CurrentAttempt 2 -ExitCode 0)) "replaced attempt does not succeed"
+Assert-True (Test-SplashBuildSucceeded -Cancelled $false -Closing $false -Attempt 4 -CurrentAttempt 4 -ExitCode 0) "live exit 0 succeeds"
+Assert-True (-not (Test-SplashBuildSucceeded -Cancelled $false -Closing $false -Attempt 4 -CurrentAttempt 4 -ExitCode 1)) "live exit 1 does not succeed"
 
 Remove-Item -LiteralPath $logDir -Recurse -Force -ErrorAction SilentlyContinue
 

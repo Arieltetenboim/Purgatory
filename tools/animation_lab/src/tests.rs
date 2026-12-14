@@ -26,6 +26,7 @@ use crate::headwear_proof;
 use crate::history::EditHistory;
 use crate::io::{load_anim_file, save_anim_file, write_validated};
 use crate::master_v1_preview::{art_rig_joints, deform_for_preview};
+use crate::practice_sword_proof;
 use crate::preview::{
     apply_direct_rotation, apply_direct_translation, evaluate_preview, fit_preview_camera,
     mirror_x, pick_bone, pick_bone_at_joints,
@@ -46,9 +47,9 @@ fn head_key(time: f32, value: f32) -> Keyframe {
 }
 
 #[test]
-fn editor_version_is_declared_0_4_2() {
+fn editor_version_is_declared_0_4_3() {
     let v = crate::editor_version();
-    assert_eq!(v, "0.4.2");
+    assert_eq!(v, "0.4.3");
     let parts: Vec<_> = v.split('.').collect();
     assert_eq!(parts.len(), 3);
     assert!(parts.iter().all(|p| p.chars().all(|c| c.is_ascii_digit())));
@@ -404,6 +405,35 @@ fn lab_headwear_proof_uses_crown_compose_and_sits_in_head_layer() {
     let crown = xf.translation;
     assert!((headwear_proof::apply_local(xf, [0.0, 0.0])[0] - crown[0]).abs() < 1e-5);
     let _ = corners;
+}
+
+#[test]
+fn show_sword_preview_state_does_not_dirty_the_document() {
+    let mut doc = AnimDocument::empty(1.0, LoopPolicy::Loop).unwrap();
+    doc.upsert_key(HEAD, ChannelKind::Rotation, head_key(0.0, 0.2))
+        .unwrap();
+    let mut session = test_session(doc);
+    session.saved_document = Some(session.committed_document().clone());
+    let history_len = session.history.entries().len();
+    let cursor = session.history.cursor();
+    assert!(!session.is_dirty());
+    // Preview overlay toggles live outside LabSession; Facing Left + pose
+    // sample + grip compose must not dirty or push history.
+    session.mirror_left = true;
+    let pose = session.preview_pose().expect("preview pose");
+    let xf = practice_sword_proof::compose_grip(&pose.world).expect("grip");
+    let grip = practice_sword_proof::apply_local(xf, [0.0, 0.0]);
+    assert!((grip[0] - xf.translation[0]).abs() < 1e-5);
+    assert!((grip[1] - xf.translation[1]).abs() < 1e-5);
+    let _ = practice_sword_proof::sprite_world_corners(
+        &pose.world,
+        practice_sword_proof::DIMENSIONS_PX[0] as f32,
+        practice_sword_proof::DIMENSIONS_PX[1] as f32,
+    )
+    .expect("sword corners");
+    assert!(!session.is_dirty());
+    assert_eq!(session.history.entries().len(), history_len);
+    assert_eq!(session.history.cursor(), cursor);
 }
 
 fn add_rot(origin: [f32; 2], local: [f32; 2], angle: f32) -> [f32; 2] {

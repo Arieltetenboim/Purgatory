@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 import threading
 import urllib.parse
 import webbrowser
@@ -12,9 +13,13 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-import catalog
-import selection
-import server
+# tools/ holds the shared lab_http_guard module; add it before importing it.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import catalog  # noqa: E402
+import lab_http_guard  # noqa: E402
+import selection  # noqa: E402
+import server  # noqa: E402
 
 SUPPORTED_POOLS = {"mandatory", "once", "repeatable", "rare", "lore"}
 _BASE_VALIDATE_NPC_DOCUMENT = server.validate_npc_document
@@ -141,7 +146,16 @@ def main() -> int:
     parser.add_argument("--host", default=server.HOST)
     parser.add_argument("--port", type=int, default=server.DEFAULT_PORT)
     parser.add_argument("--open", action="store_true", help="Open NPC Lab in the default browser")
+    parser.add_argument(
+        "--allow-remote",
+        action="store_true",
+        help="Allow binding a non-loopback --host (unauthenticated; writes repository content)",
+    )
     args = parser.parse_args()
+    try:
+        lab_http_guard.check_bind_host(args.host, args.allow_remote)
+    except ValueError as exc:
+        raise SystemExit(str(exc))
 
     install_n7_validation()
 
@@ -156,6 +170,7 @@ def main() -> int:
     NpcLabN6Handler.repo_root = repo_root
     NpcLabN6Handler.web_root = web_root
     NpcLabN6Handler.authoring_root = authoring_root
+    NpcLabN6Handler.allow_remote = args.allow_remote
 
     httpd = ThreadingHTTPServer((args.host, args.port), NpcLabN6Handler)
     url = f"http://{args.host}:{args.port}/"

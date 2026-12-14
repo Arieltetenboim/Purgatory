@@ -215,7 +215,10 @@ the durable transaction foundation.
   `PendingHandoff` absolute deadlines. Crash recovery requires operator
   `PURGATORY_CRASH_RECOVERY_TOKEN` plus an exact holder fence and yields
   settlement-only `recovering` authority. Startup lists unresolved sessions
-  and must not auto-clear them. Abrupt process-crash may lose unstaged
+  and must not auto-clear them, except the claim-scoped auto-settle in
+  ADR-0087 (expired orphans on a newly claimed `holder_channel`; claim
+  proves the channel generation expired; per-character generation CAS
+  fences writers). Abrupt process-crash may lose unstaged
   cooldowns; committed economic state remains protected. See
   [`PHASE_12_C7R_COOLDOWN_CONTINUITY.md`](PHASE_12_C7R_COOLDOWN_CONTINUITY.md)
   and [`SERVER_ADMINISTRATION_ROADMAP.md`](SERVER_ADMINISTRATION_ROADMAP.md).

@@ -637,6 +637,36 @@ goto :cancelled
 
 :stage_changes
 rem =================================================
+rem Review untracked files before "git add -A" stages them
+rem =================================================
+set "UNTRACKED_FOUND="
+for /f "delims=" %%F in ('git ls-files --others --exclude-standard') do set "UNTRACKED_FOUND=1"
+if not defined UNTRACKED_FOUND goto :stage_all
+
+echo.
+echo ================================
+echo   UNTRACKED FILES
+echo ================================
+echo.
+echo git add -A would start tracking these new files:
+echo --------------------------------
+git ls-files --others --exclude-standard
+echo --------------------------------
+echo.
+
+set "CONFIRM_UNTRACKED="
+set /p "CONFIRM_UNTRACKED=Stage these untracked files too? [Y/N]: "
+
+if /I "%CONFIRM_UNTRACKED%"=="Y" goto :stage_all
+if /I "%CONFIRM_UNTRACKED%"=="YES" goto :stage_all
+
+echo.
+echo Staging cancelled. Nothing was staged.
+goto :cancelled
+
+
+:stage_all
+rem =================================================
 rem Stage changes
 rem =================================================
 echo.
@@ -693,6 +723,14 @@ set /p "MSG=Commit message: "
 
 if not defined MSG goto :empty_message
 
+rem Write the message to a temp file through the environment so that shell
+rem metacharacters in it are never re-parsed by cmd, and commit with -F.
+set "MSG_FILE=%TEMP%\purgatory_commit_msg_%RANDOM%_%RANDOM%.txt"
+powershell -NoProfile -Command ^
+  "[IO.File]::WriteAllText($env:MSG_FILE, $env:MSG, (New-Object System.Text.UTF8Encoding($false)))"
+if errorlevel 1 goto :message_file_failed
+if not exist "%MSG_FILE%" goto :message_file_failed
+
 rem =================================================
 rem Final confirmation
 rem =================================================
@@ -710,7 +748,9 @@ if "%RUN_GATE%"=="1" (
     echo Mode:    FAST
 )
 
-echo Message: %MSG%
+echo Message:
+type "%MSG_FILE%"
+echo.
 echo.
 
 set "CONFIRM_COMMIT="
@@ -731,8 +771,10 @@ rem Commit
 rem =================================================
 echo.
 echo [5/7] Creating commit...
-git commit -m "%MSG%"
-if errorlevel 1 goto :commit_failed
+git commit -F "%MSG_FILE%"
+set "COMMIT_RESULT=%ERRORLEVEL%"
+del /q "%MSG_FILE%" >nul 2>&1
+if not "%COMMIT_RESULT%"=="0" goto :commit_failed
 
 rem =================================================
 rem Push
@@ -852,6 +894,12 @@ echo ERROR: Commit message cannot be empty.
 echo Changes remain staged.
 goto :failed
 
+:message_file_failed
+echo.
+echo ERROR: Could not write the commit message to a temporary file.
+echo Changes remain staged.
+goto :failed
+
 :commit_failed
 echo.
 echo ERROR: git commit failed.
@@ -877,6 +925,7 @@ echo but final git status could not be read.
 goto :failed
 
 :cancelled
+if defined MSG_FILE if exist "%MSG_FILE%" del /q "%MSG_FILE%" >nul 2>&1
 echo.
 echo ================================
 echo   OPERATION CANCELLED
@@ -886,6 +935,7 @@ pause
 exit /b 0
 
 :failed
+if defined MSG_FILE if exist "%MSG_FILE%" del /q "%MSG_FILE%" >nul 2>&1
 echo.
 echo ================================
 echo   OPERATION STOPPED SAFELY

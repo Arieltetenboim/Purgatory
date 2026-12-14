@@ -28,6 +28,7 @@ Do not treat every old Phase report as a statement about current `master`.
 9. [`PHASE_12_POSTGRESQL_CONTINUITY_CONTRACT.md`](PHASE_12_POSTGRESQL_CONTINUITY_CONTRACT.md) and [`PHASE_12_FINAL_CLOSEOUT.md`](PHASE_12_FINAL_CLOSEOUT.md) — accepted continuity foundation and deferred verification.
 9a. [`PHASE_13_ENTRY.md`](PHASE_13_ENTRY.md) — official active phase scope, evidence and acceptance boundary.
 10. [`WIKI.md`](WIKI.md) — compact orientation only; it deliberately does not replace the sources above.
+11. [`MMO_OVERHAUL_PROGRESS.md`](MMO_OVERHAUL_PROGRESS.md) — MMO overhaul on `feat/mmo-overhaul`: phase status, gate results, open questions. The plan it follows is [`PURGATORY_MMO_OVERHAUL_PLAN.md`](PURGATORY_MMO_OVERHAUL_PLAN.md) (dated status note at the top; the text below it is the 2026-12-11 plan) and the review behind it is [`PURGATORY_REVIEW_2026-12-11.md`](PURGATORY_REVIEW_2026-12-11.md); both are dated reference documents.
 
 An **ADR (Architecture Decision Record)** records an important architectural decision and its rationale.
 
@@ -66,3 +67,12 @@ If a fact cannot be established from those sources, report it as unknown rather 
 - Do not copy the same mutable status into many files.
 - Put durable architecture in `ARCHITECTURE.md` / `DECISIONS.md`, current sequencing in `ROADMAP.md`, and test evidence in `TEST_GATES.md`.
 - Keep this index and `WIKI.md` small.
+
+## Salvage note (PRs #128 / #129 — not merged)
+
+Still-true practices carried onto the integration line without merging those PRs:
+
+- **Carried from #128 intent:** keep current authority separate from historical phase prose; prefer live `PHASE` / `VERSION` / `PROTOCOL.md` over hardcoded markers in orientation pages; evidence order above; Item Lab closeout remains manual/explicit.
+- **Already present before salvage:** `ARCHITECTURE.md` current-state banner; this index’s evidence order and historical/reference rule; Phase 13 status on `ROADMAP.md` / root `PHASE`.
+- **Dropped from #128:** hardcoded `12.12C` / `0.12.A` / protocol-at-time-of-writing rewrites (they were already stale).
+- **Dropped from #129 entirely:** mass deletion of `docs/` into the GitHub Wiki and compatibility-redirect-only tree. Repository docs remain the durable source of truth; `WIKI.md` stays a compact orientation pointer.

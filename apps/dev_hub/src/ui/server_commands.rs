@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, RichText};
 use purgatory_common::{
-    DEFAULT_DEV_ADMIN_PORT, DEV_ADMIN_PORT_ENV, DevAdminRequest, DevAdminResponse, DevAdminSnapshot,
+    DEFAULT_DEV_ADMIN_PORT, DEV_ADMIN_PORT_ENV, DevAdminAuth, DevAdminRequest, DevAdminResponse,
+    DevAdminSnapshot, DevAdminToken,
 };
 use purgatory_dev_runtime::{HubSnapshot, ServerState};
 
@@ -37,6 +38,8 @@ pub struct ServerCommandsState {
     in_flight: usize,
     last_refresh: Option<Instant>,
     last_transport_error: Option<String>,
+    /// Per-launch DEV_ADMIN token of the server this Hub started.
+    token: Option<DevAdminToken>,
 }
 
 impl Default for ServerCommandsState {
@@ -60,12 +63,14 @@ impl Default for ServerCommandsState {
             in_flight: 0,
             last_refresh: None,
             last_transport_error: None,
+            token: None,
         }
     }
 }
 
 impl ServerCommandsState {
     pub fn show(&mut self, ui: &mut egui::Ui, snap: &HubSnapshot) {
+        self.token = snap.dev_admin_token.clone();
         self.poll();
         self.maybe_refresh(snap);
 
@@ -573,10 +578,11 @@ impl ServerCommandsState {
             self.last_refresh = Some(Instant::now());
         }
         let sender = self.sender.clone();
+        let token = self.token.clone();
         if std::thread::Builder::new()
             .name("purgatory-dev-admin-client".into())
             .spawn(move || {
-                let _ = sender.send((is_snapshot, send_request(&request)));
+                let _ = sender.send((is_snapshot, send_request(&request, token.as_ref())));
             })
             .is_err()
         {
@@ -628,7 +634,15 @@ fn selected_content_label(
         .unwrap_or_else(|| fallback.into())
 }
 
-fn send_request(request: &DevAdminRequest) -> Result<DevAdminResponse, String> {
+fn send_request(
+    request: &DevAdminRequest,
+    token: Option<&DevAdminToken>,
+) -> Result<DevAdminResponse, String> {
+    let Some(token) = token else {
+        return Err(
+            "DEV admin token unknown: start the server from this Hub to use Server Commands".into(),
+        );
+    };
     let port = std::env::var(DEV_ADMIN_PORT_ENV)
         .ok()
         .and_then(|value| value.parse::<u16>().ok())
@@ -647,7 +661,13 @@ fn send_request(request: &DevAdminRequest) -> Result<DevAdminResponse, String> {
         .set_write_timeout(Some(IO_TIMEOUT))
         .map_err(|err| format!("DEV admin write timeout: {err}"))?;
 
-    let mut body = serde_json::to_vec(request).map_err(|err| format!("encode command: {err}"))?;
+    // The first line authenticates the connection (ADR-0085).
+    let mut body = serde_json::to_vec(&DevAdminAuth {
+        token: token.as_str().to_owned(),
+    })
+    .map_err(|err| format!("encode auth: {err}"))?;
+    body.push(b'\n');
+    body.extend(serde_json::to_vec(request).map_err(|err| format!("encode command: {err}"))?);
     body.push(b'\n');
     stream
         .write_all(&body)

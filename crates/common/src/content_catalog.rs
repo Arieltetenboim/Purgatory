@@ -47,6 +47,15 @@ pub const WORLD_OBJECT_SWITCH: ContentId = ContentId::from_raw(60_003);
 pub const WORLD_OBJECT_MAP1_PORTAL_001: ContentId = ContentId::from_raw(60_004);
 pub const WORLD_OBJECT_MAP2_PORTAL_001: ContentId = ContentId::from_raw(60_005);
 
+/// Runtime basic-attack override for an equipped weapon, if that weapon defines one.
+#[must_use]
+pub fn weapon_basic_attack(item_definition: ContentId) -> Option<ContentId> {
+    match item_definition {
+        ITEM_PRACTICE_SWORD => Some(ABILITY_PRACTICE_SWORD_STRIKE),
+        _ => None,
+    }
+}
+
 /// Temporary migration lookup for existing authored labels.
 ///
 /// This must disappear after production JSON/call sites store the numeric IDs directly.
@@ -227,5 +236,14 @@ mod tests {
             assert_eq!(label_for_allocated_id(id), Some(label));
         }
         assert_eq!(allocated_id_for_label("item.not.allocated"), None);
+    }
+
+    #[test]
+    fn weapon_basic_attack_only_maps_supported_weapon_overrides() {
+        assert_eq!(
+            weapon_basic_attack(ITEM_PRACTICE_SWORD),
+            Some(ABILITY_PRACTICE_SWORD_STRIKE)
+        );
+        assert_eq!(weapon_basic_attack(ITEM_TUNIC), None);
     }
 }

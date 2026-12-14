@@ -80,7 +80,7 @@ Notify Runtime
 
 A7.0 recorded: `./scripts/check.ps1` GREEN 2026-09-03. A7.1 recorded: `./scripts/check.ps1` (see [`TEST_GATES.md`](TEST_GATES.md) Gate A7.1). Visual Jump/Fall / depth motion after Save + client rebuild still needs owner confirmation. Do not start A7.2.
 
-Animation Lab editor version is independent of the root game `VERSION`. Current declared label: **`0.4.2`** (`tools/animation_lab/VERSION`; policy in [`VERSIONING.md`](VERSIONING.md); changelog [`tools/animation_lab/CHANGELOG.md`](../tools/animation_lab/CHANGELOG.md)).
+Animation Lab editor version is independent of the root game `VERSION`. Current declared label: **`0.4.3`** (`tools/animation_lab/VERSION`; policy in [`VERSIONING.md`](VERSIONING.md); changelog [`tools/animation_lab/CHANGELOG.md`](../tools/animation_lab/CHANGELOG.md)).
 
 ## Animation Lab product releases
 
@@ -95,6 +95,7 @@ Provisional product release targets for the standalone Animation Lab editor. The
 | 0.4.0 | Timeline Authoring: Dope Sheet expansion, multi-keyframe editing polish, Auto Key, Copy/Paste Pose polish, Paste Reversed | **Shipped** |
 | 0.4.1 | Timeline layout polish: full-width timeline under side columns, wrapped ASCII-safe toolbar | **Shipped** |
 | 0.4.2 | Timeline toolbar icons: owner SVG pack wired into egui ImageButtons | **Shipped** |
+| 0.4.3 | Show Sword preview overlay (Practice Sword on grip attachment) | **Shipped** |
 | 0.5.0 | Motion Refinement: Onion Skin, loop/seam tools, improved interpolation controls | Planned |
 | 0.6.0 | Advanced Authoring: Graph Editor, reusable pose library | Planned |
 | Future | Inverse Kinematics, Paper Doll integration, advanced constraints where justified | Planned |
@@ -147,6 +148,13 @@ Provisional product release targets for the standalone Animation Lab editor. The
 - **Delivered:** Assets under `tools/animation_lab/assets/icons/`; `resvg` rasterization in `tools/animation_lab/src/icons.rs`; icon buttons with tooltips for playback / keys / clipboard / select / frame; track filters remain text.
 - **Status:** Editor label `0.4.2`. Brief: [`docs/verification/animation_lab_icons/ICON_BRIEF.md`](verification/animation_lab_icons/ICON_BRIEF.md).
 - **Dependencies / limitations:** Live Lab visual smoke of the icon toolbar remains useful after merge to `DEV`.
+
+### 0.4.3 — Show Sword preview — **shipped**
+
+- **Objective:** Author and visually validate combat clips with the equipped Practice Sword in the Lab preview.
+- **Delivered:** Preview-only **Show Sword** toggle; Lab-local `practice_sword_proof` compose on `HAND_FRONT ∘ ANCHOR_GRIP` using client paper-doll artwork/calibration; draw after body/before skeleton overlays; Facing Left via shared `to_screen` mirror.
+- **Status:** Editor label `0.4.3`.
+- **Dependencies / limitations:** Preview-only; no equipment browser, combat, or `.anim` serialization. Owner visual smoke of Idle/Attack + Facing Left still recommended.
 
 ### 0.5.0 — Motion Refinement — **planned**
 

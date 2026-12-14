@@ -23,15 +23,20 @@ use purgatory_common::impairment::{
 
 use purgatory_protocol::{
     ALPN_PROTOCOL, ClientControl, HANDSHAKE_TIMEOUT, Hello, InputCommand, PING_INTERVAL,
-    PROTOCOL_VERSION, ReplicationFrame, ServerControl, ServerDatagram, decode_replication_frame,
-    decode_server_control, decode_server_datagram, encode_client_control, encode_client_datagram,
-    encode_frame, peek_frame_len, peek_gameplay_frame_len,
+    PROTOCOL_VERSION, ReplicationFrame, ServerControl, ServerDatagram, decode_server_datagram,
+    encode_client_control, encode_client_datagram, encode_frame,
 };
 
-use super::cert::DevOnlySkipServerVerification;
+use super::auth_client::{AuthEndpoint, AuthFailure};
+use super::cert::ServerTrust;
 use super::config::ClientEndpointConfig;
 use super::failure::{NetworkFailureKind, TransportSymptom};
-use super::state::{ConnectionAttemptId, NetworkCommand, NetworkEvent};
+use super::state::{ConnectionAttemptId, LoginRequest, NetworkCommand, NetworkEvent};
+use super::stream_reader::{
+    ControlRead, SnapshotRead, SnapshotReadError, StreamReader, spawn_control_reader,
+    spawn_replication_reader,
+};
+use purgatory_protocol::HelloCredential;
 
 const CMD_CAP: usize = 8;
 const INPUT_CAP: usize = 128;
@@ -60,6 +65,7 @@ enum RuntimeCommand {
     EnterCharacter {
         attempt_id: ConnectionAttemptId,
         character_id: purgatory_common::CharacterId,
+        channel: u32,
     },
     CreateCharacter {
         attempt_id: ConnectionAttemptId,
@@ -68,7 +74,7 @@ enum RuntimeCommand {
     Connect {
         attempt_id: ConnectionAttemptId,
         epoch: u64,
-        dev_login: String,
+        login: LoginRequest,
     },
 }
 
@@ -90,6 +96,7 @@ enum ClientGameplayMsg {
     DialogueAdvance(u32),
     DialogueChoose(purgatory_protocol::DialogueChoose),
     PortalActivate(purgatory_protocol::WireEntityId),
+    ChangeChannel(u32),
     DevSetChannel(u32),
     DevSetSpeed(Option<u16>),
     DevSetJump(Option<u16>),
@@ -255,6 +262,29 @@ impl EventSink {
                 NetworkEvent::AbilityGrants { attempt_id, event } => {
                     self.trace(&format!("attempt={attempt_id} AbilityGrants {event:?}"));
                 }
+                NetworkEvent::ChannelTransferStarted {
+                    attempt_id,
+                    channel,
+                } => {
+                    self.trace(&format!(
+                        "attempt={attempt_id} ChannelTransfer to={channel}"
+                    ));
+                }
+                NetworkEvent::ChannelChanged {
+                    attempt_id,
+                    channel,
+                    connection_id,
+                } => {
+                    self.trace(&format!(
+                        "attempt={attempt_id} ChannelChanged channel={channel} connection_id={connection_id}"
+                    ));
+                }
+                NetworkEvent::ChannelChangeRejected { attempt_id, reason } => {
+                    self.trace(&format!(
+                        "attempt={attempt_id} ChannelChangeRejected {}",
+                        reason.as_str()
+                    ));
+                }
             }
         }
         if !event.is_lifecycle() {
@@ -418,27 +448,26 @@ impl NetworkHandle {
             NetworkCommand::EnterCharacter {
                 attempt_id,
                 character_id,
+                channel,
             } => self
                 .commands
                 .try_send(RuntimeCommand::EnterCharacter {
                     attempt_id,
                     character_id,
+                    channel,
                 })
                 .is_ok(),
             NetworkCommand::CreateCharacter { attempt_id, name } => self
                 .commands
                 .try_send(RuntimeCommand::CreateCharacter { attempt_id, name })
                 .is_ok(),
-            NetworkCommand::Connect {
-                attempt_id,
-                dev_login,
-            } => {
+            NetworkCommand::Connect { attempt_id, login } => {
                 let epoch = self.control.borrow().disconnect_epoch;
                 self.commands
                     .try_send(RuntimeCommand::Connect {
                         attempt_id,
                         epoch,
-                        dev_login,
+                        login,
                     })
                     .is_ok()
             }
@@ -498,6 +527,10 @@ impl NetworkHandle {
 
     pub fn try_send_portal_activate(&self, target: purgatory_protocol::WireEntityId) -> bool {
         try_enqueue_gameplay(&self.input, ClientGameplayMsg::PortalActivate(target))
+    }
+
+    pub fn try_send_change_channel(&self, channel: u32) -> bool {
+        try_enqueue_gameplay(&self.input, ClientGameplayMsg::ChangeChannel(channel))
     }
 
     pub fn try_send_dev_set_channel(&self, channel: u32) -> bool {
@@ -672,7 +705,28 @@ async fn wait_shutdown(control: &watch::Receiver<Control>) {
 enum AfterSession {
     Idle,
     Shutdown,
+    /// The server sent `TransferTo`: reconnect with the ticket (ADR-0081).
+    Transfer(Box<TransferPlan>),
 }
+
+/// Where a channel change goes and what to enter there.
+struct TransferPlan {
+    channel: u32,
+    target: SessionTarget,
+    character_id: purgatory_common::CharacterId,
+}
+
+/// A session that continues a channel change: no frontend screens, the
+/// same character is entered at once, and any failure is `TransferFailed`.
+#[derive(Clone, Copy)]
+struct TransferMode {
+    channel: u32,
+    character_id: purgatory_common::CharacterId,
+}
+
+/// How long the target channel has to admit the ticket and enter the
+/// character (ADR-0083: the moved lease waits 10 s for its arrival).
+const TRANSFER_ENTRY_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn session_cut(control: &watch::Receiver<Control>, epoch: u64) -> Option<AfterSession> {
     let snapshot = *control.borrow();
@@ -694,13 +748,20 @@ async fn network_loop(
     log_verbose: Arc<AtomicBool>,
     mut impairment: ImpairmentNet,
 ) {
-    let endpoint = match make_endpoint(config.idle_timeout) {
+    let endpoint = match make_endpoint() {
         Ok(ep) => ep,
         Err(err) => {
             eprintln!("PURGATORY client network endpoint failed: {err}");
             return;
         }
     };
+    // ADR-0080: trust anchors for channel and account service certificates.
+    // A bad PURGATORY_TLS_CA_FILE keeps the loop running: every Connect then
+    // ends in `TlsNotConfigured`, so the player sees why (Phase 2 review fix).
+    let trust = ServerTrust::from_env();
+    if let Err(err) = &trust {
+        eprintln!("PURGATORY client TLS trust failed: {err}");
+    }
     loop {
         if control.borrow().shutdown {
             endpoint.close(0u32.into(), b"shutdown");
@@ -717,7 +778,7 @@ async fn network_loop(
                     Some(RuntimeCommand::Connect {
                         attempt_id,
                         epoch,
-                        dev_login,
+                        login,
                     }) => {
                         while let Ok(RuntimeCommand::Connect { .. }) = commands.try_recv() {}
                         drain_inputs(&mut inputs);
@@ -726,19 +787,67 @@ async fn network_loop(
                                 "PURGATORY net verbose attempt={attempt_id} starting connect"
                             );
                         }
-                        let end = run_session(
+                        let resolved = match trust_for_connect(&trust) {
+                            Ok(trust) => resolve_target(&login, &config, trust)
+                                .await
+                                .map(|target| (target, trust)),
+                            Err(failure) => Err(failure),
+                        };
+                        let (target, trust) = match resolved {
+                            Ok(resolved) => resolved,
+                            Err((kind, cause)) => {
+                                events
+                                    .emit(NetworkEvent::Connecting { attempt_id }, &control)
+                                    .await;
+                                events.trace(&format!(
+                                    "attempt={attempt_id} {} cause={cause}",
+                                    kind.debug_label()
+                                ));
+                                events
+                                    .emit(NetworkEvent::Disconnected { attempt_id, kind }, &control)
+                                    .await;
+                                continue;
+                            }
+                        };
+                        let mut end = run_session(
                             &endpoint,
-                            config.server,
+                            trust,
+                            config.idle_timeout,
+                            &target,
                             attempt_id,
                             epoch,
-                            &dev_login,
                             &mut commands,
                             &mut inputs,
                             &events,
                             &mut control,
                             &mut impairment,
+                            None,
                         )
                         .await;
+                        // A channel change reconnects inside the same attempt.
+                        while let AfterSession::Transfer(plan) = end {
+                            drain_inputs(&mut inputs);
+                            impairment.harness.clear_queues();
+                            let plan = *plan;
+                            end = run_session(
+                                &endpoint,
+                                trust,
+                                config.idle_timeout,
+                                &plan.target,
+                                attempt_id,
+                                epoch,
+                                &mut commands,
+                                &mut inputs,
+                                &events,
+                                &mut control,
+                                &mut impairment,
+                                Some(TransferMode {
+                                    channel: plan.channel,
+                                    character_id: plan.character_id,
+                                }),
+                            )
+                            .await;
+                        }
                         drain_inputs(&mut inputs);
                         impairment.harness.clear_queues();
                         impairment.publish_metrics();
@@ -784,23 +893,57 @@ fn drain_inputs(inputs: &mut mpsc::Receiver<ClientGameplayMsg>) {
 #[allow(clippy::too_many_arguments)]
 async fn run_session(
     endpoint: &Endpoint,
-    server: SocketAddr,
+    trust: &ServerTrust,
+    idle: std::time::Duration,
+    target: &SessionTarget,
     attempt_id: ConnectionAttemptId,
     epoch: u64,
-    dev_login: &str,
     commands: &mut mpsc::Receiver<RuntimeCommand>,
     inputs: &mut mpsc::Receiver<ClientGameplayMsg>,
     events: &EventSink,
     control: &mut watch::Receiver<Control>,
     impairment: &mut ImpairmentNet,
+    transfer: Option<TransferMode>,
 ) -> AfterSession {
-    events
-        .emit(NetworkEvent::Connecting { attempt_id }, control)
-        .await;
+    // During a channel change the session is already Connected: only
+    // Disconnected is a legal failure, and it says the change failed.
+    let fail = |kind: NetworkFailureKind| {
+        if transfer.is_some() {
+            NetworkFailureKind::TransferFailed
+        } else {
+            kind
+        }
+    };
+    if transfer.is_none() {
+        events
+            .emit(NetworkEvent::Connecting { attempt_id }, control)
+            .await;
+    }
     if let Some(end) = session_cut(control, epoch) {
         return emit_closed(attempt_id, events, control, end).await;
     }
-    let connecting = match endpoint.connect(server, "localhost") {
+    let client_config = match quic_client_config(trust, target.address, idle) {
+        Ok(config) => config,
+        Err(kind) => {
+            events.trace(&format!(
+                "attempt={attempt_id} {} address={}",
+                kind.debug_label(),
+                target.address
+            ));
+            events
+                .emit(
+                    NetworkEvent::Disconnected {
+                        attempt_id,
+                        kind: fail(kind),
+                    },
+                    control,
+                )
+                .await;
+            return AfterSession::Idle;
+        }
+    };
+    let connecting = match endpoint.connect_with(client_config, target.address, &target.server_name)
+    {
         Ok(c) => c,
         Err(err) => {
             let kind = NetworkFailureKind::from_transport(TransportSymptom::ConnectRefused);
@@ -809,7 +952,13 @@ async fn run_session(
                 kind.debug_label()
             ));
             events
-                .emit(NetworkEvent::Disconnected { attempt_id, kind }, control)
+                .emit(
+                    NetworkEvent::Disconnected {
+                        attempt_id,
+                        kind: fail(kind),
+                    },
+                    control,
+                )
                 .await;
             return AfterSession::Idle;
         }
@@ -829,7 +978,7 @@ async fn run_session(
                     events.emit(
                         NetworkEvent::Disconnected {
                             attempt_id,
-                            kind,
+                            kind: fail(kind),
                         },
                         control,
                     ).await;
@@ -868,18 +1017,59 @@ async fn run_session(
         }
     };
 
-    events
-        .emit(NetworkEvent::Handshaking { attempt_id }, control)
-        .await;
+    if transfer.is_none() {
+        events
+            .emit(NetworkEvent::Handshaking { attempt_id }, control)
+            .await;
+    }
 
     match handshake_and_live(
-        connection, attempt_id, epoch, dev_login, commands, inputs, events, control, impairment,
+        connection,
+        attempt_id,
+        epoch,
+        &target.credential,
+        target.channel,
+        commands,
+        inputs,
+        events,
+        control,
+        impairment,
+        transfer,
     )
     .await
     {
-        Ok(AfterSession::Shutdown) => AfterSession::Shutdown,
-        Ok(AfterSession::Idle) => AfterSession::Idle,
+        Ok(end) => end,
         Err(outcome) => {
+            let outcome = match (transfer, outcome) {
+                (None, outcome) => outcome,
+                (Some(_), NetworkEvent::Rejected { reason, .. }) => {
+                    events.trace(&format!(
+                        "attempt={attempt_id} TransferFailed refused={}",
+                        reason.code
+                    ));
+                    NetworkEvent::Disconnected {
+                        attempt_id,
+                        kind: NetworkFailureKind::TransferFailed,
+                    }
+                }
+                (Some(_), NetworkEvent::Disconnected { kind, .. })
+                    if !matches!(
+                        kind,
+                        NetworkFailureKind::ClientRequestedDisconnect
+                            | NetworkFailureKind::LocalShutdown
+                    ) =>
+                {
+                    events.trace(&format!(
+                        "attempt={attempt_id} TransferFailed cause={}",
+                        kind.debug_label()
+                    ));
+                    NetworkEvent::Disconnected {
+                        attempt_id,
+                        kind: NetworkFailureKind::TransferFailed,
+                    }
+                }
+                (Some(_), outcome) => outcome,
+            };
             events.emit(outcome, control).await;
             AfterSession::Idle
         }
@@ -898,7 +1088,9 @@ async fn emit_closed(
                 attempt_id,
                 kind: match end {
                     AfterSession::Shutdown => NetworkFailureKind::LocalShutdown,
-                    AfterSession::Idle => NetworkFailureKind::ClientRequestedDisconnect,
+                    AfterSession::Idle | AfterSession::Transfer(_) => {
+                        NetworkFailureKind::ClientRequestedDisconnect
+                    }
                 },
             },
             control,
@@ -912,14 +1104,16 @@ async fn handshake_and_live(
     connection: Connection,
     attempt_id: ConnectionAttemptId,
     epoch: u64,
-    dev_login: &str,
+    credential: &HelloCredential,
+    channel: Option<u32>,
     commands: &mut mpsc::Receiver<RuntimeCommand>,
     inputs: &mut mpsc::Receiver<ClientGameplayMsg>,
     events: &EventSink,
     control: &mut watch::Receiver<Control>,
     impairment: &mut ImpairmentNet,
+    transfer: Option<TransferMode>,
 ) -> Result<AfterSession, NetworkEvent> {
-    let (mut send, mut recv) = {
+    let (mut send, recv) = {
         let open_bi = connection.open_bi();
         tokio::pin!(open_bi);
         loop {
@@ -968,17 +1162,18 @@ async fn handshake_and_live(
     let hello = ClientControl::Hello(Hello {
         protocol_version: PROTOCOL_VERSION,
         client_build: format!("purgatory-client-{}", purgatory_common::version()),
-        dev_login: dev_login.to_string(),
+        credential: credential.clone(),
     });
     write_client_control(&mut send, &hello)
         .await
         .map_err(|kind| NetworkEvent::Disconnected { attempt_id, kind })?;
 
+    let mut control_reader = ServerControlReader::spawn(recv, events.verbose());
     let deadline = tokio::time::sleep(HANDSHAKE_TIMEOUT);
     tokio::pin!(deadline);
     let control_msg = loop {
         tokio::select! {
-            msg = read_server_control(&mut recv, events.verbose()) => break msg,
+            msg = control_reader.next() => break msg,
             () = &mut deadline => {
                 connection.close(0u32.into(), b"handshake");
                 events.trace(&format!(
@@ -1024,17 +1219,33 @@ async fn handshake_and_live(
         _ => None,
     };
     let gameplay_ready = matches!(&control_msg, Ok(ServerControl::Welcome(_)));
+    if transfer.is_some() && gameplay_ready {
+        // A ticket always lands on character select first.
+        connection.close(0u32.into(), b"handshake");
+        return Err(NetworkEvent::Disconnected {
+            attempt_id,
+            kind: NetworkFailureKind::UnexpectedMessage,
+        });
+    }
     match control_msg {
+        // A channel change enters its character without the frontend.
+        Ok(ServerControl::FrontendSessionReady(_)) if transfer.is_some() => {}
         Ok(ServerControl::FrontendSessionReady(ready)) => {
             events
                 .emit(
-                    NetworkEvent::FrontendSessionReady { attempt_id, ready },
+                    NetworkEvent::FrontendSessionReady {
+                        attempt_id,
+                        ready,
+                        channel,
+                    },
                     control,
                 )
                 .await;
         }
         Ok(ServerControl::EnterCharacterRejected(_))
-        | Ok(ServerControl::CreateCharacterResult(_)) => {
+        | Ok(ServerControl::CreateCharacterResult(_))
+        | Ok(ServerControl::TransferTo(_))
+        | Ok(ServerControl::ChangeChannelRejected(_)) => {
             return Err(NetworkEvent::Disconnected {
                 attempt_id,
                 kind: NetworkFailureKind::UnexpectedMessage,
@@ -1048,6 +1259,7 @@ async fn handshake_and_live(
                         connection_id: welcome.connection_id,
                         protocol_version: welcome.protocol_version,
                         server_tick_rate: welcome.server_tick_rate,
+                        channel,
                     },
                     control,
                 )
@@ -1133,7 +1345,7 @@ async fn handshake_and_live(
     live_loop(
         connection,
         send,
-        recv,
+        control_reader,
         attempt_id,
         epoch,
         commands,
@@ -1143,6 +1355,7 @@ async fn handshake_and_live(
         impairment,
         gameplay_ready,
         session_id.expect("accepted session identity"),
+        transfer,
     )
     .await
 }
@@ -1169,6 +1382,9 @@ fn controls_for_msg(msg: ClientGameplayMsg) -> (ClientControl, Option<ClientCont
         ClientGameplayMsg::DialogueChoose(request) => ClientControl::DialogueChoose(request),
         ClientGameplayMsg::PortalActivate(target) => {
             ClientControl::PortalActivate(purgatory_protocol::PortalActivate { target })
+        }
+        ClientGameplayMsg::ChangeChannel(channel) => {
+            ClientControl::ChangeChannel(purgatory_protocol::ChangeChannel { channel })
         }
         ClientGameplayMsg::DevSetChannel(channel) => {
             ClientControl::DevSetChannel(purgatory_protocol::DevSetChannel { channel })
@@ -1247,7 +1463,7 @@ async fn drain_due_snapshots(events: &EventSink, impairment: &mut ImpairmentNet)
 async fn live_loop(
     connection: Connection,
     mut send: SendStream,
-    mut recv: RecvStream,
+    mut control_reader: ServerControlReader,
     attempt_id: ConnectionAttemptId,
     epoch: u64,
     commands: &mut mpsc::Receiver<RuntimeCommand>,
@@ -1257,14 +1473,33 @@ async fn live_loop(
     impairment: &mut ImpairmentNet,
     mut gameplay_ready: bool,
     session_id: purgatory_protocol::ConnectionId,
+    transfer: Option<TransferMode>,
 ) -> Result<AfterSession, NetworkEvent> {
     let mut ping = tokio::time::interval(PING_INTERVAL);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut nonce: u64 = 1;
     let mut outstanding: VecDeque<(u64, Instant)> = VecDeque::new();
-    let mut snap_recv: Option<RecvStream> = None;
+    let mut snap_reader: Option<ReplicationReader> = None;
     let mut uni_accepted = false;
     let mut entering = false;
+    // The character this session entered, for a later channel change.
+    let mut entered: Option<purgatory_common::CharacterId> = None;
+    // A channel change enters at once and must finish in time.
+    let mut transfer_deadline = None;
+    if let Some(mode) = transfer {
+        write_client_control(
+            &mut send,
+            &ClientControl::EnterCharacter {
+                character_id: mode.character_id,
+                channel: mode.channel,
+            },
+        )
+        .await
+        .map_err(|kind| NetworkEvent::Disconnected { attempt_id, kind })?;
+        entering = true;
+        entered = Some(mode.character_id);
+        transfer_deadline = Some(tokio::time::Instant::now() + TRANSFER_ENTRY_TIMEOUT);
+    }
 
     loop {
         impairment.sync_control();
@@ -1288,11 +1523,23 @@ async fn live_loop(
             biased;
             cmd = commands.recv() => {
                 match cmd {
-                    Some(RuntimeCommand::EnterCharacter { attempt_id: owner, character_id }) => {
+                    Some(RuntimeCommand::EnterCharacter {
+                        attempt_id: owner,
+                        character_id,
+                        channel,
+                    }) => {
                         if owner == attempt_id && !gameplay_ready && !entering {
-                            write_client_control(&mut send, &ClientControl::EnterCharacter { character_id }).await
+                            write_client_control(
+                                &mut send,
+                                &ClientControl::EnterCharacter {
+                                    character_id,
+                                    channel,
+                                },
+                            )
+                            .await
                                 .map_err(|kind| NetworkEvent::Disconnected { attempt_id, kind })?;
                             entering = true;
+                            entered = Some(character_id);
                         }
                     }
                     Some(RuntimeCommand::CreateCharacter { attempt_id: owner, name }) => {
@@ -1376,7 +1623,7 @@ async fn live_loop(
                     }
                 }
             }
-            control_msg = read_server_control(&mut recv, events.verbose()) => {
+            control_msg = control_reader.next() => {
                 match control_msg {
                     Ok(ServerControl::Disconnect(reason)) => {
                         connection.close(reason.code.as_u8().into(), reason.code.as_str().as_bytes());
@@ -1392,13 +1639,62 @@ async fn live_loop(
                         && welcome.connection_id == session_id && welcome.protocol_version == PROTOCOL_VERSION => {
                         entering = false;
                         gameplay_ready = true;
-                        events.emit(NetworkEvent::GameplayReady { attempt_id }, control).await;
+                        match transfer {
+                            Some(mode) => {
+                                transfer_deadline = None;
+                                events.emit(NetworkEvent::ChannelChanged {
+                                    attempt_id,
+                                    channel: mode.channel,
+                                    connection_id: welcome.connection_id,
+                                }, control).await;
+                            }
+                            None => {
+                                events.emit(NetworkEvent::GameplayReady { attempt_id }, control).await;
+                            }
+                        }
+                    }
+                    Ok(ServerControl::TransferTo(to)) if gameplay_ready => {
+                        let Some(character_id) = entered else {
+                            return Err(NetworkEvent::Disconnected {
+                                attempt_id,
+                                kind: NetworkFailureKind::UnexpectedMessage,
+                            });
+                        };
+                        connection.close(0u32.into(), b"transfer");
+                        let address = tokio::net::lookup_host(to.address.as_str())
+                            .await
+                            .ok()
+                            .and_then(|mut found| found.next());
+                        let Some(address) = address else {
+                            events.trace(&format!(
+                                "attempt={attempt_id} TransferFailed unresolved channel address"
+                            ));
+                            return Err(NetworkEvent::Disconnected {
+                                attempt_id,
+                                kind: NetworkFailureKind::TransferFailed,
+                            });
+                        };
+                        events.emit(NetworkEvent::ChannelTransferStarted { attempt_id, channel: to.channel }, control).await;
+                        return Ok(AfterSession::Transfer(Box::new(TransferPlan {
+                            channel: to.channel,
+                            target: SessionTarget {
+                                channel: Some(to.channel),
+                                address,
+                                server_name: to.server_name,
+                                credential: HelloCredential::TransferTicket(to.ticket),
+                            },
+                            character_id,
+                        })));
+                    }
+                    Ok(ServerControl::ChangeChannelRejected(reason)) if gameplay_ready => {
+                        events.emit(NetworkEvent::ChannelChangeRejected { attempt_id, reason }, control).await;
                     }
                     Ok(ServerControl::EnterCharacterRejected(reason)) if entering && !gameplay_ready => {
                         entering = false;
                         events.emit(NetworkEvent::CharacterEnterRejected { attempt_id, reason }, control).await;
                     }
-                    Ok(ServerControl::EnterCharacterRejected(_)) | Ok(ServerControl::FrontendSessionReady(_)) | Ok(ServerControl::Welcome(_)) => {
+                    Ok(ServerControl::EnterCharacterRejected(_)) | Ok(ServerControl::FrontendSessionReady(_)) | Ok(ServerControl::Welcome(_))
+                    | Ok(ServerControl::TransferTo(_)) | Ok(ServerControl::ChangeChannelRejected(_)) => {
                         return Err(NetworkEvent::Disconnected {
                             attempt_id,
                             kind: NetworkFailureKind::UnexpectedMessage,
@@ -1478,6 +1774,18 @@ async fn live_loop(
                     }
                 }
             }
+            _ = async {
+                match transfer_deadline {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                connection.close(0u32.into(), b"transfer timeout");
+                return Err(NetworkEvent::Disconnected {
+                    attempt_id,
+                    kind: NetworkFailureKind::TransferFailed,
+                });
+            }
             _ = ping.tick() => {
                 let id = nonce;
                 nonce = nonce.wrapping_add(1);
@@ -1493,7 +1801,7 @@ async fn live_loop(
                 match uni {
                     Ok(stream) => {
                         // A second replication uni in one session is protocol-illegal.
-                        snap_recv = Some(stream);
+                        snap_reader = Some(ReplicationReader::spawn(stream, events.verbose()));
                         uni_accepted = true;
                     }
                     Err(err) => {
@@ -1505,10 +1813,10 @@ async fn live_loop(
                 }
             }
             snap = async {
-                if let Some(stream) = snap_recv.as_mut() {
-                    read_replication_frame(stream, events.verbose()).await
+                if let Some(reader) = snap_reader.as_mut() {
+                    reader.next().await
                 } else {
-                    std::future::pending::<Result<ReplicationFrame, SnapshotReadError>>().await
+                    std::future::pending::<SnapshotRead>().await
                 }
             } => {
                 match snap {
@@ -1575,7 +1883,10 @@ async fn apply_pong(
         .await;
 }
 
-fn classify_connection_error(err: quinn::ConnectionError, verbose: bool) -> NetworkFailureKind {
+pub(super) fn classify_connection_error(
+    err: quinn::ConnectionError,
+    verbose: bool,
+) -> NetworkFailureKind {
     let symptom = match &err {
         quinn::ConnectionError::TimedOut => TransportSymptom::TimedOut,
         quinn::ConnectionError::ApplicationClosed(close) => {
@@ -1599,41 +1910,114 @@ fn classify_connection_error(err: quinn::ConnectionError, verbose: bool) -> Netw
     kind
 }
 
-fn classify_read_exact(err: quinn::ReadExactError, verbose: bool) -> NetworkFailureKind {
-    match err {
-        quinn::ReadExactError::FinishedEarly(_) => NetworkFailureKind::TransportLost,
-        quinn::ReadExactError::ReadError(quinn::ReadError::ConnectionLost(lost)) => {
-            classify_connection_error(lost, verbose)
-        }
-        quinn::ReadExactError::ReadError(_) => NetworkFailureKind::TransportLost,
-    }
-}
-
 fn apply_idle_timeout(transport: &mut TransportConfig, idle: std::time::Duration) {
     if let Ok(timeout) = idle.try_into() {
         transport.max_idle_timeout(Some(timeout));
     }
 }
 
-fn make_endpoint(idle: std::time::Duration) -> Result<Endpoint, String> {
-    let mut tls = rustls::ClientConfig::builder()
-        .dangerous()
-        .with_custom_certificate_verifier(DevOnlySkipServerVerification::new())
-        .with_no_client_auth();
+/// Where one session connects and what its `Hello` carries.
+struct SessionTarget {
+    /// Channel id, when the login or the transfer named one.
+    channel: Option<u32>,
+    address: SocketAddr,
+    /// TLS server name verified against the certificate.
+    server_name: String,
+    credential: HelloCredential,
+}
+
+/// The trust anchors to connect with, or why there are none: a CA file that
+/// was named but could not be loaded fails each attempt visibly instead of
+/// falling back to anything.
+fn trust_for_connect(
+    trust: &Result<ServerTrust, String>,
+) -> Result<&ServerTrust, (NetworkFailureKind, String)> {
+    trust.as_ref().map_err(|err| {
+        (
+            NetworkFailureKind::TlsNotConfigured,
+            format!("PURGATORY_TLS_CA_FILE: {err}"),
+        )
+    })
+}
+
+/// Turn a login request into a channel target. An account login signs in to
+/// the account service first and takes its first listed channel.
+async fn resolve_target(
+    login: &LoginRequest,
+    config: &ClientEndpointConfig,
+    trust: &ServerTrust,
+) -> Result<SessionTarget, (NetworkFailureKind, String)> {
+    match login {
+        LoginRequest::Dev(name) => Ok(SessionTarget {
+            channel: None,
+            address: config.server,
+            server_name: "localhost".into(),
+            credential: HelloCredential::DevLogin(name.clone()),
+        }),
+        LoginRequest::Account {
+            username,
+            password,
+            register,
+        } => {
+            let auth = AuthEndpoint::from_env()
+                .map_err(|err| (NetworkFailureKind::AuthUnavailable, err))?;
+            let signed = super::auth_client::sign_in(&auth, trust, username, password, *register)
+                .await
+                .map_err(|failure| match failure {
+                    AuthFailure::Rejected(code) => (NetworkFailureKind::LoginRejected, code),
+                    AuthFailure::Unavailable(why) => (NetworkFailureKind::AuthUnavailable, why),
+                    AuthFailure::Untrusted => (
+                        NetworkFailureKind::TlsNotConfigured,
+                        "account service".into(),
+                    ),
+                })?;
+            let channel = signed.channels.first().ok_or((
+                NetworkFailureKind::AuthUnavailable,
+                "no channel listed".to_string(),
+            ))?;
+            let address = super::auth_client::resolve_channel(channel)
+                .await
+                .ok_or((NetworkFailureKind::ConnectFailed, channel.address.clone()))?;
+            println!(
+                "PURGATORY signed in; entering channel \"{}\"",
+                channel.name.escape_debug()
+            );
+            Ok(SessionTarget {
+                channel: Some(channel.id),
+                address,
+                server_name: channel.server_name.clone(),
+                credential: HelloCredential::SessionToken(signed.session_token.into_bytes()),
+            })
+        }
+    }
+}
+
+/// QUIC client configuration for `address`, verified per [`ServerTrust`].
+fn quic_client_config(
+    trust: &ServerTrust,
+    address: SocketAddr,
+    idle: std::time::Duration,
+) -> Result<ClientConfig, NetworkFailureKind> {
+    let mut tls = trust
+        .client_config(address.ip())
+        .map_err(|_| NetworkFailureKind::TlsNotConfigured)?;
     tls.alpn_protocols = vec![ALPN_PROTOCOL.to_vec()];
-    let mut client = ClientConfig::new(Arc::new(
-        QuicClientConfig::try_from(tls).map_err(|err| format!("quic client tls: {err}"))?,
-    ));
+    let quic =
+        QuicClientConfig::try_from(tls).map_err(|_| NetworkFailureKind::InternalNetworkError)?;
+    let mut client = ClientConfig::new(Arc::new(quic));
     let mut transport = TransportConfig::default();
     transport.datagram_receive_buffer_size(Some(4096));
     transport.datagram_send_buffer_size(4096);
     transport.max_concurrent_uni_streams(VarInt::from_u32(1));
     apply_idle_timeout(&mut transport, idle);
     client.transport_config(Arc::new(transport));
-    let mut endpoint = Endpoint::client(SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)))
-        .map_err(|err| format!("client bind: {err}"))?;
-    endpoint.set_default_client_config(client);
-    Ok(endpoint)
+    Ok(client)
+}
+
+fn make_endpoint() -> Result<Endpoint, String> {
+    // Any local IPv4 address, so a channel on another host is reachable.
+    Endpoint::client(SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0)))
+        .map_err(|err| format!("client bind: {err}"))
 }
 
 async fn write_client_control(
@@ -1648,52 +2032,37 @@ async fn write_client_control(
         .map_err(|_| NetworkFailureKind::TransportLost)
 }
 
-async fn read_server_control(
-    recv: &mut RecvStream,
-    verbose: bool,
-) -> Result<ServerControl, NetworkFailureKind> {
-    let mut prefix = [0u8; 4];
-    recv.read_exact(&mut prefix)
-        .await
-        .map_err(|err| classify_read_exact(err, verbose))?;
-    let len = peek_frame_len(&prefix).map_err(|_| NetworkFailureKind::MalformedMessage)?;
-    let mut payload = vec![0u8; len as usize];
-    recv.read_exact(&mut payload)
-        .await
-        .map_err(|err| classify_read_exact(err, verbose))?;
-    decode_server_control(&payload).map_err(|_| NetworkFailureKind::MalformedMessage)
+/// Cancel-safe framing (Phase 0, B1; ADR-0085). Quinn's `read_exact` loses the
+/// bytes it already consumed when its future is dropped, and every session
+/// loop here is a `select!`. Each stream therefore gets one reader task (see
+/// [`super::stream_reader`]) that is the only code awaiting `read_exact`; the
+/// loops select on the cancel-safe receiver. The task is aborted when the
+/// reader is dropped.
+type ServerControlReader = StreamReader<ControlRead>;
+type ReplicationReader = StreamReader<SnapshotRead>;
+
+impl ServerControlReader {
+    fn spawn(recv: RecvStream, verbose: bool) -> Self {
+        spawn_control_reader(recv, verbose)
+    }
+
+    /// Cancel-safe. A reader that ended without reporting reads as lost.
+    async fn next(&mut self) -> ControlRead {
+        self.recv()
+            .await
+            .unwrap_or(Err(NetworkFailureKind::TransportLost))
+    }
 }
 
-enum SnapshotReadError {
-    Closed,
-    Malformed,
-    FramingBroken,
-    Disconnected(NetworkFailureKind),
-}
+impl ReplicationReader {
+    fn spawn(recv: RecvStream, verbose: bool) -> Self {
+        spawn_replication_reader(recv, verbose)
+    }
 
-async fn read_replication_frame(
-    recv: &mut RecvStream,
-    verbose: bool,
-) -> Result<ReplicationFrame, SnapshotReadError> {
-    let mut prefix = [0u8; 4];
-    recv.read_exact(&mut prefix)
-        .await
-        .map_err(|err| match classify_read_exact(err, verbose) {
-            NetworkFailureKind::TransportLost => SnapshotReadError::Closed,
-            kind => SnapshotReadError::Disconnected(kind),
-        })?;
-    let len = match peek_gameplay_frame_len(&prefix) {
-        Ok(len) => len,
-        Err(_) => return Err(SnapshotReadError::FramingBroken),
-    };
-    let mut payload = vec![0u8; len as usize];
-    recv.read_exact(&mut payload)
-        .await
-        .map_err(|err| match classify_read_exact(err, verbose) {
-            NetworkFailureKind::TransportLost => SnapshotReadError::Closed,
-            kind => SnapshotReadError::Disconnected(kind),
-        })?;
-    decode_replication_frame(&payload).map_err(|_| SnapshotReadError::Malformed)
+    /// Cancel-safe. A reader that ended without reporting reads as closed.
+    async fn next(&mut self) -> SnapshotRead {
+        self.recv().await.unwrap_or(Err(SnapshotReadError::Closed))
+    }
 }
 
 #[cfg(test)]
@@ -1702,6 +2071,7 @@ mod tests {
     use std::time::Duration;
 
     use crate::replica::{FrameDecision, ReplicatedWorld};
+    use purgatory_protocol::peek_frame_len;
     use purgatory_protocol::{
         ConnectionId, PlatformSupportId, ReplicatedKind, ReplicationFrame, ReplicationRecord,
         SnapshotEntity, Welcome, WireEntityId, encode_gameplay_frame, encode_replication_frame,
@@ -1710,6 +2080,18 @@ mod tests {
 
     fn attempt() -> ConnectionAttemptId {
         ConnectionAttemptId::from_raw(1)
+    }
+
+    #[test]
+    fn a_bad_ca_file_fails_each_connect_as_tls_not_configured() {
+        let missing = ServerTrust::from_ca_file("/nonexistent/purgatory-ca.pem");
+        let Err((kind, cause)) = trust_for_connect(&missing) else {
+            panic!("a missing CA file is not trust");
+        };
+        assert_eq!(kind, NetworkFailureKind::TlsNotConfigured);
+        assert!(cause.starts_with("PURGATORY_TLS_CA_FILE: "), "{cause}");
+        let none: Result<ServerTrust, String> = Ok(ServerTrust::none());
+        assert!(trust_for_connect(&none).is_ok());
     }
 
     fn axis_cmd(seq: u32, axis: purgatory_protocol::MoveAxis, down_held: bool) -> InputCommand {
@@ -1885,6 +2267,7 @@ mod tests {
                     connection_id: ConnectionId::from_raw(3),
                     protocol_version: PROTOCOL_VERSION,
                     server_tick_rate: 30,
+                    channel: None,
                 },
                 &rx,
             )
@@ -1980,7 +2363,7 @@ mod tests {
             let handle = NetworkHandle::start(closed_port_config()).expect("start");
             assert!(handle.try_send(NetworkCommand::Connect {
                 attempt_id: ConnectionAttemptId::from_raw(round as u64 + 1),
-                dev_login: "dev.local".into(),
+                login: LoginRequest::Dev("dev.local".into()),
             }));
             if delay_ms > 0 {
                 std::thread::sleep(Duration::from_millis(delay_ms));
@@ -2000,7 +2383,7 @@ mod tests {
             let handle = NetworkHandle::start(closed_port_config()).expect("start");
             assert!(handle.try_send(NetworkCommand::Connect {
                 attempt_id: ConnectionAttemptId::from_raw(round + 1),
-                dev_login: "dev.local".into(),
+                login: LoginRequest::Dev("dev.local".into()),
             }));
             // Repeated Disconnect and Shutdown in both orders must be harmless.
             for _ in 0..4 {
@@ -2023,13 +2406,13 @@ mod tests {
         let mut handle = NetworkHandle::start(closed_port_config()).expect("start");
         assert!(handle.try_send(NetworkCommand::Connect {
             attempt_id: ConnectionAttemptId::from_raw(1),
-            dev_login: "dev.local".into(),
+            login: LoginRequest::Dev("dev.local".into()),
         }));
         let mut accepted = 0;
         for i in 0..64 {
             if handle.try_send(NetworkCommand::Connect {
                 attempt_id: ConnectionAttemptId::from_raw(i + 2),
-                dev_login: "dev.local".into(),
+                login: LoginRequest::Dev("dev.local".into()),
             }) {
                 accepted += 1;
             }
@@ -2196,7 +2579,7 @@ mod tests {
         let attempt = ConnectionAttemptId::from_raw(round + 1);
         assert!(handle.try_send(NetworkCommand::Connect {
             attempt_id: attempt,
-            dev_login: "dev.local".into(),
+            login: LoginRequest::Dev("dev.local".into()),
         }));
 
         let mut saw_handshaking = false;
@@ -2271,7 +2654,7 @@ mod tests {
         .expect("start");
         assert!(handle.try_send(NetworkCommand::Connect {
             attempt_id: ConnectionAttemptId::from_raw(1),
-            dev_login: "dev.local".into(),
+            login: LoginRequest::Dev("dev.local".into()),
         }));
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -2288,7 +2671,7 @@ mod tests {
         for i in 0..32 {
             let _ = handle.try_send(NetworkCommand::Connect {
                 attempt_id: ConnectionAttemptId::from_raw(i + 1),
-                dev_login: "dev.local".into(),
+                login: LoginRequest::Dev("dev.local".into()),
             });
         }
         assert!(handle.try_send(NetworkCommand::Shutdown));
@@ -2310,7 +2693,7 @@ mod tests {
         .expect("start");
         assert!(handle.try_send(NetworkCommand::Connect {
             attempt_id: ConnectionAttemptId::from_raw(1),
-            dev_login: "dev.local".into(),
+            login: LoginRequest::Dev("dev.local".into()),
         }));
         std::thread::sleep(Duration::from_millis(20));
         assert!(handle.try_send(NetworkCommand::Disconnect));
@@ -2385,6 +2768,9 @@ mod tests {
         Delayed,
         TwoFrames,
         CloseConnection,
+        /// Phase 0 (B1): drip two replication frames and one control frame in
+        /// small pieces, with a server datagram after every piece.
+        Drip,
     }
 
     /// QUIC listener that completes Hello → Welcome, then follows a scripted
@@ -2602,7 +2988,8 @@ mod tests {
                 assert_eq!(
                     purgatory_protocol::decode_client_control(&bytes).unwrap(),
                     ClientControl::EnterCharacter {
-                        character_id: purgatory_common::CharacterId::from_raw(73)
+                        character_id: purgatory_common::CharacterId::from_raw(73),
+                        channel: 1,
                     }
                 );
                 assert!(write_welcome_frame(&mut send).await);
@@ -2647,9 +3034,74 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 connection.close(0u32.into(), b"test close");
             }
+            UniAfterWelcome::Drip => {
+                drip_frames_between_datagrams(&connection, &mut send).await;
+            }
         }
         let _ = connection.closed().await;
         drop(send);
+    }
+
+    /// Splits one encoded frame into writes: each of the first `DRIP_BYTES`
+    /// bytes alone (the length prefix and the start of the payload, where a
+    /// cancelled `read_exact` used to lose data), then the rest in two halves
+    /// so a boundary inside the payload is covered too.
+    fn drip_chunks(frame: &[u8]) -> Vec<Vec<u8>> {
+        const DRIP_BYTES: usize = 8;
+        let head = frame.len().min(DRIP_BYTES);
+        let mut chunks: Vec<Vec<u8>> = frame[..head].iter().map(|byte| vec![*byte]).collect();
+        let (first, second) = frame[head..].split_at((frame.len() - head) / 2);
+        for half in [first, second] {
+            if !half.is_empty() {
+                chunks.push(half.to_vec());
+            }
+        }
+        chunks
+    }
+
+    /// Writes the replication and control frames in small pieces and sends an
+    /// unsolicited Pong datagram after each piece. The client's datagram
+    /// branch is ahead of both stream branches in its biased `select!`, so
+    /// before the reader tasks it cancelled the in-flight `read_exact` and
+    /// lost bytes. One sleep per step keeps the run short even where timers
+    /// are coarse (Windows rounds a 2 ms sleep up to about 15 ms).
+    async fn drip_frames_between_datagrams(connection: &Connection, send: &mut SendStream) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let Ok(mut uni) = connection.open_uni().await else {
+            return;
+        };
+        let mut snapshot_chunks = Vec::new();
+        for frame in [sample_replication_frame(), sample_followup_update()] {
+            let payload = encode_replication_frame(&frame).unwrap();
+            snapshot_chunks.extend(drip_chunks(&encode_gameplay_frame(&payload).unwrap()));
+        }
+        let created = ServerControl::CreateCharacterResult(
+            purgatory_protocol::CreateCharacterResult::Rejected(
+                purgatory_protocol::CharacterCreateRejection::StorageFailure,
+            ),
+        );
+        let control_chunks =
+            drip_chunks(&encode_frame(&encode_server_control(&created).unwrap()).unwrap());
+        let steps = snapshot_chunks.len().max(control_chunks.len());
+        for (nonce, step) in (1_000u64..).zip(0..steps) {
+            if let Some(chunk) = snapshot_chunks.get(step)
+                && uni.write_all(chunk).await.is_err()
+            {
+                return;
+            }
+            if let Some(chunk) = control_chunks.get(step)
+                && send.write_all(chunk).await.is_err()
+            {
+                return;
+            }
+            let pong = purgatory_protocol::encode_server_datagram(ServerDatagram::Pong { nonce });
+            if let Ok(pong) = pong {
+                let _ = connection.send_datagram(pong.into());
+            }
+            tokio::time::sleep(Duration::from_millis(3)).await;
+        }
+        let _ = connection.closed().await;
+        drop(uni);
     }
 
     fn connect_scripted(mode: UniAfterWelcome) -> (SnapshotScriptServer, NetworkHandle) {
@@ -2661,7 +3113,7 @@ mod tests {
         .expect("start");
         assert!(handle.try_send(NetworkCommand::Connect {
             attempt_id: ConnectionAttemptId::from_raw(1),
-            dev_login: "dev.local".into(),
+            login: LoginRequest::Dev("dev.local".into()),
         }));
         (server, handle)
     }
@@ -2769,6 +3221,50 @@ mod tests {
     }
 
     #[test]
+    fn dripped_frames_survive_datagrams_between_pieces() {
+        let (mut server, mut handle) = connect_scripted(UniAfterWelcome::Drip);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut connected = false;
+        let mut created = false;
+        let mut disconnected = None;
+        let mut frames = Vec::new();
+        while Instant::now() < deadline && !(created && frames.len() >= 2) {
+            handle.poll(|event| match event {
+                NetworkEvent::Connected { .. } => connected = true,
+                NetworkEvent::CharacterCreateResult { result, .. } => {
+                    assert!(matches!(
+                        result,
+                        purgatory_protocol::CreateCharacterResult::Rejected(
+                            purgatory_protocol::CharacterCreateRejection::StorageFailure
+                        )
+                    ));
+                    created = true;
+                }
+                NetworkEvent::Disconnected { kind, .. } => disconnected = Some(kind),
+                _ => {}
+            });
+            frames.extend(handle.poll_frames());
+            assert!(
+                disconnected.is_none(),
+                "dripped frames misframed the stream: {disconnected:?}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(connected, "Welcome must emit Connected");
+        assert!(created, "dripped control frame must decode intact");
+        assert_eq!(frames.len(), 2, "both dripped replication frames decode");
+        let mut replica = ReplicatedWorld::new();
+        for frame in frames {
+            assert!(matches!(
+                replica.apply_frame(frame),
+                FrameDecision::Applied { .. }
+            ));
+        }
+        join_on_drop(handle, Duration::from_secs(5), "dripped-frame session");
+        server.stop();
+    }
+
+    #[test]
     fn live_loop_survives_disconnect_between_welcome_and_uni() {
         let (mut server, mut handle) = connect_scripted(UniAfterWelcome::CloseConnection);
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -2832,6 +3328,7 @@ mod tests {
                     NetworkEvent::FrontendSessionReady {
                         attempt_id,
                         ready: session,
+                        ..
                     } => {
                         assert!(session.roster.is_empty());
                         ready = true;
@@ -2883,7 +3380,8 @@ mod tests {
                     NetworkEvent::CharacterCreateResult { attempt_id, .. } => {
                         assert!(handle.try_send(NetworkCommand::EnterCharacter {
                             attempt_id: *attempt_id,
-                            character_id: purgatory_common::CharacterId::from_raw(73)
+                            character_id: purgatory_common::CharacterId::from_raw(73),
+                            channel: 1,
                         }));
                     }
                     NetworkEvent::GameplayReady { attempt_id } => {

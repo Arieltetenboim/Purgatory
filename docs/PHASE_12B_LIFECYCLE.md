@@ -21,18 +21,21 @@ The durations match. The identifiers do not. A character lease and a channel gen
 
 Outage recovery (same process, matching `holder_process_id`, process-local `PendingHandoff`) may reclaim a live lease after wall-clock expiry and settle. Crash recovery is operator-only (`PURGATORY_CRASH_RECOVERY_TOKEN` + expected holder fence) and mints settlement-only `recovering` authority; ordinary login, ownership, and lease expiry never authorize it. See ADR-0075 and [`PHASE_12_C7R_COOLDOWN_CONTINUITY.md`](PHASE_12_C7R_COOLDOWN_CONTINUITY.md).
 
-Same-process reconnect:
+Same-process reconnect (current order, ADR-0076; before 2026-12-11 the old binding left `World` before the save):
 
-1. Remove the character from `World` first. Pending durable work blocks this and blocks detach.
-2. Await the save under the old generation. A failed save does not take a new generation.
-3. `supersede` checks that generation and loads the owned restore in the same transaction.
-4. Only then spawn the new session.
+1. Freeze the old binding (`freeze_for_reconnect`). Pending durable work blocks this and blocks detach. The binding stays in `World` with player control and new durable commands stopped, and its handoff snapshot is taken.
+2. Await the save under the old generation.
+3. `complete_reconnect_stop`. After a failed save the old binding thaws and keeps playing, and no new generation is taken. After a committed save the old connection is sent `Disconnect(AlreadyConnected)` and the binding leaves `World` without a second save; if the old connection's queue is full, the notice is delivered by a spawned task, and a connection still in the session table 5 s later is closed from outside.
+4. `supersede` checks that generation and loads the owned restore in the same transaction.
+5. Only then spawn the new session.
+
+If `supersede` fails after step 3, the character is saved but in no session; the new connection is refused and the next login succeeds once the old generation's lease expires. If the connecting task is gone before the owner answers step 1, the owner thaws the old binding itself. If the task is dropped after it read that answer but before step 3 is delivered, a drop guard (`ReconnectThaw` in `handshake.rs`) queues `CompleteReconnectStop { saved: false }`, so the old binding thaws instead of staying frozen until its connection ends. A handoff save that did commit before the drop is not adopted by the thawed binding (it keeps its older revision, so its next save may be refused as stale); this is accepted over leaving the character frozen (see "Merge of fix/review-2026-12-11" in [`MMO_OVERHAUL_PROGRESS.md`](MMO_OVERHAUL_PROGRESS.md)).
 
 A second process cannot perform step 1. Its `admit` stays held until the holder releases the lease or the lease expires. Two database rejections are not treated as two inactive copies: the new session does not become active while the old lease is live.
 
 A different character requires confirmed release after pending commands settle. If the holder crashed, the switch is allowed after expiry. An unexpired lease for another character is not silently replaced.
 
-On renewal failure, or any other loss of lease authority, the session stops accepting gameplay input. A save is not reported successful. `SaveHandoff::Accepted` is only a queue handoff. Logout awaits the save before release. Shutdown returns `Drained`, `TimedOut`, or `WorkerClosed` and does not describe a queued snapshot as saved.
+On renewal failure, or any other loss of lease authority, the session stops accepting gameplay input. A save is not reported successful. `SaveHandoff::Accepted` is only a queue handoff. Logout awaits the save before release. A logout that meets a pending durable command waits up to 20 s (`LOGOUT_PENDING_WAIT`, `finish_logout_within`) for it to settle, then saves under the lease and releases it; if the wait runs out it falls back to the deferred detach and the lease expires (ADR-0076). A logout that arrives while the binding is frozen for a reconnect is applied after the thaw. Shutdown returns `Drained`, `TimedOut`, or `WorkerClosed` and does not describe a queued snapshot as saved.
 
 The holding process also keeps a local monotonic deadline. It is the instant the admit, supersede, claim, or renewal request was sent, plus the 60-second policy expiry. Time spent queued before the reply counts against that expiry. If the reply arrives at or after the deadline, gameplay is not entered and a late channel claim refuses to start. The renewal task stops gameplay, or channel admission, when that deadline passes even if the persistence worker has not answered. The database clock is still what another process sees. A renewal that the worker has already started can still commit after the local stop; this process has already stopped accepting input, and the other process can admit only once that database row expires.
 
@@ -96,6 +99,11 @@ Gameplay tests, without a database:
 
 - `pending_durable_blocks_detach_and_same_character_reconnect`
 - `same_process_reconnect_removes_the_old_entity_before_the_new_enter`
+- `reconnect_freeze_keeps_the_character_until_the_save_settles`
+- `logout_during_a_failed_reconnect_save_still_detaches`
+- `logout_with_pending_durable_hands_back_the_snapshot_after_settle`
+- `held_reconnect_with_a_full_old_queue_delivers_the_close_last`, `held_reconnect_force_closes_an_old_connection_that_never_drains` (connection level, `handshake.rs`), `a_reconnect_task_dropped_after_the_freeze_reply_thaws_the_old_session` (the drop guard, `handshake.rs`), `a_dropped_freeze_reply_thaws_the_old_session` (owner side, `gameplay.rs`)
+- `postgres_12c_logout_after_a_pending_drop_releases_the_lease` (PostgreSQL, `--ignored`)
 - `committed_revision_is_visible_on_the_next_snapshot`
 - `lost_authority_rejects_gameplay_input`
 - `stalled_lease_renewal_stops_gameplay_before_another_world_takes_input`

@@ -5,6 +5,7 @@
 //! Creating, resetting, and provisioning development users are separate
 //! administration operations. Game character state is not written to files.
 
+pub mod accounts;
 mod admin;
 mod character;
 mod domain;
@@ -35,9 +36,11 @@ pub use domain::{
 pub use error::{CreateCharacterRejection, PersistError};
 pub use identity::{CharacterRosterEntry, MAX_ROSTER_SIZE};
 pub use lifecycle::{
-    Admission, CHANNEL_GENERATION_EXPIRY, CHANNEL_GENERATION_RENEWAL, CHARACTER_LEASE_EXPIRY,
-    CHARACTER_LEASE_RENEWAL, ChannelClaim, ContinuityState, CrashRecoveryRequest, LeaseAuthority,
-    LeaseBarrier, OwnedRestore, RecoveryAuthority, UnresolvedLease, new_server_process_id,
+    Admission, AutoSettledOrphan, CHANNEL_GENERATION_EXPIRY, CHANNEL_GENERATION_RENEWAL,
+    CHARACTER_LEASE_EXPIRY, CHARACTER_LEASE_RENEWAL, ChannelClaim, ContinuityState,
+    CrashRecoveryRequest, LeaseAuthority, LeaseBarrier, LeaseHolder, LeaseMove, LeaseMoveOutcome,
+    LeaseMoveRefusal, OwnedRestore, RecoveryAuthority, TRANSFER_ARRIVAL_WINDOW, TransferAdmission,
+    TransferRefusal, UnresolvedLease, new_server_process_id,
 };
 pub use local_config::{
     LocalDatabaseConfig, LocalDatabaseConfigError, RELATIVE_PATH as LOCAL_DATABASE_FILE,

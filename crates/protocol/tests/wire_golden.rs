@@ -19,15 +19,15 @@
 
 use purgatory_protocol::{
     ClientControl, ConnectionId, DevSpawnMonster, DevSpawnNpc, DisconnectReason,
-    DisconnectReasonCode, Hello, InputCommand, InteractClose, InteractCloseReason, InteractOpen,
-    InteractRejectReason, MAX_CONTROL_MESSAGE_BYTES, MAX_GAMEPLAY_SNAPSHOT_BYTES, MoveAxis,
-    PROTOCOL_VERSION, PlatformSupportId, PortalActivate, ReplicatedKind, ReplicationFrame,
-    ReplicationRecord, ServerControl, ServerDatagram, ServerInteract, SnapshotEntity, WireEntityId,
-    WorldSnapshot, decode_client_control, decode_client_datagram, decode_gameplay_payload,
-    decode_payload, decode_replication_frame, decode_server_control, decode_server_datagram,
-    decode_world_snapshot, encode_client_control, encode_client_datagram, encode_frame,
-    encode_gameplay_frame, encode_replication_frame, encode_server_control, encode_server_datagram,
-    encode_world_snapshot, peek_frame_len, peek_gameplay_frame_len,
+    DisconnectReasonCode, Hello, HelloCredential, InputCommand, InteractClose, InteractCloseReason,
+    InteractOpen, InteractRejectReason, MAX_CONTROL_MESSAGE_BYTES, MAX_GAMEPLAY_SNAPSHOT_BYTES,
+    MoveAxis, PROTOCOL_VERSION, PlatformSupportId, PortalActivate, ReplicatedKind,
+    ReplicationFrame, ReplicationRecord, ServerControl, ServerDatagram, ServerInteract,
+    SnapshotEntity, WireEntityId, WorldSnapshot, decode_client_control, decode_client_datagram,
+    decode_gameplay_payload, decode_payload, decode_replication_frame, decode_server_control,
+    decode_server_datagram, decode_world_snapshot, encode_client_control, encode_client_datagram,
+    encode_frame, encode_gameplay_frame, encode_replication_frame, encode_server_control,
+    encode_server_datagram, encode_world_snapshot, peek_frame_len, peek_gameplay_frame_len,
 };
 
 /// Protocol v1 wire compatibility vector: `ClientControl::Hello`.
@@ -647,7 +647,7 @@ fn hello_test_build() -> Hello {
     Hello {
         protocol_version: 1,
         client_build: "test".to_string(),
-        dev_login: String::new(),
+        credential: HelloCredential::DevLogin(String::new()),
     }
 }
 
@@ -700,8 +700,165 @@ fn v3_golden_vectors_remain_frozen() {
 }
 
 #[test]
-fn current_protocol_version_is_34() {
-    assert_eq!(PROTOCOL_VERSION, 35);
+fn current_protocol_version_is_38() {
+    assert_eq!(PROTOCOL_VERSION, 38);
+}
+
+/// v36 `Hello` with a session token: kind `1`, `u16` LE length, token bytes.
+const HELLO_V36_SESSION_TOKEN: &[u8] = &[
+    0x01, // ClientControl::Hello discriminant
+    0x24, 0x00, 0x00, 0x00, // protocol_version = 36
+    0x04, // client_build byte length = 4
+    0x74, 0x65, 0x73, 0x74, // "test"
+    0x01, // credential kind = session token
+    0x0B, 0x00, // token byte length = 11 (u16 LE)
+    0x70, 0x67, 0x74, 0x31, 0x2E, 0x6B, 0x31, 0x2E, 0x61, 0x2E, 0x62, // "pgt1.k1.a.b"
+];
+
+/// v36 `Hello` with a development login: kind `2`, bounded string.
+const HELLO_V36_DEV_LOGIN: &[u8] = &[
+    0x01, // ClientControl::Hello discriminant
+    0x24, 0x00, 0x00, 0x00, // protocol_version = 36
+    0x04, // client_build byte length = 4
+    0x74, 0x65, 0x73, 0x74, // "test"
+    0x02, // credential kind = development login
+    0x09, // dev_login byte length = 9
+    0x64, 0x65, 0x76, 0x2E, 0x6C, 0x6F, 0x63, 0x61, 0x6C, // "dev.local"
+];
+
+const DISCONNECT_UNAUTHENTICATED_V36: &[u8] = &[
+    0x03, // ServerControl::Disconnect discriminant
+    0x08, // DisconnectReasonCode::Unauthenticated
+    0x07, // detail byte length = 7
+    0x65, 0x78, 0x70, 0x69, 0x72, 0x65, 0x64, // "expired"
+];
+
+const DISCONNECT_PRE_GAME_TIMEOUT_V36: &[u8] = &[
+    0x03, // ServerControl::Disconnect discriminant
+    0x09, // DisconnectReasonCode::PreGameTimeout
+    0x00, // detail byte length = 0
+];
+
+#[test]
+fn hello_v36_session_token_matches_golden_bytes() {
+    let hello = ClientControl::Hello(Hello {
+        protocol_version: 36,
+        client_build: "test".to_string(),
+        credential: HelloCredential::SessionToken(b"pgt1.k1.a.b".to_vec()),
+    });
+    assert_eq!(
+        encode_client_control(&hello).expect("encode"),
+        HELLO_V36_SESSION_TOKEN
+    );
+    assert_eq!(
+        decode_client_control(HELLO_V36_SESSION_TOKEN).expect("decode"),
+        hello
+    );
+}
+
+#[test]
+fn hello_v36_dev_login_matches_golden_bytes() {
+    let hello = ClientControl::Hello(Hello {
+        protocol_version: 36,
+        client_build: "test".to_string(),
+        credential: HelloCredential::DevLogin("dev.local".to_string()),
+    });
+    assert_eq!(
+        encode_client_control(&hello).expect("encode"),
+        HELLO_V36_DEV_LOGIN
+    );
+    assert_eq!(
+        decode_client_control(HELLO_V36_DEV_LOGIN).expect("decode"),
+        hello
+    );
+}
+
+#[test]
+fn disconnect_reasons_added_in_v36_match_golden_bytes() {
+    for (bytes, code, detail) in [
+        (
+            DISCONNECT_UNAUTHENTICATED_V36,
+            DisconnectReasonCode::Unauthenticated,
+            "expired",
+        ),
+        (
+            DISCONNECT_PRE_GAME_TIMEOUT_V36,
+            DisconnectReasonCode::PreGameTimeout,
+            "",
+        ),
+    ] {
+        let message = ServerControl::Disconnect(DisconnectReason {
+            code,
+            detail: detail.to_string(),
+        });
+        assert_eq!(encode_server_control(&message).expect("encode"), bytes);
+        assert_eq!(decode_server_control(bytes).expect("decode"), message);
+    }
+}
+
+/// v36 credential fields refuse what older layouts cannot carry and bound
+/// the token length.
+#[test]
+fn hello_v36_credential_bounds_are_enforced() {
+    let token_on_v35 = ClientControl::Hello(Hello {
+        protocol_version: 35,
+        client_build: "test".to_string(),
+        credential: HelloCredential::SessionToken(b"pgt1.k1.a.b".to_vec()),
+    });
+    assert!(encode_client_control(&token_on_v35).is_err());
+    for token in [
+        Vec::new(),
+        vec![b'a'; purgatory_protocol::MAX_SESSION_TOKEN_BYTES + 1],
+    ] {
+        let hello = ClientControl::Hello(Hello {
+            protocol_version: 36,
+            client_build: "test".to_string(),
+            credential: HelloCredential::SessionToken(token),
+        });
+        assert!(encode_client_control(&hello).is_err());
+    }
+    // Unknown kind, zero length, overlong length, truncated body, trailing byte.
+    let mut unknown_kind = HELLO_V36_DEV_LOGIN.to_vec();
+    unknown_kind[10] = 0x03;
+    let mut zero = HELLO_V36_SESSION_TOKEN[..11].to_vec();
+    zero.extend_from_slice(&[0x00, 0x00]);
+    let mut overlong = HELLO_V36_SESSION_TOKEN[..11].to_vec();
+    overlong.extend_from_slice(&1025u16.to_le_bytes());
+    overlong.extend(std::iter::repeat_n(b'a', 1025));
+    let truncated = &HELLO_V36_SESSION_TOKEN[..HELLO_V36_SESSION_TOKEN.len() - 1];
+    let mut trailing = HELLO_V36_SESSION_TOKEN.to_vec();
+    trailing.push(0);
+    for bytes in [
+        unknown_kind.as_slice(),
+        &zero,
+        &overlong,
+        truncated,
+        &trailing,
+    ] {
+        assert!(decode_client_control(bytes).is_err(), "{bytes:?}");
+    }
+    // A v35 Hello still decodes as a development login and then fails the version check.
+    let mut v35 = HELLO_V10.to_vec();
+    v35[1] = 35;
+    let ClientControl::Hello(hello) = decode_client_control(&v35).expect("decode v35") else {
+        panic!("hello");
+    };
+    assert_eq!(
+        hello.credential,
+        HelloCredential::DevLogin("dev.local".into())
+    );
+    assert_eq!(
+        purgatory_protocol::validate_hello(&hello).unwrap_err().code,
+        DisconnectReasonCode::VersionMismatch
+    );
+}
+
+#[test]
+fn session_tokens_are_not_printed_by_debug() {
+    let credential = HelloCredential::SessionToken(b"pgt1.k1.secret.sig".to_vec());
+    let printed = format!("{credential:?}");
+    assert!(!printed.contains("secret"), "{printed}");
+    assert!(printed.contains("18 bytes"), "{printed}");
 }
 
 #[test]
@@ -817,7 +974,7 @@ fn hello_with_empty_string_matches_golden_bytes() {
     let hello = Hello {
         protocol_version: 1,
         client_build: String::new(),
-        dev_login: String::new(),
+        credential: HelloCredential::DevLogin(String::new()),
     };
     let encoded = encode_client_control(&ClientControl::Hello(hello.clone())).expect("encode");
     assert_eq!(encoded, HELLO_EMPTY_BUILD);
@@ -867,12 +1024,16 @@ fn disconnect_reason_codes_keep_their_wire_discriminants() {
         (DisconnectReasonCode::ServerShutdown, 5),
         (DisconnectReasonCode::AlreadyConnected, 6),
         (DisconnectReasonCode::UnknownUser, 7),
+        (DisconnectReasonCode::Unauthenticated, 8),
+        (DisconnectReasonCode::PreGameTimeout, 9),
+        // Added in v37.
+        (DisconnectReasonCode::TransferFailed, 10),
     ] {
         assert_eq!(code.as_u8(), byte, "{code:?} discriminant moved");
         assert_eq!(DisconnectReasonCode::from_u8(byte), Some(code));
     }
     assert_eq!(DisconnectReasonCode::from_u8(0), None);
-    assert_eq!(DisconnectReasonCode::from_u8(8), None);
+    assert_eq!(DisconnectReasonCode::from_u8(11), None);
 }
 
 #[test]
@@ -990,7 +1151,7 @@ fn strings_encode_as_byte_length_then_utf8() {
     let hello = Hello {
         protocol_version: 1,
         client_build: "dév".to_string(),
-        dev_login: String::new(),
+        credential: HelloCredential::DevLogin(String::new()),
     };
     let encoded = encode_client_control(&ClientControl::Hello(hello.clone())).expect("encode");
     assert_eq!(encoded[5], 4, "byte length, not character count");
@@ -1079,7 +1240,7 @@ fn hello_v2_matches_golden_bytes() {
     let hello = Hello {
         protocol_version: 2,
         client_build: "test".to_string(),
-        dev_login: String::new(),
+        credential: HelloCredential::DevLogin(String::new()),
     };
     let encoded = encode_client_control(&ClientControl::Hello(hello.clone())).expect("encode");
     assert_eq!(encoded, HELLO_V2);
@@ -1176,7 +1337,7 @@ fn hello_v3_matches_golden_bytes() {
     let hello = Hello {
         protocol_version: 3,
         client_build: "test".to_string(),
-        dev_login: String::new(),
+        credential: HelloCredential::DevLogin(String::new()),
     };
     let encoded = encode_client_control(&ClientControl::Hello(hello.clone())).expect("encode");
     assert_eq!(encoded, HELLO_V3);
@@ -1256,7 +1417,7 @@ fn hello_v4_matches_golden_bytes() {
     let hello = Hello {
         protocol_version: 4,
         client_build: "test".to_string(),
-        dev_login: String::new(),
+        credential: HelloCredential::DevLogin(String::new()),
     };
     let encoded = encode_client_control(&ClientControl::Hello(hello.clone())).expect("encode");
     assert_eq!(encoded, HELLO_V4);
@@ -1303,7 +1464,7 @@ fn hello_v5_matches_golden_bytes() {
     let hello = Hello {
         protocol_version: 5,
         client_build: "test".to_string(),
-        dev_login: String::new(),
+        credential: HelloCredential::DevLogin(String::new()),
     };
     let encoded = encode_client_control(&ClientControl::Hello(hello.clone())).expect("encode");
     assert_eq!(encoded, HELLO_V5);
@@ -1399,7 +1560,7 @@ fn hello_v6_matches_golden_bytes() {
     let hello = Hello {
         protocol_version: 6,
         client_build: "test".to_string(),
-        dev_login: String::new(),
+        credential: HelloCredential::DevLogin(String::new()),
     };
     let encoded = encode_client_control(&ClientControl::Hello(hello.clone())).expect("encode");
     assert_eq!(encoded, HELLO_V6);
@@ -1430,7 +1591,7 @@ fn hello_v7_matches_golden_bytes() {
     let hello = Hello {
         protocol_version: 7,
         client_build: "test".to_string(),
-        dev_login: String::new(),
+        credential: HelloCredential::DevLogin(String::new()),
     };
     let encoded = encode_client_control(&ClientControl::Hello(hello.clone())).expect("encode");
     assert_eq!(encoded, HELLO_V7);
@@ -1461,7 +1622,7 @@ fn hello_v8_matches_golden_bytes() {
     let hello = Hello {
         protocol_version: 8,
         client_build: "test".to_string(),
-        dev_login: String::new(),
+        credential: HelloCredential::DevLogin(String::new()),
     };
     let encoded = encode_client_control(&ClientControl::Hello(hello.clone())).expect("encode");
     assert_eq!(encoded, HELLO_V8);
@@ -1492,7 +1653,7 @@ fn hello_v9_matches_golden_bytes() {
     let hello = Hello {
         protocol_version: 9,
         client_build: "test".to_string(),
-        dev_login: String::new(),
+        credential: HelloCredential::DevLogin(String::new()),
     };
     let encoded = encode_client_control(&ClientControl::Hello(hello.clone())).expect("encode");
     assert_eq!(encoded, HELLO_V9);
@@ -1523,7 +1684,7 @@ fn hello_v10_matches_golden_bytes() {
     let hello = Hello {
         protocol_version: 10,
         client_build: "test".to_string(),
-        dev_login: "dev.local".to_string(),
+        credential: HelloCredential::DevLogin("dev.local".to_string()),
     };
     let encoded = encode_client_control(&ClientControl::Hello(hello.clone())).expect("encode");
     assert_eq!(encoded, HELLO_V10);
@@ -1554,7 +1715,7 @@ fn hello_v11_matches_golden_bytes() {
     let hello = Hello {
         protocol_version: 11,
         client_build: "test".to_string(),
-        dev_login: "dev.local".to_string(),
+        credential: HelloCredential::DevLogin("dev.local".to_string()),
     };
     let encoded = encode_client_control(&ClientControl::Hello(hello.clone())).expect("encode");
     assert_eq!(encoded, HELLO_V11);
@@ -1585,7 +1746,7 @@ fn hello_v12_matches_golden_bytes() {
     let hello = Hello {
         protocol_version: 12,
         client_build: "test".to_string(),
-        dev_login: "dev.local".to_string(),
+        credential: HelloCredential::DevLogin("dev.local".to_string()),
     };
     let encoded = encode_client_control(&ClientControl::Hello(hello.clone())).expect("encode");
     assert_eq!(encoded, HELLO_V12);
@@ -1616,7 +1777,7 @@ fn hello_v13_matches_golden_bytes() {
     let hello = Hello {
         protocol_version: 13,
         client_build: "test".to_string(),
-        dev_login: "dev.local".to_string(),
+        credential: HelloCredential::DevLogin("dev.local".to_string()),
     };
     let encoded = encode_client_control(&ClientControl::Hello(hello.clone())).expect("encode");
     assert_eq!(encoded, HELLO_V13);
@@ -1647,7 +1808,7 @@ fn hello_v14_matches_golden_bytes() {
     let hello = Hello {
         protocol_version: 14,
         client_build: "test".to_string(),
-        dev_login: "dev.local".to_string(),
+        credential: HelloCredential::DevLogin("dev.local".to_string()),
     };
     let encoded = encode_client_control(&ClientControl::Hello(hello.clone())).expect("encode");
     assert_eq!(encoded, HELLO_V14);
@@ -1728,7 +1889,7 @@ fn hello_v15_matches_golden_bytes() {
     let hello = Hello {
         protocol_version: 15,
         client_build: "test".to_string(),
-        dev_login: "dev.local".to_string(),
+        credential: HelloCredential::DevLogin("dev.local".to_string()),
     };
     let encoded = encode_client_control(&ClientControl::Hello(hello.clone())).expect("encode");
     assert_eq!(encoded, HELLO_V15);
@@ -1871,4 +2032,208 @@ fn v8_replication_frame_roundtrip_and_tag() {
     let encoded = encode_replication_frame(&frame).expect("encode");
     assert_eq!(encoded[0], 16, "v8 frames use tag 16, not WorldSnapshot 7");
     assert_eq!(decode_replication_frame(&encoded).expect("decode"), frame);
+}
+
+// ------------------------------------------------------------------ v37
+
+/// v37 `Hello` with a channel ticket: kind `3`, `u16` LE length, ticket bytes.
+const HELLO_V37_TRANSFER_TICKET: &[u8] = &[
+    0x01, // ClientControl::Hello discriminant
+    0x25, 0x00, 0x00, 0x00, // protocol_version = 37
+    0x04, // client_build byte length = 4
+    0x74, 0x65, 0x73, 0x74, // "test"
+    0x03, // credential kind = channel ticket
+    0x0B, 0x00, // ticket byte length = 11 (u16 LE)
+    0x70, 0x67, 0x74, 0x31, 0x2E, 0x64, 0x31, 0x2E, 0x61, 0x2E, 0x62, // "pgt1.d1.a.b"
+];
+
+/// v37 `ClientControl::ChangeChannel`: tag 50, `u32` LE channel.
+const CHANGE_CHANNEL_V37: &[u8] = &[
+    0x32, // ClientControl::ChangeChannel discriminant (50)
+    0x02, 0x00, 0x00, 0x00, // channel = 2
+];
+
+/// v37 `ServerControl::TransferTo`: tag 51, channel, address, TLS name, ticket.
+const TRANSFER_TO_V37: &[u8] = &[
+    0x33, // ServerControl::TransferTo discriminant (51)
+    0x02, 0x00, 0x00, 0x00, // channel = 2
+    0x0E, // address byte length = 14
+    0x31, 0x32, 0x37, 0x2E, 0x30, 0x2E, 0x30, 0x2E, 0x31, 0x3A, 0x35, 0x30, 0x30,
+    0x32, // "127.0.0.1:5002"
+    0x09, // server_name byte length = 9
+    0x6C, 0x6F, 0x63, 0x61, 0x6C, 0x68, 0x6F, 0x73, 0x74, // "localhost"
+    0x0B, 0x00, // ticket byte length = 11 (u16 LE)
+    0x70, 0x67, 0x74, 0x31, 0x2E, 0x64, 0x31, 0x2E, 0x61, 0x2E, 0x62, // "pgt1.d1.a.b"
+];
+
+/// v37 `ServerControl::ChangeChannelRejected`: tag 52, reason `u8`.
+const CHANGE_CHANNEL_REJECTED_COOLDOWN_V37: &[u8] = &[
+    0x34, // ServerControl::ChangeChannelRejected discriminant (52)
+    0x01, // ChangeChannelRejection::Cooldown
+];
+
+const DISCONNECT_TRANSFER_FAILED_V37: &[u8] = &[
+    0x03, // ServerControl::Disconnect discriminant
+    0x0A, // DisconnectReasonCode::TransferFailed
+    0x00, // detail byte length = 0
+];
+
+#[test]
+fn hello_v37_transfer_ticket_matches_golden_bytes() {
+    let hello = ClientControl::Hello(Hello {
+        protocol_version: 37,
+        client_build: "test".to_string(),
+        credential: HelloCredential::TransferTicket(b"pgt1.d1.a.b".to_vec()),
+    });
+    assert_eq!(
+        encode_client_control(&hello).expect("encode"),
+        HELLO_V37_TRANSFER_TICKET
+    );
+    assert_eq!(
+        decode_client_control(HELLO_V37_TRANSFER_TICKET).expect("decode"),
+        hello
+    );
+    // A ticket cannot be sent or read on a v36 Hello.
+    let on_v36 = ClientControl::Hello(Hello {
+        protocol_version: 36,
+        client_build: "test".to_string(),
+        credential: HelloCredential::TransferTicket(b"pgt1.d1.a.b".to_vec()),
+    });
+    assert!(encode_client_control(&on_v36).is_err());
+    let mut v36 = HELLO_V37_TRANSFER_TICKET.to_vec();
+    v36[1] = 36;
+    assert!(decode_client_control(&v36).is_err());
+    // v36 vectors still decode unchanged.
+    assert!(decode_client_control(HELLO_V36_SESSION_TOKEN).is_ok());
+    assert!(decode_client_control(HELLO_V36_DEV_LOGIN).is_ok());
+}
+
+#[test]
+fn channel_change_messages_v37_match_golden_bytes() {
+    use purgatory_protocol::{ChangeChannel, ChangeChannelRejection, TransferTo};
+    let request = ClientControl::ChangeChannel(ChangeChannel { channel: 2 });
+    assert_eq!(
+        encode_client_control(&request).expect("encode"),
+        CHANGE_CHANNEL_V37
+    );
+    assert_eq!(
+        decode_client_control(CHANGE_CHANNEL_V37).expect("decode"),
+        request
+    );
+    let transfer = ServerControl::TransferTo(TransferTo {
+        channel: 2,
+        address: "127.0.0.1:5002".into(),
+        server_name: "localhost".into(),
+        ticket: b"pgt1.d1.a.b".to_vec(),
+    });
+    assert_eq!(
+        encode_server_control(&transfer).expect("encode"),
+        TRANSFER_TO_V37
+    );
+    assert_eq!(
+        decode_server_control(TRANSFER_TO_V37).expect("decode"),
+        transfer
+    );
+    let rejected = ServerControl::ChangeChannelRejected(ChangeChannelRejection::Cooldown);
+    assert_eq!(
+        encode_server_control(&rejected).expect("encode"),
+        CHANGE_CHANNEL_REJECTED_COOLDOWN_V37
+    );
+    assert_eq!(
+        decode_server_control(CHANGE_CHANNEL_REJECTED_COOLDOWN_V37).expect("decode"),
+        rejected
+    );
+    let failed = ServerControl::Disconnect(DisconnectReason {
+        code: DisconnectReasonCode::TransferFailed,
+        detail: String::new(),
+    });
+    assert_eq!(
+        encode_server_control(&failed).expect("encode"),
+        DISCONNECT_TRANSFER_FAILED_V37
+    );
+    assert_eq!(
+        decode_server_control(DISCONNECT_TRANSFER_FAILED_V37).expect("decode"),
+        failed
+    );
+}
+
+#[test]
+fn channel_change_v38_bounds_are_enforced() {
+    use purgatory_protocol::{
+        ChangeChannel, MAX_CHANNEL_ID, MAX_TRANSFER_TICKET_BYTES, TransferTo,
+    };
+    // Only a local request may select channel zero. Director transfer tickets remain one-based.
+    let local = ClientControl::ChangeChannel(ChangeChannel { channel: 0 });
+    assert_eq!(
+        decode_client_control(&encode_client_control(&local).unwrap()).unwrap(),
+        local
+    );
+    for channel in [MAX_CHANNEL_ID + 1, u32::MAX] {
+        assert!(
+            encode_client_control(&ClientControl::ChangeChannel(ChangeChannel { channel }))
+                .is_err()
+        );
+        let mut bytes = CHANGE_CHANNEL_V37.to_vec();
+        bytes[1..5].copy_from_slice(&channel.to_le_bytes());
+        assert!(decode_client_control(&bytes).is_err());
+    }
+    let mut trailing = CHANGE_CHANNEL_V37.to_vec();
+    trailing.push(0);
+    assert!(decode_client_control(&trailing).is_err());
+    let good = TransferTo {
+        channel: 2,
+        address: "127.0.0.1:5002".into(),
+        server_name: "localhost".into(),
+        ticket: b"pgt1.d1.a.b".to_vec(),
+    };
+    for bad in [
+        TransferTo {
+            channel: 0,
+            ..good.clone()
+        },
+        TransferTo {
+            address: String::new(),
+            ..good.clone()
+        },
+        TransferTo {
+            server_name: String::new(),
+            ..good.clone()
+        },
+        TransferTo {
+            ticket: Vec::new(),
+            ..good.clone()
+        },
+        TransferTo {
+            ticket: vec![b'a'; MAX_TRANSFER_TICKET_BYTES + 1],
+            ..good.clone()
+        },
+        TransferTo {
+            ticket: vec![0xFF; 4],
+            ..good.clone()
+        },
+    ] {
+        assert!(encode_server_control(&ServerControl::TransferTo(bad)).is_err());
+    }
+    let truncated = &TRANSFER_TO_V37[..TRANSFER_TO_V37.len() - 1];
+    let mut trailing = TRANSFER_TO_V37.to_vec();
+    trailing.push(0);
+    for bytes in [
+        truncated,
+        trailing.as_slice(),
+        &[0x34],
+        &[0x34, 0x00],
+        &[0x34, 0x0A],
+    ] {
+        assert!(decode_server_control(bytes).is_err(), "{bytes:?}");
+    }
+    let printed = format!(
+        "{:?}",
+        TransferTo {
+            ticket: b"pgt1.d1.secret.sig".to_vec(),
+            ..good
+        }
+    );
+    assert!(!printed.contains("secret"), "{printed}");
+    let credential = HelloCredential::TransferTicket(b"pgt1.d1.secret.sig".to_vec());
+    assert!(!format!("{credential:?}").contains("secret"));
 }

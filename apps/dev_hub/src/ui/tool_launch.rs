@@ -3,26 +3,88 @@ use std::path::{Path, PathBuf};
 
 pub(crate) fn launch_npc_lab() -> Result<(), String> {
     let root = workspace_root()?;
-    let launcher = root.join("tools").join("npc_lab").join("run.ps1");
-    launch_hidden_powershell(&root, &launcher, &[], "npc-lab.log", LogMode::Append)
+    #[cfg(windows)]
+    {
+        let launcher = root.join("tools").join("npc_lab").join("run.ps1");
+        launch_hidden_powershell(&root, &launcher, &[], "npc-lab.log", LogMode::Append)
+    }
+    #[cfg(not(windows))]
+    {
+        // Same entry point and port as tools/npc_lab/run.ps1.
+        launch_python_lab(
+            &root,
+            "npc_lab",
+            "server_n6.py",
+            8765,
+            true,
+            "npc-lab.log",
+            LogMode::Append,
+        )
+    }
 }
 
 pub(crate) fn launch_mob_lab() -> Result<(), String> {
     let root = workspace_root()?;
-    let launcher = root.join("tools").join("mob_lab").join("run.ps1");
-    launch_visible_powershell(&root, &launcher, &[])
+    #[cfg(windows)]
+    {
+        let launcher = root.join("tools").join("mob_lab").join("run.ps1");
+        launch_visible_powershell(&root, &launcher, &[])
+    }
+    #[cfg(not(windows))]
+    {
+        launch_python_lab(
+            &root,
+            "mob_lab",
+            "server.py",
+            8766,
+            true,
+            "mob-lab.log",
+            LogMode::Truncate,
+        )
+    }
 }
 
 pub(crate) fn launch_item_lab() -> Result<(), String> {
     let root = workspace_root()?;
-    let launcher = root.join("tools").join("item_lab").join("run.ps1");
-    launch_visible_powershell(&root, &launcher, &[])
+    #[cfg(windows)]
+    {
+        let launcher = root.join("tools").join("item_lab").join("run.ps1");
+        launch_visible_powershell(&root, &launcher, &[])
+    }
+    #[cfg(not(windows))]
+    {
+        // item_lab/server.py derives the workspace from its own location and
+        // has no --root flag.
+        launch_python_lab(
+            &root,
+            "item_lab",
+            "server.py",
+            8767,
+            false,
+            "item-lab.log",
+            LogMode::Truncate,
+        )
+    }
 }
 
 pub(crate) fn launch_map_lab() -> Result<(), String> {
     let root = workspace_root()?;
-    let launcher = root.join("tools").join("map_lab").join("run.ps1");
-    launch_visible_powershell(&root, &launcher, &[])
+    #[cfg(windows)]
+    {
+        let launcher = root.join("tools").join("map_lab").join("run.ps1");
+        launch_visible_powershell(&root, &launcher, &[])
+    }
+    #[cfg(not(windows))]
+    {
+        // Same command as tools/map_lab/run.ps1.
+        launch_detached_unix(
+            &root,
+            "cargo",
+            &["run", "-p", "purgatory-map-lab"],
+            "map-lab.log",
+            LogMode::Truncate,
+        )
+    }
 }
 
 pub(crate) fn launch_asset_slicer() -> Result<(), String> {
@@ -59,7 +121,7 @@ pub(crate) fn launch_asset_slicer() -> Result<(), String> {
 
     #[cfg(not(windows))]
     {
-        Err("Asset Slicer launch currently supports Windows only".to_owned())
+        open_path_unix(&tool, "Asset Slicer")
     }
 }
 
@@ -102,16 +164,42 @@ pub(crate) fn launch_character_lab() -> Result<(), String> {
 
     #[cfg(not(windows))]
     {
-        Err("Character Lab launch currently supports Windows only".to_owned())
+        open_path_unix(&tool, "Character Lab")
     }
 }
 
-pub(crate) fn launch_quality_gate() -> Result<(), String> {
+pub(crate) fn launch_quality_gate(profile: &str) -> Result<(), String> {
     let root = workspace_root()?;
-    let script = root.join("scripts").join("check.ps1");
     let log_path = root.join("logs").join("dev-tools").join("quality-gate.log");
 
-    match launch_hidden_powershell(&root, &script, &[], "quality-gate.log", LogMode::Truncate) {
+    #[cfg(windows)]
+    let launched = {
+        let script = root.join("scripts").join("check.ps1");
+        launch_hidden_powershell(
+            &root,
+            &script,
+            &[profile],
+            "quality-gate.log",
+            LogMode::Truncate,
+        )
+    };
+    #[cfg(not(windows))]
+    let launched = {
+        let script = root.join("scripts").join("check.sh");
+        if script.is_file() {
+            launch_detached_unix(
+                &root,
+                "bash",
+                &[&script.to_string_lossy(), profile],
+                "quality-gate.log",
+                LogMode::Truncate,
+            )
+        } else {
+            Err(format!("launcher not found: {}", script.display()))
+        }
+    };
+
+    match launched {
         Ok(()) => Ok(()),
         Err(err) => {
             record_quality_gate_launch_failure(&log_path, &err);
@@ -130,7 +218,6 @@ enum LogMode {
     Truncate,
 }
 
-#[cfg(windows)]
 fn open_log_pair(log_path: &Path, mode: LogMode) -> Result<(std::fs::File, std::fs::File), String> {
     if let Some(parent) = log_path.parent() {
         std::fs::create_dir_all(parent)
@@ -157,6 +244,7 @@ fn open_log_pair(log_path: &Path, mode: LogMode) -> Result<(std::fs::File, std::
     Ok((stdout, stderr))
 }
 
+#[cfg(windows)]
 fn launch_visible_powershell(
     root: &Path,
     script: &Path,
@@ -181,14 +269,9 @@ fn launch_visible_powershell(
             .map(|_| ())
             .map_err(|err| format!("launch {}: {err}", script.display()))
     }
-
-    #[cfg(not(windows))]
-    {
-        let _ = (root, extra_args);
-        Err("Developer tool launch currently supports Windows only".to_owned())
-    }
 }
 
+#[cfg(windows)]
 fn launch_hidden_powershell(
     root: &Path,
     script: &Path,
@@ -237,12 +320,77 @@ fn launch_hidden_powershell(
             }),
         }
     }
+}
 
-    #[cfg(not(windows))]
-    {
-        let _ = (root, extra_args, log_name, mode);
-        Err("Developer tool launch currently supports Windows only".to_owned())
+/// macOS/Linux: open a file with the desktop's default handler.
+#[cfg(not(windows))]
+fn open_path_unix(path: &Path, what: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let opener = "open";
+    #[cfg(not(target_os = "macos"))]
+    let opener = "xdg-open";
+    std::process::Command::new(opener)
+        .arg(path)
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| format!("open {what} ({}): {err}", path.display()))
+}
+
+/// macOS/Linux: run a command detached from the Hub (own process group, output
+/// appended/truncated into `logs/dev-tools/<log_name>`).
+#[cfg(not(windows))]
+fn launch_detached_unix(
+    root: &Path,
+    program: &str,
+    args: &[&str],
+    log_name: &str,
+    mode: LogMode,
+) -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+
+    let log_path = root.join("logs").join("dev-tools").join(log_name);
+    let (stdout, stderr) = open_log_pair(&log_path, mode)?;
+    std::process::Command::new(program)
+        .args(args)
+        .current_dir(root)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(stdout))
+        .stderr(std::process::Stdio::from(stderr))
+        .process_group(0)
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| format!("launch {program}: {err}"))
+}
+
+/// macOS/Linux: start a Python lab server (`tools/<lab_dir>/<script>`) the way
+/// its `run.ps1` does: loopback port, `--open` to show the browser.
+#[cfg(not(windows))]
+fn launch_python_lab(
+    root: &Path,
+    lab_dir: &str,
+    script: &str,
+    port: u16,
+    pass_root: bool,
+    log_name: &str,
+    mode: LogMode,
+) -> Result<(), String> {
+    let server = root.join("tools").join(lab_dir).join(script);
+    if !server.is_file() {
+        return Err(format!("launcher not found: {}", server.display()));
     }
+    let python = ["python3", "python"]
+        .into_iter()
+        .find(|name| purgatory_dev_runtime::find_in_path(name).is_some())
+        .ok_or_else(|| "Python 3 not found on PATH (python3)".to_owned())?;
+    let server_arg = server.to_string_lossy().into_owned();
+    let root_arg = root.to_string_lossy().into_owned();
+    let port_arg = port.to_string();
+    let mut args = vec![server_arg.as_str()];
+    if pass_root {
+        args.extend(["--root", root_arg.as_str()]);
+    }
+    args.extend(["--port", port_arg.as_str(), "--open"]);
+    launch_detached_unix(root, python, &args, log_name, mode)
 }
 
 fn record_quality_gate_launch_failure(log_path: &Path, err: &str) {

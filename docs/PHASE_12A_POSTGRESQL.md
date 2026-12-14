@@ -70,8 +70,13 @@ server is gone and the source directory is stable.
      as well; `off` is not enough for an acknowledged commit)
    - `full_page_writes = on`
    - backups whose restore point is not behind an already acknowledged commit
-5. For a remote host, use `sslmode=verify-full` with a private CA or the
-   platform trust store, and restrict the network path. A local development
+5. For a remote host, use `sslmode=require` (a non-loopback host uses TLS
+   unless the URL says `sslmode=disable`) with a certificate that the
+   operating-system trust store accepts for the URL's host name, and restrict
+   the network path. The driver rejects `sslmode=verify-ca` and
+   `sslmode=verify-full` in a URL (amended 2026-12-11; see
+   [`POSTGRESQL_HOST_MOVE.md`](POSTGRESQL_HOST_MOVE.md)); a private CA must be
+   installed in that trust store. A local development
    server and pgAdmin are not that control.
 6. Set `PURGATORY_DATABASE_URL` to the runtime role. Set
    `PURGATORY_DATABASE_MIGRATION_URL` when the migration role is separate.

@@ -17,12 +17,12 @@ use tokio::time::timeout;
 
 use purgatory_protocol::{
     AbilityActivateRequest, ClientControl, ConnectionId, DisconnectReasonCode, DropRequest,
-    EquipRequest, EquipmentRejectReason, Hello, InputCommand, MAX_CONTROL_MESSAGE_BYTES, MoveAxis,
-    PROTOCOL_VERSION, ReplicatedEquipment, ReplicatedKind, ReplicationFrame, ReplicationRecord,
-    ServerAbility, ServerControl, ServerEquipment, ServerItem, SnapshotEntity, UnequipRequest,
-    WireEntityId, decode_client_datagram, decode_replication_frame, decode_server_control,
-    encode_client_control, encode_client_datagram, encode_frame, peek_frame_len,
-    peek_gameplay_frame_len,
+    EquipRequest, EquipmentRejectReason, Hello, HelloCredential, InputCommand,
+    MAX_CONTROL_MESSAGE_BYTES, MoveAxis, PROTOCOL_VERSION, ReplicatedEquipment, ReplicatedKind,
+    ReplicationFrame, ReplicationRecord, ServerAbility, ServerControl, ServerEquipment, ServerItem,
+    SnapshotEntity, UnequipRequest, WireEntityId, decode_client_datagram, decode_replication_frame,
+    decode_server_control, encode_client_control, encode_client_datagram, encode_frame,
+    peek_frame_len, peek_gameplay_frame_len,
 };
 
 use super::abuse::NetworkAbuseConfig;
@@ -289,6 +289,16 @@ async fn accept_loop(
     gameplay: Option<super::gameplay::GameplayTx>,
     persist: Option<super::persist::PersistenceHandle>,
 ) {
+    accept_loop_auth(bound, abuse, gameplay, persist, None).await;
+}
+
+async fn accept_loop_auth(
+    bound: BoundEndpoint,
+    abuse: NetworkAbuseConfig,
+    gameplay: Option<super::gameplay::GameplayTx>,
+    persist: Option<super::persist::PersistenceHandle>,
+    auth_keys: Option<Arc<purgatory_auth_token::VerifyingKeys>>,
+) {
     let lifecycle = Arc::new(super::connection_lifecycle::ConnectionLifecycleBook::new());
     let pressure = Arc::new(super::network_pressure::NetworkPressureBook::new());
     while let Some(incoming) = bound.endpoint.accept().await {
@@ -306,6 +316,9 @@ async fn accept_loop(
                 lifecycle: lifecycle.clone(),
                 pressure: pressure.clone(),
                 channel_live: Arc::new(AtomicBool::new(true)),
+                auth_keys: auth_keys.clone(),
+                ticket_keys: None,
+                channel: Arc::new(super::channel::ChannelRuntime::standalone()),
             },
         );
     }
@@ -420,7 +433,7 @@ async fn write_hello_best_effort(send: &mut SendStream, version: u32, build: &st
     let Ok(payload) = encode_client_control(&ClientControl::Hello(Hello {
         protocol_version: version,
         client_build: format!("legacy-test:{build}"),
-        dev_login: next_test_login(),
+        credential: HelloCredential::DevLogin(next_test_login()),
     })) else {
         return false;
     };
@@ -457,7 +470,7 @@ async fn write_plain_hello(send: &mut SendStream, build: &str, login: &str) {
     let payload = encode_client_control(&ClientControl::Hello(Hello {
         protocol_version: PROTOCOL_VERSION,
         client_build: build.into(),
-        dev_login: login.into(),
+        credential: HelloCredential::DevLogin(login.into()),
     }))
     .expect("encode hello");
     let frame = encode_frame(&payload).expect("frame");
@@ -468,7 +481,7 @@ async fn write_hello_login(send: &mut SendStream, version: u32, build: &str, log
     let payload = encode_client_control(&ClientControl::Hello(Hello {
         protocol_version: version,
         client_build: format!("legacy-test:{build}"),
-        dev_login: login.into(),
+        credential: HelloCredential::DevLogin(login.into()),
     }))
     .expect("encode hello");
     let frame = encode_frame(&payload).expect("frame");
@@ -546,6 +559,77 @@ async fn duplicate_live_character_is_rejected() {
     server.shutdown();
 }
 
+/// Phase 0 (B8): with player dev commands disallowed (a `--no-default-features`
+/// build), every `Dev*` control message is refused at the connection task and
+/// never reaches gameplay. The session stays up; an ordinary message after the
+/// refusals is still framed and handled.
+#[tokio::test]
+async fn dev_commands_are_refused_when_not_allowed() {
+    let abuse = NetworkAbuseConfig {
+        allow_dev_commands: false,
+        ..NetworkAbuseConfig::DEV
+    };
+    let (server, sim) = spawn_gameplay_abuse(
+        Duration::from_secs(2),
+        purgatory_protocol::IDLE_TIMEOUT,
+        abuse,
+    )
+    .await;
+    let login = "devgate";
+    provision_legacy_player(&server, login).await;
+    let client = connect(server.addr).await;
+    let (mut send, mut recv) = client.conn.open_bi().await.expect("bi");
+    write_hello_login(&mut send, PROTOCOL_VERSION, "devgate", login).await;
+    let id = match timeout(Duration::from_secs(5), read_server_control(&mut recv)).await {
+        Ok(Ok(ServerControl::Welcome(welcome))) => welcome.connection_id,
+        other => panic!("expected welcome, got {other:?}"),
+    };
+    assert!(wait_attached(&sim, id).await);
+    let refused = [
+        ClientControl::DevSetSpeed(purgatory_protocol::DevSetSpeed { speed: Some(200) }),
+        ClientControl::DevSetJump(purgatory_protocol::DevSetJump { jump: Some(200) }),
+        ClientControl::DevSetChannel(purgatory_protocol::DevSetChannel { channel: 1 }),
+        ClientControl::DevResetPlayer,
+    ];
+    let count = refused.len() as u64;
+    for msg in refused {
+        write_control(&mut send, msg).await;
+    }
+    // The pre-game-only CreateCharacter request is answered in-game too; its
+    // reply proves the refused frames were consumed and the stream is aligned.
+    write_control(
+        &mut send,
+        ClientControl::CreateCharacter { name: "X".into() },
+    )
+    .await;
+    let reply = timeout(Duration::from_secs(2), async {
+        loop {
+            match read_server_control(&mut recv).await {
+                Ok(ServerControl::CreateCharacterResult(_)) => break true,
+                Ok(_) => continue,
+                Err(_) => break false,
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        reply,
+        "session must keep serving after refused dev commands"
+    );
+    assert_eq!(server.stat(|s| &s.dev_commands_refused), count);
+    assert!(server.contains(id));
+    server.shutdown();
+}
+
+#[test]
+fn dev_command_gate_follows_the_cargo_feature() {
+    assert_eq!(
+        NetworkAbuseConfig::DEV.allow_dev_commands,
+        cfg!(feature = "dev-commands")
+    );
+}
+
 #[tokio::test]
 async fn abrupt_drop_releases_character_occupancy() {
     let (server, sim) = spawn_gameplay_abuse(
@@ -608,18 +692,125 @@ async fn live_v10_hello_dev_local_receives_welcome() {
     server.shutdown();
 }
 
+/// Enter a legacy player and return its connection id with the control
+/// streams, so a test can end the session from the simulation side.
+async fn enter_legacy_player(
+    server: &TestServer,
+    sim: &Mutex<GameplaySim>,
+    login: &str,
+) -> (
+    quinn::Connection,
+    SendStream,
+    RecvStream,
+    ConnectionId,
+    purgatory_common::CharacterId,
+) {
+    let persist = server.persist.as_ref().expect("gameplay persist");
+    let parsed = DevLogin::parse(login).expect("login");
+    persist
+        .provision_dev_user(parsed.clone())
+        .await
+        .expect("provision");
+    let character_id = match persist.create_character(parsed, "Hero".into()).await {
+        purgatory_protocol::CreateCharacterResult::Created { roster } => {
+            roster.first().expect("created character").character_id
+        }
+        other => panic!("legacy test character: {other:?}"),
+    };
+    let client = connect(server.addr).await;
+    let (mut send, mut recv) = client.conn.open_bi().await.expect("bi");
+    write_hello_login(&mut send, PROTOCOL_VERSION, "enter", login).await;
+    let id = match timeout(Duration::from_secs(5), read_server_control(&mut recv)).await {
+        Ok(Ok(ServerControl::Welcome(welcome))) => welcome.connection_id,
+        other => panic!("expected welcome, got {other:?}"),
+    };
+    assert!(wait_attached(sim, id).await);
+    (client.conn, send, recv, id, character_id)
+}
+
+/// Like [`expect_disconnect`], but skips the gameplay events (inventory,
+/// grants) a live session queues before the close.
+async fn expect_disconnect_after_events(recv: &mut RecvStream, code: DisconnectReasonCode) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        match tokio::time::timeout_at(deadline, read_server_control(recv)).await {
+            Ok(Ok(ServerControl::Disconnect(reason))) => {
+                assert_eq!(reason.code, code);
+                return;
+            }
+            Ok(Ok(_event)) => {}
+            Ok(Err(err)) => {
+                assert_app_close(&err, code);
+                return;
+            }
+            Err(_) => panic!("expected disconnect {code:?}, got none in time"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_binding_unlinked_without_a_notice_ends_the_session_with_server_shutdown() {
+    // The connection task holds only the read side of its replication pipe,
+    // so the wake channel closes when the simulation drops the binding. The
+    // `replication_closed` exit used to be dead: the task's own pipe clone kept
+    // the sender open.
+    let (server, sim) = spawn_gameplay().await;
+    let (_conn, _send, mut recv, id, _character) =
+        enter_legacy_player(&server, &sim, "alice").await;
+    lock_sim(&sim).owner.detach(id);
+    expect_disconnect_after_events(&mut recv, DisconnectReasonCode::ServerShutdown).await;
+    assert!(
+        wait_until(|| !server.contains(id), Duration::from_secs(3)).await,
+        "the session must leave the table after the unlink"
+    );
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn a_supersede_notice_queued_before_the_unlink_still_reaches_the_peer() {
+    // `complete_reconnect_stop` queues the notice and unlinks in one call, so
+    // the pipe closes with the notice still waiting. The peer must see
+    // AlreadyConnected, not ServerShutdown.
+    let (server, sim) = spawn_gameplay().await;
+    let (_conn, _send, mut recv, id, character_id) =
+        enter_legacy_player(&server, &sim, "alice").await;
+    {
+        let mut g = lock_sim(&sim);
+        g.owner.set_authority(
+            id,
+            purgatory_persistence::LeaseAuthority {
+                login: DevLogin::parse("alice").expect("login"),
+                character_id,
+                generation: 1,
+            },
+        );
+        let (frozen, _authority, _snapshot) = g
+            .owner
+            .freeze_for_reconnect(character_id)
+            .expect("freeze for reconnect");
+        assert_eq!(frozen, id);
+        let undelivered = g
+            .owner
+            .complete_reconnect_stop(id, true)
+            .expect("complete reconnect stop");
+        assert!(undelivered.is_none(), "the notice fits the event queue");
+    }
+    expect_disconnect_after_events(&mut recv, DisconnectReasonCode::AlreadyConnected).await;
+    server.shutdown();
+}
+
 #[tokio::test]
 async fn readiness_probe_is_not_a_playable_account() {
     let (server, _sim) = spawn_gameplay().await;
     let probe = DevLogin::parse("dev.probe").expect("probe login");
     let persist = server.persist.as_ref().expect("persist");
-    assert!(!persist.user_registered(probe.clone()).await.unwrap());
+    assert!(!persist.dev_login_allowed(probe.clone()).await.unwrap());
 
     let client = connect(server.addr).await;
     let (mut send, mut recv) = client.conn.open_bi().await.expect("bi");
     write_plain_hello(&mut send, "purgatory-client-0.1.0", "dev.probe").await;
     expect_disconnect(&mut recv, DisconnectReasonCode::UnknownUser).await;
-    assert!(!persist.user_registered(probe.clone()).await.unwrap());
+    assert!(!persist.dev_login_allowed(probe.clone()).await.unwrap());
 
     let client = connect(server.addr).await;
     let (mut send, mut recv) = client.conn.open_bi().await.expect("bi");
@@ -645,7 +836,7 @@ async fn readiness_probe_is_not_a_playable_account() {
         ))) => {}
         other => panic!("probe must not create a character, got {other:?}"),
     }
-    assert!(!persist.user_registered(probe).await.unwrap());
+    assert!(!persist.dev_login_allowed(probe).await.unwrap());
     server.shutdown();
 }
 
@@ -775,6 +966,52 @@ async fn datagram_ping_echoes_nonce() {
         decoded,
         purgatory_protocol::ServerDatagram::Pong { nonce: 7 }
     );
+    server.shutdown();
+}
+
+/// Phase 0 (B1): a control frame that arrives one byte at a time while the
+/// connection's other `select!` branch (datagram ping/pong) wins between every
+/// byte must still decode intact. Before the reader-task framing, each
+/// datagram cancelled the in-flight `read_exact` and dropped the bytes it had
+/// already consumed, so the next read misframed the stream.
+#[tokio::test]
+async fn control_frame_dripped_between_datagrams_stays_framed() {
+    let server = TestServer::spawn(Duration::from_secs(2)).await;
+    let (client, mut send, mut recv, id) = handshake_ok(&server).await;
+    let mut nonce = 1u64;
+    for name in ["Drip", "Second"] {
+        let payload = encode_client_control(&ClientControl::CreateCharacter { name: name.into() })
+            .expect("encode create");
+        let frame = encode_frame(&payload).expect("frame");
+        for byte in frame {
+            send.write_all(&[byte]).await.expect("write one byte");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            // Make the server's datagram branch win while the frame is partial.
+            let ping = encode_client_datagram(nonce).expect("ping");
+            nonce += 1;
+            client.conn.send_datagram(ping.into()).expect("datagram");
+            let pong = timeout(Duration::from_secs(2), client.conn.read_datagram())
+                .await
+                .expect("pong wait")
+                .expect("pong");
+            assert!(purgatory_protocol::decode_server_datagram(&pong).is_ok());
+        }
+        // This test server has no persistence, so the reply is a typed
+        // storage rejection. Receiving it proves the frame decoded intact.
+        match timeout(Duration::from_secs(2), read_server_control(&mut recv)).await {
+            Ok(Ok(ServerControl::CreateCharacterResult(
+                purgatory_protocol::CreateCharacterResult::Rejected(
+                    purgatory_protocol::CharacterCreateRejection::StorageFailure,
+                ),
+            ))) => {}
+            other => panic!("dripped frame {name} misframed: {other:?}"),
+        }
+    }
+    assert!(
+        server.contains(id),
+        "session must survive the dripped frames"
+    );
+    assert_eq!(server.stat(|s| &s.malformed), 0);
     server.shutdown();
 }
 
@@ -2990,7 +3227,16 @@ async fn spawn_gameplay() -> (TestServer, Arc<Mutex<GameplaySim>>) {
 async fn spawn_gameplay_abuse(
     handshake_timeout: Duration,
     idle_timeout: Duration,
+    abuse: NetworkAbuseConfig,
+) -> (TestServer, Arc<Mutex<GameplaySim>>) {
+    spawn_gameplay_auth(handshake_timeout, idle_timeout, abuse, None).await
+}
+
+async fn spawn_gameplay_auth(
+    handshake_timeout: Duration,
+    idle_timeout: Duration,
     mut abuse: NetworkAbuseConfig,
+    auth_keys: Option<Arc<purgatory_auth_token::VerifyingKeys>>,
 ) -> (TestServer, Arc<Mutex<GameplaySim>>) {
     super::install_crypto_provider().expect("crypto");
     let mut config = super::config::ServerEndpointConfig::ephemeral();
@@ -3031,7 +3277,7 @@ async fn spawn_gameplay_abuse(
     });
     let persist_accept = persist.clone();
     let accept = tokio::spawn(async move {
-        accept_loop(bound, abuse, Some(tx), Some(persist_accept)).await;
+        accept_loop_auth(bound, abuse, Some(tx), Some(persist_accept), auth_keys).await;
     });
     (
         TestServer {
@@ -4263,7 +4509,7 @@ async fn frontend_peer(
     if let Some(persist) = &server.persist {
         let parsed = DevLogin::parse(login).expect("frontend login");
         if !persist
-            .user_registered(parsed.clone())
+            .dev_login_allowed(parsed.clone())
             .await
             .expect("lookup")
         {
@@ -4277,7 +4523,7 @@ async fn frontend_peer(
         ClientControl::Hello(Hello {
             protocol_version: PROTOCOL_VERSION,
             client_build: "r5b-session-test".into(),
-            dev_login: login.into(),
+            credential: HelloCredential::DevLogin(login.into()),
         }),
     )
     .await;
@@ -4408,6 +4654,7 @@ async fn frontend_enter_exact_owned_character_same_connection_replication_and_de
         &mut bs,
         ClientControl::EnterCharacter {
             character_id: selected,
+            channel: 0,
         },
     )
     .await;
@@ -4420,6 +4667,7 @@ async fn frontend_enter_exact_owned_character_same_connection_replication_and_de
         &mut send,
         ClientControl::EnterCharacter {
             character_id: selected,
+            channel: 0,
         },
     )
     .await;
@@ -4437,6 +4685,7 @@ async fn frontend_enter_exact_owned_character_same_connection_replication_and_de
         &mut os,
         ClientControl::EnterCharacter {
             character_id: selected,
+            channel: 0,
         },
     )
     .await;
@@ -4450,6 +4699,7 @@ async fn frontend_enter_exact_owned_character_same_connection_replication_and_de
         &mut os,
         ClientControl::EnterCharacter {
             character_id: roster[0].character_id,
+            channel: 0,
         },
     )
     .await;
@@ -4506,6 +4756,7 @@ async fn frontend_enter_exact_owned_character_same_connection_replication_and_de
         &mut gs,
         ClientControl::EnterCharacter {
             character_id: selected,
+            channel: 0,
         },
     )
     .await;
@@ -4538,7 +4789,14 @@ async fn enter_character(
     recv: &mut RecvStream,
     character_id: purgatory_common::CharacterId,
 ) -> ServerControl {
-    write_control(send, ClientControl::EnterCharacter { character_id }).await;
+    write_control(
+        send,
+        ClientControl::EnterCharacter {
+            character_id,
+            channel: 0,
+        },
+    )
+    .await;
     timeout(Duration::from_secs(3), read_server_control(recv))
         .await
         .unwrap()
@@ -4577,6 +4835,7 @@ async fn c3_two_clients_keep_owner_private_state_and_reject_foreign_admission() 
         &mut bob_send,
         ClientControl::EnterCharacter {
             character_id: alice_first,
+            channel: 0,
         },
     )
     .await;
@@ -4679,5 +4938,459 @@ async fn c3_two_clients_keep_owner_private_state_and_reject_foreign_admission() 
         "character switch must not replay the previous session outcome: {switched:?}"
     );
     assert_eq!(lock_sim(&sim).owner.player_count(), 2);
+    server.shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2 (ADR-0079/0080): session tokens, development-login policy, QUIC
+// Retry, the pre-game deadline and the readiness probe rate limit, through
+// real QUIC connections.
+
+/// The deployment the token tests' channel server belongs to (`aud`).
+const TOKEN_AUDIENCE: &str = "p2-token-tests";
+
+struct TokenFixture {
+    signer: purgatory_auth_token::SigningKey,
+    keys: Arc<purgatory_auth_token::VerifyingKeys>,
+}
+
+impl TokenFixture {
+    fn new() -> Self {
+        let pem = purgatory_auth_token::SigningKey::generate_pkcs8_pem().unwrap();
+        let signer = purgatory_auth_token::SigningKey::from_pkcs8_pem("test", &pem).unwrap();
+        let keys = Arc::new(
+            purgatory_auth_token::VerifyingKeys::parse_list(&signer.public_entry(), TOKEN_AUDIENCE)
+                .unwrap(),
+        );
+        Self { signer, keys }
+    }
+
+    /// Register `login` in the fixture store and open a session. Returns
+    /// (account id, session id hex).
+    async fn account(
+        &self,
+        persist: &super::persist::PersistenceHandle,
+        login: &str,
+    ) -> (u64, String) {
+        let name = DevLogin::parse(login).unwrap();
+        let now = purgatory_auth_token::unix_now();
+        persist
+            .accounts_for_test(move |accounts| {
+                use purgatory_persistence::accounts::RegisterOutcome;
+                let RegisterOutcome::Created { account_id } = accounts
+                    .register(&name, "$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA", now)
+                    .unwrap()
+                else {
+                    panic!("account exists");
+                };
+                let session: [u8; 16] = std::array::from_fn(|i| (account_id as u8) ^ (i as u8));
+                accounts
+                    .open_session(account_id, session, [account_id as u8; 32], now)
+                    .unwrap();
+                (account_id, purgatory_auth_token::hex(&session))
+            })
+            .await
+    }
+
+    async fn new_session(
+        &self,
+        persist: &super::persist::PersistenceHandle,
+        account_id: u64,
+        seed: u8,
+    ) -> String {
+        let now = purgatory_auth_token::unix_now();
+        persist
+            .accounts_for_test(move |accounts| {
+                let session = [seed; 16];
+                accounts
+                    .open_session(account_id, session, [seed; 32], now)
+                    .unwrap();
+                purgatory_auth_token::hex(&session)
+            })
+            .await
+    }
+
+    fn token(&self, account_id: u64, login: &str, session: &str, issued_at: u64) -> Vec<u8> {
+        self.token_for(TOKEN_AUDIENCE, account_id, login, session, issued_at)
+    }
+
+    /// A token from the same key for deployment `audience`.
+    fn token_for(
+        &self,
+        audience: &str,
+        account_id: u64,
+        login: &str,
+        session: &str,
+        issued_at: u64,
+    ) -> Vec<u8> {
+        let claims = purgatory_auth_token::SessionClaims::new(
+            account_id, login, session, audience, issued_at,
+        )
+        .unwrap();
+        self.signer.sign_session(&claims).unwrap().into_bytes()
+    }
+}
+
+async fn spawn_token_server(
+    abuse: NetworkAbuseConfig,
+    keys: Option<Arc<purgatory_auth_token::VerifyingKeys>>,
+) -> (TestServer, Arc<Mutex<GameplaySim>>) {
+    spawn_gameplay_auth(
+        Duration::from_secs(2),
+        purgatory_protocol::IDLE_TIMEOUT,
+        abuse,
+        keys,
+    )
+    .await
+}
+
+/// Send a Hello with `credential` and return the first server control message.
+async fn hello_with(
+    server: &TestServer,
+    credential: HelloCredential,
+) -> (TestClient, SendStream, RecvStream, ServerControl) {
+    let client = connect(server.addr).await;
+    let (mut send, mut recv) = client.conn.open_bi().await.unwrap();
+    write_control(
+        &mut send,
+        ClientControl::Hello(Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_build: "phase2-test".into(),
+            credential,
+        }),
+    )
+    .await;
+    let reply = timeout(Duration::from_secs(5), read_server_control(&mut recv))
+        .await
+        .expect("server answered")
+        .expect("control message");
+    (client, send, recv, reply)
+}
+
+fn expect_unauthenticated(reply: &ServerControl, detail: &str) {
+    match reply {
+        ServerControl::Disconnect(reason) => {
+            assert_eq!(
+                reason.code,
+                DisconnectReasonCode::Unauthenticated,
+                "{reason:?}"
+            );
+            assert_eq!(reason.detail, detail);
+        }
+        other => panic!("expected Unauthenticated({detail}), got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_session_token_enters_pre_game_once_and_a_replay_is_refused() {
+    let fixture = TokenFixture::new();
+    let (server, _sim) =
+        spawn_token_server(NetworkAbuseConfig::DEV, Some(fixture.keys.clone())).await;
+    let persist = server.persist.clone().unwrap();
+    let (account_id, session) = fixture.account(&persist, "acct.one").await;
+    let token = fixture.token(
+        account_id,
+        "acct.one",
+        &session,
+        purgatory_auth_token::unix_now(),
+    );
+
+    let (first, _s, _r, reply) =
+        hello_with(&server, HelloCredential::SessionToken(token.clone())).await;
+    assert!(
+        matches!(reply, ServerControl::FrontendSessionReady(ref ready) if ready.roster.is_empty()),
+        "{reply:?}"
+    );
+    let (_c, _s2, _r2, replay) = hello_with(&server, HelloCredential::SessionToken(token)).await;
+    expect_unauthenticated(&replay, "replayed");
+    assert!(server.stats.unauthenticated.load(Ordering::Relaxed) >= 1);
+    first.conn.close(0u32.into(), b"done");
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn tampered_expired_foreign_and_unknown_account_tokens_are_refused() {
+    let fixture = TokenFixture::new();
+    let (server, _sim) =
+        spawn_token_server(NetworkAbuseConfig::DEV, Some(fixture.keys.clone())).await;
+    let persist = server.persist.clone().unwrap();
+    let (account_id, session) = fixture.account(&persist, "acct.two").await;
+    let now = purgatory_auth_token::unix_now();
+
+    let mut tampered = fixture.token(account_id, "acct.two", &session, now);
+    let middle = tampered.len() / 2;
+    tampered[middle] = if tampered[middle] == b'A' { b'B' } else { b'A' };
+    let expired = fixture.token(account_id, "acct.two", &session, now - 3600);
+    let future = fixture.token(account_id, "acct.two", &session, now + 3600);
+    let foreign = TokenFixture::new().token(account_id, "acct.two", &session, now);
+    let wrong_login = fixture.token(account_id, "acct.zzz", &session, now);
+    let unknown_account = fixture.token(account_id + 99, "acct.two", &session, now);
+    let unknown_session = fixture.token(account_id, "acct.two", &"0".repeat(32), now);
+    let other_world = fixture.token_for("p2-other-world", account_id, "acct.two", &session, now);
+
+    let cases: Vec<(Vec<u8>, &[&str])> = vec![
+        (tampered, &["bad_signature", "malformed", "invalid_claims"]),
+        (expired, &["expired"]),
+        (future, &["not_yet_valid"]),
+        (foreign, &["bad_signature"]),
+        (wrong_login, &["unknown_account"]),
+        (unknown_account, &["unknown_account"]),
+        (unknown_session, &["session_inactive"]),
+        (other_world, &["wrong_audience"]),
+        (b"pgt1.not.a.token".to_vec(), &["malformed", "unknown_key"]),
+    ];
+    for (token, allowed) in cases {
+        let (_c, _s, _r, reply) = hello_with(&server, HelloCredential::SessionToken(token)).await;
+        match &reply {
+            ServerControl::Disconnect(reason) => {
+                assert_eq!(reason.code, DisconnectReasonCode::Unauthenticated);
+                assert!(
+                    allowed.contains(&reason.detail.as_str()),
+                    "{reason:?} not in {allowed:?}"
+                );
+            }
+            other => panic!("token accepted: {other:?}"),
+        }
+    }
+    // A non-ASCII token fails validation before any key lookup.
+    let client = connect(server.addr).await;
+    let (mut send, mut recv) = client.conn.open_bi().await.unwrap();
+    write_control(
+        &mut send,
+        ClientControl::Hello(Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_build: "phase2-test".into(),
+            credential: HelloCredential::SessionToken(vec![0xC3, 0xA9]),
+        }),
+    )
+    .await;
+    expect_disconnect(&mut recv, DisconnectReasonCode::Malformed).await;
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn a_newer_login_supersedes_the_older_session_token() {
+    let fixture = TokenFixture::new();
+    let (server, _sim) =
+        spawn_token_server(NetworkAbuseConfig::DEV, Some(fixture.keys.clone())).await;
+    let persist = server.persist.clone().unwrap();
+    let (account_id, old_session) = fixture.account(&persist, "acct.three").await;
+    let now = purgatory_auth_token::unix_now();
+    let old = fixture.token(account_id, "acct.three", &old_session, now);
+    let new_session = fixture.new_session(&persist, account_id, 0x5A).await;
+    let new = fixture.token(account_id, "acct.three", &new_session, now);
+    let (_c, _s, _r, reply) = hello_with(&server, HelloCredential::SessionToken(old)).await;
+    expect_unauthenticated(&reply, "session_inactive");
+    let (client, _s, _r, reply) = hello_with(&server, HelloCredential::SessionToken(new)).await;
+    assert!(
+        matches!(reply, ServerControl::FrontendSessionReady(_)),
+        "{reply:?}"
+    );
+    client.conn.close(0u32.into(), b"done");
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn tokens_are_refused_when_no_public_key_is_configured() {
+    let fixture = TokenFixture::new();
+    let (server, _sim) = spawn_token_server(NetworkAbuseConfig::DEV, None).await;
+    let persist = server.persist.clone().unwrap();
+    let (account_id, session) = fixture.account(&persist, "acct.four").await;
+    let token = fixture.token(
+        account_id,
+        "acct.four",
+        &session,
+        purgatory_auth_token::unix_now(),
+    );
+    let (_c, _s, _r, reply) = hello_with(&server, HelloCredential::SessionToken(token)).await;
+    expect_unauthenticated(&reply, "token login is not configured");
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn development_login_and_the_probe_are_refused_when_disabled() {
+    let fixture = TokenFixture::new();
+    let abuse = NetworkAbuseConfig {
+        allow_dev_login: false,
+        ..NetworkAbuseConfig::DEV
+    };
+    let (server, _sim) = spawn_token_server(abuse, Some(fixture.keys.clone())).await;
+    let persist = server.persist.clone().unwrap();
+    persist
+        .provision_dev_user(DevLogin::parse("dev.user").unwrap())
+        .await
+        .unwrap();
+    let (_c, _s, _r, reply) =
+        hello_with(&server, HelloCredential::DevLogin("dev.user".into())).await;
+    expect_unauthenticated(&reply, "development login is disabled");
+    // The readiness probe is a development login too.
+    let client = connect(server.addr).await;
+    let (mut send, mut recv) = client.conn.open_bi().await.unwrap();
+    write_control(
+        &mut send,
+        ClientControl::Hello(Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_build: "purgatory-probe/1".into(),
+            credential: HelloCredential::DevLogin("dev.probe".into()),
+        }),
+    )
+    .await;
+    let reply = read_server_control(&mut recv).await.unwrap();
+    expect_unauthenticated(&reply, "development login is disabled");
+    // Tokens still work on the same server.
+    let (account_id, session) = fixture.account(&persist, "acct.five").await;
+    let token = fixture.token(
+        account_id,
+        "acct.five",
+        &session,
+        purgatory_auth_token::unix_now(),
+    );
+    let (ok, _s, _r, reply) = hello_with(&server, HelloCredential::SessionToken(token)).await;
+    assert!(
+        matches!(reply, ServerControl::FrontendSessionReady(_)),
+        "{reply:?}"
+    );
+    ok.conn.close(0u32.into(), b"done");
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn an_account_name_cannot_enter_by_development_login() {
+    let fixture = TokenFixture::new();
+    let (server, _sim) =
+        spawn_token_server(NetworkAbuseConfig::DEV, Some(fixture.keys.clone())).await;
+    let persist = server.persist.clone().unwrap();
+    fixture.account(&persist, "acct.six").await;
+    let (_c, _s, _r, reply) =
+        hello_with(&server, HelloCredential::DevLogin("acct.six".into())).await;
+    assert!(
+        matches!(&reply, ServerControl::Disconnect(r) if r.code == DisconnectReasonCode::UnknownUser),
+        "{reply:?}"
+    );
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn an_idle_pre_game_session_is_closed_at_the_deadline() {
+    let abuse = NetworkAbuseConfig {
+        pre_game_timeout: Duration::from_millis(300),
+        ..NetworkAbuseConfig::DEV
+    };
+    let (server, _sim) = spawn_gameplay_abuse(
+        Duration::from_secs(2),
+        purgatory_protocol::IDLE_TIMEOUT,
+        abuse,
+    )
+    .await;
+    let (_client, _send, mut recv, _ready) = frontend_peer(&server, "idle.player").await;
+    let reply = timeout(Duration::from_secs(3), read_server_control(&mut recv))
+        .await
+        .expect("closed before the test timeout")
+        .expect("disconnect frame");
+    assert!(
+        matches!(&reply, ServerControl::Disconnect(r) if r.code == DisconnectReasonCode::PreGameTimeout),
+        "{reply:?}"
+    );
+    assert!(server.stats.pre_game_timeouts.load(Ordering::Relaxed) >= 1);
+    server
+        .wait_until_baseline("pre_game_timeout", Duration::from_secs(5))
+        .await;
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn an_entered_character_is_not_closed_by_the_pre_game_deadline() {
+    let abuse = NetworkAbuseConfig {
+        pre_game_timeout: Duration::from_millis(400),
+        ..NetworkAbuseConfig::DEV
+    };
+    let (server, _sim) = spawn_gameplay_abuse(
+        Duration::from_secs(2),
+        purgatory_protocol::IDLE_TIMEOUT,
+        abuse,
+    )
+    .await;
+    let (client, mut send, mut recv, _ready) = frontend_peer(&server, "busy.player").await;
+    let created = create_frontend(&mut send, &mut recv, "Busy").await;
+    let purgatory_protocol::CreateCharacterResult::Created { roster } = created else {
+        panic!("create: {created:?}");
+    };
+    write_control(
+        &mut send,
+        ClientControl::EnterCharacter {
+            channel: 0,
+            character_id: roster[0].character_id,
+        },
+    )
+    .await;
+    let welcome = timeout(Duration::from_secs(5), read_server_control(&mut recv))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(welcome, ServerControl::Welcome(_)), "{welcome:?}");
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert!(
+        client.conn.close_reason().is_none(),
+        "entered session stays open"
+    );
+    assert_eq!(server.stats.pre_game_timeouts.load(Ordering::Relaxed), 0);
+    client.conn.close(0u32.into(), b"done");
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn new_addresses_are_validated_with_a_quic_retry() {
+    let server = TestServer::spawn(Duration::from_secs(2)).await;
+    let (client, _send, _recv, _id) = handshake_ok(&server).await;
+    assert!(
+        server.stats.address_retries.load(Ordering::Relaxed) >= 1,
+        "the first Initial was answered with a Retry"
+    );
+    client.conn.close(0u32.into(), b"done");
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn the_readiness_probe_is_rate_limited_like_a_player() {
+    let (server, _sim) = spawn_gameplay().await;
+    let client = connect(server.addr).await;
+    let (mut send, mut recv) = client.conn.open_bi().await.unwrap();
+    write_control(
+        &mut send,
+        ClientControl::Hello(Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_build: "purgatory-probe/1".into(),
+            credential: HelloCredential::DevLogin("dev.probe".into()),
+        }),
+    )
+    .await;
+    let ready = read_server_control(&mut recv).await.unwrap();
+    assert!(
+        matches!(ready, ServerControl::FrontendSessionReady(_)),
+        "{ready:?}"
+    );
+    for _ in 0..(NetworkAbuseConfig::DEV.control_messages_per_window + 4) {
+        let _ = send
+            .write_all(
+                &encode_frame(
+                    &encode_client_control(&ClientControl::EnterCharacter {
+                        channel: 0,
+                        character_id: purgatory_common::CharacterId::from_raw(1),
+                    })
+                    .unwrap(),
+                )
+                .unwrap(),
+            )
+            .await;
+    }
+    let closed = timeout(Duration::from_secs(3), async {
+        loop {
+            if read_server_control(&mut recv).await.is_err() {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(closed.is_ok(), "the probe was disconnected for flooding");
     server.shutdown();
 }

@@ -1,6 +1,6 @@
 //! Production frontend presentation and input. Navigation stays in FrontendRuntime.
 use purgatory_common::{DEV_LOGIN_MAX_LEN, DevLogin};
-use winit::keyboard::{Key, NamedKey};
+use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
 
 use crate::frontend_runtime::{
     CHARACTER_NAME_MAX, CharacterAreaMode, CharacterSlotState, CreationState, FrontendAction,
@@ -37,21 +37,73 @@ pub(crate) struct FrontendView<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Control {
     Username,
+    Password,
+    /// Switch between signing in and creating an account.
+    ToggleRegister,
     CharacterName,
     Action(FrontendAction),
 }
 
-#[derive(Default)]
+/// Longest password accepted by the account service (ADR-0079).
+pub(crate) const PASSWORD_MAX_BYTES: usize = 128;
+
+/// What the login panel will do on Continue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LoginForm {
+    has_password: bool,
+    register: bool,
+    allow_dev_login: bool,
+}
+
+impl LoginForm {
+    /// Name valid, and either a password or (development builds) none.
+    fn can_continue(self, login: &str) -> bool {
+        DevLogin::parse(login).is_ok() && (self.has_password || self.allow_dev_login)
+    }
+
+    fn continue_label(self) -> &'static str {
+        match (self.has_password, self.register) {
+            (false, _) => "CONTINUE (DEV LOGIN)",
+            (true, false) => "LOG IN",
+            (true, true) => "CREATE ACCOUNT",
+        }
+    }
+}
+
 pub(crate) struct FrontendUi {
     username: UiTextBoxState,
     character_name: UiTextBoxState,
+    password_focused: bool,
     pressed: Option<Control>,
+    /// Held only until Continue hands it to the network thread.
+    password: String,
+    register: bool,
+    /// Empty password means a development login (`dev-login` feature).
+    allow_dev_login: bool,
+}
+
+// Derivable only in a shipping build, where `cfg!(... "dev-login")` is false;
+// a derive would turn development logins off in every build.
+#[allow(clippy::derivable_impls)]
+impl Default for FrontendUi {
+    fn default() -> Self {
+        Self {
+            username: UiTextBoxState::default(),
+            character_name: UiTextBoxState::default(),
+            password_focused: false,
+            pressed: None,
+            password: String::new(),
+            register: false,
+            allow_dev_login: cfg!(any(test, feature = "dev-login")),
+        }
+    }
 }
 
 impl FrontendUi {
     pub(crate) fn reset_input(&mut self) {
         self.username.blur();
         self.character_name.blur();
+        self.password_focused = false;
         self.username.clear_sensitive();
         self.character_name.clear_sensitive();
         self.pressed = None;
@@ -87,7 +139,34 @@ impl FrontendUi {
         )
     }
 
-    #[allow(clippy::collapsible_if, clippy::too_many_arguments)]
+    fn login_form(&self) -> LoginForm {
+        LoginForm {
+            has_password: !self.password.is_empty(),
+            register: self.register,
+            allow_dev_login: self.allow_dev_login,
+        }
+    }
+
+    /// The login to send for `username`, taking the typed password out of
+    /// the UI. `None` when the form cannot continue.
+    pub(crate) fn take_login_request(
+        &mut self,
+        username: &str,
+    ) -> Option<crate::network::LoginRequest> {
+        if !self.login_form().can_continue(username) {
+            return None;
+        }
+        if self.password.is_empty() {
+            return Some(crate::network::LoginRequest::Dev(username.to_string()));
+        }
+        Some(crate::network::LoginRequest::Account {
+            username: username.to_string(),
+            password: std::mem::take(&mut self.password),
+            register: self.register,
+        })
+    }
+
+    #[allow(dead_code, clippy::collapsible_if, clippy::too_many_arguments)]
     pub(crate) fn key(
         &mut self,
         runtime: &mut FrontendRuntime,
@@ -98,7 +177,31 @@ impl FrontendUi {
         nav: UiTextNav,
         clipboard: Option<&mut dyn UiClipboard>,
     ) -> Option<FrontendAction> {
-        let _stage = runtime.visible_stage()?;
+        self.key_with_physical(
+            runtime,
+            login,
+            key,
+            PhysicalKey::Code(KeyCode::Enter),
+            text,
+            repeat,
+            nav,
+            clipboard,
+        )
+    }
+
+    #[allow(clippy::collapsible_if, clippy::too_many_arguments)]
+    pub(crate) fn key_with_physical(
+        &mut self,
+        runtime: &mut FrontendRuntime,
+        login: &mut String,
+        key: &Key,
+        physical_key: PhysicalKey,
+        text: Option<&str>,
+        repeat: bool,
+        nav: UiTextNav,
+        clipboard: Option<&mut dyn UiClipboard>,
+    ) -> Option<FrontendAction> {
+        let stage = runtime.visible_stage()?;
         if runtime.handoff != crate::frontend_runtime::EnterHandoff::Idle
             || runtime.character_area.creation == CreationState::Pending
             || runtime.session == FrontendSession::Pending
@@ -112,6 +215,61 @@ impl FrontendUi {
             },
             1.0,
         );
+        let forced_submit = Key::Named(NamedKey::Enter);
+        let key = if physical_key == PhysicalKey::Code(KeyCode::NumpadEnter)
+            && *key != Key::Named(NamedKey::Enter)
+        {
+            &forced_submit
+        } else {
+            key
+        };
+        if stage == FrontendStage::Login
+            && *key == Key::Named(NamedKey::Tab)
+            && (self.username.is_focused() || self.password_focused)
+        {
+            self.password_focused = !self.password_focused;
+            if self.password_focused {
+                self.username.blur();
+            } else {
+                let _ = self.username.apply_press(
+                    true,
+                    420.0,
+                    login,
+                    metrics,
+                    Self::username_policy(),
+                    Instant::now(),
+                );
+            }
+            return None;
+        }
+        if stage == FrontendStage::Login && self.password_focused {
+            match key {
+                Key::Named(NamedKey::Backspace) => {
+                    self.password.pop();
+                }
+                Key::Named(NamedKey::Enter) if !repeat && self.login_form().can_continue(login) => {
+                    self.reset_input();
+                    return Some(FrontendAction::ContinueFromLogin);
+                }
+                Key::Named(NamedKey::Escape) => {
+                    self.password.clear();
+                    self.reset_input();
+                }
+                _ => {
+                    for ch in text
+                        .unwrap_or_default()
+                        .chars()
+                        .filter(|ch| !ch.is_control())
+                    {
+                        if self.password.len() + ch.len_utf8() > PASSWORD_MAX_BYTES {
+                            break;
+                        }
+                        self.password.push(ch);
+                    }
+                }
+            }
+            return None;
+        }
         if self.username.is_focused() {
             let outcome = self.username.apply_key(
                 login,
@@ -125,7 +283,7 @@ impl FrontendUi {
             );
             match outcome {
                 UiTextKeyOutcome::Cancel => return None,
-                UiTextKeyOutcome::Commit if !repeat && DevLogin::parse(login).is_ok() => {
+                UiTextKeyOutcome::Commit if !repeat && self.login_form().can_continue(login) => {
                     self.reset_input();
                     return Some(FrontendAction::ContinueFromLogin);
                 }
@@ -170,7 +328,7 @@ impl FrontendUi {
         pressed: bool,
     ) -> Option<FrontendAction> {
         let hit = cursor.and_then(|point| {
-            controls(runtime, login)
+            controls_for(runtime, login, self.login_form())
                 .into_iter()
                 .find(|(bounds, _)| Layout(viewport).rect(*bounds).contains(point))
                 .map(|(_, control)| control)
@@ -183,6 +341,7 @@ impl FrontendUi {
                     CharacterAreaMode::Creating { .. }
                 )
             {
+                self.password_focused = hit == Some(Control::Password);
                 let now = Instant::now();
                 let layout = Layout(viewport);
                 match hit {
@@ -212,7 +371,7 @@ impl FrontendUi {
                     Some(Control::CharacterName) => {
                         self.username.blur();
                         if let Some(draft) = runtime.character_area.draft.as_ref() {
-                            let bounds = layout.rect(name_bounds_units(runtime));
+                            let bounds = layout.rect(name_bounds_units(runtime, self.login_form()));
                             let local = cursor
                                 .map(|p| {
                                     textbox_local_x(
@@ -244,6 +403,10 @@ impl FrontendUi {
             return None;
         }
         let previous = self.pressed.take();
+        if hit == previous && hit == Some(Control::ToggleRegister) {
+            self.register = !self.register;
+            return None;
+        }
         if hit == previous
             && let Some(Control::Action(action)) = hit
         {
@@ -320,7 +483,7 @@ impl FrontendUi {
                 });
                 frame
                     .rects
-                    .push(layout.fill([405.0, 280.0, 470.0, 275.0], [0.025, 0.03, 0.04, 0.94]));
+                    .push(layout.fill([405.0, 280.0, 470.0, 310.0], [0.025, 0.03, 0.04, 0.94]));
                 label(&mut frame, "USERNAME", 640.0, 304.0, 380.0, 17.0);
                 let username_bounds = layout.rect(USERNAME);
                 let username_invalid = !login.is_empty() && DevLogin::parse(login).is_err();
@@ -345,24 +508,59 @@ impl FrontendUi {
                     frame.textbox_rects.extend(drawn.rects);
                     frame.texts.extend(drawn.texts);
                 }
-                label(
-                    &mut frame,
-                    if DevLogin::parse(login).is_ok() {
-                        "Development allowlist — no password"
+                // Same field treatment as the username; the text is masked.
+                frame.rects.push(layout.fill(
+                    PASSWORD,
+                    if self.password_focused {
+                        [0.12, 0.15, 0.19, 1.0]
                     } else {
-                        "2–32: a–z, 0–9, _ or .\nNo leading, trailing or consecutive dots"
+                        [0.07, 0.08, 0.10, 1.0]
                     },
-                    640.0,
-                    402.0,
-                    420.0,
-                    14.0,
-                );
-                if DevLogin::parse(login).is_err() {
+                ));
+                let masked = "\u{2022}".repeat(self.password.chars().count());
+                let shown = if self.password_focused {
+                    format!("{masked}|")
+                } else if self.password.is_empty() {
+                    if self.allow_dev_login {
+                        "Password (empty: development login)".into()
+                    } else {
+                        "Click to enter password".into()
+                    }
+                } else {
+                    masked
+                };
+                label(&mut frame, &shown, 640.0, 412.0, 390.0, 17.0);
+                let form = self.login_form();
+                if !form.can_continue(login) {
                     frame
                         .rects
                         .push(layout.fill(CONTINUE, [0.10, 0.10, 0.10, 0.95]));
-                    label(&mut frame, "CONTINUE", 640.0, 481.0, 300.0, 17.0);
+                    label(&mut frame, form.continue_label(), 640.0, 481.0, 300.0, 17.0);
                 }
+                label(
+                    &mut frame,
+                    if self.register {
+                        "Have an account? Log in"
+                    } else {
+                        "New here? Create an account"
+                    },
+                    640.0,
+                    529.0,
+                    300.0,
+                    14.0,
+                );
+                label(
+                    &mut frame,
+                    if DevLogin::parse(login).is_ok() {
+                        "Password: 10–128 characters"
+                    } else {
+                        "Name 2–32: a–z, 0–9, _ or .; no leading, trailing or double dots"
+                    },
+                    640.0,
+                    562.0,
+                    440.0,
+                    12.0,
+                );
             }
             FrontendStage::ChannelSelect => {
                 frame
@@ -371,7 +569,7 @@ impl FrontendUi {
                 label(&mut frame, "SELECT CHANNEL", 640.0, 220.0, 420.0, 28.0);
                 label(
                     &mut frame,
-                    "Local placeholder channels",
+                    "Select a gameplay channel",
                     640.0,
                     270.0,
                     420.0,
@@ -540,7 +738,7 @@ impl FrontendUi {
             }
             FrontendStage::Intro => {}
         }
-        for (bounds, control) in controls(runtime, login) {
+        for (bounds, control) in controls_for(runtime, login, self.login_form()) {
             let Control::Action(action) = control else {
                 continue;
             };
@@ -574,10 +772,10 @@ impl FrontendUi {
                 .rects
                 .push(layout.fill([x + 2.0, y + 2.0, width - 4.0, height - 4.0], color));
             let text = match action {
-                FrontendAction::ContinueFromLogin => "CONTINUE".into(),
+                FrontendAction::ContinueFromLogin => self.login_form().continue_label().into(),
                 FrontendAction::SelectChannel(slot) => format!(
                     "Channel {}{}",
-                    slot + 1,
+                    runtime.account_channel.unwrap_or(slot.saturating_add(1)),
                     if runtime.selected_channel() == Some(slot) {
                         "  • SELECTED"
                     } else {
@@ -691,9 +889,9 @@ impl FrontendFrame {
     }
 }
 
-fn name_bounds_units(runtime: &FrontendRuntime) -> [f32; 4] {
+fn name_bounds_units(runtime: &FrontendRuntime, form: LoginForm) -> [f32; 4] {
     // Match character creation name field placement used by controls().
-    for (bounds, control) in controls(runtime, "") {
+    for (bounds, control) in controls_for(runtime, "", form) {
         if matches!(control, Control::CharacterName) {
             return bounds;
         }
@@ -707,6 +905,8 @@ const USERNAME: [f32; 4] = [430.0, 336.0, 420.0, 46.0];
 fn inside_bounds(bounds: ScreenRect, cursor: Option<[f32; 2]>) -> bool {
     cursor.is_some_and(|point| bounds.contains(point))
 }
+const PASSWORD: [f32; 4] = [430.0, 400.0, 420.0, 48.0];
+const TOGGLE_REGISTER: [f32; 4] = [500.0, 522.0, 280.0, 28.0];
 const CONTINUE: [f32; 4] = [480.0, 466.0, 320.0, 48.0];
 const BACK: [f32; 4] = [60.0, 640.0, 180.0, 44.0];
 fn slot_bounds(slot: u8) -> [f32; 4] {
@@ -734,7 +934,24 @@ fn cancel_button(slot: u8) -> [f32; 4] {
     [246.0 + f32::from(slot) * 400.0, 535.0, 144.0, 48.0]
 }
 
+#[cfg(test)]
 fn controls(runtime: &FrontendRuntime, login: &str) -> Vec<([f32; 4], Control)> {
+    controls_for(
+        runtime,
+        login,
+        LoginForm {
+            has_password: false,
+            register: false,
+            allow_dev_login: true,
+        },
+    )
+}
+
+fn controls_for(
+    runtime: &FrontendRuntime,
+    login: &str,
+    form: LoginForm,
+) -> Vec<([f32; 4], Control)> {
     if runtime.handoff != crate::frontend_runtime::EnterHandoff::Idle
         || runtime.character_area.creation == CreationState::Pending
         || runtime.session == FrontendSession::Pending
@@ -744,12 +961,23 @@ fn controls(runtime: &FrontendRuntime, login: &str) -> Vec<([f32; 4], Control)> 
     let action = |bounds, intent| (bounds, Control::Action(intent));
     match runtime.visible_stage() {
         Some(FrontendStage::Login) => {
-            let mut controls = vec![(USERNAME, Control::Username)];
-            if DevLogin::parse(login).is_ok() {
+            let mut controls = vec![
+                (USERNAME, Control::Username),
+                (PASSWORD, Control::Password),
+                (TOGGLE_REGISTER, Control::ToggleRegister),
+            ];
+            if form.can_continue(login) {
                 controls.push(action(CONTINUE, FrontendAction::ContinueFromLogin));
             }
             controls
         }
+        Some(FrontendStage::ChannelSelect) if let Some(id) = runtime.account_channel => vec![
+            action(
+                [450.0, 325.0, 380.0, 50.0],
+                FrontendAction::SelectChannel(id),
+            ),
+            action(BACK, FrontendAction::Back),
+        ],
         Some(FrontendStage::ChannelSelect) => vec![
             action(
                 [450.0, 325.0, 380.0, 50.0],
@@ -1274,6 +1502,27 @@ mod tests {
     }
 
     #[test]
+    fn frontend_login_numpad_enter_uses_the_same_submission_path() {
+        let (mut runtime, _) = at(FrontendStage::Login);
+        let mut login = "valid_09.name".to_string();
+        let mut ui = FrontendUi::default();
+        click(&mut ui, &runtime, &login, [640.0, 355.0]);
+        assert_eq!(
+            ui.key_with_physical(
+                &mut runtime,
+                &mut login,
+                &Key::Named(NamedKey::Enter),
+                PhysicalKey::Code(KeyCode::NumpadEnter),
+                None,
+                false,
+                UiTextNav::default(),
+                None
+            ),
+            Some(FrontendAction::ContinueFromLogin)
+        );
+    }
+
+    #[test]
     fn frontend_pointer_release_must_match_and_travel_locks_all_input() {
         let (mut runtime, mut scene) = at(FrontendStage::Login);
         let mut ui = FrontendUi::default();
@@ -1579,5 +1828,121 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn frontend_password_is_masked_tab_switches_and_continue_takes_it() {
+        let (mut runtime, _) = at(FrontendStage::Login);
+        let mut ui = FrontendUi::default();
+        let mut login = "ann.player".to_owned();
+        click(&mut ui, &runtime, &login, [640.0, 355.0]);
+        ui.key(
+            &mut runtime,
+            &mut login,
+            &Key::Named(NamedKey::Tab),
+            None,
+            false,
+            UiTextNav::default(),
+            None,
+        );
+        assert!(ui.password_focused && !ui.username.is_focused());
+        ui.key(
+            &mut runtime,
+            &mut login,
+            &Key::Character("x".into()),
+            Some("pässword 1\u{7}"),
+            false,
+            UiTextNav::default(),
+            None,
+        );
+        assert_eq!(ui.password, "pässword 1");
+        assert_eq!(
+            login, "ann.player",
+            "typing a password leaves the name alone"
+        );
+        assert_eq!(ui.login_form().continue_label(), "LOG IN");
+        click(&mut ui, &runtime, &login, [640.0, 536.0]);
+        assert_eq!(ui.login_form().continue_label(), "CREATE ACCOUNT");
+        let request = ui.take_login_request(&login).unwrap();
+        assert_eq!(
+            request,
+            crate::network::LoginRequest::Account {
+                username: "ann.player".into(),
+                password: "pässword 1".into(),
+                register: true,
+            }
+        );
+        assert!(!format!("{request:?}").contains("pässword"));
+        assert!(
+            ui.password.is_empty(),
+            "the UI no longer holds the password"
+        );
+        click(&mut ui, &runtime, &login, [640.0, 420.0]);
+        ui.key(
+            &mut runtime,
+            &mut login,
+            &Key::Character("x".into()),
+            Some(&"p".repeat(PASSWORD_MAX_BYTES + 9)),
+            false,
+            UiTextNav::default(),
+            None,
+        );
+        assert_eq!(ui.password.len(), PASSWORD_MAX_BYTES);
+    }
+
+    #[test]
+    fn frontend_without_development_login_a_password_is_required() {
+        let (mut runtime, _) = at(FrontendStage::Login);
+        let mut ui = FrontendUi {
+            allow_dev_login: false,
+            ..FrontendUi::default()
+        };
+        let mut login = "ann.player".to_owned();
+        click(&mut ui, &runtime, &login, [640.0, 355.0]);
+        assert_eq!(
+            ui.key(
+                &mut runtime,
+                &mut login,
+                &Key::Named(NamedKey::Enter),
+                None,
+                false,
+                UiTextNav::default(),
+                None,
+            ),
+            None
+        );
+        assert_eq!(click(&mut ui, &runtime, &login, [640.0, 490.0]), None);
+        assert!(ui.take_login_request(&login).is_none());
+        click(&mut ui, &runtime, &login, [640.0, 420.0]);
+        ui.key(
+            &mut runtime,
+            &mut login,
+            &Key::Character("s".into()),
+            Some("secret-pass"),
+            false,
+            UiTextNav::default(),
+            None,
+        );
+        assert_eq!(
+            click(&mut ui, &runtime, &login, [640.0, 490.0]),
+            Some(FrontendAction::ContinueFromLogin)
+        );
+        assert!(matches!(
+            ui.take_login_request(&login),
+            Some(crate::network::LoginRequest::Account {
+                register: false,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn frontend_empty_password_is_a_development_login_in_dev_builds() {
+        let mut ui = FrontendUi::default();
+        assert_eq!(
+            ui.take_login_request("dev.local"),
+            Some(crate::network::LoginRequest::Dev("dev.local".into()))
+        );
+        assert!(ui.take_login_request("Bad Name").is_none());
     }
 }

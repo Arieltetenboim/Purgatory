@@ -30,7 +30,7 @@ pub use load::{LoadDuration, LoadLastResult, LoadProfile, LoadScenario, LoadSpec
 pub use metrics_series::{
     METRICS_SERIES_CAP, MetricsSeries, MetricsSeriesSample, read_metrics_series,
 };
-pub use paths::WorkspacePaths;
+pub use paths::{WorkspacePaths, find_in_path};
 pub use phase78::{
     Phase78CellBrief, Phase78FindingBrief, Phase78GateBrief, Phase78ReadStatus, capacity_78_root,
     latest_phase78_gate_dir, read_latest_phase78_gate, read_phase78_gate_summary, strip_utf8_bom,

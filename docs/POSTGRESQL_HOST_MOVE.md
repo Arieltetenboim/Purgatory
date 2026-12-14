@@ -31,11 +31,22 @@ characters and items; it does not start a new world or reset player data.**
   both connection strings to the server through controlled secrets, outside
   Git, build artifacts, and logs. Rotate them using a rehearsed procedure.
 - For a remote connection, use a Domain Name System (DNS) name matching the
-  server certificate and `sslmode=verify-full`; the certificate authority
-  must be trusted by the game-server machine. The current Rust client
-  constructs a native Transport Layer Security (TLS) connector from the
-  operating-system trust store. Test that the connection
-  refuses a wrong hostname or an untrusted certificate. Restrict the
+  server certificate; the certificate authority must be trusted by the
+  game-server machine. Any host that is not a Unix socket, `localhost` or a
+  loopback address connects with TLS unless the URL says `sslmode=disable`
+  (`prefer`, explicit or absent, is upgraded to `require`); loopback and Unix
+  sockets are unchanged and stay plain unless the URL says `require`. Use
+  `sslmode=require` (or omit it). The Rust PostgreSQL driver in use
+  (`tokio-postgres` 0.7.18, through `postgres` 0.19.14) accepts only `disable`,
+  `prefer` and `require` in a URL: `sslmode=verify-ca` and
+  `sslmode=verify-full` fail to parse (`invalid database url`), so do not put
+  them in `PURGATORY_DATABASE_URL`. The game server constructs a default
+  `native-tls` connector from the operating-system trust store; that
+  connector verifies the certificate chain and checks the certificate against
+  the URL's host name, and the code adds no exception for either (checked
+  in the crate sources, 2026-12-11). Test that the connection refuses a
+  wrong hostname or an untrusted certificate: this has been read from source,
+  not exercised against a remote server. Restrict the
   database listener, firewall, and PostgreSQL host authentication to the
   game-server/admin network. Never reuse the local example's
   `sslmode=disable` remotely.

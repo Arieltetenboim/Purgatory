@@ -115,6 +115,21 @@ pub fn aoi_policy_rects(position: [f32; 2], bounds: WorldBounds) -> AoiRects {
     AoiRects { enter, leave }
 }
 
+/// True when every observer pose on `bounds` gets the same enter and leave
+/// rects, both equal to the map bounds (Phase 1, review B3/M1).
+///
+/// The camera clamp keeps the view inside the map, so the view envelope
+/// reaches at least `width - viewport_width` from either edge. With the
+/// prefetch margin on top, a map no wider than `viewport + prefetch` (and no
+/// taller than `viewport + prefetch`) is covered from any pose. On such a map,
+/// motion inside the bounds can never change any observer's membership, and
+/// an observer's own move never changes its rects.
+#[must_use]
+pub fn aoi_rects_cover_bounds(bounds: WorldBounds) -> bool {
+    let [vw, vh] = aoi_viewport_size();
+    bounds.width() <= vw + AOI_PREFETCH_MARGIN && bounds.height() <= vh + AOI_PREFETCH_MARGIN
+}
+
 #[must_use]
 pub fn point_in_aabb(position: [f32; 2], aabb: Aabb) -> bool {
     aabb.contains_point(position)
@@ -301,5 +316,60 @@ mod tests {
     fn prefetch_is_documented_two_wu() {
         assert!((AOI_PREFETCH_MARGIN - 2.0).abs() < f32::EPSILON);
         assert!((AOI_LEAVE_MARGIN - 2.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn cover_predicate_matches_brute_force_rects() {
+        let [vw, vh] = aoi_viewport_size();
+        let sizes = [
+            (10.0, 8.0),
+            (vw, vh),
+            (vw + AOI_PREFETCH_MARGIN, vh + AOI_PREFETCH_MARGIN),
+            (23.2, 13.0),
+            (vw + AOI_PREFETCH_MARGIN + 0.3, vh),
+            (vw, vh + AOI_PREFETCH_MARGIN + 0.3),
+            (40.0, 13.0),
+            (23.2, 30.0),
+            (48.0, 18.0),
+        ];
+        for (w, h) in sizes {
+            let bounds = WorldBounds {
+                min_x: -w * 0.5 + 3.0,
+                max_x: w * 0.5 + 3.0,
+                min_y: -h * 0.5 - 1.0,
+                max_y: h * 0.5 - 1.0,
+            };
+            let mut all_cover = true;
+            let step = 0.25;
+            let mut x = bounds.min_x - 2.0;
+            while x <= bounds.max_x + 2.0 {
+                let mut y = bounds.min_y - 2.0;
+                while y <= bounds.max_y + 2.0 {
+                    let rects = aoi_policy_rects([x, y], bounds);
+                    for rect in [rects.enter, rects.leave] {
+                        let exact = rect.min_x() == bounds.min_x
+                            && rect.max_x() == bounds.max_x
+                            && rect.min_y() == bounds.min_y
+                            && rect.max_y() == bounds.max_y;
+                        all_cover &= exact;
+                    }
+                    y += step;
+                }
+                x += step;
+            }
+            if aoi_rects_cover_bounds(bounds) {
+                assert!(all_cover, "predicate true but rects vary for {w}x{h}");
+            }
+            // The predicate is allowed to be conservative only at the exact
+            // boundary; the shipped map1 size must be covered.
+        }
+        let map1 = WorldBounds {
+            min_x: 0.0,
+            max_x: 23.2,
+            min_y: 0.0,
+            max_y: 13.0,
+        };
+        assert!(aoi_rects_cover_bounds(map1));
+        assert!(!aoi_rects_cover_bounds(WorldBounds::FOOTNOTE_TEST));
     }
 }

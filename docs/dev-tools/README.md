@@ -28,7 +28,7 @@ Implemented in this pass:
 | Server lifecycle | Start / Restart / Stop with an explicit state machine. Closing Developer Tools does **not** stop the server. |
 | Client lifecycle | Open 1 / 2 / 3 clients; Stop All. Clients wait for **Ready**, not merely a live process. Open Client skips cargo rebuild when any workspace `purgatory-client` is running or the exe is locked (avoids Access Denied); Stop clients first to pick up a new build. |
 | Build | Debug/Release. Owned `cargo` process. START rebuilds the server, then launches. Rebuild skips a package while its `.exe` is running (`purgatory-server` / `purgatory-client` / `purgatory-animation-lab`) so cargo does not hit Access Denied. Close Animation Lab first to pick up lab changes. |
-| Quality Gate | Visible console running [`scripts/check.ps1`](../../scripts/check.ps1). |
+| Quality Gate | Visible console running [`scripts/check.ps1`](../../scripts/check.ps1) on Windows. On macOS/Linux the Hub runs [`scripts/check.sh`](../../scripts/check.sh) through `bash` with no console window; output goes to `logs/dev-tools/quality-gate.log` (Logs → Quality Gate). The Dashboard pipeline reads the `HUB_GATE\|...` step markers both scripts print (15 steps, ids must match in `check.sh`, `check.ps1` and `gate_pipeline.rs`). |
 | Load testing | Dialog (count, profile, scenario, duration, seed), load-mode server (`PURGATORY_ADMISSION_CAP=256`, metrics `:5002`), owned `purgatory-load` harness with a visible dashboard, Stop Load, analyze last run, open logs/report. |
 | Phase 7 Stats | Testing → Phase 7 Stats: read-only Phase 7.8 gate summary from `logs/load/capacity_78/gate_*/phase78_gate_summary.json`. Verdict GREEN/YELLOW/RED/INVALID; HARNESS WARN ≠ SERVER WARN. |
 | Runtime Validation | Dialog (`--preset` smoke/mixed/stress/soak/…, optional `--duration` overlay, seed). Forwards the same CLI a headless run uses. Requires Server **Ready**. Always rebuilds `purgatory-load` first, then restarts a clean load-mode server with isolated `PURGATORY_DATA_DIR`. Refuses a second concurrent harness. Live status shows elapsed/duration, real-client count, and portal progress from `live_status.json` (no extra console window; 1 Hz dashboard writeln would ding). Pass/fail is Rust, not PowerShell. Mixed soak keeps a persistent real-QUIC baseline; churn is a separate role; portal bots walk into the activation zone. `--duration` without `--timeout` raises the wall-clock timeout in Rust (not in the GUI). ANALYZE LAST RUN uses a completed artifact (`last_finished.txt`), not an in-progress `current_run` or a future-dated folder. Exit 2 with `unexpected argument` rebuilds `-p purgatory-bot-client --bin purgatory-load`. Other CLI errors are shown as-is (not treated as a stale binary). |
@@ -42,7 +42,7 @@ Implemented in this pass:
 | Autostart | Starts the server on first show unless a server is already present or `PURGATORY_LAUNCHER_NO_AUTOSTART` is set. |
 | Kill All | Workspace-scoped cargo (command line contains this repo root) plus owned server/client/load. |
 | Authoring tools | Content launches Animation Lab, Character Lab, NPC Lab, and Mob Lab as standalone tools. Character Lab exports/refreshes the live Humanoid v0 authoring contract and Template V1 before opening. Mob Lab runs in its own visible PowerShell window so closing that window stops its local server. |
-| Server Commands | DEV-only selected-player commands use the typed loopback admin path and bounded gameplay handoff. Current authored spawn controls include NPC, Monster, and Item; simulation/server authority remains the owner. |
+| Server Commands | DEV-only selected-player commands use the typed loopback admin path and bounded gameplay handoff. Current authored spawn controls include NPC, Monster, and Item; simulation/server authority remains the owner. The DEV_ADMIN listener (`127.0.0.1:7790`, `PURGATORY_DEV_ADMIN_PORT`) opens only in a `purgatory-server` built with the `dev-admin` Cargo feature and only when `PURGATORY_DEV_ADMIN_TOKEN` holds a token of at least 32 bytes; every connection must send that token as its first line (ADR-0085), and the Hub passes it to the servers it launches. Dev* control messages are accepted only with the `dev-commands` feature; a `--no-default-features` server refuses them without disconnecting. DEV NPC and Monster spawns are each capped at 64 live entities, and at 16 per connection (despawned ones free their slot). |
 | Authoring template | Content → **Export authoring template** writes [`Graphic/character/HUMANOID_V0_AUTHORING_TEMPLATE.svg`](../../Graphic/character/HUMANOID_V0_AUTHORING_TEMPLATE.svg) from live Humanoid v0 contracts. **Export AI modular reference** writes [`HUMANOID_V0_AI_MODULAR_REFERENCE_V1.svg`](../../Graphic/character/HUMANOID_V0_AI_MODULAR_REFERENCE_V1.svg). **Export Headwear Side master** writes [`Graphic/character/headwear_side/HEADWEAR_SIDE_MASTER_V1.svg`](../../Graphic/character/headwear_side/HEADWEAR_SIDE_MASTER_V1.svg) (empty 2×2 grid + Crown `+`). **Extract Headwear Side cells** crops `HEADWEAR_SIDE_MASTER_V1.png` by grid only. Animation Lab can DEV-load one extracted Headwear Side PNG (`equipment.debug.headwear_proof.a.side`). The game client compile-embeds the four extracted Side cells (`a`–`d`); Player debug overlay selects HEADWEAR 1–4. Photoshop / AI reference files are not filesystem-loaded by the client. |
 
 ### Metrics vs Health vs Readiness
@@ -86,7 +86,7 @@ PowerShell fallback. Requires: Windows, PowerShell (STA), Rust/`cargo` on PATH f
 DEV_HUB_GUI.vbs
 ```
 
-Silent splash bootstrap (`tools/dev/hub_splash.ps1`). Builds if needed, launches `purgatory-dev-hub.exe` independently, waits for a per-launch readiness signal after Hub GUI presentation, then closes the splash without terminating the Hub or its children. Concurrent bootstraps are refused via `logs/dev-tools/hub-bootstrap.lock`. An actively held `logs/dev-tools/hub.lock` is treated as Hub already running (distinct from a stale lock file).
+Silent splash bootstrap (`tools/dev/hub_splash.ps1`). Builds if needed, launches `purgatory-dev-hub.exe` independently, waits for a per-launch readiness signal after Hub GUI presentation, then closes the splash without terminating the Hub or its children. Cancel aborts that attempt: the build or not-yet-ready Hub process is stopped, and the splash stays on Retry instead of opening the Hub. The footer shows root `VERSION`, root `PHASE`, and the git branch. The loading mark is the Activity Sigil (`tools/dev/splash/README.md`). Concurrent bootstraps are refused via `logs/dev-tools/hub-bootstrap.lock`. An actively held `logs/dev-tools/hub.lock` is treated as Hub already running (distinct from a stale lock file).
 
 ```text
 DEV_HUB.BAT
@@ -101,7 +101,16 @@ Diagnostic console fallback: builds if needed, launches `purgatory-dev-hub.exe`,
 - **Visual system** — shared cards, status pills, metric tiles, page headers in `apps/dev_hub` (`theme` + `ui/layout`). Brand logo from `Graphic/frontend/LOGO.png` (sidebar; same canonical frontend asset as the client connection screen). Fixed window 1280×800.
 - Runtime snapshot owns presentation data (`ValidationLiveStatus`, `RunSummaryBrief`, `MetricsSeries`, `load_log_lines`). GUI does not spawn harnesses or decide PASS/FAIL.
 
-Do not use `cargo run -p purgatory-dev-hub` as the operational launch path.
+Do not use `cargo run -p purgatory-dev-hub` as the operational launch path on Windows.
+
+### macOS / Linux
+
+There is no `.BAT` / `.vbs` launcher; run `cargo run -p purgatory-dev-hub` from the repository root (create `config/local/database.env` first; see [`POSTGRESQL_LOCAL_RUN.md`](../POSTGRESQL_LOCAL_RUN.md)). Differences from Windows:
+
+- Labs and HTML tools: NPC Lab (`server_n6.py`, port 8765), Mob Lab (`server.py`, 8766) and Item Lab (`server.py`, 8767) start as detached `python3` (or `python`) processes with `--port` and `--open`, logging to `logs/dev-tools/{npc-lab,mob-lab,item-lab}.log`. Map Lab starts as `cargo run -p purgatory-map-lab`. Character Lab and Asset Slicer open their HTML file with `open` (`xdg-open` on Linux). If `python3` is not on `PATH` the launch reports an error.
+- Logs → **Open logs** uses `open`. Server-ready sound plays through `afplay`. ANALYZE LAST RUN runs `python3` with output in `logs/dev-tools/analyze.log` instead of a `cmd.exe` window.
+- Hub-started child processes are made process-group leaders, and stopping one sends `SIGTERM` to its whole group (cargo, rustc and the server), falling back to the single process for an adopted process that is not a group leader.
+- Phase 7 Stats gate (`scripts/phase_78_gate.ps1`) is a PowerShell script and needs `pwsh` on `PATH` outside Windows.
 
 Closing the window leaves server/client/load processes running. Use Stop / Stop All / Kill All to terminate them.
 

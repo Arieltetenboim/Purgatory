@@ -25,6 +25,7 @@
 //! The server remains authoritative.
 
 mod ability;
+mod channel;
 mod character;
 mod config;
 mod connection;
@@ -41,6 +42,10 @@ mod presentation_oneshot;
 mod snapshot;
 mod version;
 
+pub use channel::{
+    ChangeChannel, ChangeChannelRejection, MAX_CHANNEL_ID, MAX_TRANSFER_TICKET_BYTES, TransferTo,
+    channel_id_valid,
+};
 pub use character::{
     CharacterCreateRejection, CharacterEnterRejection, CharacterSummary, CreateCharacterResult,
     FrontendSessionReady, MAX_CHARACTER_ROSTER,
@@ -73,7 +78,7 @@ pub use equipment::{
 pub use frame::{
     DomainMask, ObserverAoiDebug, ReplicatedDash, ReplicatedHealth, ReplicationFrame,
     ReplicationRecord, decode_replication_frame, encode_replication_frame,
-    encode_replication_record,
+    encode_replication_record, replication_record_encoded_len,
 };
 pub use framing::{
     FrameError, decode_gameplay_payload, decode_payload, encode_frame, encode_gameplay_frame,
@@ -92,10 +97,11 @@ pub use item::{
     PickupRequest, ServerItem,
 };
 pub use message::{
-    ClientControl, CodecError, DisconnectReason, DisconnectReasonCode, Hello, InputCommand,
-    MoveAxis, ServerControl, ServerDatagram, Welcome, decode_client_control,
-    decode_client_datagram, decode_server_control, decode_server_datagram, encode_client_control,
-    encode_client_datagram, encode_server_control, encode_server_datagram, validate_hello,
+    ClientControl, CodecError, DisconnectReason, DisconnectReasonCode, Hello, HelloCredential,
+    InputCommand, MAX_SESSION_TOKEN_BYTES, MoveAxis, ServerControl, ServerDatagram, Welcome,
+    decode_client_control, decode_client_datagram, decode_server_control, decode_server_datagram,
+    encode_client_control, encode_client_datagram, encode_server_control, encode_server_datagram,
+    validate_hello,
 };
 pub use presentation_oneshot::{
     DEV_PRESENTATION_ONESHOT_BYTES, DevPresentationOneShot, SERVER_PRESENTATION_ONESHOT_BYTES,
@@ -106,7 +112,10 @@ pub use snapshot::{
     PlatformSupportId, ReplicatedKind, SnapshotEntity, WireEntityId, WorldSnapshot,
     decode_world_snapshot, encode_world_snapshot,
 };
-pub use version::{DEV_CHANNEL_MAX, HELLO_DEV_LOGIN_SINCE, PROTOCOL_VERSION};
+pub use version::{
+    DEV_CHANNEL_MAX, HELLO_CREDENTIAL_SINCE, HELLO_DEV_LOGIN_SINCE, HELLO_TRANSFER_TICKET_SINCE,
+    PROTOCOL_VERSION,
+};
 
 /// Cargo package version for this crate.
 pub fn version() -> &'static str {
@@ -129,7 +138,7 @@ mod tests {
 
     #[test]
     fn protocol_version_is_defined() {
-        assert_eq!(PROTOCOL_VERSION, 35);
+        assert_eq!(PROTOCOL_VERSION, 38);
     }
 
     #[test]

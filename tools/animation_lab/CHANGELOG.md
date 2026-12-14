@@ -4,6 +4,14 @@ Independent editor version for `purgatory-animation-lab`. See `docs/VERSIONING.m
 
 Product release roadmap (provisional targets): [`docs/CHARACTER_ANIMATION_ROADMAP.md`](../../docs/CHARACTER_ANIMATION_ROADMAP.md) — Animation Lab product releases.
 
+## 0.4.3
+
+Show Sword preview overlay for combat animation authoring.
+
+- Preview-only **Show Sword** toggle (default OFF) draws the Practice Sword paper-doll on `HAND_FRONT ∘ ANCHOR_GRIP`
+- Reuses client artwork/calibration (`equipment.debug.practice_sword.side`); does not dirty the `.anim` document
+- Facing Left mirrors sword corners through the same preview camera path as other Lab overlays
+
 ## 0.4.2
 
 Timeline toolbar icons from the owner-approved SVG pack.

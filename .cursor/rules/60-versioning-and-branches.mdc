@@ -1,5 +1,5 @@
 ---
-description: DEV vs PROD branches and when to bump root VERSION.
+description: DEV/PROD branch lifecycle, mandatory integration gate, and root VERSION policy.
 alwaysApply: true
 ---
 
@@ -11,15 +11,31 @@ Authoritative detail: `docs/VERSIONING.md`, ADR-0074. Do not copy volatile versi
 
 - `DEV` — active development. Newest integrated work. Feature/fix branches start from `DEV` and merge back into `DEV`.
 - `master` — PROD stable checkpoint. Advance only by merging from `DEV` when the owner accepts a stable cut.
-- Until a distinct stable cut exists, `master` may match `DEV`.
+- `master` moves only on an accepted stable cut, so it normally lags `DEV`. Do not assume the tips are equal.
 - Temporary feature/fix/salvage branches are deleted after their useful work is on `DEV` or explicitly rejected.
 - Do not treat the retired `DEVELOPMENT` checkpoint name as a live development line.
 
-Default checkout for implementation work is `DEV`.
+Default starting point is current remote `DEV`, not the working branch. Create a dedicated task branch; never implement directly on `DEV` or `master`.
+
+## Mandatory DEV integration
+
+Follow the canonical [DEV integration gate](../../docs/VERSIONING.md#dev-integration-gate) for every task branch.
+
+- Before editing: inspect `git status`, current branch/commit and relevant local diff; fetch current remote `DEV`; preserve unrelated work. Define one bounded objective and observable acceptance criteria.
+- Before integration: fetch and integrate current remote `DEV` into the task branch, review the full task diff, resolve conflicts deliberately, and revalidate affected behavior. If `DEV` advances, repeat the affected checks against the new integration candidate.
+- Run focused tests first; before merging, run the canonical repository quality gate and require both existing CI jobs to pass for the final integration candidate. Add applicable content, compatibility, runtime/manual, visual, and performance evidence. Never treat skipped or blocked required checks as passes.
+- Commit and push task changes; open/update a PR targeting `DEV` using `.github/pull_request_template.md`. Update canonical docs only when their owned facts/contracts change; use ADRs for durable architectural decisions and the existing Persistence Impact note where applicable.
+- Review the final candidate and report GREEN / NOT GREEN / BLOCKED, exact branch/commit, PR, tests, documentation and risks. READY FOR MERGE requires all mandatory checks and acceptance criteria, current `DEV`, and no blocking findings.
+- Do not merge without explicit owner authorization for the reviewed candidate. Material changes require renewed review and authorization. Never bypass required checks or branch protection.
+- After authorized merge, fetch remote `DEV`, verify the resulting commit and intended changes, inspect post-merge CI and applicable smoke tests, report failures and remaining risks, and update linked Issues. Delete a task branch only after proving it has no unintegrated work. Never promote `DEV` to `master` without separate approval and release validation.
 
 ## `VERSION` bumps
 
-Root `VERSION` is human-facing `MAJOR.MINOR.PATCH`, shared by client and server builds (`purgatory_common::version()`).
+Root `VERSION` is human-facing `MAJOR.MINOR.PATCH`, shared by client and server builds (`purgatory_common::version()`). Semantics (authoritative detail in `docs/VERSIONING.md`):
+
+- **MAJOR** — development Phase (owner decision to open a new Phase only).
+- **MINOR** — scoped Phase sub-stage / capability milestone.
+- **PATCH** — progress, fixes, and improvements within the current minor.
 
 **Bump** when landing on `DEV` (or cutting PROD) work that:
 
@@ -30,6 +46,6 @@ Root `VERSION` is human-facing `MAJOR.MINOR.PATCH`, shared by client and server 
 
 **Do not bump** for docs-only wording, comments, formatting, tests-only with no product change, or tiny one-line mechanical edits that do not change observable behavior.
 
-Default: PATCH for small accepted increments/fixes; MINOR for a capability bundle; MAJOR only with an explicit owner decision.
+Default: PATCH for in-minor progress/fixes; MINOR for an explicitly scoped Phase milestone; MAJOR only with an explicit owner Phase decision.
 
-Cargo package SemVer and wire `PROTOCOL_VERSION` stay independent. Do not scatter duplicate release numbers into Cursor rules.
+Cargo package SemVer, wire `PROTOCOL_VERSION`, and standalone editor versions (for example Animation Lab) stay independent. Do not scatter duplicate release numbers into Cursor rules.

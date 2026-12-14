@@ -43,19 +43,21 @@ Core direction:
 | `tools/mob_lab` | monster/drop authoring |
 | `tools/item_lab` | item metadata/presentation/icon authoring |
 
-## Current state — 2026-10-03
+## Current state
 
-- Version: `0.12.A`
-- Phase marker: `12.12C`
-- Protocol: v34
-- 12A PostgreSQL foundation: accepted
-- 12B save/load lifecycle: accepted
-- 12C durable gameplay commands: accepted
-- Phase 12 exit: **open**
+Do not hardcode phase/version/protocol numbers here — they go stale (lesson from superseded docs PRs #128/#129). Read live markers:
+
+- Root [`PHASE`](../PHASE) — active phase (Phase 13 in progress on the integration line; owner visual acceptance still pending)
+- Root [`VERSION`](../VERSION) — human-facing release label ([VERSIONING.md](VERSIONING.md))
+- [`PROTOCOL.md`](PROTOCOL.md#version) — wire `PROTOCOL_VERSION`
+- Persistence: PostgreSQL only (ADR-0073); no partner/MMO-only live DB
+- Continuity / crash recovery: ADR-0075 accepted; channel orphan auto-settle is ADR-0087 (accepted)
+- 12A–12C PostgreSQL / lifecycle / durable gameplay: accepted; Phase 12 engineering-closed, not production-certified
 - Item Lab V1 + Mob Lab drops + runtime loot: integrated
 - Production UI foundations: inventory, Settings, and Glyphon text are merged
+- Hub splash / Cancel / progress / sigil: Phase 13 presentation on the integration branch
 
-The exact remaining Phase 12 exit gates live in [ROADMAP.md](ROADMAP.md) and [PHASE_12_ENTRY.md](PHASE_12_ENTRY.md).
+Status and gates: [ROADMAP.md](ROADMAP.md), [PHASE_13_ENTRY.md](PHASE_13_ENTRY.md), [README.md](README.md).
 
 ## Persistence
 

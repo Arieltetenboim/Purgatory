@@ -12,9 +12,9 @@ use crate::blend::{BlendError, blend_local_poses};
 use crate::clip::{AnimationClip, BoneTrack, ClipError, Interpolation, Keyframe, LoopPolicy};
 use crate::dev::{
     A1_HEAD_CLIP_DURATION, A3_MOVE_CLIP_DURATION, A5_ATTACK_CLIP_DURATION, A5_HURT_CLIP_DURATION,
-    DEAD_CLIP_DURATION, a1_head_loop_clip, a1_head_rotation_clip, a3_idle_clip, a3_move_clip,
-    a4_fall_clip, a4_jump_clip, a5_attack_clip, a5_hurt_clip, climb_back_clip, dash_clip,
-    dead_clip,
+    A5_PUNCH_CLIP_DURATION, DEAD_CLIP_DURATION, a1_head_loop_clip, a1_head_rotation_clip,
+    a3_idle_clip, a3_move_clip, a4_fall_clip, a4_jump_clip, a5_attack_clip, a5_hurt_clip,
+    a5_punch_clip, climb_back_clip, dash_clip, dead_clip,
 };
 use crate::parse_animation_asset_v1;
 use crate::player::{AnimationPlayer, PlayerError};
@@ -742,6 +742,46 @@ fn a5_attack_clip_preserves_unkeyed_bones_at_bind() {
     assert!(
         (local.get(UPPER_LEG_FRONT).unwrap().rotation - bind_leg_back_rot).abs() < EPS,
         "unkeyed upper_leg_front must remain bind-rotation"
+    );
+}
+
+#[test]
+fn a5_punch_mid_extends_front_arm_toward_plus_x() {
+    let clip = a5_punch_clip();
+    let def = humanoid_v0();
+    let mut local = LocalPose::from_bind(def);
+    sample(clip, A5_PUNCH_CLIP_DURATION * 0.50, &mut local).unwrap();
+    let arm_r = local.get(UPPER_ARM_FRONT).unwrap().rotation;
+    assert!(
+        arm_r > 1.0,
+        "Punch mid must drive the front arm forward toward +X, got {arm_r}"
+    );
+
+    let mut bind_w = WorldPose::new(def);
+    let mut punch_w = WorldPose::new(def);
+    let bind = LocalPose::from_bind(def);
+    evaluate(def, &bind, &mut bind_w).unwrap();
+    evaluate(def, &local, &mut punch_w).unwrap();
+    let dx = punch_w.get(LOWER_ARM_FRONT).unwrap().translation[0]
+        - bind_w.get(LOWER_ARM_FRONT).unwrap().translation[0];
+    assert!(
+        dx > 0.08,
+        "Punch mid forearm world X must increase vs bind (Δx={dx})"
+    );
+}
+
+#[test]
+fn a5_punch_clip_preserves_unkeyed_legs_at_bind() {
+    let clip = a5_punch_clip();
+    let def = humanoid_v0();
+    let mut local = LocalPose::from_bind(def);
+    let bind_root_rot = local.get(ROOT).unwrap().rotation;
+    let bind_leg_back_rot = local.get(UPPER_LEG_BACK).unwrap().rotation;
+    sample(clip, A5_PUNCH_CLIP_DURATION * 0.5, &mut local).unwrap();
+    assert!((local.get(ROOT).unwrap().rotation - bind_root_rot).abs() < EPS);
+    assert!(
+        (local.get(UPPER_LEG_BACK).unwrap().rotation - bind_leg_back_rot).abs() < EPS,
+        "unkeyed upper_leg_back must remain bind-rotation"
     );
 }
 
