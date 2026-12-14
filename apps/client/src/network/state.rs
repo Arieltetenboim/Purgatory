@@ -74,6 +74,7 @@ pub enum NetworkCommand {
     EnterCharacter {
         attempt_id: ConnectionAttemptId,
         character_id: purgatory_common::CharacterId,
+        channel: u32,
     },
     CreateCharacter {
         attempt_id: ConnectionAttemptId,
@@ -93,6 +94,10 @@ pub enum NetworkEvent {
     CharacterEnterRejected {
         attempt_id: ConnectionAttemptId,
         reason: purgatory_protocol::CharacterEnterRejection,
+    },
+    ChannelChangeRejected {
+        attempt_id: ConnectionAttemptId,
+        reason: purgatory_protocol::ChannelChangeRejectReason,
     },
     FrontendSessionReady {
         attempt_id: ConnectionAttemptId,
@@ -174,6 +179,7 @@ impl NetworkEvent {
         match *self {
             Self::FrontendSessionReady { attempt_id, .. }
             | Self::CharacterEnterRejected { attempt_id, .. }
+            | Self::ChannelChangeRejected { attempt_id, .. }
             | Self::CharacterCreateResult { attempt_id, .. }
             | Self::GameplayReady { attempt_id }
             | Self::Connecting { attempt_id }
@@ -378,6 +384,7 @@ impl NetworkView {
                 self.server_tick_rate = None;
             }
             NetworkEvent::CharacterEnterRejected { .. }
+            | NetworkEvent::ChannelChangeRejected { .. }
             | NetworkEvent::CharacterCreateResult { .. }
             | NetworkEvent::GameplayReady { .. } => {}
             NetworkEvent::Connecting { attempt_id } => {

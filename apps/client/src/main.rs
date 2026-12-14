@@ -30,6 +30,7 @@ mod network;
 mod npc_presentation;
 mod platform;
 mod platform_clipboard;
+mod player_ui;
 mod practice_sword;
 mod prediction;
 mod renderer;

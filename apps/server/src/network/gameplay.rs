@@ -421,6 +421,13 @@ enum OwnerPrivateNotice {
     Item(ServerItem),
     Equipment(ServerEquipment),
     Interact(ServerInteract),
+    ChannelChangeRejected(purgatory_protocol::ChannelChangeRejectReason),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ChannelChangeSource {
+    Production,
+    Dev,
 }
 
 pub struct PlayerBinding {
@@ -844,6 +851,7 @@ pub enum LifecycleCmd {
     EnterRestored {
         connection_id: ConnectionId,
         owned: purgatory_persistence::OwnedRestore,
+        runtime_channel: ChannelId,
         authority: Option<purgatory_persistence::LeaseAuthority>,
         lease_deadline: Option<super::lease_clock::LocalLeaseDeadline>,
         replication: Option<ReplicationPipe>,
@@ -935,6 +943,10 @@ pub enum InputUpdate {
         reply: tokio::sync::oneshot::Sender<Result<(), String>>,
     },
     DevSetChannel {
+        connection_id: ConnectionId,
+        channel: u32,
+    },
+    ChangeChannel {
         connection_id: ConnectionId,
         channel: u32,
     },
@@ -1063,10 +1075,12 @@ impl GameplayTx {
         rx.await.map_err(|_| ())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn enter_restored(
         &self,
         connection_id: ConnectionId,
         owned: purgatory_persistence::OwnedRestore,
+        runtime_channel: ChannelId,
         authority: Option<purgatory_persistence::LeaseAuthority>,
         lease_deadline: Option<super::lease_clock::LocalLeaseDeadline>,
         replication: Option<ReplicationPipe>,
@@ -1077,6 +1091,7 @@ impl GameplayTx {
             .send(LifecycleCmd::EnterRestored {
                 connection_id,
                 owned,
+                runtime_channel,
                 authority,
                 lease_deadline,
                 replication,
@@ -1332,6 +1347,16 @@ impl GameplayTx {
     pub async fn send_dev_set_channel(&self, connection_id: ConnectionId, channel: u32) -> bool {
         self.input
             .send(InputUpdate::DevSetChannel {
+                connection_id,
+                channel,
+            })
+            .await
+            .is_ok()
+    }
+
+    pub async fn send_change_channel(&self, connection_id: ConnectionId, channel: u32) -> bool {
+        self.input
+            .send(InputUpdate::ChangeChannel {
                 connection_id,
                 channel,
             })
@@ -1874,13 +1899,21 @@ impl GameplayOwner {
         replication: Option<ReplicationPipe>,
         interact: Option<tokio::sync::mpsc::Sender<ServerControl>>,
     ) -> Result<(), EnterError> {
-        self.enter_placed(connection_id, character, replication, interact, true)
+        self.enter_placed(
+            connection_id,
+            character,
+            ChannelId::DEFAULT,
+            replication,
+            interact,
+            true,
+        )
     }
 
     fn enter_placed(
         &mut self,
         connection_id: ConnectionId,
         character: PersistentCharacter,
+        runtime_channel: ChannelId,
         replication: Option<ReplicationPipe>,
         interact: Option<tokio::sync::mpsc::Sender<ServerControl>>,
         seed_welcome: bool,
@@ -1899,6 +1932,7 @@ impl GameplayOwner {
             self.occupancy.remove(&character_id);
             return Err(EnterError::RestoreFailed);
         };
+        let address = WorldAddress::new(address.map, runtime_channel, address.instance);
         let plan = match map_plan(&self.registry, &logical.map_authored, address) {
             Ok(plan) => plan,
             Err(_) => {
@@ -2125,6 +2159,9 @@ impl GameplayOwner {
             OwnerPrivateNotice::Item(event) => ServerControl::Item(event),
             OwnerPrivateNotice::Equipment(event) => ServerControl::Equipment(event),
             OwnerPrivateNotice::Interact(event) => ServerControl::Interact(event),
+            OwnerPrivateNotice::ChannelChangeRejected(reason) => {
+                ServerControl::ChannelChangeRejected(reason)
+            }
         }
     }
 
@@ -2260,7 +2297,8 @@ impl GameplayOwner {
                         OwnerPrivateNotice::Equipment(_) => {
                             println!("8C_EQUIP response dropped (interact channel full or closed)");
                         }
-                        OwnerPrivateNotice::Interact(_) => {}
+                        OwnerPrivateNotice::Interact(_)
+                        | OwnerPrivateNotice::ChannelChangeRejected(_) => {}
                     }
                 }
                 self.enqueue_owner_notice(connection_id, notice);
@@ -2452,6 +2490,28 @@ impl GameplayOwner {
                 || binding.owner_delivery_overflowed
                 || Self::deadline_expired(binding.lease_deadline)
         })
+    }
+
+    fn resolve_requested_ability_id(
+        &self,
+        actor: EntityId,
+        requested_ability_id: ContentId,
+    ) -> Result<ContentId, AbilityCommandReject> {
+        if requested_ability_id != live_basic_strike_id() {
+            return Ok(requested_ability_id);
+        }
+        let Some(weapon_definition) = self.world.equipment_slot(actor, EquipmentSlot::Weapon)
+        else {
+            return Ok(requested_ability_id);
+        };
+        let Some(weapon_ability_id) = purgatory_common::weapon_basic_attack(weapon_definition)
+        else {
+            eprintln!(
+                "13D_PUNCH basic attack mapping missing actor={actor} weapon={weapon_definition}"
+            );
+            return Err(AbilityCommandReject::UnknownAbility);
+        };
+        Ok(weapon_ability_id)
     }
 
     fn control_ended(channel_expired: bool, binding: &PlayerBinding) -> bool {
@@ -2692,10 +2752,12 @@ impl GameplayOwner {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn enter_restored(
         &mut self,
         connection_id: ConnectionId,
         owned: purgatory_persistence::OwnedRestore,
+        runtime_channel: ChannelId,
         authority: Option<purgatory_persistence::LeaseAuthority>,
         replication: Option<ReplicationPipe>,
         interact: Option<tokio::sync::mpsc::Sender<ServerControl>>,
@@ -2708,6 +2770,7 @@ impl GameplayOwner {
         self.enter_placed(
             connection_id,
             character,
+            runtime_channel,
             replication,
             interact,
             authority.is_none(),
@@ -3157,6 +3220,7 @@ impl GameplayOwner {
             | InputUpdate::DialogueChoose { connection_id, .. }
             | InputUpdate::PortalActivate { connection_id, .. }
             | InputUpdate::DevTransition { connection_id, .. }
+            | InputUpdate::ChangeChannel { connection_id, .. }
             | InputUpdate::DevSetChannel { connection_id, .. }
             | InputUpdate::DevSetSpeed { connection_id, .. }
             | InputUpdate::DevSetJump { connection_id, .. }
@@ -3189,6 +3253,7 @@ impl GameplayOwner {
                 | InputUpdate::DialogueChoose { .. }
                 | InputUpdate::PortalActivate { .. }
                 | InputUpdate::DevTransition { .. }
+                | InputUpdate::ChangeChannel { .. }
                 | InputUpdate::DevSetChannel { .. }
                 | InputUpdate::DevSetSpeed { .. }
                 | InputUpdate::DevSetJump { .. }
@@ -3239,6 +3304,10 @@ impl GameplayOwner {
                     );
                     let _ = reply.send(result);
                 }
+                InputUpdate::ChangeChannel {
+                    connection_id,
+                    channel,
+                } => self.handle_change_channel(connection_id, channel),
                 InputUpdate::DevSetChannel {
                     connection_id,
                     channel,
@@ -3371,6 +3440,7 @@ impl GameplayOwner {
             | InputUpdate::DialogueChoose { .. }
             | InputUpdate::PortalActivate { .. }
             | InputUpdate::DevTransition { .. }
+            | InputUpdate::ChangeChannel { .. }
             | InputUpdate::DevSetChannel { .. }
             | InputUpdate::DevSetSpeed { .. }
             | InputUpdate::DevSetJump { .. }
@@ -3455,6 +3525,7 @@ impl GameplayOwner {
                 LifecycleCmd::EnterRestored {
                     connection_id,
                     owned,
+                    runtime_channel,
                     authority,
                     lease_deadline,
                     replication,
@@ -3464,6 +3535,7 @@ impl GameplayOwner {
                     let result = self.enter_restored(
                         connection_id,
                         owned,
+                        runtime_channel,
                         authority,
                         replication,
                         interact,
@@ -4157,15 +4229,34 @@ impl GameplayOwner {
         let last_received = binding.input.last_received_seq.unwrap_or(0);
         let next_input = last_received.saturating_add(1);
         let pending_full = binding.pending_abilities.len() >= 8;
-        let duplicate_pending_ability = binding
-            .pending_abilities
-            .iter()
-            .any(|pending| pending.ability_id == request.ability_id);
+        let interact_tx = binding.interact.clone();
+        let actor = binding.entity;
+        let resolved_ability_id = match self.resolve_requested_ability_id(actor, request.ability_id)
+        {
+            Ok(id) => id,
+            Err(reason) => {
+                let event = ServerAbility::Rejected {
+                    seq: request.seq,
+                    reason,
+                };
+                if let Some(binding) = self.bindings.get_mut(&connection_id) {
+                    binding.last_ability_seq = Some(request.seq);
+                    binding.last_ability_result = Some(event);
+                }
+                Self::send_ability_result(interact_tx.as_ref(), event);
+                return;
+            }
+        };
+        let duplicate_pending_ability = binding.pending_abilities.iter().any(|pending| {
+            self.resolve_requested_ability_id(actor, pending.ability_id)
+                .ok()
+                .unwrap_or(pending.ability_id)
+                == resolved_ability_id
+        });
         let dash_pending = binding
             .pending_abilities
             .iter()
             .any(|pending| pending.ability_id == live_dash_id());
-        let actor = binding.entity;
         let dash_action_active = self.world.active_action(actor).is_some_and(|action| {
             matches!(
                 action.kind,
@@ -4186,7 +4277,7 @@ impl GameplayOwner {
         {
             Some(AbilityCommandReject::Busy)
         } else {
-            match self.registry.ability_by_id(request.ability_id) {
+            match self.registry.ability_by_id(resolved_ability_id) {
                 None => Some(AbilityCommandReject::UnknownAbility),
                 Some(def) if !self.world.ability_granted(actor, def.id) => {
                     Some(AbilityCommandReject::NotGranted)
@@ -4430,9 +4521,10 @@ impl GameplayOwner {
                 return Err(AbilityCommandReject::StateBlocked);
             }
         };
+        let resolved_ability_id = self.resolve_requested_ability_id(actor, request.ability_id)?;
         let def = self
             .registry
-            .ability_by_id(request.ability_id)
+            .ability_by_id(resolved_ability_id)
             .cloned()
             .ok_or(AbilityCommandReject::UnknownAbility)?;
         if !self.world.ability_granted(actor, def.id) {
@@ -5012,44 +5104,113 @@ impl GameplayOwner {
         }
     }
 
-    fn handle_dev_set_channel(&mut self, connection_id: ConnectionId, channel: u32) {
+    fn reject_channel_change(
+        &mut self,
+        connection_id: ConnectionId,
+        channel: u32,
+        reason: purgatory_protocol::ChannelChangeRejectReason,
+        source: ChannelChangeSource,
+        detail: &str,
+    ) {
+        println!(
+            "6D_CHANNEL reject connection={connection_id} channel={channel} source={source:?} reason={reason} detail={detail}"
+        );
+        if source == ChannelChangeSource::Production {
+            self.enqueue_owner_notice(
+                connection_id,
+                OwnerPrivateNotice::ChannelChangeRejected(reason),
+            );
+            self.flush_owner_notices(connection_id);
+        }
+    }
+
+    fn handle_change_channel_impl(
+        &mut self,
+        connection_id: ConnectionId,
+        channel: u32,
+        source: ChannelChangeSource,
+    ) {
         if channel > DEV_CHANNEL_MAX {
-            println!(
-                "6D_CHANNEL reject connection={connection_id} channel={channel} reason=invalid_channel max={DEV_CHANNEL_MAX}"
+            self.reject_channel_change(
+                connection_id,
+                channel,
+                purgatory_protocol::ChannelChangeRejectReason::InvalidSelection,
+                source,
+                "invalid_channel",
             );
             return;
         }
         let Some(binding) = self.bindings.get(&connection_id) else {
-            println!("6D_CHANNEL reject connection={connection_id} reason=no_binding");
+            self.reject_channel_change(
+                connection_id,
+                channel,
+                purgatory_protocol::ChannelChangeRejectReason::GameplayFailure,
+                source,
+                "no_binding",
+            );
             return;
         };
         if binding.input.input_gated() {
             let _ = self.command_actor(connection_id, CommandClass::DevChannel);
-            println!(
-                "6D_CHANNEL reject connection={connection_id} channel={channel} reason=input_gated"
+            self.reject_channel_change(
+                connection_id,
+                channel,
+                purgatory_protocol::ChannelChangeRejectReason::Busy,
+                source,
+                "input_gated",
             );
             return;
         }
         let actor = binding.entity;
         let Some(current) = self.world.address_of(actor) else {
-            println!("6D_CHANNEL reject connection={connection_id} reason=no_address");
+            self.reject_channel_change(
+                connection_id,
+                channel,
+                purgatory_protocol::ChannelChangeRejectReason::GameplayFailure,
+                source,
+                "no_address",
+            );
             return;
         };
         let dest = WorldAddress::new(current.map, ChannelId::from_raw(channel), current.instance);
         if dest == current {
-            println!("6D_CHANNEL no_op actor={actor} address={current} channel={channel}");
+            self.reject_channel_change(
+                connection_id,
+                channel,
+                purgatory_protocol::ChannelChangeRejectReason::InvalidSelection,
+                source,
+                "no_op",
+            );
             return;
         }
         let Some(map_def) = self.registry.map_by_map_id(dest.map) else {
-            println!("6D_CHANNEL reject actor={actor} dest={dest} reason=no_map");
+            self.reject_channel_change(
+                connection_id,
+                channel,
+                purgatory_protocol::ChannelChangeRejectReason::GameplayFailure,
+                source,
+                "no_map",
+            );
             return;
         };
         let Ok(plan) = map_plan(&self.registry, &map_def.authored_id, dest) else {
-            println!("6D_CHANNEL reject actor={actor} dest={dest} reason=map_plan");
+            self.reject_channel_change(
+                connection_id,
+                channel,
+                purgatory_protocol::ChannelChangeRejectReason::GameplayFailure,
+                source,
+                "map_plan",
+            );
             return;
         };
         if self.world.ensure_map(&plan).is_err() {
-            println!("6D_CHANNEL reject actor={actor} dest={dest} reason=ensure_map");
+            self.reject_channel_change(
+                connection_id,
+                channel,
+                purgatory_protocol::ChannelChangeRejectReason::GameplayFailure,
+                source,
+                "ensure_map",
+            );
             return;
         }
         let known_before = binding.interest.known_count();
@@ -5058,7 +5219,13 @@ impl GameplayOwner {
         let existing = self.world.interaction_session_of(actor);
         let pose = self.world.transform_of(actor).map(|t| t.position);
         if !self.world.set_address(actor, dest) {
-            println!("6D_CHANNEL reject actor={actor} dest={dest} reason=set_address");
+            self.reject_channel_change(
+                connection_id,
+                channel,
+                purgatory_protocol::ChannelChangeRejectReason::GameplayFailure,
+                source,
+                "set_address",
+            );
             return;
         }
         if existing.is_some() {
@@ -5099,7 +5266,13 @@ impl GameplayOwner {
                 pipe.purge_older_than(binding.interest.epoch);
             }
             if binding.input.bump_epoch().is_none() {
-                println!("6D_CHANNEL reject actor={actor} dest={dest} reason=epoch_wrap");
+                self.reject_channel_change(
+                    connection_id,
+                    channel,
+                    purgatory_protocol::ChannelChangeRejectReason::GameplayFailure,
+                    source,
+                    "epoch_wrap",
+                );
                 return;
             }
         }
@@ -5111,10 +5284,18 @@ impl GameplayOwner {
             .map(|b| b.interest.epoch)
             .unwrap_or(0);
         println!(
-            "6D_CHANNEL transition actor={actor} from={current} to={dest} epoch={epoch_before}->{epoch} known_cleared={known_before} pose=({:.3},{:.3})",
+            "6D_CHANNEL transition actor={actor} from={current} to={dest} source={source:?} epoch={epoch_before}->{epoch} known_cleared={known_before} pose=({:.3},{:.3})",
             pose.map(|p| p[0]).unwrap_or(f32::NAN),
             pose.map(|p| p[1]).unwrap_or(f32::NAN)
         );
+    }
+
+    fn handle_change_channel(&mut self, connection_id: ConnectionId, channel: u32) {
+        self.handle_change_channel_impl(connection_id, channel, ChannelChangeSource::Production);
+    }
+
+    fn handle_dev_set_channel(&mut self, connection_id: ConnectionId, channel: u32) {
+        self.handle_change_channel_impl(connection_id, channel, ChannelChangeSource::Dev);
     }
 
     fn handle_dev_set_speed(&mut self, connection_id: ConnectionId, speed: Option<u16>) {
@@ -6828,6 +7009,7 @@ mod tests {
             .enter_restored(
                 connection,
                 owned_restore(character.clone()),
+                ChannelId::DEFAULT,
                 Some(test_lease(character.character_id, 1)),
                 None,
                 None,
@@ -6876,7 +7058,15 @@ mod tests {
         let (tx, life_rx, _input_rx) = gameplay_channels(8, 8);
         owner.set_channel_deadline(Some(lease_deadline_from_now()));
         owner
-            .enter_restored(connection, owned_restore(character), None, None, None, None)
+            .enter_restored(
+                connection,
+                owned_restore(character),
+                ChannelId::DEFAULT,
+                None,
+                None,
+                None,
+                None,
+            )
             .unwrap();
         assert_eq!(
             owner.apply_input(command_update(
@@ -6937,6 +7127,7 @@ mod tests {
             .enter_restored(
                 connection,
                 owned_restore(character.clone()),
+                ChannelId::DEFAULT,
                 Some(test_lease(character.character_id, 1)),
                 None,
                 None,
@@ -7091,7 +7282,15 @@ mod tests {
         owner.set_channel_deadline(Some(lease_deadline_from_now()));
         let character = PersistentCharacter::new_default(CharacterId::from_raw(24));
         owner
-            .enter_restored(connection, owned_restore(character), None, None, None, None)
+            .enter_restored(
+                connection,
+                owned_restore(character),
+                ChannelId::DEFAULT,
+                None,
+                None,
+                None,
+                None,
+            )
             .unwrap();
         let before = start_dash(&mut owner, connection);
         tx.lifecycle
@@ -7173,7 +7372,15 @@ mod tests {
         owner.set_channel_deadline(Some(lease_deadline_from_now()));
         let character = PersistentCharacter::new_default(CharacterId::from_raw(28));
         owner
-            .enter_restored(connection, owned_restore(character), None, None, None, None)
+            .enter_restored(
+                connection,
+                owned_restore(character),
+                ChannelId::DEFAULT,
+                None,
+                None,
+                None,
+                None,
+            )
             .unwrap();
         let dummy = arm_strike_for_next_tick(&mut owner, connection);
         tx.lifecycle
@@ -7247,6 +7454,7 @@ mod tests {
         let result = owner.enter_restored(
             connection,
             owned_restore(character),
+            ChannelId::DEFAULT,
             Some(test_lease(CharacterId::from_raw(14), 1)),
             Some(pipe.clone()),
             None,
@@ -7275,6 +7483,7 @@ mod tests {
         let result = owner.enter_restored(
             connection,
             owned_restore(character),
+            ChannelId::DEFAULT,
             None,
             Some(pipe.clone()),
             None,
@@ -7895,6 +8104,155 @@ mod tests {
         });
         assert_eq!(owner.world().address_of(actor), Some(addr));
         assert_eq!(owner.bindings.get(&id).unwrap().interest.epoch, epoch);
+    }
+
+    #[test]
+    fn production_change_channel_isolates_then_rejoins_and_preserves_pose() {
+        let mut owner = GameplayOwner::new();
+        let a = ConnectionId::from_raw(1);
+        let b = ConnectionId::from_raw(2);
+        owner.attach(a);
+        owner.attach(b);
+        let pipe_a = bind_pipe(&mut owner, a);
+        let pipe_b = bind_pipe(&mut owner, b);
+        assert!(owner.set_player_x(a, -8.0));
+        assert!(owner.set_player_x(b, -8.0));
+        let dt = purgatory_simulation::TICK_DURATION.as_secs_f32();
+        owner.simulate_tick(dt);
+        let mut view_a = ReplicaView::new();
+        let mut view_b = ReplicaView::new();
+        drain(&pipe_a, &mut view_a);
+        drain(&pipe_b, &mut view_b);
+        assert_eq!(view_a.player_count(), 2);
+        assert_eq!(view_b.player_count(), 2);
+
+        let entity_a = owner.entity_of(a).unwrap();
+        let entity_b = owner.entity_of(b).unwrap();
+        let pose_b = owner.world().transform_of(entity_b).unwrap().position;
+        let health_b = owner.world().health_of(entity_b).unwrap().current;
+        owner.apply_input(InputUpdate::ChangeChannel {
+            connection_id: b,
+            channel: 1,
+        });
+        assert_eq!(
+            owner.world().address_of(entity_b).unwrap().channel,
+            ChannelId::from_raw(1)
+        );
+        assert_eq!(
+            owner.world().transform_of(entity_b).unwrap().position,
+            pose_b
+        );
+        assert_eq!(owner.world().health_of(entity_b).unwrap().current, health_b);
+
+        owner.simulate_tick(dt);
+        drain(&pipe_a, &mut view_a);
+        drain(&pipe_b, &mut view_b);
+        assert_eq!(view_a.player_count(), 1);
+        assert_eq!(view_b.player_count(), 1);
+        assert_eq!(view_a.local_channel, 0);
+        assert_eq!(view_b.local_channel, 1);
+
+        let membership_ticks =
+            purgatory_simulation::membership_transition_input_lock_ticks().saturating_add(1);
+        for _ in 0..membership_ticks {
+            owner.simulate_tick(dt);
+            drain(&pipe_a, &mut view_a);
+            drain(&pipe_b, &mut view_b);
+        }
+        owner.apply_input(InputUpdate::ChangeChannel {
+            connection_id: a,
+            channel: 1,
+        });
+        owner.simulate_tick(dt);
+        drain(&pipe_a, &mut view_a);
+        drain(&pipe_b, &mut view_b);
+        assert_eq!(view_a.player_count(), 2);
+        assert_eq!(view_b.player_count(), 2);
+        assert_eq!(view_a.local_channel, 1);
+        assert_eq!(view_b.local_channel, 1);
+        assert_eq!(owner.entity_of(a), Some(entity_a));
+        assert_eq!(owner.entity_of(b), Some(entity_b));
+    }
+
+    #[test]
+    fn production_change_channel_rejects_invalid_busy_and_preserves_membership() {
+        let mut owner = GameplayOwner::new();
+        let id = ConnectionId::from_raw(1);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        owner.attach(id);
+        owner.bindings.get_mut(&id).unwrap().interact = Some(tx);
+        let actor = owner.entity_of(id).unwrap();
+        let addr = owner.world().address_of(actor).unwrap();
+        let epoch = owner.bindings.get(&id).unwrap().interest.epoch;
+
+        owner.apply_input(InputUpdate::ChangeChannel {
+            connection_id: id,
+            channel: 99,
+        });
+        assert_eq!(owner.world().address_of(actor), Some(addr));
+        assert_eq!(owner.bindings.get(&id).unwrap().interest.epoch, epoch);
+        match rx.try_recv().expect("invalid reject") {
+            ServerControl::ChannelChangeRejected(
+                purgatory_protocol::ChannelChangeRejectReason::InvalidSelection,
+            ) => {}
+            other => panic!("expected InvalidSelection, got {other:?}"),
+        }
+
+        owner.apply_input(InputUpdate::ChangeChannel {
+            connection_id: id,
+            channel: 1,
+        });
+        assert_eq!(
+            owner.world().address_of(actor).unwrap().channel,
+            ChannelId::from_raw(1)
+        );
+        assert!(owner.bindings.get(&id).unwrap().input.input_gated());
+        owner.apply_input(InputUpdate::ChangeChannel {
+            connection_id: id,
+            channel: 0,
+        });
+        assert_eq!(
+            owner.world().address_of(actor).unwrap().channel,
+            ChannelId::from_raw(1),
+            "busy reject must preserve current membership"
+        );
+        match rx.try_recv().expect("busy reject") {
+            ServerControl::ChannelChangeRejected(
+                purgatory_protocol::ChannelChangeRejectReason::Busy,
+            ) => {}
+            other => panic!("expected Busy, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn enter_restored_honors_requested_runtime_channel() {
+        let mut owner = GameplayOwner::new();
+        let character = PersistentCharacter::new_default(CharacterId::from_raw(42));
+        let restore_map = character.restore.map_authored.clone();
+        let connection = ConnectionId::from_raw(9);
+        let (pipe, _wake) = ReplicationPipe::new();
+        owner
+            .enter_restored(
+                connection,
+                owned_restore(character),
+                ChannelId::from_raw(2),
+                None,
+                Some(pipe),
+                None,
+                None,
+            )
+            .expect("enter restored");
+        let actor = owner.entity_of(connection).expect("spawned");
+        let address = owner.world().address_of(actor).expect("address");
+        assert_eq!(address.channel, ChannelId::from_raw(2));
+        assert_eq!(
+            owner
+                .registry
+                .map_by_map_id(address.map)
+                .map(|map| map.authored_id.as_str()),
+            Some(restore_map.as_str()),
+            "runtime channel must not rewrite durable restore map"
+        );
     }
 
     #[test]
@@ -11300,6 +11658,88 @@ mod tests {
             definition.movement_speed
         );
         assert!(!owner.world().ability_granted(creature, basic_strike_id()));
+    }
+
+    #[test]
+    fn basic_attack_resolves_to_weapon_override_and_back_to_punch() {
+        let mut owner = GameplayOwner::new();
+        let id = ConnectionId::from_raw(1);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        owner.attach(id);
+        owner.bindings.get_mut(&id).unwrap().interact = Some(tx);
+        let actor = owner.entity_of(id).unwrap();
+
+        activate_strike(&mut owner, id, 1, None);
+        assert_eq!(recv_ability(&mut rx), ServerAbility::Accepted { seq: 1 });
+        assert_eq!(
+            owner.world().active_action(actor).unwrap().kind,
+            ActionKind::Ability {
+                id: basic_strike_id()
+            }
+        );
+        tick_ability(&mut owner, 16);
+
+        let sword = owned_debug_sword(&mut owner, actor);
+        owner
+            .world_mut()
+            .equip_item(actor, sword, EquipmentSlot::Weapon)
+            .expect("equip practice sword");
+        assert!(
+            owner
+                .world()
+                .ability_granted(actor, purgatory_common::ABILITY_PRACTICE_SWORD_STRIKE)
+        );
+
+        activate_strike(&mut owner, id, 2, None);
+        assert_eq!(recv_ability(&mut rx), ServerAbility::Accepted { seq: 2 });
+        assert_eq!(
+            owner.world().active_action(actor).unwrap().kind,
+            ActionKind::Ability {
+                id: purgatory_common::ABILITY_PRACTICE_SWORD_STRIKE
+            }
+        );
+        tick_ability(&mut owner, 16);
+
+        owner
+            .world_mut()
+            .unequip_item(actor, EquipmentSlot::Weapon)
+            .expect("unequip practice sword");
+        activate_strike(&mut owner, id, 3, None);
+        assert_eq!(recv_ability(&mut rx), ServerAbility::Accepted { seq: 3 });
+        assert_eq!(
+            owner.world().active_action(actor).unwrap().kind,
+            ActionKind::Ability {
+                id: basic_strike_id()
+            }
+        );
+    }
+
+    #[test]
+    fn invalid_weapon_basic_attack_mapping_rejects_without_punch_fallback() {
+        let mut owner = GameplayOwner::new();
+        let id = ConnectionId::from_raw(1);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        owner.attach(id);
+        owner.bindings.get_mut(&id).unwrap().interact = Some(tx);
+        let actor = owner.entity_of(id).unwrap();
+        assert!(owner.world_mut().set_equipment_slot(
+            actor,
+            EquipmentSlot::Weapon,
+            Some(purgatory_common::ITEM_TUNIC),
+        ));
+
+        activate_strike(&mut owner, id, 1, None);
+        assert_eq!(
+            recv_ability(&mut rx),
+            ServerAbility::Rejected {
+                seq: 1,
+                reason: AbilityCommandReject::UnknownAbility,
+            }
+        );
+        assert!(
+            owner.world().active_action(actor).is_none(),
+            "broken weapon mapping must not fall back to Punch"
+        );
     }
 
     #[test]

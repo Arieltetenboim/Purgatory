@@ -5,10 +5,11 @@ use std::collections::{HashMap, HashSet};
 use purgatory_animation::{
     A4_TRANSITION_DURATION, AnimationClip, AnimationPlayer, DepthPose, a1_head_rotation_clip,
     a3_idle_clip, a3_move_clip, a4_fall_clip, a4_jump_clip, a5_attack_clip, a5_hurt_clip,
-    apply_depth_projection, blend_depth_poses, blend_local_poses, climb_back_clip, dash_clip,
-    dead_clip, respawn_recovery_clip, sample, sample_depth,
+    a5_punch_clip, apply_depth_projection, blend_depth_poses, blend_local_poses, climb_back_clip,
+    dash_clip, dead_clip, respawn_recovery_clip, sample, sample_depth,
 };
 use purgatory_content::ContentRegistry;
+use purgatory_simulation::EquipmentSlot;
 use purgatory_skeleton::{LocalPose, ROOT, WorldPose, evaluate, humanoid_v0};
 
 use crate::dialogue_animation::DialogueAnimationCatalog;
@@ -72,6 +73,19 @@ pub fn clip_for_playback_activity(activity: PresentationActivity) -> &'static An
         PresentationActivity::RespawnRecovery => respawn_recovery_clip(),
         PresentationActivity::ClimbBack => climb_back_clip(),
         PresentationActivity::Idle => a3_idle_clip(),
+    }
+}
+
+#[must_use]
+pub fn clip_for_activity_and_equipment(
+    activity: PresentationActivity,
+    equipment: EquipmentView,
+) -> &'static AnimationClip {
+    match activity {
+        PresentationActivity::Attack if equipment.slot(EquipmentSlot::Weapon).is_none() => {
+            a5_punch_clip()
+        }
+        _ => clip_for_playback_activity(activity),
     }
 }
 
@@ -378,7 +392,9 @@ impl CharacterPresentationSet {
                     let playback = state.activity;
                     let clip = dialogue_animation
                         .map(|animation| animation.clip)
-                        .unwrap_or_else(|| clip_for_playback_activity(playback));
+                        .unwrap_or_else(|| {
+                            clip_for_activity_and_equipment(playback, state.equipment)
+                        });
                     let playback_speed = playback_speed_for(
                         playback,
                         horizontal_speed,
@@ -490,7 +506,9 @@ fn present_entry(
 
     let clip = dialogue_animation
         .map(|animation| animation.clip)
-        .unwrap_or_else(|| clip_for_playback_activity(entry.playback_activity));
+        .unwrap_or_else(|| {
+            clip_for_activity_and_equipment(entry.playback_activity, state.equipment)
+        });
     let playback_speed = playback_speed_for(
         entry.playback_activity,
         horizontal_speed,

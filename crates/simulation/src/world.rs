@@ -721,8 +721,7 @@ impl World {
     }
 
     fn equipment_ability(definition: ContentId) -> Option<crate::ability::AbilityId> {
-        (definition == purgatory_common::ITEM_PRACTICE_SWORD)
-            .then_some(purgatory_common::ABILITY_PRACTICE_SWORD_STRIKE)
+        purgatory_common::weapon_basic_attack(definition)
     }
 
     fn grant_equipment_ability(

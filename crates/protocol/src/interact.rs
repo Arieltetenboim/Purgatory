@@ -34,6 +34,49 @@ pub struct DevSetChannel {
     pub channel: u32,
 }
 
+/// Production request to transfer the bound character onto another supported
+/// runtime channel on the same map/instance.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ChangeChannelRequest {
+    pub channel: u32,
+}
+
+/// Authoritative rejection for a requested runtime channel transfer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum ChannelChangeRejectReason {
+    InvalidSelection = 1,
+    Busy = 2,
+    GameplayFailure = 3,
+}
+
+impl ChannelChangeRejectReason {
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    #[must_use]
+    pub const fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            1 => Some(Self::InvalidSelection),
+            2 => Some(Self::Busy),
+            3 => Some(Self::GameplayFailure),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for ChannelChangeRejectReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::InvalidSelection => "InvalidSelection",
+            Self::Busy => "Busy",
+            Self::GameplayFailure => "GameplayFailure",
+        })
+    }
+}
+
 /// DEV-only request to set or clear the bound player's movement speed.
 /// `speed` is in hundredths of world units per second; `None` resets to the
 /// canonical default. The server validates the range and owns the result.

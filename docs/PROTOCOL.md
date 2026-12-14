@@ -1,6 +1,6 @@
 # Protocol
 
-Current protocol version is **32**. The historical phase summary below
+Current protocol version is **36**. The historical phase summary below
 retains its original version references.
 
 Phase 5.2 adds **authoritative gameplay replication**. Protocol version is **15**. The client sends per-tick `InputCommand` values identified by `(input_epoch, sequence)`. Phase 5.3 is client-only remote interpolation. Phase 5.4 is client-only local prediction. Phase 5.5 adds acknowledgement, continuation debt, late-collapse compaction, and local restore+replay. Phase 5.6 adds a **development-only** network impairment lab (delay/stall/HOL on the existing reliable streams). Phase 5.7 adds off-protocol localhost load metrics and raises the mechanical entity decode bound to 256. Phase 6.0 adds runtime/replication **contracts**; 6A composition; **6B** adds reliable interaction control envelopes and optional `ReplicatedKind::Interactable`; **6C** adds observer `WorldAddress`, `ReplicatedKind::Portal`, and `PortalActivate`. **6D** replaces full `WorldSnapshot` on the gameplay uni stream with `ReplicationFrame` (Enter/Update/Leave) and server interest-policy AOI, then adds DEV-only `DevSetChannel` (tag 17) so a Channel change is an authoritative `WorldAddress` boundary. **6E** adds DEV `Hello.dev_login` (temporary lookup identity) and `DisconnectReasonCode::AlreadyConnected`. Phase **6F** adds server-side runtime services without a protocol bump. Phase **7.2** adds `ReplicatedKind::Npc` (kind `4`) so visible Generics/NPCs Enter AOI on the wire (ADR-0054). Protocol **v12** adds equipment request envelopes and an optional equipment domain on Enter/Update. Protocol **v13** adds DEV presentation Attack/Hurt oneshot control envelopes (tags 22/23); Enter/Update snapshot layout is unchanged. Historical v1–v12 Hello/Welcome and earlier snapshot goldens stay frozen. Health on v8+ frames proves multi-domain deltas; 7.2 uses Health as a workload mutation domain. Phase **9A** locks ability authority (client requests ability id + targeting; server applies `AbilityEffect`) without adding wire tags. Phase **9B** executes `skill.basic.strike` in simulation only. Protocol **v15** adds ability activation envelopes (tags 25–27).
@@ -235,7 +235,7 @@ Intent only. Identity is `(input_epoch, sequence)`. Wire layout after the tag: `
 
 The client emits **one command per predicted tick**. There is no send-on-change and no client-side coalescing on the reliable stream.
 
-During a server-recognized Map/Channel transition the session is **input-gated** (ADR-0042). New-epoch `InputCommand` values are still accepted for sequence/ack so the replay window stays aligned, but they are applied as idle and must not adopt held movement. `PortalActivate` / `InteractOpen` / `DevSetChannel` / `Equip` / `Unequip` / `AbilityActivate` are rejected while gated (`StateBlocked` for equipment and ability). No new wire tag; `input_epoch` bump already invalidates pre-transition commands.
+During a server-recognized Map/Channel transition the session is **input-gated** (ADR-0042). New-epoch `InputCommand` values are still accepted for sequence/ack so the replay window stays aligned, but they are applied as idle and must not adopt held movement. `PortalActivate` / `InteractOpen` / `ChangeChannel` / `DevSetChannel` / `Equip` / `Unequip` / `AbilityActivate` are rejected while gated (`StateBlocked` for equipment and ability). No new wire tag; `input_epoch` bump already invalidates pre-transition commands.
 
 `HeldCancel` — tag 8. Pathological focus-loss / full send-window barrier. No sequence. Rate-limited as gameplay input. Server handling is idempotent: idle held state, flush queue, cancel-ack `last_acknowledged := last_received`.
 
@@ -585,12 +585,16 @@ The client tags control events with local ConnectionAttemptId and reliably deliv
 `purgatory-load --probe` now checks pre-game readiness. Gameplay scenarios explicitly report that selected-character entry is deferred; they must not be used as gameplay load gates in R5B.
 
 
-## R5C / protocol v33: explicit selected-character entry
+## R5C / protocol v36: explicit selected-character entry and production channel transfer
 
-The same reliable control stream accepts `EnterCharacter { character_id }` (tag 48,
-64-bit little-endian CharacterId). The session's validated DevLogin owns the lookup:
-entry verifies the existing roster and loads/defaults exactly that character; it
-never allocates an identity or implicitly selects slot zero.
+The same reliable control stream accepts `EnterCharacter { character_id, channel }`
+(tag 48, 64-bit little-endian CharacterId plus little-endian `u32` runtime
+channel). The session's validated DevLogin owns the lookup: entry verifies the
+existing roster and loads/defaults exactly that character; it never allocates an
+identity or implicitly selects slot zero. The requested channel is validated
+authoritatively against `0..=DEV_CHANNEL_MAX` before gameplay admission. Restore
+intent remains authored map/point data; runtime channel stays a placement choice
+for the live session and is not written back as durable restore identity.
 
 `EnterCharacterRejected` (tag 49, one-byte reason) distinguishes NotOwned (1),
 Occupied (2), StorageFailure (3), GameplayEnterFailure (4), and InvalidSelection (5).
@@ -598,6 +602,15 @@ Expected rejections preserve the pre-game session. Successful `GameplayTx::enter
 uses the existing Welcome and enables normal replication on that connection.
 Occupancy teardown is owned only after successful entry and is disarmed after
 normal detach, with the existing Drop fallback for interrupted tasks.
+
+`ChangeChannel { channel: u32 }` (tag 50) is the production same-map runtime
+transfer request. It reuses the authoritative `WorldAddress` relocation path
+instead of the DEV-only overlay command. The server validates the requested
+channel, preserves map and instance, clears old observer interest, bumps the
+replication epoch, closes any world-bound interaction session with
+`AddressChanged`, and keeps the existing transition input barrier and readiness
+reveal contract. `ChannelChangeRejected` (tag 51, one-byte reason) returns
+InvalidSelection (1), Busy (2), or GameplayFailure (3) without ending the session.
 
 The client sends entry once after its 0.30-second FadeOut. Welcome emits the existing
 GameplayReady, but the overlay stays black until applied local-player replication,

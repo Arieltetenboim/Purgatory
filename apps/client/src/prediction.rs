@@ -440,6 +440,11 @@ impl LocalPrediction {
     }
 
     #[must_use]
+    pub fn dash_cooldown_remaining_ticks(&self, client_tick: u64) -> u64 {
+        self.dash_cooldown_until_tick.saturating_sub(client_tick)
+    }
+
+    #[must_use]
     pub fn ability_activation_locked(&self, client_tick: u64) -> bool {
         client_tick < self.dash_activation_lock_until_tick
     }

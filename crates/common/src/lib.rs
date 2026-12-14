@@ -30,7 +30,7 @@ pub use content_catalog::{
     MONSTER_DEV_MIXED_DROPS, MONSTER_MOSS_CRAB, MONSTER_RED_SLIME, MONSTER_SHROOM,
     NPC_WELCOME_TRAVELER_STAYED, WORLD_OBJECT_CHEST, WORLD_OBJECT_MAP_B_SWITCH,
     WORLD_OBJECT_MAP1_PORTAL_001, WORLD_OBJECT_MAP2_PORTAL_001, WORLD_OBJECT_SWITCH,
-    allocated_id_for_label, label_for_allocated_id,
+    allocated_id_for_label, label_for_allocated_id, weapon_basic_attack,
 };
 pub use dev_admin::{
     DEFAULT_DEV_ADMIN_PORT, DEV_ADMIN_MAX_LINE_BYTES, DEV_ADMIN_PORT_ENV, DevAdminContentEntry,

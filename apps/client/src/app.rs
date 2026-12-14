@@ -74,8 +74,8 @@ use crate::local_presentation::{
     FrameLocalPose, LocalPresentation, compose_local_render_pose, remainder_alpha,
 };
 use crate::map_fade::{
-    DestinationReady, MapFade, MembershipReady, ReadinessFlags, TransitionKind, pose_stable,
-    world_interaction_cleared_for_membership,
+    DestinationReady, MapFade, MembershipReady, ReadinessFlags, TransitionKind,
+    TransitionTickEvent, pose_stable, world_interaction_cleared_for_membership,
 };
 #[cfg(feature = "dev-diagnostics")]
 use crate::network::NetworkImpairmentConfig;
@@ -84,12 +84,23 @@ use crate::npc_presentation::{
     OverheadSheet, SpriteAnimationPlayer, SpriteSheet, base_activity, clip_name,
 };
 use crate::platform::{diagnostic_title, window_attributes};
+use crate::player_ui::{
+    AttributesLiveData, AttributesPreviewData, AttributesWindow, AttributesWindowFrame,
+    DragDestination, DragResolution, DragSource, EquipmentV2Assets, EquipmentWindow,
+    EquipmentWindowFrame, EquipmentWindowFrameInput, GameplayHud, GameplayHudAction,
+    GameplayHudAssets, GameplayHudFrame, GameplayHudLiveData, GameplayHudPreviewData,
+    InventoryV2Assets, InventoryWindow, InventoryWindowFrame, InventoryWindowFrameInput,
+    SettingsAction, SettingsLauncher, SettingsLauncherFrame, SettingsSessionState,
+    SettingsV2Assets, SettingsWindow, SettingsWindowFrame, SkillEntryView, SkillSourceKind,
+    SkillsLiveData, SkillsPreviewData, SkillsWindow, SkillsWindowFrame, UiItemIconAssets,
+    resolve_drag,
+};
 use crate::prediction::{LocalPrediction, local_presentation_pose};
 #[cfg(feature = "dev-diagnostics")]
 use crate::renderer::rf_diag::{RfVertexProof, rf_probe_proof, rf_scene_quads};
 use crate::renderer::{
     Camera, DrawQuad, FOOTNOTE_LOGICAL_HEIGHT, FrameStatus, MAX_QUADS, PixelViewport, Renderer,
-    TextAlignment, TextBlock, TextContent, TextStyle, UiComposition, UiRect,
+    TextAlignment, TextBlock, TextContent, TextStyle, UiComposition, UiRect, clamp_camera_center,
     constrained_pixel_viewport, parallax_quads,
 };
 #[cfg(feature = "dev-diagnostics")]
@@ -108,13 +119,6 @@ use crate::ui_dialog::{
     DialogAction, DialogButton, MessageDialog, MessageDialogFrame, MessageDialogRequest,
     MessageDialogV2Assets,
 };
-use crate::ui_panel::{
-    DragDestination, DragResolution, DragSource, EquipmentV2Assets, EquipmentWindow,
-    EquipmentWindowFrame, EquipmentWindowFrameInput, InventoryV2Assets, InventoryWindow,
-    InventoryWindowFrame, InventoryWindowFrameInput, SettingsAction, SettingsLauncher,
-    SettingsLauncherFrame, SettingsV2Assets, SettingsWindow, SettingsWindowFrame, UiItemIconAssets,
-    resolve_drag,
-};
 use crate::ui_runtime::UIRuntimeState;
 
 const REMOTE_PLAYER_COLOR: [f32; 4] = [0.72, 0.32, 0.38, 1.0];
@@ -128,6 +132,8 @@ const NPC_DEAD_COLOR: [f32; 4] = [0.38, 0.16, 0.18, 1.0];
 const NPC_RESPAWN_COLOR: [f32; 4] = [0.25, 0.95, 0.62, 1.0];
 const NPC_STATE_INDICATOR_COLOR: [f32; 4] = [1.0, 0.93, 0.35, 1.0];
 const ITEM_DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(400);
+const TRANSITION_FAIL_DIALOG_ID: u64 = 13_000_500;
+const CHANNEL_CHANGE_PENDING_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ItemClickTarget {
@@ -234,6 +240,41 @@ struct FrozenPresentation {
     portal_quads: Vec<DrawQuad>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RenderedTransitionFrame {
+    observer: (u32, u32, u32),
+    epoch: u32,
+    local_pose: [f32; 2],
+    visuals_ready: bool,
+    camera_ready: bool,
+    local_character_ready: bool,
+}
+
+impl RenderedTransitionFrame {
+    fn matches(self, observer: (u32, u32, u32), epoch: u32, local_pose: [f32; 2]) -> bool {
+        self.observer == observer
+            && self.epoch == epoch
+            && pose_stable(self.local_pose, local_pose)
+            && self.visuals_ready
+            && self.camera_ready
+            && self.local_character_ready
+    }
+}
+
+fn map_transition_camera_synced(
+    camera: Camera,
+    bounds: purgatory_simulation::WorldBounds,
+    local_pose: [f32; 2],
+) -> bool {
+    let expected = clamp_camera_center(
+        local_pose,
+        camera.viewport_width,
+        camera.viewport_height,
+        bounds,
+    );
+    pose_stable(expected, camera.position)
+}
+
 pub fn run() -> Result<(), String> {
     let content_root = default_content_root();
     let registry = load_registry(&content_root, LoadMode::Shared)
@@ -298,6 +339,7 @@ struct ClientApp {
     inventory_v2: InventoryV2Assets,
     equipment_v2: EquipmentV2Assets,
     settings_v2: SettingsV2Assets,
+    gameplay_hud_assets: GameplayHudAssets,
     message_dialog_v2: MessageDialogV2Assets,
     #[cfg(feature = "dev-diagnostics")]
     ui_debug: UiDebugWindow,
@@ -308,6 +350,12 @@ struct ClientApp {
     inventory_window: InventoryWindow,
     equipment_window: EquipmentWindow,
     settings_window: SettingsWindow,
+    pending_channel_change: Option<(u32, Instant)>,
+    pending_basic_attack_seq: Option<u32>,
+    pending_transition_failure: bool,
+    gameplay_hud: GameplayHud,
+    attributes_window: AttributesWindow,
+    skills_window: SkillsWindow,
     settings_launcher: SettingsLauncher,
     normal_window_order: Vec<NormalWindowKind>,
     pointer_window: Option<NormalWindowKind>,
@@ -338,6 +386,7 @@ struct ClientApp {
     last_observer: Option<(u32, u32, u32)>,
     map_fade: MapFade,
     frozen_presentation: Option<FrozenPresentation>,
+    last_rendered_transition_frame: Option<RenderedTransitionFrame>,
     camera_follow: CameraFollow,
     pending_camera_commit: Option<CameraCommit>,
     pending_center_on_player: bool,
@@ -386,6 +435,8 @@ enum NormalWindowKind {
     Inventory,
     Equipment,
     Settings,
+    Attributes,
+    Skills,
 }
 
 fn reorder_normal_window(order: &mut Vec<NormalWindowKind>, kind: NormalWindowKind) {
@@ -393,11 +444,162 @@ fn reorder_normal_window(order: &mut Vec<NormalWindowKind>, kind: NormalWindowKi
     order.push(kind);
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ChannelPendingOutcome {
+    Unchanged,
+    MatchedMembership,
+    TimedOut,
+}
+
+fn poll_pending_channel_change(
+    pending: &mut Option<(u32, Instant)>,
+    current_channel: u32,
+    now: Instant,
+    timeout: Duration,
+) -> ChannelPendingOutcome {
+    let Some((channel, started)) = *pending else {
+        return ChannelPendingOutcome::Unchanged;
+    };
+    if current_channel == channel {
+        *pending = None;
+        return ChannelPendingOutcome::MatchedMembership;
+    }
+    if now.saturating_duration_since(started) >= timeout {
+        *pending = None;
+        return ChannelPendingOutcome::TimedOut;
+    }
+    ChannelPendingOutcome::Unchanged
+}
+
+fn build_skills_live_data(
+    grants: &[ContentId],
+    weapon: Option<ContentId>,
+    dash_remaining_ticks: Option<u64>,
+    tick_duration: Duration,
+) -> SkillsLiveData {
+    let weapon_attack = weapon.and_then(purgatory_common::weapon_basic_attack);
+    let mut entries = Vec::new();
+
+    // Never advertise Punch while a weapon is equipped, even if the mapping is broken.
+    if weapon.is_none() && grants.contains(&purgatory_common::ABILITY_BASIC_STRIKE) {
+        entries.push(SkillEntryView {
+            name: "Basic Punch".to_owned(),
+            description: "Unarmed melee strike available without a weapon.".to_owned(),
+            source: SkillSourceKind::Innate,
+            availability: "Usable".to_owned(),
+            cooldown: "—".to_owned(),
+        });
+    }
+
+    if let Some(ability_id) = weapon_attack {
+        let (name, description) = skill_presentation_for_id(ability_id);
+        entries.push(SkillEntryView {
+            name,
+            description,
+            source: SkillSourceKind::Equipment,
+            availability: "Usable".to_owned(),
+            cooldown: "—".to_owned(),
+        });
+    } else if weapon.is_some() {
+        entries.push(SkillEntryView {
+            name: "Equipped Weapon Attack".to_owned(),
+            description: "Equipped weapon has no valid basic-attack mapping.".to_owned(),
+            source: SkillSourceKind::Equipment,
+            availability: "Unavailable".to_owned(),
+            cooldown: "Blocked".to_owned(),
+        });
+    }
+
+    for ability_id in grants {
+        if *ability_id == purgatory_common::ABILITY_BASIC_STRIKE {
+            continue;
+        }
+        if weapon_attack == Some(*ability_id) {
+            continue;
+        }
+        let (name, description) = skill_presentation_for_id(*ability_id);
+        let (availability, cooldown) = if *ability_id == purgatory_common::ABILITY_MOVEMENT_DASH {
+            match dash_remaining_ticks {
+                Some(remaining) if remaining > 0 => (
+                    "On cooldown".to_owned(),
+                    format!(
+                        "~{:.1}s remaining",
+                        remaining as f32 * tick_duration.as_secs_f32()
+                    ),
+                ),
+                Some(_) => ("Learned".to_owned(), "Unknown".to_owned()),
+                None => ("Learned".to_owned(), "Unknown".to_owned()),
+            }
+        } else {
+            ("Learned".to_owned(), "Unknown".to_owned())
+        };
+        entries.push(SkillEntryView {
+            name,
+            description,
+            source: SkillSourceKind::Learned,
+            availability,
+            cooldown,
+        });
+    }
+
+    SkillsLiveData { entries }
+}
+
+fn skill_presentation_for_id(ability_id: ContentId) -> (String, String) {
+    match ability_id {
+        purgatory_common::ABILITY_BASIC_STRIKE => (
+            "Basic Punch".to_owned(),
+            "Unarmed melee strike available without a weapon.".to_owned(),
+        ),
+        purgatory_common::ABILITY_PRACTICE_SWORD_STRIKE => (
+            "Practice Sword Strike".to_owned(),
+            "Basic melee attack granted by the equipped practice sword.".to_owned(),
+        ),
+        purgatory_common::ABILITY_MOVEMENT_DASH => (
+            "Dash".to_owned(),
+            "Short grounded burst of movement.".to_owned(),
+        ),
+        other => {
+            let label =
+                purgatory_common::label_for_allocated_id(other).unwrap_or("Unknown ability");
+            (
+                label.to_owned(),
+                format!("Authoritative ability `{label}`."),
+            )
+        }
+    }
+}
+
 fn topmost_normal_window(
     order: &[NormalWindowKind],
     mut hit: impl FnMut(NormalWindowKind) -> bool,
 ) -> Option<NormalWindowKind> {
     order.iter().rev().copied().find(|kind| hit(*kind))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EscapeCloseTarget {
+    None,
+    Modal,
+    Window(NormalWindowKind),
+}
+
+fn escape_close_target(
+    modal_active: bool,
+    modal_dismissible: bool,
+    order: &[NormalWindowKind],
+    visible: impl FnMut(NormalWindowKind) -> bool,
+) -> EscapeCloseTarget {
+    if modal_active {
+        return if modal_dismissible {
+            EscapeCloseTarget::Modal
+        } else {
+            EscapeCloseTarget::None
+        };
+    }
+    topmost_normal_window(order, visible)
+        .map(EscapeCloseTarget::Window)
+        .unwrap_or(EscapeCloseTarget::None)
 }
 
 impl ClientApp {
@@ -505,6 +707,8 @@ impl ClientApp {
             .map_err(|error| format!("PURGATORY UI V2 equipment asset error: {error}"))?;
         let settings_v2 = SettingsV2Assets::load(&mut asset_runtime)
             .map_err(|error| format!("PURGATORY UI V2 settings asset error: {error}"))?;
+        let gameplay_hud_assets = GameplayHudAssets::load(&mut asset_runtime)
+            .map_err(|error| format!("PURGATORY gameplay HUD asset error: {error}"))?;
         let message_dialog_v2 = MessageDialogV2Assets::load(&mut asset_runtime)
             .map_err(|error| format!("PURGATORY UI V2 message dialog asset error: {error}"))?;
         let inventory_window = InventoryWindow::new(inventory_v2.metrics());
@@ -563,6 +767,7 @@ impl ClientApp {
             inventory_v2,
             equipment_v2,
             settings_v2,
+            gameplay_hud_assets,
             message_dialog_v2,
             #[cfg(feature = "dev-diagnostics")]
             ui_debug,
@@ -573,11 +778,19 @@ impl ClientApp {
             inventory_window,
             equipment_window: EquipmentWindow::default(),
             settings_window: SettingsWindow::default(),
+            pending_channel_change: None,
+            pending_transition_failure: false,
+            pending_basic_attack_seq: None,
+            gameplay_hud: GameplayHud::default(),
+            attributes_window: AttributesWindow::default(),
+            skills_window: SkillsWindow::default(),
             settings_launcher: SettingsLauncher::default(),
             normal_window_order: vec![
                 NormalWindowKind::Inventory,
                 NormalWindowKind::Equipment,
                 NormalWindowKind::Settings,
+                NormalWindowKind::Attributes,
+                NormalWindowKind::Skills,
             ],
             pointer_window: None,
             message_dialog: MessageDialog::default(),
@@ -607,6 +820,7 @@ impl ClientApp {
             last_observer: None,
             map_fade: MapFade::default(),
             frozen_presentation: None,
+            last_rendered_transition_frame: None,
             camera_follow: CameraFollow::default(),
             pending_camera_commit: None,
             pending_center_on_player: false,
@@ -699,6 +913,14 @@ impl ClientApp {
                 self.settings_window
                     .contains_window(cursor, viewport, pixels_per_unit)
             }
+            NormalWindowKind::Attributes => {
+                self.attributes_window
+                    .contains_window(cursor, viewport, pixels_per_unit)
+            }
+            NormalWindowKind::Skills => {
+                self.skills_window
+                    .contains_window(cursor, viewport, pixels_per_unit)
+            }
         }
     }
 
@@ -707,6 +929,8 @@ impl ClientApp {
             NormalWindowKind::Inventory => self.inventory_window.is_visible(),
             NormalWindowKind::Equipment => self.equipment_window.is_visible(),
             NormalWindowKind::Settings => self.settings_window.is_visible(),
+            NormalWindowKind::Attributes => self.attributes_window.is_visible(),
+            NormalWindowKind::Skills => self.skills_window.is_visible(),
         }
     }
 
@@ -714,6 +938,19 @@ impl ClientApp {
         self.inventory_window.close();
         self.equipment_window.close();
         self.settings_window.close();
+        self.attributes_window.close();
+        self.skills_window.close();
+        self.pointer_window = None;
+    }
+
+    fn close_normal_window(&mut self, kind: NormalWindowKind) {
+        match kind {
+            NormalWindowKind::Inventory => self.inventory_window.close(),
+            NormalWindowKind::Equipment => self.equipment_window.close(),
+            NormalWindowKind::Settings => self.settings_window.close(),
+            NormalWindowKind::Attributes => self.attributes_window.close(),
+            NormalWindowKind::Skills => self.skills_window.close(),
+        }
         self.pointer_window = None;
     }
 
@@ -745,13 +982,24 @@ impl ClientApp {
                 self.equipment_window
                     .apply_pointer_button(state, cursor, viewport, pixels_per_unit)
             }
-            NormalWindowKind::Settings => self.settings_window.apply_pointer_button(
+            NormalWindowKind::Settings => self.settings_window.apply_pointer_button_with_session(
                 state,
                 cursor,
                 viewport,
                 pixels_per_unit,
                 self.display.settings(),
+                self.settings_session_state(),
             ),
+            NormalWindowKind::Attributes => self.attributes_window.apply_pointer_button(
+                state,
+                cursor,
+                viewport,
+                pixels_per_unit,
+            ),
+            NormalWindowKind::Skills => {
+                self.skills_window
+                    .apply_pointer_button(state, cursor, viewport, pixels_per_unit)
+            }
         }
     }
 
@@ -876,6 +1124,40 @@ impl ClientApp {
             }
             if active_attempt
                 && let crate::network::state::NetworkEvent::Ability { event, .. } = &event
+            {
+                let basic_attack_rejected = matches!(
+                    *event,
+                    purgatory_protocol::ServerAbility::Rejected { seq, reason }
+                        if self.pending_basic_attack_seq == Some(seq)
+                            && matches!(
+                                reason,
+                                purgatory_protocol::AbilityCommandReject::UnknownAbility
+                                    | purgatory_protocol::AbilityCommandReject::NotGranted
+                            )
+                );
+                if basic_attack_rejected {
+                    self.message_dialog.open(MessageDialogRequest {
+                        id: 13_000_401,
+                        title: "Basic Attack Unavailable".to_string(),
+                        body: "The equipped weapon could not provide a valid basic attack. Remove the weapon or reconnect.".to_string(),
+                        buttons: vec![DialogButton::new("OK", DialogAction::Confirm)],
+                        default_action: Some(DialogAction::Confirm),
+                        cancel_action: Some(DialogAction::Confirm),
+                        dismissible: true,
+                    });
+                }
+                match *event {
+                    purgatory_protocol::ServerAbility::Accepted { seq }
+                    | purgatory_protocol::ServerAbility::Rejected { seq, .. }
+                        if self.pending_basic_attack_seq == Some(seq) =>
+                    {
+                        self.pending_basic_attack_seq = None;
+                    }
+                    _ => {}
+                }
+            }
+            if active_attempt
+                && let crate::network::state::NetworkEvent::Ability { event, .. } = &event
                 && let purgatory_protocol::ServerAbility::Rejected { seq, .. } = *event
                 && self.prediction.reject_predicted_ability(
                     seq,
@@ -896,6 +1178,29 @@ impl ClientApp {
                     NetworkEvent::GameplayReady { .. } => self.frontend_runtime.gameplay_ready(),
                     NetworkEvent::CharacterEnterRejected { reason, .. } => {
                         self.frontend_runtime.enter_rejected(reason)
+                    }
+                    NetworkEvent::ChannelChangeRejected { reason, .. } => {
+                        self.pending_channel_change = None;
+                        let body = match reason {
+                            purgatory_protocol::ChannelChangeRejectReason::InvalidSelection => {
+                                "That channel is unavailable."
+                            }
+                            purgatory_protocol::ChannelChangeRejectReason::Busy => {
+                                "Channel change is temporarily blocked during the current action or transition."
+                            }
+                            purgatory_protocol::ChannelChangeRejectReason::GameplayFailure => {
+                                "The server could not complete the channel change. You stayed on the current channel."
+                            }
+                        };
+                        self.message_dialog.open(MessageDialogRequest {
+                            id: 13_000_301,
+                            title: "Channel Change Rejected".to_string(),
+                            body: body.to_string(),
+                            buttons: vec![DialogButton::new("OK", DialogAction::Confirm)],
+                            default_action: Some(DialogAction::Confirm),
+                            cancel_action: Some(DialogAction::Confirm),
+                            dismissible: true,
+                        });
                     }
                     NetworkEvent::CharacterCreateResult { result, .. } => {
                         self.frontend_runtime.create_result(&result)
@@ -919,6 +1224,7 @@ impl ClientApp {
         self.last_input = PlayerInput::idle();
         self.intent.reset();
         self.ui_runtime = UIRuntimeState::Idle;
+        self.gameplay_hud.cancel_pointer_interaction();
         self.inventory_window.cancel_pointer_interaction();
         self.dialogue_runtime.clear();
         self.speech_bubble_hit = None;
@@ -935,8 +1241,14 @@ impl ClientApp {
         self.last_interact_result.clear();
         self.inventory_window.cancel_pointer_interaction();
         self.equipment_window.cancel_pointer_interaction();
+        self.attributes_window.cancel_pointer_interaction();
+        self.skills_window.cancel_pointer_interaction();
         self.last_item_click = None;
+        self.pending_basic_attack_seq = None;
+        self.pending_transition_failure = false;
         if self.lifecycle.screen() != ClientScreen::Game {
+            self.pending_channel_change = None;
+            self.map_fade = MapFade::default();
             self.close_all_normal_windows();
             if let Some(network) = &mut self.network {
                 let _ = network.poll_frames();
@@ -956,6 +1268,7 @@ impl ClientApp {
             self.frame_local = FrameLocalPose::default();
             self.last_observer = None;
             self.frozen_presentation = None;
+            self.last_rendered_transition_frame = None;
             self.pending_camera_commit = None;
             if before > 0 {
                 println!(
@@ -1004,6 +1317,190 @@ impl ClientApp {
             &self.replica,
             self.replica_matches_local_map(),
         )
+    }
+
+    fn settings_session_state(&self) -> SettingsSessionState {
+        SettingsSessionState {
+            current_channel: self.replica.observer_address().1,
+            pending_channel: self.pending_channel_change.map(|(channel, _)| channel),
+            max_channel: purgatory_protocol::DEV_CHANNEL_MAX,
+        }
+    }
+
+    fn gameplay_hud_live_data(&self) -> GameplayHudLiveData<'_> {
+        let health = self
+            .replica
+            .local_entity()
+            .and_then(|entity| entity.health)
+            .map(|health| (health.current, health.max));
+        GameplayHudLiveData {
+            character_name: self.frontend_runtime.selected_character_name(),
+            health,
+            channel: self.replica.observer_address().1,
+            map_name: self
+                .registry
+                .map_by_map_id(MapId::from_raw(self.replica.observer_address().0))
+                .map(|map| {
+                    if map.debug_name.is_empty() {
+                        map.authored_id.as_str()
+                    } else {
+                        map.debug_name.as_str()
+                    }
+                }),
+            attributes_enabled: true,
+            skills_enabled: true,
+        }
+    }
+
+    fn attributes_live_data(&self) -> AttributesLiveData {
+        AttributesLiveData {
+            character_name: self
+                .frontend_runtime
+                .selected_character_name()
+                .map(str::to_owned),
+            health: self
+                .replica
+                .local_entity()
+                .and_then(|entity| entity.health)
+                .map(|health| (health.current, health.max)),
+        }
+    }
+
+    #[cfg(feature = "dev-diagnostics")]
+    fn gameplay_hud_preview_data(&self) -> Option<GameplayHudPreviewData<'_>> {
+        self.debug_overlay_visible()
+            .then_some(GameplayHudPreviewData {
+                profession: "Beginner",
+                level: 12,
+                hp: (92.0, 100.0),
+                mp: (34.0, 60.0),
+                stamina: (55.0, 80.0),
+                xp: (1_280, 2_000),
+            })
+    }
+
+    #[cfg(feature = "dev-diagnostics")]
+    fn attributes_preview_data(&self) -> Option<AttributesPreviewData> {
+        self.debug_overlay_visible()
+            .then_some(AttributesPreviewData {
+                profession: "Beginner",
+                level: 12,
+                xp: (1_280, 2_000),
+                attribute_points: 5,
+                primary: [14, 12, 13, 15, 10, 11],
+                base: [12, 12, 12, 12, 10, 10],
+                equipment: [2, 0, 1, 3, 0, 1],
+                derived: [28, 16, 22, 14, 110, 95, 8, 100],
+                mp: (34.0, 60.0),
+                stamina: (55.0, 80.0),
+            })
+    }
+
+    fn skills_live_data(&self) -> SkillsLiveData {
+        let weapon = self.replica.local_entity().and_then(|entity| {
+            entity.equipment.and_then(|equipment| {
+                equipment.get(purgatory_simulation::EquipmentSlot::Weapon as u8)
+            })
+        });
+        let dash_remaining = self
+            .prediction
+            .dash_cooldown_remaining_ticks(self.clock.tick().get());
+        build_skills_live_data(
+            &self.lifecycle.view().ability_grants,
+            weapon,
+            Some(dash_remaining),
+            purgatory_simulation::TICK_DURATION,
+        )
+    }
+
+    #[cfg(feature = "dev-diagnostics")]
+    fn skills_preview_data(&self) -> Option<SkillsPreviewData> {
+        self.debug_overlay_visible().then_some(SkillsPreviewData {
+            skill_points: 3,
+            rank: 1,
+            rank_cap: 5,
+            next_rank_effect: "+1 strike damage",
+            advancement_requirement: "Level 15",
+        })
+    }
+
+    fn poll_channel_change_state(&mut self) {
+        match poll_pending_channel_change(
+            &mut self.pending_channel_change,
+            self.replica.observer_address().1,
+            Instant::now(),
+            CHANNEL_CHANGE_PENDING_TIMEOUT,
+        ) {
+            ChannelPendingOutcome::TimedOut => {
+                self.message_dialog.open(MessageDialogRequest {
+                    id: 13_000_303,
+                    title: "Channel Change Timed Out".to_string(),
+                    body: "No channel-change response arrived. You can try again.".to_string(),
+                    buttons: vec![DialogButton::new("OK", DialogAction::Confirm)],
+                    default_action: Some(DialogAction::Confirm),
+                    cancel_action: Some(DialogAction::Confirm),
+                    dismissible: true,
+                });
+            }
+            ChannelPendingOutcome::Unchanged | ChannelPendingOutcome::MatchedMembership => {}
+        }
+    }
+
+    fn camera_ready_for_transition(
+        &self,
+        kind: TransitionKind,
+        local_pose: Option<[f32; 2]>,
+    ) -> bool {
+        let Some(renderer) = self.renderer.as_ref() else {
+            return true;
+        };
+        if kind != TransitionKind::Map {
+            return true;
+        }
+        let Some(local_pose) = local_pose else {
+            return false;
+        };
+        map_transition_camera_synced(renderer.camera(), self.world.bounds(), local_pose)
+    }
+
+    fn current_transition_frame_matches(&self, local_pose: Option<[f32; 2]>) -> bool {
+        let Some(local_pose) = local_pose else {
+            return false;
+        };
+        self.last_rendered_transition_frame.is_some_and(|frame| {
+            frame.matches(
+                self.replica.observer_address(),
+                self.replica.observer_epoch(),
+                local_pose,
+            )
+        })
+    }
+
+    fn rendered_transition_frame(
+        &self,
+        visuals_ready: bool,
+        local_pose: Option<[f32; 2]>,
+    ) -> Option<RenderedTransitionFrame> {
+        if self.lifecycle.screen() != ClientScreen::Game || self.map_fade.is_idle() {
+            return None;
+        }
+        let local_pose = local_pose?;
+        let local_character_ready = self.replica.local_player().is_some_and(|id| {
+            self.characters
+                .get(PresentationEntityKey {
+                    index: id.index,
+                    generation: id.generation,
+                })
+                .is_some()
+        });
+        Some(RenderedTransitionFrame {
+            observer: self.replica.observer_address(),
+            epoch: self.replica.observer_epoch(),
+            local_pose,
+            visuals_ready,
+            camera_ready: self.camera_ready_for_transition(self.map_fade.kind(), Some(local_pose)),
+            local_character_ready,
+        })
     }
 
     fn refresh_character_presentation(&mut self, frame_dt: f32) {
@@ -1279,13 +1776,20 @@ impl ClientApp {
         if result.id == UI_DEBUG_MESSAGE_DIALOG_ID {
             return;
         }
+        let dialog_id = result.id;
         let action = result.action;
         match crate::death_respawn_ui::DeathRespawnUi::interpret_result(
             result,
             self.death_respawn_ui.respawn_pending(),
         ) {
             crate::death_respawn_ui::DeathRespawnConfirm::NotDeathDialog => {
-                if let Some(item_instance_id) = resolve_pending_drop(&mut self.pending_drop, action)
+                if dialog_id == TRANSITION_FAIL_DIALOG_ID {
+                    self.pending_transition_failure = false;
+                    if matches!(action, DialogAction::Confirm | DialogAction::Ok) {
+                        self.request_disconnect();
+                    }
+                } else if let Some(item_instance_id) =
+                    resolve_pending_drop(&mut self.pending_drop, action)
                 {
                     self.send_drop(item_instance_id);
                 }
@@ -1759,11 +2263,19 @@ impl ClientApp {
         );
         let dest = self.map_fade.dest_address();
         let dest_set = dest != (0, 0, 0);
+        let transition_active = !self.map_fade.is_idle();
         let observer_accepted = !dest_set || observer == dest;
         let presentation_matches = self.last_observer == Some(observer);
         let self_entity = self.replica.local_entity();
         let local_pose = self.presented_local_pose();
         let auth_pose = self_entity.map(|e| e.position);
+        let visuals_ready = self
+            .last_observer
+            .map(|observer| {
+                self.map_presentations
+                    .presentation_loaded(MapId::from_raw(observer.0), &self.registry)
+            })
+            .unwrap_or(false);
         let pose_ok = match (
             self.map_fade.kind(),
             self.map_fade.pose_at_start(),
@@ -1779,12 +2291,16 @@ impl ClientApp {
             observer_accepted,
             epoch_applied: self.replica.last_sequence().is_some() && observer_accepted,
             geometry_ready: presentation_matches && self.world.map_instantiated(observer_address),
+            visuals_ready,
             self_baseline: self_entity.is_some(),
             local_seeded: pose_ok,
             prediction_synced: presentation_matches,
-            camera_ready: presentation_matches || self.renderer.is_none(),
+            camera_ready: !transition_active
+                || (presentation_matches
+                    && self.camera_ready_for_transition(self.map_fade.kind(), local_pose)),
             old_replicas_cleared: presentation_matches || self.interp.poses().is_empty(),
             presentation_matches,
+            frame_ready: !transition_active || self.current_transition_frame_matches(local_pose),
             session_closed: world_interaction_cleared_for_membership(self.ui_runtime.kind().name()),
         }
     }
@@ -2281,7 +2797,9 @@ impl ClientApp {
         }
         let requested = [
             (dash_requested, "skill.movement.dash"),
-            (strike_requested, "skill.debug.practice_sword_strike"),
+            // The client issues one generic basic-attack request; the server
+            // resolves unarmed Punch versus the equipped weapon attack.
+            (strike_requested, "skill.basic.strike"),
         ];
         let mut selected = None;
         for (pressed, authored) in requested {
@@ -2345,6 +2863,9 @@ impl ClientApp {
             ability_id,
             selected: None,
         };
+        if authored == "skill.basic.strike" {
+            self.pending_basic_attack_seq = Some(seq);
+        }
 
         // Predict Dash before enqueueing so a local precondition failure does
         // not create a request that can only come back as a corrective reject.
@@ -2376,6 +2897,9 @@ impl ClientApp {
             .try_send_input_with_ability(command, request)
         {
             eprintln!("9C_ABILITY paired input send failed seq={seq}");
+            if authored == "skill.basic.strike" {
+                self.pending_basic_attack_seq = None;
+            }
             if authored == "skill.movement.dash" {
                 let _ = self.prediction.reject_predicted_ability(
                     seq,
@@ -2687,7 +3211,27 @@ impl ClientApp {
                 if snap {
                     self.camera_follow.snap(&mut camera, player_pos, bounds);
                 } else {
-                    self.camera_follow.step(&mut camera, player_pos, bounds, dt);
+                    let (_, surface_h) = renderer.surface_size();
+                    let pixels_per_unit = effective_pixels_per_point(
+                        self.window
+                            .as_ref()
+                            .map(|window| window.scale_factor() as f32)
+                            .unwrap_or(1.0),
+                        self.display.settings().ui_scale,
+                    );
+                    let bottom_safe = crate::player_ui::gameplay_hud_bottom_safe_world(
+                        camera.viewport_height,
+                        surface_h,
+                        pixels_per_unit,
+                        false,
+                    );
+                    self.camera_follow.step_with_bottom_safe(
+                        &mut camera,
+                        player_pos,
+                        bounds,
+                        dt,
+                        bottom_safe,
+                    );
                 }
                 Some(self.camera_follow.desired)
             } else {
@@ -2833,6 +3377,26 @@ impl ClientApp {
                     scale.percent()
                 );
             }
+            SettingsAction::ChangeChannel(channel) => {
+                if self.pending_channel_change.is_some() {
+                    // Keep a single outstanding request; do not spam retries.
+                } else if let Some(network) = &self.network
+                    && network.try_send_change_channel(channel)
+                {
+                    self.pending_channel_change = Some((channel, Instant::now()));
+                    println!("6D_CHANNEL send ChangeChannel channel={channel}");
+                } else {
+                    self.message_dialog.open(MessageDialogRequest {
+                        id: 13_000_302,
+                        title: "Channel Change Unavailable".to_string(),
+                        body: "The client could not send the channel change request.".to_string(),
+                        buttons: vec![DialogButton::new("OK", DialogAction::Confirm)],
+                        default_action: Some(DialogAction::Confirm),
+                        cancel_action: Some(DialogAction::Confirm),
+                        dismissible: true,
+                    });
+                }
+            }
             #[cfg(feature = "dev-diagnostics")]
             SettingsAction::ReturnToLogin => {
                 self.request_disconnect();
@@ -2843,6 +3407,60 @@ impl ClientApp {
             window.request_redraw();
         }
         false
+    }
+
+    fn open_transition_failure_dialog(&mut self, missing: &str) {
+        if self.pending_transition_failure {
+            return;
+        }
+        let body = if missing.is_empty() {
+            "The destination never became ready. Return to login and re-enter to recover safely."
+                .to_owned()
+        } else {
+            format!(
+                "The destination never became ready ({missing}). Return to login and re-enter to recover safely."
+            )
+        };
+        let opened = self.message_dialog.open(MessageDialogRequest {
+            id: TRANSITION_FAIL_DIALOG_ID,
+            title: "World Transition Failed".to_owned(),
+            body,
+            buttons: vec![DialogButton::new("Return to Login", DialogAction::Confirm)],
+            default_action: Some(DialogAction::Confirm),
+            cancel_action: Some(DialogAction::Confirm),
+            dismissible: false,
+        });
+        if opened {
+            self.pending_transition_failure = true;
+        }
+    }
+
+    fn apply_gameplay_hud_action(&mut self, action: GameplayHudAction) {
+        match action {
+            GameplayHudAction::OpenSkills => {
+                self.skills_window.open();
+                self.focus_normal_window(NormalWindowKind::Skills);
+            }
+            GameplayHudAction::OpenAttributes => {
+                self.attributes_window.open();
+                self.focus_normal_window(NormalWindowKind::Attributes);
+            }
+            GameplayHudAction::OpenInventory => {
+                self.inventory_window.open();
+                self.focus_normal_window(NormalWindowKind::Inventory);
+            }
+            GameplayHudAction::OpenEquipment => {
+                self.equipment_window.open();
+                self.focus_normal_window(NormalWindowKind::Equipment);
+            }
+            GameplayHudAction::OpenSettings => {
+                self.settings_window.open();
+                self.focus_normal_window(NormalWindowKind::Settings);
+            }
+        }
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
     }
 
     fn exit_application(&mut self, event_loop: &ActiveEventLoop) {
@@ -2998,16 +3616,22 @@ impl ClientApp {
                 .advance(frame_dt, &mut self.frontend_scene);
         }
         if let Some(character_id) = self.frontend_runtime.advance_handoff(frame_dt) {
-            let sent = self.network.as_ref().is_some_and(|net| {
-                net.try_send(NetworkCommand::EnterCharacter {
-                    attempt_id: self.lifecycle.view().active_attempt,
-                    character_id,
-                })
-            });
-            if !sent {
-                self.frontend_runtime.enter_rejected(
-                    purgatory_protocol::CharacterEnterRejection::GameplayEnterFailure,
-                );
+            if let Some(channel) = self.frontend_runtime.selected_channel().map(u32::from) {
+                let sent = self.network.as_ref().is_some_and(|net| {
+                    net.try_send(NetworkCommand::EnterCharacter {
+                        attempt_id: self.lifecycle.view().active_attempt,
+                        character_id,
+                        channel,
+                    })
+                });
+                if !sent {
+                    self.frontend_runtime.enter_rejected(
+                        purgatory_protocol::CharacterEnterRejection::GameplayEnterFailure,
+                    );
+                }
+            } else {
+                self.frontend_runtime
+                    .enter_rejected(purgatory_protocol::CharacterEnterRejection::InvalidSelection);
             }
         }
         let fade_dt = frame_dt;
@@ -3027,8 +3651,32 @@ impl ClientApp {
             self.fps = if seconds > 0.0 { 1.0 / seconds } else { 0.0 };
         }
         let fade_before = self.map_fade.debug_phase();
-        if let Some(stall) = self.map_fade.tick(fade_dt) {
-            println!("{stall}");
+        if let Some(event) = self.map_fade.tick(fade_dt) {
+            match &event {
+                TransitionTickEvent::Stalled { missing, waited } => {
+                    println!(
+                        "6D_TRANSITION stalled kind={:?} from={:?} to={:?} missing={missing} waited={waited:.3}",
+                        self.map_fade.kind(),
+                        self.map_fade.from_address(),
+                        self.map_fade.dest_address()
+                    );
+                }
+                TransitionTickEvent::RecoveredFromStall { waited } => {
+                    println!(
+                        "6D_TRANSITION recovered_from_stall kind={:?} to={:?} waited={waited:.3}",
+                        self.map_fade.kind(),
+                        self.map_fade.dest_address()
+                    );
+                }
+                TransitionTickEvent::Failed { missing, waited } => {
+                    println!(
+                        "6D_TRANSITION failed kind={:?} to={:?} missing={missing} waited={waited:.3}",
+                        self.map_fade.kind(),
+                        self.map_fade.dest_address()
+                    );
+                    self.open_transition_failure_dialog(missing);
+                }
+            }
         }
         if let Err(err) = self.apply_observer_baseline_if_due() {
             eprintln!("{err}");
@@ -3043,6 +3691,7 @@ impl ClientApp {
             self.record_jitter_sample(fade_dt);
         }
         self.maybe_notify_transition_ready();
+        self.poll_channel_change_state();
         if fade_before != "FadeIn" && self.map_fade.debug_phase() == "FadeIn" {
             let pose = self.presented_local_pose();
             println!(
@@ -3082,6 +3731,7 @@ impl ClientApp {
 
         let mut quads = Vec::new();
         let mut mesh_splices: Vec<crate::renderer::MeshSplice> = Vec::new();
+        let mut canonical_map_visuals = false;
         if !on_connection {
             self.interp.sample(Instant::now());
             self.refresh_character_presentation(frame_dt);
@@ -3090,7 +3740,7 @@ impl ClientApp {
             let active_map = self
                 .last_observer
                 .map(|observer| MapId::from_raw(observer.0));
-            let canonical_map_visuals = match active_map {
+            canonical_map_visuals = match active_map {
                 Some(map_id) => {
                     match self
                         .map_presentations
@@ -3539,6 +4189,8 @@ impl ClientApp {
             #[cfg(feature = "dev-diagnostics")]
             self.append_rf_scene(&mut quads, &camera, frame_dt);
         }
+        let rendered_transition_frame =
+            self.rendered_transition_frame(canonical_map_visuals, self.frame_local.presented);
         let ready = self.lifecycle.screen() == ClientScreen::Game
             && self.readiness_flags().map_complete()
             && self.replica.local_player().is_some_and(|id| {
@@ -3643,6 +4295,9 @@ impl ClientApp {
         let mut inventory_frame: Option<InventoryWindowFrame> = None;
         let mut equipment_frame: Option<EquipmentWindowFrame> = None;
         let mut settings_frame: Option<SettingsWindowFrame> = None;
+        let mut attributes_frame: Option<AttributesWindowFrame> = None;
+        let mut skills_frame: Option<SkillsWindowFrame> = None;
+        let mut gameplay_hud_frame: Option<GameplayHudFrame> = None;
         let mut settings_launcher_frame: Option<SettingsLauncherFrame> = None;
         let mut message_frame: Option<MessageDialogFrame> = None;
         #[cfg(feature = "dev-diagnostics")]
@@ -3695,24 +4350,88 @@ impl ClientApp {
                 .flatten();
             settings_frame = self
                 .settings_window
-                .frame(
+                .frame_with_session(
                     &self.settings_v2,
                     self.display.settings(),
+                    self.settings_session_state(),
                     viewport,
                     pixels_per_unit,
                     self.cursor_position,
                 )
                 .ok()
                 .flatten();
-            settings_launcher_frame = self
-                .settings_launcher
+            let attributes_live = self.attributes_live_data();
+            #[cfg(feature = "dev-diagnostics")]
+            let attributes_preview = self.attributes_preview_data();
+            #[cfg(not(feature = "dev-diagnostics"))]
+            let attributes_preview = None;
+            attributes_frame = self
+                .attributes_window
                 .frame(
                     &self.settings_v2,
+                    attributes_live,
+                    attributes_preview,
                     viewport,
                     pixels_per_unit,
                     self.cursor_position,
                 )
-                .ok();
+                .ok()
+                .flatten();
+            let skills_live = self.skills_live_data();
+            #[cfg(feature = "dev-diagnostics")]
+            let skills_preview = self.skills_preview_data();
+            #[cfg(not(feature = "dev-diagnostics"))]
+            let skills_preview = None;
+            skills_frame = self
+                .skills_window
+                .frame(
+                    &self.settings_v2,
+                    &skills_live,
+                    skills_preview,
+                    viewport,
+                    pixels_per_unit,
+                    self.cursor_position,
+                )
+                .ok()
+                .flatten();
+            if self.lifecycle.screen() == ClientScreen::Game {
+                let (hp_name, hp_health) = {
+                    let live = self.gameplay_hud_live_data();
+                    (live.character_name.map(str::to_owned), live.health)
+                };
+                self.gameplay_hud.tick_hp(
+                    hp_name.as_deref(),
+                    hp_health,
+                    Duration::from_secs_f32(frame_dt.max(0.0)),
+                );
+                let hud_live = self.gameplay_hud_live_data();
+                #[cfg(feature = "dev-diagnostics")]
+                let hud_preview = self.gameplay_hud_preview_data();
+                #[cfg(not(feature = "dev-diagnostics"))]
+                let hud_preview = None;
+                gameplay_hud_frame = self
+                    .gameplay_hud
+                    .frame(
+                        &self.gameplay_hud_assets,
+                        hud_live,
+                        hud_preview,
+                        viewport,
+                        pixels_per_unit,
+                        self.cursor_position,
+                    )
+                    .ok();
+            }
+            if gameplay_hud_frame.is_none() {
+                settings_launcher_frame = self
+                    .settings_launcher
+                    .frame(
+                        &self.settings_v2,
+                        viewport,
+                        pixels_per_unit,
+                        self.cursor_position,
+                    )
+                    .ok();
+            }
             message_frame = self
                 .message_dialog
                 .frame(
@@ -3790,6 +4509,11 @@ impl ClientApp {
         }
 
         ui_compositions.push(UiComposition::new(&[], &ui_rects, &ui_text));
+        if let Some(frame) = gameplay_hud_frame.as_ref() {
+            let mut composition = UiComposition::new(&[], &[], &frame.texts);
+            composition.textured_quads = &frame.skin_quads;
+            ui_compositions.push(composition);
+        }
         if let Some(frame) = settings_launcher_frame.as_ref() {
             let mut composition = UiComposition::new(&[], &[], &frame.texts);
             composition.textured_quads = &frame.skin_quads;
@@ -3834,6 +4558,20 @@ impl ClientApp {
                 }
                 NormalWindowKind::Settings => {
                     if let Some(frame) = settings_frame.as_ref() {
+                        let mut skins = UiComposition::new(&[], &[], &frame.texts);
+                        skins.textured_quads = &frame.skin_quads;
+                        ui_compositions.push(skins);
+                    }
+                }
+                NormalWindowKind::Attributes => {
+                    if let Some(frame) = attributes_frame.as_ref() {
+                        let mut skins = UiComposition::new(&[], &[], &frame.texts);
+                        skins.textured_quads = &frame.skin_quads;
+                        ui_compositions.push(skins);
+                    }
+                }
+                NormalWindowKind::Skills => {
+                    if let Some(frame) = skills_frame.as_ref() {
                         let mut skins = UiComposition::new(&[], &[], &frame.texts);
                         skins.textured_quads = &frame.skin_quads;
                         ui_compositions.push(skins);
@@ -3921,12 +4659,7 @@ impl ClientApp {
                         let Some(overlay) = overlay else {
                             return Vec::new();
                         };
-                        let (extras, commands) = overlay.submit_frame(
-                            &window,
-                            pass,
-                            &frame,
-                            self.replica.local_entity().and_then(|entity| entity.health),
-                        );
+                        let (extras, commands) = overlay.submit_frame(&window, pass, &frame);
                         actions = commands;
                         extras
                     },
@@ -3956,8 +4689,12 @@ impl ClientApp {
         self.flush_display_requests();
 
         match status {
-            FrameStatus::Drawn | FrameStatus::Skipped => {}
+            FrameStatus::Drawn => {
+                self.last_rendered_transition_frame = rendered_transition_frame;
+            }
+            FrameStatus::Skipped => {}
             FrameStatus::NeedsReconfigure => {
+                self.last_rendered_transition_frame = None;
                 if let Some(renderer) = self.renderer.as_mut() {
                     renderer.reconfigure();
                 }
@@ -5577,10 +6314,11 @@ impl ApplicationHandler for ClientApp {
                     if blocked {
                         self.frontend_ui.reset_input();
                     } else if event.state == ElementState::Pressed {
-                        let action = self.frontend_ui.key(
+                        let action = self.frontend_ui.key_with_physical(
                             &mut self.frontend_runtime,
                             &mut self.dev_login,
                             &event.logical_key,
+                            event.physical_key,
                             event.text.as_deref(),
                             event.repeat,
                             UiTextNav {
@@ -5630,10 +6368,15 @@ impl ApplicationHandler for ClientApp {
                     && !event.repeat
                     && event.physical_key == PhysicalKey::Code(KeyCode::Escape)
                 {
-                    if self.message_dialog.is_active() {
-                        self.cancel_active_modal();
-                    } else {
-                        self.close_all_normal_windows();
+                    match escape_close_target(
+                        self.message_dialog.is_active(),
+                        self.message_dialog.is_dismissible(),
+                        &self.normal_window_order,
+                        |kind| self.normal_window_visible(kind),
+                    ) {
+                        EscapeCloseTarget::Modal => self.cancel_active_modal(),
+                        EscapeCloseTarget::Window(kind) => self.close_normal_window(kind),
+                        EscapeCloseTarget::None => {}
                     }
                     window.request_redraw();
                     return;
@@ -5679,6 +6422,14 @@ impl ApplicationHandler for ClientApp {
                         event.state,
                         event.repeat,
                     );
+                    let attributes_key = self.attributes_window.apply_key(
+                        event.physical_key,
+                        event.state,
+                        event.repeat,
+                    );
+                    let skills_key =
+                        self.skills_window
+                            .apply_key(event.physical_key, event.state, event.repeat);
                     if inventory_key {
                         if self.inventory_window.is_visible() {
                             self.focus_normal_window(NormalWindowKind::Inventory);
@@ -5689,6 +6440,20 @@ impl ApplicationHandler for ClientApp {
                     if equipment_key {
                         if self.equipment_window.is_visible() {
                             self.focus_normal_window(NormalWindowKind::Equipment);
+                        }
+                        window.request_redraw();
+                        return;
+                    }
+                    if attributes_key {
+                        if self.attributes_window.is_visible() {
+                            self.focus_normal_window(NormalWindowKind::Attributes);
+                        }
+                        window.request_redraw();
+                        return;
+                    }
+                    if skills_key {
+                        if self.skills_window.is_visible() {
+                            self.focus_normal_window(NormalWindowKind::Skills);
                         }
                         window.request_redraw();
                         return;
@@ -5721,9 +6486,12 @@ impl ApplicationHandler for ClientApp {
                     // Clear held input and push Neutral immediately.
                     self.actions.release_on_focus_loss();
                     self.on_focus_loss_input();
+                    self.gameplay_hud.cancel_pointer_interaction();
                     self.inventory_window.cancel_pointer_interaction();
                     self.equipment_window.cancel_pointer_interaction();
                     self.settings_window.cancel_pointer_interaction();
+                    self.attributes_window.cancel_pointer_interaction();
+                    self.skills_window.cancel_pointer_interaction();
                     self.settings_launcher.cancel_pointer_interaction();
                     #[cfg(feature = "dev-diagnostics")]
                     {
@@ -5775,7 +6543,15 @@ impl ApplicationHandler for ClientApp {
                                 cursor,
                                 viewport,
                                 pixels_per_unit,
-                            ))
+                            )
+                            || self.attributes_window.pointer_moved(
+                                cursor,
+                                viewport,
+                                pixels_per_unit,
+                            )
+                            || self
+                                .skills_window
+                                .pointer_moved(cursor, viewport, pixels_per_unit))
                     {
                         window.request_redraw();
                     }
@@ -5843,9 +6619,12 @@ impl ApplicationHandler for ClientApp {
                 if (!self.lifecycle.gameplay_actions_allowed() || !gameplay_mouse)
                     && button == MouseButton::Left
                 {
+                    self.gameplay_hud.cancel_pointer_interaction();
                     self.inventory_window.cancel_pointer_interaction();
                     self.equipment_window.cancel_pointer_interaction();
                     self.settings_window.cancel_pointer_interaction();
+                    self.attributes_window.cancel_pointer_interaction();
+                    self.skills_window.cancel_pointer_interaction();
                     self.settings_launcher.cancel_pointer_interaction();
                     #[cfg(feature = "dev-diagnostics")]
                     {
@@ -5874,6 +6653,35 @@ impl ApplicationHandler for ClientApp {
                     } else {
                         self.pointer_window
                     };
+                    if self.lifecycle.screen() == ClientScreen::Game
+                        && selected.is_none()
+                        && let Ok(frame) = self.gameplay_hud.frame(
+                            &self.gameplay_hud_assets,
+                            self.gameplay_hud_live_data(),
+                            {
+                                #[cfg(feature = "dev-diagnostics")]
+                                {
+                                    self.gameplay_hud_preview_data()
+                                }
+                                #[cfg(not(feature = "dev-diagnostics"))]
+                                {
+                                    None
+                                }
+                            },
+                            viewport,
+                            pixels_per_unit,
+                            self.cursor_position,
+                        )
+                        && let Some(action) = self.gameplay_hud.apply_pointer_button(
+                            &frame,
+                            state,
+                            self.cursor_position,
+                        )
+                    {
+                        self.apply_gameplay_hud_action(action);
+                        window.request_redraw();
+                        return;
+                    }
                     if (state == ElementState::Released || selected.is_none())
                         && self.settings_launcher.apply_pointer_button(
                             state,
@@ -6060,9 +6868,9 @@ fn ui_stack_order() -> &'static [UiStackLayer] {
 #[cfg(test)]
 mod tests {
     use crate::platform::{DEV_WINDOW_HEIGHT, DEV_WINDOW_WIDTH};
+    use crate::player_ui::{DragDestination, DragResolution, DragSource, SkillSourceKind};
     use crate::renderer::{Camera, DEFAULT_LOGICAL_HEIGHT, is_usable_surface};
-    use crate::ui_panel::{DragDestination, DragResolution, DragSource};
-    use purgatory_common::ItemInstanceId;
+    use purgatory_common::{ContentId, ItemInstanceId};
     use purgatory_simulation::{
         FootnoteConfig, PlayerInput, SimulationClock, TICK_DURATION, World,
     };
@@ -7395,6 +8203,208 @@ mod tests {
                 )
             }),
             Some(super::NormalWindowKind::Inventory)
+        );
+    }
+
+    #[test]
+    fn escape_closes_only_the_topmost_visible_window() {
+        let order = vec![
+            super::NormalWindowKind::Inventory,
+            super::NormalWindowKind::Equipment,
+            super::NormalWindowKind::Settings,
+        ];
+        assert_eq!(
+            super::escape_close_target(false, false, &order, |kind| {
+                matches!(
+                    kind,
+                    super::NormalWindowKind::Inventory | super::NormalWindowKind::Settings
+                )
+            }),
+            super::EscapeCloseTarget::Window(super::NormalWindowKind::Settings)
+        );
+    }
+
+    #[test]
+    fn escape_prefers_dismissible_modal_and_ignores_blocking_modal() {
+        let order = vec![super::NormalWindowKind::Settings];
+        assert_eq!(
+            super::escape_close_target(true, true, &order, |_| true),
+            super::EscapeCloseTarget::Modal
+        );
+        assert_eq!(
+            super::escape_close_target(true, false, &order, |_| true),
+            super::EscapeCloseTarget::None
+        );
+    }
+
+    #[test]
+    fn rendered_transition_frame_must_match_current_epoch_address_and_pose() {
+        let frame = super::RenderedTransitionFrame {
+            observer: (2, 1, 0),
+            epoch: 9,
+            local_pose: [10.0, -2.3],
+            visuals_ready: true,
+            camera_ready: true,
+            local_character_ready: true,
+        };
+        assert!(frame.matches((2, 1, 0), 9, [10.02, -2.28]));
+        assert!(!frame.matches((1, 1, 0), 9, [10.0, -2.3]));
+        assert!(!frame.matches((2, 1, 0), 8, [10.0, -2.3]));
+        assert!(!frame.matches((2, 1, 0), 9, [10.3, -2.3]));
+    }
+
+    #[test]
+    fn map_transition_camera_sync_requires_destination_snap() {
+        let bounds = purgatory_simulation::WorldBounds {
+            min_x: -40.0,
+            max_x: 40.0,
+            min_y: -20.0,
+            max_y: 20.0,
+        };
+        let local_pose = [14.0, -2.3];
+        let snapped = super::Camera {
+            position: super::clamp_camera_center(local_pose, 16.0, 9.0, bounds),
+            viewport_width: 16.0,
+            viewport_height: 9.0,
+        };
+        let stale = super::Camera {
+            position: [0.0, 0.0],
+            ..snapped
+        };
+        assert!(super::map_transition_camera_synced(
+            snapped, bounds, local_pose
+        ));
+        assert!(!super::map_transition_camera_synced(
+            stale, bounds, local_pose
+        ));
+    }
+
+    #[test]
+    fn pending_channel_change_clears_on_membership_or_timeout() {
+        let started = Instant::now();
+        let mut pending = Some((3u32, started));
+        assert_eq!(
+            super::poll_pending_channel_change(
+                &mut pending,
+                3,
+                started,
+                super::CHANNEL_CHANGE_PENDING_TIMEOUT,
+            ),
+            super::ChannelPendingOutcome::MatchedMembership
+        );
+        assert!(pending.is_none());
+
+        pending = Some((2, started));
+        assert_eq!(
+            super::poll_pending_channel_change(
+                &mut pending,
+                0,
+                started + Duration::from_secs(1),
+                super::CHANNEL_CHANGE_PENDING_TIMEOUT,
+            ),
+            super::ChannelPendingOutcome::Unchanged
+        );
+        assert!(pending.is_some());
+
+        assert_eq!(
+            super::poll_pending_channel_change(
+                &mut pending,
+                0,
+                started + super::CHANNEL_CHANGE_PENDING_TIMEOUT,
+                super::CHANNEL_CHANGE_PENDING_TIMEOUT,
+            ),
+            super::ChannelPendingOutcome::TimedOut
+        );
+        assert!(pending.is_none());
+    }
+
+    #[test]
+    fn skills_live_data_hides_punch_for_invalid_equipped_weapon() {
+        let grants = [purgatory_common::ABILITY_BASIC_STRIKE];
+        let invalid_weapon = ContentId::from_raw(99_999);
+        let live = super::build_skills_live_data(
+            &grants,
+            Some(invalid_weapon),
+            Some(0),
+            Duration::from_millis(50),
+        );
+        assert!(
+            live.entries.iter().all(|entry| entry.name != "Basic Punch"),
+            "invalid weapon mapping must not advertise Punch"
+        );
+        assert!(live.entries.iter().any(|entry| {
+            entry.source == SkillSourceKind::Equipment
+                && entry.availability == "Unavailable"
+                && entry.cooldown == "Blocked"
+        }));
+    }
+
+    #[test]
+    fn skills_live_data_uses_dash_prediction_only_for_active_cooldown() {
+        let grants = [
+            purgatory_common::ABILITY_BASIC_STRIKE,
+            purgatory_common::ABILITY_MOVEMENT_DASH,
+        ];
+        let cooling =
+            super::build_skills_live_data(&grants, None, Some(20), Duration::from_millis(50));
+        let dash = cooling
+            .entries
+            .iter()
+            .find(|entry| entry.name == "Dash")
+            .expect("dash");
+        assert_eq!(dash.availability, "On cooldown");
+        assert!(dash.cooldown.contains('s'));
+        assert!(!dash.cooldown.contains("Ready"));
+
+        let idle = super::build_skills_live_data(&grants, None, Some(0), Duration::from_millis(50));
+        let dash = idle
+            .entries
+            .iter()
+            .find(|entry| entry.name == "Dash")
+            .expect("dash");
+        assert_eq!(dash.availability, "Learned");
+        assert_eq!(dash.cooldown, "Unknown");
+        let punch = idle
+            .entries
+            .iter()
+            .find(|entry| entry.name == "Basic Punch")
+            .expect("punch");
+        assert_eq!(punch.availability, "Usable");
+        assert_eq!(punch.cooldown, "—");
+    }
+
+    #[test]
+    fn late_channel_membership_after_timeout_does_not_corrupt_newer_request() {
+        let started = Instant::now();
+        let mut pending = Some((2u32, started));
+        assert_eq!(
+            super::poll_pending_channel_change(
+                &mut pending,
+                0,
+                started + super::CHANNEL_CHANGE_PENDING_TIMEOUT,
+                super::CHANNEL_CHANGE_PENDING_TIMEOUT,
+            ),
+            super::ChannelPendingOutcome::TimedOut
+        );
+        pending = Some((4, Instant::now()));
+        assert_eq!(
+            super::poll_pending_channel_change(
+                &mut pending,
+                2,
+                Instant::now(),
+                super::CHANNEL_CHANGE_PENDING_TIMEOUT,
+            ),
+            super::ChannelPendingOutcome::Unchanged
+        );
+        assert_eq!(pending.map(|(channel, _)| channel), Some(4));
+        assert_eq!(
+            super::poll_pending_channel_change(
+                &mut pending,
+                4,
+                Instant::now(),
+                super::CHANNEL_CHANGE_PENDING_TIMEOUT,
+            ),
+            super::ChannelPendingOutcome::MatchedMembership
         );
     }
 }

@@ -12,7 +12,7 @@ fn roster(count: usize) -> Vec<CharacterSummary> {
 
 #[test]
 fn v32_rosters_preserve_empty_full_order_ids_and_names() {
-    assert_eq!(PROTOCOL_VERSION, 35);
+    assert_eq!(PROTOCOL_VERSION, 36);
     for count in 0..=3 {
         for msg in [
             ServerControl::FrontendSessionReady(FrontendSessionReady {
@@ -81,13 +81,14 @@ fn invalid_roster_boundaries_are_rejected() {
 }
 
 #[test]
-fn character_enter_v33_carries_only_identity_and_typed_rejections() {
-    assert_eq!(PROTOCOL_VERSION, 35);
+fn character_enter_v36_carries_identity_and_requested_channel() {
+    assert_eq!(PROTOCOL_VERSION, 36);
     let msg = ClientControl::EnterCharacter {
         character_id: CharacterId::from_raw(79),
+        channel: 1,
     };
     let bytes = encode_client_control(&msg).unwrap();
-    assert_eq!(bytes, [48, 79, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(bytes, [48, 79, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]);
     assert_eq!(decode_client_control(&bytes).unwrap(), msg);
     for len in 0..bytes.len() {
         assert!(decode_client_control(&bytes[..len]).is_err());

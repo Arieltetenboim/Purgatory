@@ -1,6 +1,6 @@
 //! Production frontend presentation and input. Navigation stays in FrontendRuntime.
 use purgatory_common::{DEV_LOGIN_MAX_LEN, DevLogin};
-use winit::keyboard::{Key, NamedKey};
+use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
 
 use crate::frontend_runtime::{
     CHARACTER_NAME_MAX, CharacterAreaMode, CharacterSlotState, CreationState, FrontendAction,
@@ -87,12 +87,36 @@ impl FrontendUi {
         )
     }
 
-    #[allow(clippy::collapsible_if, clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::collapsible_if, clippy::too_many_arguments)]
     pub(crate) fn key(
         &mut self,
         runtime: &mut FrontendRuntime,
         login: &mut String,
         key: &Key,
+        text: Option<&str>,
+        repeat: bool,
+        nav: UiTextNav,
+        clipboard: Option<&mut dyn UiClipboard>,
+    ) -> Option<FrontendAction> {
+        self.key_with_physical(
+            runtime,
+            login,
+            key,
+            PhysicalKey::Code(KeyCode::Enter),
+            text,
+            repeat,
+            nav,
+            clipboard,
+        )
+    }
+
+    #[allow(clippy::collapsible_if, clippy::too_many_arguments)]
+    pub(crate) fn key_with_physical(
+        &mut self,
+        runtime: &mut FrontendRuntime,
+        login: &mut String,
+        key: &Key,
+        physical_key: PhysicalKey,
         text: Option<&str>,
         repeat: bool,
         nav: UiTextNav,
@@ -112,6 +136,14 @@ impl FrontendUi {
             },
             1.0,
         );
+        let forced_submit = Key::Named(NamedKey::Enter);
+        let key = if physical_key == PhysicalKey::Code(KeyCode::NumpadEnter)
+            && *key != Key::Named(NamedKey::Enter)
+        {
+            &forced_submit
+        } else {
+            key
+        };
         if self.username.is_focused() {
             let outcome = self.username.apply_key(
                 login,
@@ -371,7 +403,7 @@ impl FrontendUi {
                 label(&mut frame, "SELECT CHANNEL", 640.0, 220.0, 420.0, 28.0);
                 label(
                     &mut frame,
-                    "Local placeholder channels",
+                    "Select a gameplay channel",
                     640.0,
                     270.0,
                     420.0,
@@ -1271,6 +1303,27 @@ mod tests {
             );
             assert_eq!(click(&mut ui, &runtime, &login, [640.0, 490.0]), expected);
         }
+    }
+
+    #[test]
+    fn frontend_login_numpad_enter_uses_the_same_submission_path() {
+        let (mut runtime, _) = at(FrontendStage::Login);
+        let mut login = "valid_09.name".to_string();
+        let mut ui = FrontendUi::default();
+        click(&mut ui, &runtime, &login, [640.0, 355.0]);
+        assert_eq!(
+            ui.key_with_physical(
+                &mut runtime,
+                &mut login,
+                &Key::Named(NamedKey::Enter),
+                PhysicalKey::Code(KeyCode::NumpadEnter),
+                None,
+                false,
+                UiTextNav::default(),
+                None
+            ),
+            Some(FrontendAction::ContinueFromLogin)
+        );
     }
 
     #[test]
