@@ -411,6 +411,36 @@ fn loopback_address(resolved: impl IntoIterator<Item = SocketAddr>) -> Option<So
         .find(|addr| addr.ip().to_canonical().is_loopback())
 }
 
+/// Ctrl-C, or the shutdown file the dedicated server already watches.
+///
+/// A console-handler error does not count as a stop request. Windows Hub
+/// children often have no console, and treating that error as Ctrl-C would
+/// shut the process down as soon as it started.
+pub async fn ctrl_c_or_shutdown_file() {
+    let path = std::env::var_os("PURGATORY_SHUTDOWN_FILE").map(std::path::PathBuf::from);
+    tokio::select! {
+        _ = async {
+            if tokio::signal::ctrl_c().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        } => {}
+        _ = shutdown_file_appears(path) => {}
+    }
+}
+
+async fn shutdown_file_appears(path: Option<std::path::PathBuf>) {
+    let Some(path) = path else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    loop {
+        if path.is_file() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

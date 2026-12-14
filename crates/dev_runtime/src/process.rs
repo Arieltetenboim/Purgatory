@@ -143,6 +143,7 @@ pub enum BuildReason {
     OpenClient,
     OpenAnimationLab,
     Rebuild,
+    StartWorld,
 }
 
 impl BuildReason {
@@ -155,6 +156,7 @@ impl BuildReason {
             Self::OpenClient => "open-client",
             Self::OpenAnimationLab => "open-animation-lab",
             Self::Rebuild => "rebuild",
+            Self::StartWorld => "start-world",
         }
     }
 }

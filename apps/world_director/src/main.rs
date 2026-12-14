@@ -152,9 +152,7 @@ fn run() -> Result<(), String> {
             "world director listening"
         );
         axum::serve(listener, api::router(state))
-            .with_graceful_shutdown(async {
-                let _ = tokio::signal::ctrl_c().await;
-            })
+            .with_graceful_shutdown(purgatory_world_link::ctrl_c_or_shutdown_file())
             .await
             .map_err(|err| err.to_string())?;
         tracing::info!(target: "purgatory_director", "world director stopped");

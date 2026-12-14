@@ -142,6 +142,20 @@ pub enum HubCommand {
     DatabaseAddUser {
         user: String,
     },
+    /// Hub Server Configuration. Applied to the next launch.
+    SetWorldLaunch {
+        topology: crate::world::WorldTopology,
+        channels: u32,
+        capacity: u32,
+    },
+    /// Restart one managed channel process. Director and auth are not restarted alone.
+    RestartWorldService {
+        key: crate::world::WorldServiceKey,
+    },
+    /// Clear one service's Hub diagnostic line. Does not delete the log file.
+    ClearWorldServiceDiagnostic {
+        key: crate::world::WorldServiceKey,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

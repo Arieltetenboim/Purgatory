@@ -18,6 +18,7 @@ pub mod process;
 pub mod session;
 pub mod settings;
 pub mod validation;
+pub mod world;
 
 pub use backend::{CapturedOutput, ProcessBackend, SpawnSpec, StdProcessBackend};
 pub use config::{
@@ -45,3 +46,4 @@ pub use validation::{
     RunSummaryBrief, StatusReasonView, ValidationDuration, ValidationLastResult,
     ValidationLiveStatus, ValidationPreset, ValidationSpec, ValidationState, read_capacity_live,
 };
+pub use world::{WorldLaunchConfig, WorldServiceKey, WorldServiceView, WorldTopology};

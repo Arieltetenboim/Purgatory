@@ -1,5 +1,5 @@
 use eframe::egui;
-use purgatory_dev_runtime::{HubCommand, HubSnapshot, ProcessOrigin, ServerState};
+use purgatory_dev_runtime::{HubCommand, HubSnapshot, ProcessOrigin, ServerState, WorldTopology};
 
 use crate::theme;
 use crate::ui::layout::{
@@ -20,6 +20,16 @@ pub fn show(
         "Runtime / Server",
         "Dedicated server control. Closing the Hub must not stop a Ready server.",
     );
+
+    if let Some(command) = server_configuration(ui, snap) {
+        cmd = Some(command);
+    }
+    if snap.world_topology == WorldTopology::Multi {
+        ui.add_space(theme::CARD_GAP);
+        if let Some(command) = world_services(ui, snap) {
+            cmd = Some(command);
+        }
+    }
 
     let _ = hub_card(ui, "▣", "Server", |ui| {
         table_row(ui, 8.0, &[1.0, 0.42], |row| {
@@ -191,4 +201,113 @@ fn server_actions(ui: &mut egui::Ui, snap: &HubSnapshot, cmd: &mut Option<HubCom
             }
         }
     }
+}
+
+fn server_configuration(ui: &mut egui::Ui, snap: &HubSnapshot) -> Option<HubCommand> {
+    let mut cmd = None;
+    let _ = hub_card(ui, "⚙", "Server Configuration", |ui| {
+        ui.add_enabled_ui(!snap.world_config_locked, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                for topology in [WorldTopology::Single, WorldTopology::Multi] {
+                    if ui
+                        .selectable_label(snap.world_topology == topology, topology.as_str())
+                        .clicked()
+                        && snap.world_topology != topology
+                    {
+                        cmd = Some(HubCommand::SetWorldLaunch {
+                            topology,
+                            channels: snap.world_channels,
+                            capacity: snap.world_capacity,
+                        });
+                    }
+                }
+            });
+            if snap.world_topology == WorldTopology::Multi {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.label("Channels");
+                    let mut channels = snap.world_channels;
+                    if ui
+                        .add(egui::DragValue::new(&mut channels).range(2..=9))
+                        .changed()
+                    {
+                        cmd = Some(HubCommand::SetWorldLaunch {
+                            topology: WorldTopology::Multi,
+                            channels,
+                            capacity: snap.world_capacity,
+                        });
+                    }
+                    ui.label("Player capacity");
+                    let mut capacity = snap.world_capacity;
+                    if ui
+                        .add(egui::DragValue::new(&mut capacity).range(1..=512))
+                        .changed()
+                    {
+                        cmd = Some(HubCommand::SetWorldLaunch {
+                            topology: WorldTopology::Multi,
+                            channels: snap.world_channels,
+                            capacity,
+                        });
+                    }
+                });
+                ui.colored_label(
+                    theme::muted(),
+                    "Starts the World Director and one server process per channel. Single Server stays the default.",
+                );
+            }
+        });
+    });
+    cmd
+}
+
+fn world_services(ui: &mut egui::Ui, snap: &HubSnapshot) -> Option<HubCommand> {
+    let mut cmd = None;
+    let _ = hub_card(ui, "☰", "World Services", |ui| {
+        egui::Grid::new("world_services")
+            .num_columns(5)
+            .spacing([12.0, 6.0])
+            .show(ui, |ui| {
+                for title in ["Service", "State", "Endpoint", "Population", ""] {
+                    ui.label(egui::RichText::new(title).strong());
+                }
+                ui.end_row();
+                for svc in &snap.world_services {
+                    ui.label(&svc.label);
+                    ui.label(svc.state.as_str());
+                    ui.label(&svc.endpoint);
+                    ui.label(match svc.population {
+                        Some((players, capacity)) => format!("{players} / {capacity}"),
+                        None => "—".to_string(),
+                    });
+                    ui.horizontal(|ui| {
+                        if svc.can_restart && ui.small_button("Restart").clicked() {
+                            cmd = Some(HubCommand::RestartWorldService { key: svc.key });
+                        }
+                        if !svc.detail.is_empty() && ui.small_button("Clear").clicked() {
+                            cmd = Some(HubCommand::ClearWorldServiceDiagnostic { key: svc.key });
+                        }
+                    });
+                    ui.end_row();
+                    if !svc.detail.is_empty() {
+                        ui.label(
+                            egui::RichText::new(&svc.detail)
+                                .small()
+                                .color(theme::muted()),
+                        );
+                        ui.label("");
+                        ui.label("");
+                        ui.label("");
+                        ui.label("");
+                        ui.end_row();
+                    }
+                }
+            });
+        ui.colored_label(
+            theme::muted(),
+            "Ready requires Director registration and a health probe. A running process alone is not Ready.",
+        );
+    });
+    cmd
 }

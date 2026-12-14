@@ -195,9 +195,12 @@ fn run() -> Result<(), String> {
         if config.tls.is_none() {
             tracing::warn!(target: "purgatory_auth", "plain HTTP on loopback; use TLS for any other address");
         }
-        serve::serve(listener, api::router(state), tls, async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
+        serve::serve(
+            listener,
+            api::router(state),
+            tls,
+            purgatory_world_link::ctrl_c_or_shutdown_file(),
+        )
         .await;
         sweeper.abort();
         tracing::info!(target: "purgatory_auth", "account service stopped");
