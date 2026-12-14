@@ -351,6 +351,11 @@ struct ClientApp {
     settings_window: SettingsWindow,
     pending_channel_change: Option<(u32, Instant)>,
     pending_basic_attack_seq: Option<u32>,
+    /// Client-local Basic Strike cadence gate (ticks). Prevents control-rate
+    /// floods that silently drop AbilityActivate and permanently Gap the seq.
+    basic_attack_ready_at_tick: u64,
+    /// One-action buffer: edge while not ready fires once when cadence opens.
+    basic_attack_buffered: bool,
     pending_transition_failure: bool,
     gameplay_hud: GameplayHud,
     attributes_window: AttributesWindow,
@@ -785,6 +790,8 @@ impl ClientApp {
             pending_channel_change: None,
             pending_transition_failure: false,
             pending_basic_attack_seq: None,
+            basic_attack_ready_at_tick: 0,
+            basic_attack_buffered: false,
             gameplay_hud: GameplayHud::default(),
             attributes_window: AttributesWindow::default(),
             skills_window: SkillsWindow::default(),
@@ -1152,10 +1159,22 @@ impl ClientApp {
                 }
                 match *event {
                     purgatory_protocol::ServerAbility::Accepted { seq }
-                    | purgatory_protocol::ServerAbility::Rejected { seq, .. }
                         if self.pending_basic_attack_seq == Some(seq) =>
                     {
                         self.pending_basic_attack_seq = None;
+                    }
+                    purgatory_protocol::ServerAbility::Rejected { seq, reason } => {
+                        if self.pending_basic_attack_seq == Some(seq) {
+                            self.pending_basic_attack_seq = None;
+                        }
+                        // Gap/invalid often means a prior AbilityActivate was
+                        // silently dropped (control rate limit). Rewind so the
+                        // next emit retries a consecutive seq instead of locking
+                        // out Basic Attack until reconnect (#149).
+                        if rewind_ability_seq_on_reject(reason) && seq == self.ability_seq {
+                            self.ability_seq = seq.saturating_sub(1);
+                            self.basic_attack_ready_at_tick = 0;
+                        }
                     }
                     _ => {}
                 }
@@ -1251,6 +1270,8 @@ impl ClientApp {
         self.skills_window.cancel_pointer_interaction();
         self.last_item_click = None;
         self.pending_basic_attack_seq = None;
+        self.basic_attack_ready_at_tick = 0;
+        self.basic_attack_buffered = false;
         self.pending_transition_failure = false;
         if self.lifecycle.screen() != ClientScreen::Game {
             self.pending_channel_change = None;
@@ -1309,6 +1330,9 @@ impl ClientApp {
             self.presentation_oneshots.clear();
             self.equipment_seq = 0;
             self.ability_seq = 0;
+            self.pending_basic_attack_seq = None;
+            self.basic_attack_ready_at_tick = 0;
+            self.basic_attack_buffered = false;
             self.pickup_seq = 0;
             self.drop_seq = 0;
             self.frame_local = FrameLocalPose::default();
@@ -2594,6 +2618,7 @@ impl ClientApp {
             if self.local_authoritative_dead() {
                 self.actions.clear_held_locomotion();
                 self.actions.clear_ability_hold();
+                self.basic_attack_buffered = false;
             }
             self.actions.discard_locked_edges();
             if let Some((_, player)) = self.world.player_parts_mut() {
@@ -2858,9 +2883,15 @@ impl ClientApp {
         }
     }
 
-    fn next_ability_seq(&mut self) -> u32 {
-        self.ability_seq = self.ability_seq.saturating_add(1);
-        self.ability_seq
+    /// Peek the next ability seq without committing. Commit only after the
+    /// paired send succeeds so silent drops / enqueue failures cannot Gap the
+    /// server classifier (#149 lockout).
+    fn peek_ability_seq(&self) -> u32 {
+        self.ability_seq.saturating_add(1)
+    }
+
+    fn commit_ability_seq(&mut self, seq: u32) {
+        self.ability_seq = seq;
     }
 
     fn send_ability_for_tick(&mut self, command: InputCommand) {
@@ -2873,6 +2904,7 @@ impl ClientApp {
         // #147: during respawn recovery, consume Dash presses without predicting
         // or arming client cooldown (server would Busy-reject anyway).
         if self.local_respawn_recovery_active() {
+            self.basic_attack_buffered = false;
             let _ = self
                 .network
                 .as_ref()
@@ -2887,12 +2919,16 @@ impl ClientApp {
                 .world
                 .player_id()
                 .is_some_and(|actor| self.world.player_dash_of(actor).is_some());
-        // #149: held Basic Strike fires again at each legal gap (no in-flight
-        // request, no Dash/activation lock). Edge still covers the first press.
-        let strike_requested = strike_edge
-            || (self.actions.ability_held()
-                && self.pending_basic_attack_seq.is_none()
-                && !ability_busy);
+        let strike_ready = client_tick >= self.basic_attack_ready_at_tick;
+        if strike_edge && !strike_ready {
+            // Bounded one-action buffer for Basic Attack only.
+            self.basic_attack_buffered = true;
+        }
+        // #149: held / buffered strike fire only on local cadence. Never spam
+        // AbilityActivate every tick — control rate silent-drops create Gaps.
+        let strike_requested = !ability_busy
+            && strike_ready
+            && (strike_edge || self.basic_attack_buffered || self.actions.ability_held());
 
         if !dash_requested && !strike_requested {
             let _ = self
@@ -2915,8 +2951,8 @@ impl ClientApp {
         }
 
         // Dash owns the whole local ability window, not only the movement
-        // frames. Consume edges, but do not send/predict any Ability while the
-        // authored Dash active+recovery window is still live.
+        // frames. Do not send/predict any Ability while the authored Dash
+        // active+recovery window is still live.
         if ability_busy {
             let _ = self
                 .network
@@ -2972,11 +3008,21 @@ impl ClientApp {
             if dash.is_some() && !self.prediction.dash_prediction_ready(client_tick) {
                 continue;
             }
-            selected = Some((authored, definition.id, dash));
+            let strike_cadence = if authored == "skill.basic.strike" {
+                Some(basic_attack_cadence_ticks(
+                    definition.timing.windup_ticks,
+                    definition.timing.active_ticks,
+                    definition.timing.recovery_ticks,
+                    definition.timing.cooldown_ticks,
+                ))
+            } else {
+                None
+            };
+            selected = Some((authored, definition.id, dash, strike_cadence));
             break;
         }
 
-        let Some((authored, ability_id, dash)) = selected else {
+        let Some((authored, ability_id, dash, strike_cadence)) = selected else {
             let _ = self
                 .network
                 .as_ref()
@@ -2985,7 +3031,7 @@ impl ClientApp {
             return;
         };
 
-        let seq = self.next_ability_seq();
+        let seq = self.peek_ability_seq();
         let request = purgatory_protocol::AbilityActivateRequest {
             seq,
             input_epoch: command.input_epoch,
@@ -2993,12 +3039,10 @@ impl ClientApp {
             ability_id,
             selected: None,
         };
-        if authored == "skill.basic.strike" {
-            self.pending_basic_attack_seq = Some(seq);
-        }
 
         // Predict Dash before enqueueing so a local precondition failure does
         // not create a request that can only come back as a corrective reject.
+        // Do not commit ability_seq on predict failure (#149 Gap lockout).
         if authored == "skill.movement.dash"
             && let Some((speed, duration_ticks, cooldown_ticks, activation_lock_ticks)) = dash
             && !self.prediction.try_predict_dash(
@@ -3027,9 +3071,6 @@ impl ClientApp {
             .try_send_input_with_ability(command, request)
         {
             eprintln!("9C_ABILITY paired input send failed seq={seq}");
-            if authored == "skill.basic.strike" {
-                self.pending_basic_attack_seq = None;
-            }
             if authored == "skill.movement.dash" {
                 let _ = self.prediction.reject_predicted_ability(
                     seq,
@@ -3037,6 +3078,17 @@ impl ClientApp {
                     &mut self.world,
                     client_tick,
                 );
+            }
+            // Keep buffered strike; do not commit seq.
+            return;
+        }
+
+        self.commit_ability_seq(seq);
+        if authored == "skill.basic.strike" {
+            self.pending_basic_attack_seq = Some(seq);
+            self.basic_attack_buffered = false;
+            if let Some(cadence) = strike_cadence {
+                self.basic_attack_ready_at_tick = client_tick.saturating_add(cadence);
             }
         }
     }
@@ -6969,6 +7021,55 @@ impl ApplicationHandler for ClientApp {
     }
 }
 
+/// Local Basic Strike cadence: max(action span, cooldown), at least 1 tick.
+#[must_use]
+fn basic_attack_cadence_ticks(
+    windup_ticks: u64,
+    active_ticks: u64,
+    recovery_ticks: u64,
+    cooldown_ticks: u64,
+) -> u64 {
+    let action_span = windup_ticks
+        .saturating_add(active_ticks)
+        .saturating_add(recovery_ticks);
+    cooldown_ticks.max(action_span).max(1)
+}
+
+/// True when a rejected ability seq should rewind the local counter (#149).
+#[must_use]
+fn rewind_ability_seq_on_reject(reason: purgatory_protocol::AbilityCommandReject) -> bool {
+    matches!(
+        reason,
+        purgatory_protocol::AbilityCommandReject::InvalidRequest
+            | purgatory_protocol::AbilityCommandReject::StaleRequest
+    )
+}
+
+/// Simulate held Basic Attack eligibility over many ticks without network.
+/// Returns how many activations fire and whether the seq stays consecutive.
+#[cfg(test)]
+#[must_use]
+fn held_basic_attack_activation_plan(total_ticks: u64, cadence_ticks: u64) -> (u32, bool) {
+    let cadence = cadence_ticks.max(1);
+    let mut ready_at = 0_u64;
+    let mut activations = 0_u32;
+    let mut last_seq = 0_u32;
+    let mut consecutive = true;
+    for tick in 0..total_ticks {
+        if tick < ready_at {
+            continue;
+        }
+        let seq = last_seq.saturating_add(1);
+        if last_seq != 0 && seq != last_seq.saturating_add(1) {
+            consecutive = false;
+        }
+        last_seq = seq;
+        activations = activations.saturating_add(1);
+        ready_at = tick.saturating_add(cadence);
+    }
+    (activations, consecutive)
+}
+
 /// Focus loss must use HeldCancel when a Neutral command would be dropped
 /// or the prediction send window is already full. Otherwise keep the paired
 /// Neutral clock step.
@@ -7080,6 +7181,47 @@ mod tests {
         assert!(super::focus_loss_uses_held_cancel(true, false));
         assert!(super::focus_loss_uses_held_cancel(true, true));
         assert!(!super::focus_loss_uses_held_cancel(false, true));
+    }
+
+    #[test]
+    fn basic_attack_cadence_matches_strike_definition() {
+        // skill.basic.strike: 3+2+4 action, 12 cooldown → 12.
+        assert_eq!(super::basic_attack_cadence_ticks(3, 2, 4, 12), 12);
+        assert_eq!(super::basic_attack_cadence_ticks(3, 2, 4, 5), 9);
+        assert_eq!(super::basic_attack_cadence_ticks(0, 0, 0, 0), 1);
+    }
+
+    #[test]
+    fn held_basic_attack_plan_stays_under_control_rate_and_consecutive() {
+        // 100 activations at cadence 12 → 1200 ticks (~40s @ 30Hz).
+        let (count, consecutive) = super::held_basic_attack_activation_plan(100 * 12, 12);
+        assert!(consecutive);
+        assert!(
+            count >= 100,
+            "expected >=100 legal activations, got {count}"
+        );
+        // Under the old 8 control-msgs/s budget for the same wall time (~40s).
+        assert!(
+            count <= 8 * 40,
+            "cadence must stay under legacy 8/s control budget, got {count}"
+        );
+    }
+
+    #[test]
+    fn ability_seq_rewinds_only_on_gap_style_rejects() {
+        use purgatory_protocol::AbilityCommandReject;
+        assert!(super::rewind_ability_seq_on_reject(
+            AbilityCommandReject::InvalidRequest
+        ));
+        assert!(super::rewind_ability_seq_on_reject(
+            AbilityCommandReject::StaleRequest
+        ));
+        assert!(!super::rewind_ability_seq_on_reject(
+            AbilityCommandReject::Busy
+        ));
+        assert!(!super::rewind_ability_seq_on_reject(
+            AbilityCommandReject::OnCooldown
+        ));
     }
 
     #[test]

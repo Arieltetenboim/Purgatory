@@ -2003,11 +2003,15 @@ async fn serve_connection(live: LiveSession) {
                             }
                         }
                     }
+                    // AbilityActivate is paired with tick input (ADR-0064). Rate it
+                    // with the gameplay input budget, not the sparse control budget.
+                    // Silent control-rate drops created ability seq Gaps and permanent
+                    // Basic Attack lockout on the client (#149).
                     Ok(ClientControl::AbilityActivate(req)) => {
-                        match rate.note(Instant::now(), abuse_cfg) {
+                        match input_rate.note_input(Instant::now(), abuse_cfg) {
                             RateDecision::Disconnect => {
                                 stats
-                                    .rate_limited
+                                    .input_rate_limited
                                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 connection.close(
                                     DisconnectReasonCode::Malformed.as_u8().into(),
@@ -2017,8 +2021,24 @@ async fn serve_connection(live: LiveSession) {
                             }
                             RateDecision::Drop => {
                                 stats
-                                    .rate_limited
+                                    .input_rate_limited
                                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                // Still reject so the client can rewind seq instead of
+                                // treating a silent drop as an unrecoverable Gap.
+                                if let Some(tx) = &gameplay
+                                    && !queue_update(
+                                        tx,
+                                        InputUpdate::AbilityActivateDropped {
+                                            connection_id: id,
+                                            seq: req.seq,
+                                        },
+                                        &stats,
+                                        &mut input_stash,
+                                    )
+                                {
+                                    exit = "input_closed";
+                                    break;
+                                }
                             }
                             RateDecision::Allow => {
                                 if let Some(tx) = &gameplay

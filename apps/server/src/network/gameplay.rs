@@ -1076,6 +1076,12 @@ pub enum InputUpdate {
         connection_id: ConnectionId,
         request: AbilityActivateRequest,
     },
+    /// Rate-limiter dropped the activate before gameplay saw it. Reject so the
+    /// client can rewind ability_seq instead of permanent Gap lockout (#149).
+    AbilityActivateDropped {
+        connection_id: ConnectionId,
+        seq: u32,
+    },
     Pickup {
         connection_id: ConnectionId,
         request: PickupRequest,
@@ -3447,6 +3453,7 @@ impl GameplayOwner {
             | InputUpdate::DevResetPlayer { connection_id }
             | InputUpdate::Respawn { connection_id }
             | InputUpdate::AbilityActivate { connection_id, .. }
+            | InputUpdate::AbilityActivateDropped { connection_id, .. }
             | InputUpdate::Pickup { connection_id, .. }
             | InputUpdate::Drop { connection_id, .. } => *connection_id,
         })
@@ -3480,6 +3487,7 @@ impl GameplayOwner {
                 | InputUpdate::DevResetPlayer { .. }
                 | InputUpdate::Respawn { .. }
                 | InputUpdate::AbilityActivate { .. }
+                | InputUpdate::AbilityActivateDropped { .. }
                 | InputUpdate::Pickup { .. }
                 | InputUpdate::Drop { .. }
         ) {
@@ -3579,6 +3587,9 @@ impl GameplayOwner {
                     connection_id,
                     request,
                 } => self.handle_ability_activate(connection_id, request),
+                InputUpdate::AbilityActivateDropped { connection_id, seq } => {
+                    self.handle_ability_activate_dropped(connection_id, seq)
+                }
                 InputUpdate::Pickup {
                     connection_id,
                     request,
@@ -3667,6 +3678,7 @@ impl GameplayOwner {
             | InputUpdate::DevResetPlayer { .. }
             | InputUpdate::Respawn { .. }
             | InputUpdate::AbilityActivate { .. }
+            | InputUpdate::AbilityActivateDropped { .. }
             | InputUpdate::Pickup { .. }
             | InputUpdate::Drop { .. } => {
                 unreachable!(
@@ -4540,6 +4552,31 @@ impl GameplayOwner {
         for event in events {
             self.send_ability_result(interact_tx.as_ref(), event);
         }
+    }
+
+    fn handle_ability_activate_dropped(&mut self, connection_id: ConnectionId, seq: u32) {
+        let interact_tx = self
+            .bindings
+            .get(&connection_id)
+            .and_then(|b| b.interact.clone());
+        let event = ServerAbility::Rejected {
+            seq,
+            reason: AbilityCommandReject::Busy,
+        };
+        // Advance last_ability_seq so the client's next consecutive seq is
+        // Accept rather than Gap after a rate-limit drop (#149).
+        if let Some(binding) = self.bindings.get_mut(&connection_id) {
+            match SessionInput::classify(binding.last_ability_seq, seq) {
+                SeqDecision::Accept | SeqDecision::Duplicate => {
+                    binding.last_ability_seq = Some(seq);
+                    binding.last_ability_result = Some(event);
+                }
+                _ => {
+                    binding.last_ability_result = Some(event);
+                }
+            }
+        }
+        self.send_ability_result(interact_tx.as_ref(), event);
     }
 
     fn handle_ability_activate(
