@@ -40,6 +40,8 @@ pub struct ActionState {
     /// Held Basic Strike (ignore OS repeat). Edge still fires on press.
     ability_held: bool,
     dash_edge: bool,
+    /// Held Dash. A second press without a release is not a new activation.
+    dash_held: bool,
 }
 
 impl ActionState {
@@ -124,8 +126,16 @@ impl ActionState {
                 }
             }
             Action::Dash => {
-                if !repeat && pressed {
-                    self.dash_edge = true;
+                if repeat {
+                    return;
+                }
+                if pressed {
+                    if !self.dash_held {
+                        self.dash_edge = true;
+                    }
+                    self.dash_held = true;
+                } else {
+                    self.dash_held = false;
                 }
             }
         }
@@ -196,6 +206,7 @@ impl ActionState {
         self.ability_edge = false;
         self.ability_held = false;
         self.dash_edge = false;
+        self.dash_held = false;
     }
 
     /// Drop discrete gameplay edges without releasing held movement.
@@ -377,6 +388,27 @@ mod tests {
         state.set_action(Action::Dash, true, false);
         state.discard_locked_edges();
         assert!(!state.consume_dash_edge());
+    }
+
+    #[test]
+    fn direction_change_and_held_shift_do_not_create_another_dash() {
+        let mut state = ActionState::default();
+        state.set_action(Action::Dash, true, false);
+        assert!(state.consume_dash_edge());
+        state.set_action(Action::MoveRight, true, false);
+        state.set_action(Action::MoveRight, false, false);
+        state.set_action(Action::MoveLeft, true, false);
+        state.set_action(Action::Jump, true, false);
+        state.set_action(Action::Dash, true, false);
+        state.set_action(Action::Dash, true, true);
+        assert!(
+            !state.consume_dash_edge(),
+            "held Shift and direction changes must not mint a Dash"
+        );
+        state.set_action(Action::Dash, false, false);
+        state.set_action(Action::MoveLeft, false, false);
+        state.set_action(Action::Dash, true, false);
+        assert!(state.consume_dash_edge());
     }
 
     #[test]
