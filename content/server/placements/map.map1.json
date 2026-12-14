@@ -8,16 +8,7 @@
       "content": "monster.shroom",
       "position": [
         2.4097576,
-        2.4350557
-      ]
-    },
-    {
-      "id": "placement.mob_002",
-      "kind": "monster",
-      "content": "monster.moss_crab",
-      "position": [
-        18.2,
-        1.0
+        4.2
       ]
     },
     {
@@ -26,7 +17,7 @@
       "content_id": 60004,
       "position": [
         21.858204,
-        1.0
+        3.6
       ],
       "linked_portal": {
         "map": "map.map2",
@@ -39,16 +30,25 @@
       "content": "npc.welcome.gate_watchman",
       "position": [
         14.555908,
-        1.0
+        3.1
       ]
     },
     {
-      "id": "placement.mob_003",
+      "id": "placement.mob_004",
       "kind": "monster",
-      "content": "monster.dev.guaranteed_drop",
+      "content": "monster.dev.mixed_drops",
       "position": [
-        8.957482,
-        1.729167
+        7.0,
+        3.2
+      ]
+    },
+    {
+      "id": "placement.mob_005",
+      "kind": "monster",
+      "content": "monster.dev.mixed_drops",
+      "position": [
+        12.937323,
+        3.55684
       ]
     }
   ]
