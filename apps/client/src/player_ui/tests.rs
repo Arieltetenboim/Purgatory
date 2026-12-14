@@ -291,6 +291,7 @@
     fn settings_actions_map_to_existing_display_types() {
         let settings = DisplaySettings::default_dev();
         let session = SettingsSessionState {
+            first_channel: 0,
             current_channel: 0,
             pending_channel: None,
             max_channel: 1,
@@ -3628,3 +3629,16 @@
         assert!(labels.iter().any(|label| label.contains("Upgrade")));
     }
 
+
+    #[test]
+    fn settings_wraps_to_the_first_channel_of_each_mode() {
+        let session = SettingsSessionState {
+            first_channel: 1,
+            current_channel: 3,
+            pending_channel: None,
+            max_channel: 3,
+        };
+        assert_eq!(next_settings_channel(session), Some(1));
+        assert_eq!(next_settings_channel(SettingsSessionState { first_channel: 0, ..session }), Some(0));
+        assert_eq!(next_settings_channel(SettingsSessionState { max_channel: 1, ..session }), None);
+    }

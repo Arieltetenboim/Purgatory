@@ -7087,4 +7087,3 @@
             .expect("c6 shutdown runtime");
         let _ = runtime.block_on(worker.shutdown(std::time::Duration::from_secs(2), None));
     }
-

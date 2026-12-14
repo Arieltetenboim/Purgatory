@@ -1,6 +1,6 @@
 # Phase 13 — Player Experience Foundation (branch evidence)
 
-Working branch: `phase13/player-experience-foundation`  
+Working branch: `phase13/player-experience-foundation`
 Root `PHASE` remains `12.closeout`. This document records implemented Stage evidence on the dedicated branch. It does **not** authorize Phase 13 promotion into `DEV`/`master`.
 
 ## UI bindings
@@ -45,9 +45,9 @@ Reveal is not gated by arbitrary sleeps or longer fade duration. Blocking readin
 
 ## Channel authority (13C)
 
-- Frontend channel selection feeds production `EnterCharacter { character_id, channel }`.
+- Standalone slots 0 and 1 or the connected account endpoint feed production `EnterCharacter { character_id, channel }`.
 - In-game Settings uses production `ChangeChannel` (not `DevSetChannel`).
-- Server validates channel range; rejection is explicit (`ChannelChangeRejected`).
+- Server validates channel range; rejection is explicit (`ChangeChannelRejected`).
 - Durable restore map/point remains independent of the requested runtime channel.
 - No silent fallback channel; no client-only channel label spoofing.
 

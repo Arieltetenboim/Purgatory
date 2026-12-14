@@ -388,4 +388,3 @@ fn skills_block_height(block: &TextBlock, pixels_per_unit: f32) -> f32 {
         .map(|metrics| metrics.height.max(1.0))
         .unwrap_or_else(|| SKILLS_FALLBACK_ROW_HEIGHT_UNITS * pixels_per_unit)
 }
-

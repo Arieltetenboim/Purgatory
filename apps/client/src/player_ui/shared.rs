@@ -499,4 +499,3 @@ fn tab_at(bounds: ScreenRect, count: usize, gap: f32, cursor: [f32; 2]) -> Optio
     }
     (0..count).find(|&index| tab_rect(bounds, index, count, gap).contains(cursor))
 }
-

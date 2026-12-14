@@ -487,4 +487,3 @@ pub(crate) struct EquipmentWindowFrame {
     pub(crate) texts: Vec<TextBlock>,
     pub(crate) drag_preview: Vec<UiTexturedQuad>,
 }
-

@@ -1050,4 +1050,3 @@ fn inventory_items_frame(
     }
     Ok(UiInventoryItemsFrame { quads, texts })
 }
-

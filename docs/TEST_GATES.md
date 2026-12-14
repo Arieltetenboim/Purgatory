@@ -32,14 +32,14 @@ On Linux or macOS use `./scripts/check.sh` with the same arguments. On Windows t
 | --- | --- |
 | `character-lab` | Character Lab assembly, atlas generation, template conversion and preview/export parity. Fast JavaScript-only check. |
 | `character` | Rig, animation, Animation Lab, character presentation, client character assets and skeleton debugging. Includes Character Lab. Inspect the in-game result for art or pose changes. |
-| `character-visual` | Export five dense/selected arm raster pairs to `target/quality/character-density/` for visual review. Export success confirms file generation. The regular character gate tests numeric mesh and texture-coordinate tolerances. |
+| `character-visual` | Export five dense/selected arm raster pairs to `$PURGATORY_ARTIFACT_DIR/character-density/` for visual review. Export success confirms file generation. The regular character gate tests numeric mesh and texture-coordinate tolerances. |
 | `assets` | Asset Slicer geometry and export. Combine with `character` when a change affects both tools. |
 | `items`, `mobs`, `npcs` | Item Lab and Mob Lab include their shared drop chart. NPC Lab checks its own authoring, pools and preview. Add `content` for changed authored files. |
 | `gameplay`, `network`, `persistence` | Simulation and server, protocol and network consumers, or offline storage and server tests respectively. For changes to wire behavior in the client, also select `client`. |
 | `client`, `hub`, `maps` | Entire client, Developer Hub and dev runtime, or Map Lab. |
 | `content`, `load` | Content schema plus validation of repository data, or offline load-report analysis. Plot coverage requires Matplotlib. |
-| `full` | Workspace formatting, default-feature compilation, strict all-feature Clippy, all regular Cargo tests, authoring suites, load-report tests and content validation. |
-| `postgres` | Storage, durable gameplay commands and real server startup. Requires a disposable test database in `PURGATORY_TEST_DATABASE_URL` and a free UDP port 5001 for the real server startup check. |
+| `full` | Workspace formatting, default-feature compilation, strict all-feature Clippy, shipping builds and marker checks, all regular Cargo tests, authoring suites, load-report tests and content validation. |
+| `postgres` | Storage, durable gameplay commands, real server startup and account admission. Requires a disposable test database in `PURGATORY_TEST_DATABASE_URL` and a free UDP port 5001 for the real server startup check. |
 | `network-soak` | Extended localhost server churn and client shutdown tests. Existing network soak scripts delegate to this profile. |
 
 **Performance and manual checks.** Run `scripts/phase_78_gate.ps1` for release-mode capacity or replication-budget changes. It owns workload selection, thresholds and baseline handling. GPU captures and visual review remain explicit checks. A character placement change may need Character Lab, the client and a visual check; an equipment persistence change calls for gameplay, persistence and PostgreSQL.

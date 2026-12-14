@@ -36,6 +36,7 @@ pub(crate) enum SettingsAction {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct SettingsSessionState {
+    pub(crate) first_channel: u32,
     pub(crate) current_channel: u32,
     pub(crate) pending_channel: Option<u32>,
     pub(crate) max_channel: u32,
@@ -333,6 +334,7 @@ impl SettingsWindow {
     #[cfg(test)]
     fn default_session_state() -> SettingsSessionState {
         SettingsSessionState {
+            first_channel: 0,
             current_channel: 0,
             pending_channel: None,
             max_channel: 0,
@@ -703,10 +705,14 @@ fn settings_heading(label: &str, bounds: ScreenRect, pixels_per_unit: f32) -> Te
 }
 
 fn next_settings_channel(session: SettingsSessionState) -> Option<u32> {
-    if session.max_channel == 0 {
+    if session.max_channel <= session.first_channel {
         return None;
     }
-    Some((session.current_channel + 1) % (session.max_channel + 1))
+    Some(if session.current_channel >= session.max_channel {
+        session.first_channel
+    } else {
+        session.current_channel + 1
+    })
 }
 
 fn settings_control_enabled(
@@ -752,11 +758,12 @@ fn settings_control_value(
         }
         SettingsControl::UiScale => format!("{}% ▼", settings.ui_scale.percent()),
         SettingsControl::ChangeChannel => {
-            let current = session.current_channel + 1;
+            let offset = 1 - session.first_channel;
+            let current = session.current_channel + offset;
             match session.pending_channel {
-                Some(target) => format!("{current} -> {}...", target + 1),
+                Some(target) => format!("{current} -> {}...", target + offset),
                 None => next_settings_channel(session)
-                    .map(|target| format!("{current} -> {} ▼", target + 1))
+                    .map(|target| format!("{current} -> {} ▼", target + offset))
                     .unwrap_or_else(|| current.to_string()),
             }
         }
@@ -897,4 +904,3 @@ impl UiItemIconAssets {
         Some((icon.texture, [[u0, v1], [u1, v1], [u1, v0], [u0, v0]]))
     }
 }
-

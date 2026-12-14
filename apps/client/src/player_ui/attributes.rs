@@ -432,4 +432,3 @@ fn attributes_labeled_row(
         ATTRIBUTES_LABEL_COLOR,
     )
 }
-

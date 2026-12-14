@@ -20,7 +20,6 @@ use purgatory_simulation::{TICK_DURATION, aoi_policy_rects};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-#[cfg(feature = "dev-diagnostics")]
 use winit::keyboard::ModifiersState;
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
@@ -85,16 +84,17 @@ use crate::npc_presentation::{
 };
 use crate::platform::{diagnostic_title, window_attributes};
 use crate::player_ui::{
-    AttributesLiveData, AttributesPreviewData, AttributesWindow, AttributesWindowFrame,
-    DragDestination, DragResolution, DragSource, EquipmentV2Assets, EquipmentWindow,
-    EquipmentWindowFrame, EquipmentWindowFrameInput, GameplayHud, GameplayHudAction,
-    GameplayHudAssets, GameplayHudFrame, GameplayHudLiveData, GameplayHudPreviewData,
-    InventoryV2Assets, InventoryWindow, InventoryWindowFrame, InventoryWindowFrameInput,
-    SettingsAction, SettingsLauncher, SettingsLauncherFrame, SettingsSessionState,
-    SettingsV2Assets, SettingsWindow, SettingsWindowFrame, SkillEntryView, SkillSourceKind,
-    SkillsLiveData, SkillsPreviewData, SkillsWindow, SkillsWindowFrame, UiItemIconAssets,
+    AttributesLiveData, AttributesWindow, AttributesWindowFrame, DragDestination, DragResolution,
+    DragSource, EquipmentV2Assets, EquipmentWindow, EquipmentWindowFrame,
+    EquipmentWindowFrameInput, GameplayHud, GameplayHudAction, GameplayHudAssets, GameplayHudFrame,
+    GameplayHudLiveData, InventoryV2Assets, InventoryWindow, InventoryWindowFrame,
+    InventoryWindowFrameInput, SettingsAction, SettingsLauncher, SettingsLauncherFrame,
+    SettingsSessionState, SettingsV2Assets, SettingsWindow, SettingsWindowFrame, SkillEntryView,
+    SkillSourceKind, SkillsLiveData, SkillsWindow, SkillsWindowFrame, UiItemIconAssets,
     resolve_drag,
 };
+#[cfg(feature = "dev-diagnostics")]
+use crate::player_ui::{AttributesPreviewData, GameplayHudPreviewData, SkillsPreviewData};
 use crate::prediction::{LocalPrediction, local_presentation_pose};
 #[cfg(feature = "dev-diagnostics")]
 use crate::renderer::rf_diag::{RfVertexProof, rf_probe_proof, rf_scene_quads};
@@ -109,7 +109,6 @@ use crate::renderer::{PARALLAX_FAR, PARALLAX_MID, PARALLAX_NEAR, parallax_debug_
 use crate::replica::ReplicaLifecycleEvent;
 use crate::replica::{FrameDecision, ReplicatedEntity, ReplicatedWorld};
 use crate::speech_bubble::{SpeechBubbleSpeaker, layout_speech_bubble_in_column};
-#[cfg(feature = "dev-diagnostics")]
 use crate::ui_controls::UiTextNav;
 #[cfg(feature = "dev-diagnostics")]
 use crate::ui_debug::{
@@ -1172,9 +1171,9 @@ impl ClientApp {
             if self.lifecycle.apply(event) {
                 use crate::network::state::NetworkEvent;
                 match frontend_event {
-                    NetworkEvent::FrontendSessionReady { ready, .. } => self
+                    NetworkEvent::FrontendSessionReady { ready, channel, .. } => self
                         .frontend_runtime
-                        .session_ready(&ready.roster, &mut self.frontend_scene),
+                        .session_ready(&ready.roster, channel, &mut self.frontend_scene),
                     NetworkEvent::GameplayReady { .. } => self.frontend_runtime.gameplay_ready(),
                     NetworkEvent::CharacterEnterRejected { reason, .. } => {
                         self.frontend_runtime.enter_rejected(reason)
@@ -1362,9 +1361,14 @@ impl ClientApp {
 
     fn settings_session_state(&self) -> SettingsSessionState {
         SettingsSessionState {
+            first_channel: u32::from(self.lifecycle.view().channel.is_some()),
             current_channel: self.replica.observer_address().1,
             pending_channel: self.pending_channel_change.map(|(channel, _)| channel),
-            max_channel: purgatory_protocol::DEV_CHANNEL_MAX,
+            max_channel: if self.lifecycle.view().channel.is_some() {
+                crate::channel_ui::channel_count_from_env()
+            } else {
+                purgatory_protocol::DEV_CHANNEL_MAX
+            },
         }
     }
 
@@ -1824,10 +1828,16 @@ impl ClientApp {
                 return;
             }
             if let Some(channel) = crate::channel_ui::picked_channel(result)
+                && self.pending_channel_change.is_none()
                 && let Some(network) = &self.network
-                && !network.try_send_change_channel(channel)
             {
-                eprintln!("PURGATORY channel change send failed (input channel full or closed)");
+                if network.try_send_change_channel(channel) {
+                    self.pending_channel_change = Some((channel, Instant::now()));
+                } else {
+                    eprintln!(
+                        "PURGATORY channel change send failed (input channel full or closed)"
+                    );
+                }
             }
             return;
         }

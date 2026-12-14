@@ -148,6 +148,7 @@ pub(crate) struct FrontendRuntime {
     intro_elapsed: f32,
     // Zero-based local placeholder slots, never authoritative identities.
     selected_channel: Option<u8>,
+    pub(crate) account_channel: Option<u8>,
     pub(crate) character_area: CharacterArea,
 }
 
@@ -161,6 +162,7 @@ impl FrontendRuntime {
             target: None,
             intro_elapsed: 0.0,
             selected_channel: None,
+            account_channel: None,
             character_area: CharacterArea::new(),
         }
     }
@@ -242,7 +244,9 @@ impl FrontendRuntime {
             {
                 FrontendStage::ChannelSelect
             }
-            (FrontendStage::ChannelSelect, FrontendAction::SelectChannel(slot @ 0..=1)) => {
+            (FrontendStage::ChannelSelect, FrontendAction::SelectChannel(slot))
+                if self.account_channel.map_or(slot <= 1, |id| id == slot) =>
+            {
                 self.selected_channel = Some(slot);
                 FrontendStage::CharacterSelect
             }
@@ -292,7 +296,13 @@ impl FrontendRuntime {
         }
     }
 
-    pub(crate) fn session_ready(&mut self, roster: &[CharacterSummary], scene: &mut FrontendScene) {
+    pub(crate) fn session_ready(
+        &mut self,
+        roster: &[CharacterSummary],
+        channel: Option<u32>,
+        scene: &mut FrontendScene,
+    ) {
+        self.account_channel = channel.and_then(|id| u8::try_from(id).ok());
         self.session = FrontendSession::Ready;
         self.replace_roster(roster);
         self.request(FrontendStage::ChannelSelect, scene);
@@ -411,6 +421,7 @@ impl FrontendRuntime {
         self.session = FrontendSession::Disconnected;
         self.character_area = CharacterArea::new();
         self.selected_channel = None;
+        self.account_channel = None;
         self.target = Some(FrontendStage::Login);
         scene.request(FrontendSceneStop::Login);
     }
@@ -585,7 +596,7 @@ mod tests {
     }
     use super::*;
 
-    fn at(stage: FrontendStage) -> (FrontendRuntime, FrontendScene) {
+    pub(super) fn at(stage: FrontendStage) -> (FrontendRuntime, FrontendScene) {
         let mut runtime = FrontendRuntime::new();
         runtime.session = crate::frontend_runtime::FrontendSession::Ready;
         runtime.character_area.slots[0] = CharacterSlotState::Occupied {
@@ -872,7 +883,7 @@ mod pregame_tests {
                 );
             }
         }
-        runtime.session_ready(&[], &mut scene);
+        runtime.session_ready(&[], None, &mut scene);
         runtime.advance(1.0, &mut scene);
         runtime.act(FrontendAction::SelectChannel(0), &mut scene);
         runtime.advance(1.0, &mut scene);
@@ -987,5 +998,22 @@ mod pregame_tests {
             Some(CharacterId::from_raw(71))
         );
         assert_eq!(runtime.character_area.selected_slot, Some(1));
+    }
+}
+
+#[cfg(test)]
+mod account_channel_tests {
+    use super::*;
+    #[test]
+    fn account_session_only_enters_the_connected_channel() {
+        let (mut runtime, mut scene) = super::tests::at(FrontendStage::Login);
+        runtime.session_ready(&[], Some(3), &mut scene);
+        runtime.advance(1.0, &mut scene);
+        runtime.act(FrontendAction::SelectChannel(1), &mut scene);
+        assert_eq!(runtime.selected_channel(), None);
+        runtime.act(FrontendAction::SelectChannel(3), &mut scene);
+        assert_eq!(runtime.selected_channel(), Some(3));
+        runtime.disconnected(&mut scene);
+        assert_eq!(runtime.account_channel, None);
     }
 }

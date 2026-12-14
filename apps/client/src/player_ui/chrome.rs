@@ -2038,4 +2038,3 @@ fn assemble_horizontal_three_slice_region(
     }
     Ok(regions)
 }
-

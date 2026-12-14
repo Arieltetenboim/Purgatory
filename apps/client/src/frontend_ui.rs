@@ -775,7 +775,7 @@ impl FrontendUi {
                 FrontendAction::ContinueFromLogin => self.login_form().continue_label().into(),
                 FrontendAction::SelectChannel(slot) => format!(
                     "Channel {}{}",
-                    slot + 1,
+                    runtime.account_channel.unwrap_or(slot.saturating_add(1)),
                     if runtime.selected_channel() == Some(slot) {
                         "  • SELECTED"
                     } else {
@@ -971,6 +971,13 @@ fn controls_for(
             }
             controls
         }
+        Some(FrontendStage::ChannelSelect) if let Some(id) = runtime.account_channel => vec![
+            action(
+                [450.0, 325.0, 380.0, 50.0],
+                FrontendAction::SelectChannel(id),
+            ),
+            action(BACK, FrontendAction::Back),
+        ],
         Some(FrontendStage::ChannelSelect) => vec![
             action(
                 [450.0, 325.0, 380.0, 50.0],
