@@ -230,13 +230,15 @@ const SOLID_PLATFORM_COLOR: [f32; 4] = [0.45, 0.32, 0.18, 1.0];
 const ONEWAY_COLOR: [f32; 4] = [0.55, 0.62, 0.85, 1.0];
 const MARKER_COLOR: [f32; 4] = [0.91, 0.69, 0.19, 1.0];
 
-/// Source-map remotes/interactables/portals held until FadeOut is fully black.
-/// Authoritative replica may already be the destination epoch.
+/// Source-map remotes/interactables/portals/NPC sprites held until FadeOut is
+/// fully black. Authoritative replica may already be the destination epoch.
+/// Humanoid social NPCs stay coherent via deferred CharacterPresentationSet sync.
 #[derive(Clone, Debug, Default)]
 struct FrozenPresentation {
     remotes: Vec<PresentationPose>,
     interactable_quads: Vec<DrawQuad>,
     portal_quads: Vec<DrawQuad>,
+    npc_quads: Vec<DrawQuad>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1368,7 +1370,7 @@ impl ClientApp {
         self.last_observer == Some(self.replica.observer_address())
     }
 
-    /// Capture source remotes before a dest-epoch `apply_frame` clears them.
+    /// Capture source remotes/NPCs before a dest-epoch `apply_frame` clears them.
     /// Does not delay replica apply, simulation, or networking.
     fn maybe_capture_source_presentation(&mut self, frame: &ReplicationFrame) {
         if self.frozen_presentation.is_some() {
@@ -1380,7 +1382,26 @@ impl ClientApp {
         if self.last_observer != Some(self.replica.observer_address()) {
             return;
         }
-        self.frozen_presentation = Some(capture_source_presentation(&self.interp, &self.replica));
+        let local_pose = self.presented_local_pose();
+        let npc = npc_quads(
+            &self.replica,
+            &self.interp,
+            &self.presentation_oneshots,
+            &self.monster_sheets,
+            &mut self.npc_players,
+            &self.accept_sheet,
+            &self.turn_sheet,
+            &mut self.accept_player,
+            &mut self.turn_player,
+            local_pose,
+            0.0,
+            false,
+        );
+        self.frozen_presentation = Some(capture_source_presentation(
+            &self.interp,
+            &self.replica,
+            npc,
+        ));
     }
 
     fn release_frozen_presentation_if_committed(&mut self) {
@@ -3924,7 +3945,13 @@ impl ClientApp {
         let mut canonical_map_visuals = false;
         if !on_connection {
             self.interp.sample(Instant::now());
-            self.refresh_character_presentation(frame_dt);
+            // FadeOut may already have the destination replica applied. Keep the
+            // source CharacterPresentationSet until blackout so social NPCs and
+            // remotes from the destination map cannot appear mid-fade (#145/13B).
+            let hold_source_early = self.map_fade.holds_source_presentation();
+            if should_refresh_character_presentation(hold_source_early) {
+                self.refresh_character_presentation(frame_dt);
+            }
             let local_pose = self.frame_local.presented;
             let predicted_pose = self.frame_local.predicted;
             let active_map = self
@@ -4267,40 +4294,48 @@ impl ClientApp {
                 replica_live,
                 &self.replica,
             );
-            let replica_npc_quads = if hold_source || !replica_live {
-                Vec::new()
-            } else {
-                npc_quads(
-                    &self.replica,
-                    &self.interp,
-                    &self.presentation_oneshots,
-                    &self.monster_sheets,
-                    &mut self.npc_players,
-                    &self.accept_sheet,
-                    &self.turn_sheet,
-                    &mut self.accept_player,
-                    &mut self.turn_player,
-                    local_pose,
-                    frame_dt,
-                    {
-                        #[cfg(feature = "dev-diagnostics")]
+            let replica_npc_quads = visible_npc_quads(
+                hold_source,
+                self.frozen_presentation.as_ref(),
+                replica_live,
+                || {
+                    npc_quads(
+                        &self.replica,
+                        &self.interp,
+                        &self.presentation_oneshots,
+                        &self.monster_sheets,
+                        &mut self.npc_players,
+                        &self.accept_sheet,
+                        &self.turn_sheet,
+                        &mut self.accept_player,
+                        &mut self.turn_player,
+                        local_pose,
+                        frame_dt,
                         {
-                            self.debug
-                                .as_ref()
-                                .map(|debug| debug.ui.show_overhead_animation_proofs)
-                                .unwrap_or(false)
-                        }
-                        #[cfg(not(feature = "dev-diagnostics"))]
-                        {
-                            false
-                        }
-                    },
-                )
-            };
+                            #[cfg(feature = "dev-diagnostics")]
+                            {
+                                self.debug
+                                    .as_ref()
+                                    .map(|debug| debug.ui.show_overhead_animation_proofs)
+                                    .unwrap_or(false)
+                            }
+                            #[cfg(not(feature = "dev-diagnostics"))]
+                            {
+                                false
+                            }
+                        },
+                    )
+                },
+            );
             let interactable_n = replica_interactable_quads.len() + replica_portal_quads.len();
             quads.extend(replica_interactable_quads);
             quads.extend(replica_portal_quads);
-            quads.extend(item_drop_quads(&self.replica, &self.ui_item_icon_assets));
+            quads.extend(visible_item_drop_quads(
+                hold_source,
+                replica_live,
+                &self.replica,
+                &self.ui_item_icon_assets,
+            ));
             quads.extend(replica_npc_quads);
             #[cfg(feature = "dev-diagnostics")]
             if replica_live
@@ -5627,6 +5662,7 @@ fn remote_motion_probe(
 fn capture_source_presentation(
     interp: &crate::interp::InterpolationBuffer,
     replica: &crate::replica::ReplicatedWorld,
+    npc_quads: Vec<DrawQuad>,
 ) -> FrozenPresentation {
     let mut remotes = interp
         .poses()
@@ -5655,6 +5691,45 @@ fn capture_source_presentation(
         remotes,
         interactable_quads: interactable_quads(replica),
         portal_quads: portal_quads(replica),
+        npc_quads,
+    }
+}
+
+/// Visible FadeOut must not rebuild Master V1 / social NPC presentation from a
+/// destination replica that may already be applied (map transitions). Channel
+/// membership fades usually keep the same entities, which is why they looked fine.
+#[must_use]
+fn should_refresh_character_presentation(hold_source: bool) -> bool {
+    !hold_source
+}
+
+fn visible_npc_quads(
+    hold_source: bool,
+    frozen: Option<&FrozenPresentation>,
+    replica_live: bool,
+    live: impl FnOnce() -> Vec<DrawQuad>,
+) -> Vec<DrawQuad> {
+    if hold_source {
+        frozen
+            .map(|f| f.npc_quads.clone())
+            .unwrap_or_default()
+    } else if replica_live {
+        live()
+    } else {
+        Vec::new()
+    }
+}
+
+fn visible_item_drop_quads(
+    hold_source: bool,
+    replica_live: bool,
+    replica: &crate::replica::ReplicatedWorld,
+    icons: &UiItemIconAssets,
+) -> Vec<DrawQuad> {
+    if hold_source || !replica_live {
+        Vec::new()
+    } else {
+        item_drop_quads(replica, icons)
     }
 }
 
@@ -8380,6 +8455,11 @@ mod tests {
                 [0.9, 1.4],
                 super::PORTAL_COLOR,
             )],
+            npc_quads: vec![crate::renderer::DrawQuad::rect(
+                [3.0, -2.5],
+                [0.7, 1.1],
+                super::NPC_STATE_INDICATOR_COLOR,
+            )],
         };
         let interp = InterpolationBuffer::new();
         let remotes = super::visible_remote_poses(true, Some(&frozen), false, &interp);
@@ -8399,6 +8479,10 @@ mod tests {
             &crate::replica::ReplicatedWorld::new(),
         );
         assert_eq!(portals.len(), 1);
+        let npcs = super::visible_npc_quads(true, Some(&frozen), false, || {
+            panic!("live dest NPC path must not run during visible FadeOut")
+        });
+        assert_eq!(npcs.len(), 1, "source NPC sprites must remain during FadeOut");
     }
 
     #[test]
@@ -8419,6 +8503,46 @@ mod tests {
             &crate::replica::ReplicatedWorld::new(),
         );
         assert!(interactables.is_empty());
+        let npcs = super::visible_npc_quads(false, Some(&frozen), false, || {
+            vec![crate::renderer::DrawQuad::rect(
+                [0.0, 0.0],
+                [1.0, 1.0],
+                [1.0, 0.0, 0.0, 1.0],
+            )]
+        });
+        assert!(
+            npcs.is_empty(),
+            "dest NPC sprites must stay hidden until maps_aligned"
+        );
+    }
+
+    #[test]
+    fn map_fade_out_defers_character_presentation_sync() {
+        // Map transitions apply the destination replica during FadeOut. Channel
+        // membership fades usually keep the same entities, so the leak only
+        // shows on map travel. Defer CharacterPresentationSet rebuild until
+        // blackout so destination social NPCs cannot appear mid-fade.
+        assert!(!super::should_refresh_character_presentation(true));
+        assert!(super::should_refresh_character_presentation(false));
+
+        let mut fade = crate::map_fade::MapFade::default();
+        fade.begin_transition(
+            crate::map_fade::TransitionKind::Map,
+            (1, 0, 0),
+            (2, 0, 0),
+            Some([-8.0, -3.0]),
+        );
+        fade.tick(crate::map_fade::MAP_FADE_OUT_SEC * 0.4);
+        assert!(fade.holds_source_presentation());
+        assert!(!super::should_refresh_character_presentation(
+            fade.holds_source_presentation()
+        ));
+        fade.tick(crate::map_fade::MAP_FADE_OUT_SEC);
+        assert!(fade.is_fully_black());
+        assert!(!fade.holds_source_presentation());
+        assert!(super::should_refresh_character_presentation(
+            fade.holds_source_presentation()
+        ));
     }
 
     #[test]
