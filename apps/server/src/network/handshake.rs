@@ -2932,11 +2932,19 @@ mod admission_race {
         );
 
         tokio::time::advance(SUPERSEDE_DELIVERY_TIMEOUT + Duration::from_millis(50)).await;
-        for _ in 0..5 {
+        // Condition + bounded poll budget (not a fixed yield count): under
+        // paused time the supervise task only runs when polled, and Windows CI
+        // needed more polls than a fixed handful of yields.
+        let mut closed_ok = false;
+        for _ in 0..10_000 {
+            if closed.load(Ordering::SeqCst) {
+                closed_ok = true;
+                break;
+            }
             tokio::task::yield_now().await;
         }
         assert!(
-            closed.load(Ordering::SeqCst),
+            closed_ok,
             "the superseded connection was closed from outside"
         );
         // The notice never fit; the old queue holds only what was there.

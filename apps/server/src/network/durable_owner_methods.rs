@@ -1227,6 +1227,17 @@ impl GameplayOwner {
                 vec![item],
             )
         };
+        // Overlapping equipment while another durable command is still open is
+        // InvalidRequest (soak treats this as a client sequencing error, not a
+        // transition/lease StateBlocked).
+        if self
+            .bindings
+            .get(&connection_id)
+            .is_some_and(|binding| binding.pending_durable > 0)
+        {
+            self.reject_equipment(connection_id, seq, EquipmentRejectReason::InvalidRequest);
+            return;
+        }
         if !self.begin_durable(connection_id) {
             self.reject_equipment(connection_id, seq, EquipmentRejectReason::StateBlocked);
             return;

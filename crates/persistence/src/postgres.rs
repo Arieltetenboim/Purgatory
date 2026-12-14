@@ -933,24 +933,32 @@ impl PostgresStore {
         match lifecycle::claim_channel(&mut tx, channel_id, retire_limit, &mut barrier) {
             Ok(claim) => {
                 let settled = if matches!(claim, ChannelClaim::Claimed { .. }) {
-                    // ADR-0087 (PENDING CoS): claim proves prior channel generation
-                    // is dead; settle expired orphans for this holder_channel only.
+                    // ADR-0087: channel generation expiry is proven by claim;
+                    // per-character generation CAS fences writers. Settle only
+                    // expired orphans for this holder_channel.
                     lifecycle::auto_settle_orphaned_channel_leases(
                         &mut tx,
                         channel_id,
                         &process_id,
                     )?
                 } else {
-                    0
+                    Vec::new()
                 };
                 tx.commit().map_err(map_sql)?;
                 if let ChannelClaim::Claimed { generation, .. } = claim {
                     self.channels.insert(channel_id, generation);
                     self.holder_channel = Some(channel_id);
                 }
-                if settled > 0 {
+                if !settled.is_empty() {
+                    let ids: Vec<String> = settled
+                        .iter()
+                        .map(|row| row.character_id.raw().to_string())
+                        .collect();
                     eprintln!(
-                        "PURGATORY continuity auto-settled orphans={settled} channel={channel_id} (ADR-0087 pending CoS)"
+                        "PURGATORY continuity auto-settled orphans={} channel={} character_ids=[{}] (ADR-0087)",
+                        settled.len(),
+                        channel_id,
+                        ids.join(",")
                     );
                 }
                 Ok(claim)

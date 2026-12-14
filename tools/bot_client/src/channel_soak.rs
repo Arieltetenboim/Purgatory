@@ -72,7 +72,7 @@ pub fn parse_channels(text: &str) -> Result<Vec<(u32, SocketAddr)>, String> {
     Ok(out)
 }
 
-#[derive(Default, Debug)]
+#[derive(Debug)]
 pub struct SoakStats {
     pub logins: u64,
     pub login_failures: u64,
@@ -91,11 +91,48 @@ pub struct SoakStats {
     pub equip_accepted: u64,
     pub equip_rejected: u64,
     pub errors: BTreeMap<String, u64>,
+    /// Milliseconds since soak start for each login failure / connect error.
+    pub error_events: Vec<ErrorEvent>,
+    pub started: Instant,
+}
+
+#[derive(Clone, Debug)]
+pub struct ErrorEvent {
+    pub t_ms: u64,
+    pub kind: String,
 }
 
 impl SoakStats {
+    pub fn new(started: Instant) -> Self {
+        Self {
+            logins: 0,
+            login_failures: 0,
+            change_requests: 0,
+            transfers: 0,
+            transfer_us: Vec::new(),
+            source_us: Vec::new(),
+            refused: BTreeMap::new(),
+            transfer_failed_disconnects: 0,
+            ticket_failures: 0,
+            connection_lost: 0,
+            no_reply: 0,
+            recoveries: 0,
+            recovery_us: Vec::new(),
+            equip_sent: 0,
+            equip_accepted: 0,
+            equip_rejected: 0,
+            errors: BTreeMap::new(),
+            error_events: Vec::new(),
+            started,
+        }
+    }
+
     fn error(&mut self, what: &str) {
         *self.errors.entry(what.to_string()).or_default() += 1;
+        self.error_events.push(ErrorEvent {
+            t_ms: us(self.started.elapsed()) / 1000,
+            kind: what.to_string(),
+        });
     }
 
     /// Reject diagnostics: reason, request seq, last accepted seq, item state.
@@ -172,6 +209,10 @@ impl SoakStats {
             "equip_accepted": self.equip_accepted,
             "equip_rejected": self.equip_rejected,
             "errors": self.errors,
+            "error_events": self.error_events.iter().map(|e| serde_json::json!({
+                "t_ms": e.t_ms,
+                "kind": e.kind,
+            })).collect::<Vec<_>>(),
         })
     }
 }
@@ -225,7 +266,8 @@ enum HoldEnd {
 }
 
 pub async fn run(config: SoakConfig, endpoint: Endpoint) -> SoakStats {
-    let stats = Arc::new(Mutex::new(SoakStats::default()));
+    let started = Instant::now();
+    let stats = Arc::new(Mutex::new(SoakStats::new(started)));
     let deadline = tokio::time::Instant::now() + config.duration;
     let config = Arc::new(config);
     let mut tasks = Vec::new();
@@ -244,7 +286,7 @@ pub async fn run(config: SoakConfig, endpoint: Endpoint) -> SoakStats {
     }
     Arc::try_unwrap(stats)
         .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
-        .unwrap_or_default()
+        .unwrap_or_else(|_| SoakStats::new(started))
 }
 
 fn record(stats: &Mutex<SoakStats>, f: impl FnOnce(&mut SoakStats)) {
@@ -756,7 +798,7 @@ mod tests {
         let mut item = ItemState::InBag(id);
         let mut inflight = true;
         let mut last = None;
-        let stats = Mutex::new(SoakStats::default());
+        let stats = Mutex::new(SoakStats::new(Instant::now()));
         apply_equipment_result(&mut item, &mut inflight, &mut last, &stats, 1, true, None);
         assert_eq!(item, ItemState::Worn);
         assert!(!inflight);
@@ -770,7 +812,7 @@ mod tests {
         let mut item = ItemState::InBag(id);
         let mut inflight = true;
         let mut last = Some(2);
-        let stats = Mutex::new(SoakStats::default());
+        let stats = Mutex::new(SoakStats::new(Instant::now()));
         apply_equipment_result(
             &mut item,
             &mut inflight,
@@ -799,7 +841,7 @@ mod tests {
         let mut item = ItemState::Worn;
         let mut inflight = true;
         let mut last = Some(1);
-        let stats = Mutex::new(SoakStats::default());
+        let stats = Mutex::new(SoakStats::new(Instant::now()));
         apply_equipment_result(&mut item, &mut inflight, &mut last, &stats, 2, true, None);
         assert_eq!(item, ItemState::Unknown);
         assert!(toggle(item, &mut seq).is_none());

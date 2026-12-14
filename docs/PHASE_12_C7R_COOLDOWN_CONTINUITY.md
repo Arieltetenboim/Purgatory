@@ -32,7 +32,7 @@ That exception does not weaken item, narrative, or economic durability guarantee
 | Lease expiry | Does **not** clear unresolved continuity; ordinary admit returns `Unresolved` |
 | Outage recovery | Same process only: reclaim live lease + settle process-local `PendingHandoff` |
 | Crash recovery | Operator token + expected holder fence → `recovering` settlement-only authority |
-| Startup | Lists unresolved sessions; never auto-clears them |
+| Startup | Lists unresolved sessions; must not auto-clear them (claim-scoped exception: ADR-0087) |
 
 Migration `0006_character_lease_continuity.sql` requires no live (unexpired)
 leases. Stop all game servers before applying.
