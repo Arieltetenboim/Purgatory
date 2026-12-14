@@ -10,9 +10,9 @@ This README is intentionally small. It is the project entry point, not the proje
 
 ## Current
 
-- **Version:** `12.4.3` (root [`VERSION`](VERSION); see [`docs/VERSIONING.md`](docs/VERSIONING.md))
+- **Version:** `12.4.4` (root [`VERSION`](VERSION); see [`docs/VERSIONING.md`](docs/VERSIONING.md))
 - **Branches:** `DEV` = newest development; `master` = PROD stable cut (see [`VERSIONING.md`](docs/VERSIONING.md))
-- **Phase:** Phase 13 — Player Experience Foundation officially active ([scope and acceptance](docs/PHASE_13_ENTRY.md), [#145](https://github.com/Arieltetenboim/Purgatory/issues/145)); implementation branch pending acceptance. Root `PHASE` remains `12.closeout`, the last integrated gameplay checkpoint; Phase 12 is engineering-closed, not production-certified.
+- **Phase:** Phase 13 — Player Experience Foundation in progress on `integration/unified-mmo-foundation` ([scope and acceptance](docs/PHASE_13_ENTRY.md), [#145](https://github.com/Arieltetenboim/Purgatory/issues/145)). Root `PHASE` is `13`. Stages 13A–13E and corrective F1–F4 are implemented; **owner visual acceptance remains pending**. Phase 12 is engineering-closed, not production-certified.
 - **FORGE M:** M4 implementation is merged; GitHub Issue #75 remains open for the recorded manual two-Monster visual smoke and final M4/M5 closeout evidence
 - **FORGE N:** NPC authoring/runtime N10a-N10f complete and merged
 - **Character Lab:** Hub launch, Humanoid v0 contract export, Template V1 (2048×2048) import/validation/conversion, and the current visual-pack/atlas path are present

@@ -8,9 +8,9 @@ The root [`PHASE`](../PHASE) file is the exact gameplay-phase marker. Parallel t
 
 - **ERA II — Combat & First Playable Loop**
 - **Phase 12 — Character Continuity: formally closed for engineering development**
-- **Phase 13 — Player Experience Foundation: officially active; implementation on a dedicated branch, acceptance pending** ([entry](PHASE_13_ENTRY.md), [#145](https://github.com/Arieltetenboim/Purgatory/issues/145))
-- **Root `PHASE`: `12.closeout`** (last integrated gameplay checkpoint; Phase 13 not yet promoted; Phase 12 not production-certified)
-- **Version:** `12.4.3` on branch `integration/unified-mmo-foundation` (root [`VERSION`](../VERSION)); root `PHASE` remains `12.closeout` — see [`PHASE_13_PLAYER_EXPERIENCE.md`](PHASE_13_PLAYER_EXPERIENCE.md) and [`VERSIONING.md`](VERSIONING.md).
+- **Phase 13 — Player Experience Foundation: in progress on the integration branch; owner visual acceptance pending** ([entry](PHASE_13_ENTRY.md), [#145](https://github.com/Arieltetenboim/Purgatory/issues/145))
+- **Root `PHASE`: `13`** (Phase 13 active on `integration/unified-mmo-foundation`; 13A–13E and F1–F4 implemented; acceptance still open; Phase 12 not production-certified)
+- **Version:** `12.4.4` on branch `integration/unified-mmo-foundation` (root [`VERSION`](../VERSION)); see [`PHASE_13_PLAYER_EXPERIENCE.md`](PHASE_13_PLAYER_EXPERIENCE.md) and [`VERSIONING.md`](VERSIONING.md).
 - **FORGE M:** M4 implementation merged; #75 remains open for manual two-Monster visual/runtime acceptance evidence before final M4/M5 closeout
 - **Character Lab:** current Hub-launched Template V1 / visual-pack authoring path is integrated
 - **Character presentation:** smooth arm + full-body V1 owner-art path on `DEV`
@@ -196,7 +196,7 @@ Officially opened 2026-12-13 under owner instruction. Build a usable normal-play
 | Corrective pass | F1–F4, UI ownership and presentation fixes | automated branch pass recorded; integration acceptance open |
 | Exit | Native verification, relevant integration checks and owner approval | open |
 
-Implementation branch: `phase13/player-experience-foundation`; [inspected branch evidence](https://github.com/Arieltetenboim/Purgatory/blob/33fa00a291246ccaabb39318d513e94ee8a591b6/docs/PHASE_13_PLAYER_EXPERIENCE.md). `DEV` does not yet contain that implementation. Root `PHASE` stays `12.closeout` until explicit integration/promotion; no docs-only `VERSION` bump. No 13H is authorized by this entry. Historical master execution plan Phase 13 (Scalability Harness) is not the active Phase 13 definition; future scale work remains separately scoped.
+Implementation is carried on `integration/unified-mmo-foundation` (from `phase13/player-experience-foundation` plus MMO ownership work); [branch evidence](PHASE_13_PLAYER_EXPERIENCE.md). Root `PHASE` is `13` on that integration line (owner instruction 2026-12-14). **Owner visual acceptance remains pending** before treating Phase 13 as GREEN. No 13H is authorized by this entry. Historical master execution plan Phase 13 (Scalability Harness) is not the active Phase 13 definition; future scale work remains separately scoped.
 
 ---
 

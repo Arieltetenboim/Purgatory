@@ -1,7 +1,7 @@
 # Phase 13 — Player Experience Foundation (branch evidence)
 
-Working branch: `phase13/player-experience-foundation`
-Root `PHASE` remains `12.closeout`. This document records implemented Stage evidence on the dedicated branch. It does **not** authorize Phase 13 promotion into `DEV`/`master`.
+Working line: `integration/unified-mmo-foundation` (carries `phase13/player-experience-foundation`).
+Root `PHASE` is `13` on the integration branch (owner instruction 2026-12-14). This document records implemented Stage evidence (13A–13E, F1–F4). **Owner visual acceptance remains pending**; this is not GREEN closeout and does not authorize `master`/PROD promotion.
 
 ## UI bindings
 
@@ -69,7 +69,7 @@ Reveal is not gated by arbitrary sleeps or longer fade duration. Blocking readin
 
 ## Corrective pass (branch, post-13A–13G)
 
-Correctness repairs F1–F4 landed first, then player-UI modularization and presentation fixes. Root `PHASE` stays `12.closeout`.
+Correctness repairs F1–F4 landed first, then player-UI modularization and presentation fixes. Root `PHASE` is `13` on the integration branch; acceptance still open.
 
 | Item | Result |
 |---|---|

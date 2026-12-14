@@ -9,7 +9,7 @@ Phase 12 was [engineering-closed](PHASE_12_FINAL_CLOSEOUT.md) on 2026-12-12, not
 
 This is the canonical Phase 13 scope on DEV. Implementation is on `phase13/player-experience-foundation`. The inspected branch revision is [33fa00a](https://github.com/Arieltetenboim/Purgatory/commit/33fa00a291246ccaabb39318d513e94ee8a591b6) (VERSION 12.1.29); DEV baseline was `8598743c3fe0b5bf6d1e802f957db3f231fe1bd6` (VERSION 12.1.24). [Branch implementation evidence](https://github.com/Arieltetenboim/Purgatory/blob/33fa00a291246ccaabb39318d513e94ee8a591b6/docs/PHASE_13_PLAYER_EXPERIENCE.md) and [recorded test gates](https://github.com/Arieltetenboim/Purgatory/blob/33fa00a291246ccaabb39318d513e94ee8a591b6/docs/TEST_GATES.md) are revision-specific, not acceptance of DEV.
 
-The root PHASE remains `12.closeout` as the last integrated gameplay checkpoint until explicit Phase 13 promotion. Opening the phase is not authorization to merge it or mark it GREEN. No runtime or version change is made by this entry.
+Root `PHASE` on `integration/unified-mmo-foundation` is `13` (owner instruction 2026-12-14: Phase 12 closed, Phase 13 active with 13A–13E and F1–F4 done). Opening/integrating the phase is **not** authorization to mark it GREEN: owner visual acceptance remains pending (#145).
 
 ## Scope and observable acceptance
 
@@ -38,6 +38,6 @@ The branch report records implementation for 13A–13G and F1–F4, plus UI modu
 1. Record the native normal-player checks above with diagnostics closed and the actual revision; exercise failure/retry paths as appropriate.
 2. Run relevant regression checks and the repository integration gate on the candidate; retain exact results and limitations.
 3. Resolve or explicitly defer findings with owner approval. Record manual acceptance separately from automated results.
-4. Only after explicit owner authorization, integrate into DEV and reconcile PHASE, VERSION (per [version policy](VERSIONING.md)), README, ROADMAP and test evidence. No master/PROD promotion is implied.
+4. Integration into DEV still requires explicit owner merge of #159. PHASE/VERSION/README/ROADMAP on the integration branch already reflect Phase 13 in progress. Owner visual acceptance (#145) remains open. No master/PROD promotion is implied.
 
 Phase 13 remains active/open until its acceptance is recorded. Do not rewrite earlier dated reports.
