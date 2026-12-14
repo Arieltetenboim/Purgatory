@@ -744,6 +744,87 @@ pub(crate) fn list_unresolved_leases(
     Ok(out)
 }
 
+/// After a successful channel claim, settle expired live/recovering leases that
+/// still name this channel as `holder_channel` and a foreign process id.
+/// Generation-fenced, exactly-once (ADR-0087, PENDING Chief of Staff review).
+/// Returns how many characters were settled.
+pub(crate) fn auto_settle_orphaned_channel_leases(
+    tx: &mut Transaction<'_>,
+    channel_id: i64,
+    recovery_process_id: &str,
+) -> Result<u64, PersistError> {
+    validate_holder_process_id(recovery_process_id)?;
+    let rows = tx
+        .query(
+            "SELECT owner_login, character_id, generation, holder_process_id
+             FROM character_leases
+             WHERE holder_channel = $1
+               AND continuity IN ('live', 'recovering')
+               AND expires_at <= clock_timestamp()
+               AND holder_process_id IS NOT NULL
+               AND holder_process_id <> $2
+             FOR UPDATE",
+            &[&channel_id, &recovery_process_id],
+        )
+        .map_err(map_sql)?;
+    let secs = expiry_secs(CHARACTER_LEASE_EXPIRY)?;
+    let mut settled = 0u64;
+    for row in rows {
+        let login: String = row.get(0);
+        let character_bytes: Vec<u8> = row.get(1);
+        let prior_generation: i64 = row.get(2);
+        let expected_holder: String = row.get(3);
+        let next = prior_generation.checked_add(1).ok_or_else(|| {
+            PersistError::integrity(db_path(), "character lease generation exhausted")
+        })?;
+        // (a) generation fence + holder fence; refuse unexpired.
+        let updated = tx
+            .execute(
+                "UPDATE character_leases
+                 SET generation = $3,
+                     expires_at = clock_timestamp() + make_interval(secs => $4),
+                     continuity = 'recovering',
+                     holder_process_id = $5
+                 WHERE owner_login = $1 AND character_id = $2 AND generation = $6
+                   AND holder_channel = $7
+                   AND continuity IN ('live', 'recovering')
+                   AND holder_process_id = $8
+                   AND expires_at <= clock_timestamp()",
+                &[
+                    &login.as_str(),
+                    &character_bytes.as_slice(),
+                    &next,
+                    &secs,
+                    &recovery_process_id,
+                    &prior_generation,
+                    &channel_id,
+                    &expected_holder.as_str(),
+                ],
+            )
+            .map_err(map_sql)?;
+        if updated != 1 {
+            continue;
+        }
+        // (b) settle exactly once under the recovering generation.
+        let finished = tx
+            .execute(
+                "UPDATE character_leases
+                 SET expires_at = clock_timestamp() - interval '1 second',
+                     continuity = 'settled',
+                     holder_process_id = NULL
+                 WHERE owner_login = $1 AND character_id = $2 AND generation = $3
+                   AND continuity = 'recovering'
+                   AND expires_at > clock_timestamp()",
+                &[&login.as_str(), &character_bytes.as_slice(), &next],
+            )
+            .map_err(map_sql)?;
+        if finished == 1 {
+            settled = settled.saturating_add(1);
+        }
+    }
+    Ok(settled)
+}
+
 pub(crate) fn claim_channel(
     tx: &mut Transaction<'_>,
     channel_id: i64,

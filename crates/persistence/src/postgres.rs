@@ -928,13 +928,30 @@ impl PostgresStore {
         retire_limit: Option<i64>,
     ) -> Result<ChannelClaim, PersistError> {
         let mut barrier = self.take_barrier();
+        let process_id = self.process_id.clone();
         let mut tx = self.client.transaction().map_err(map_sql)?;
         match lifecycle::claim_channel(&mut tx, channel_id, retire_limit, &mut barrier) {
             Ok(claim) => {
+                let settled = if matches!(claim, ChannelClaim::Claimed { .. }) {
+                    // ADR-0087 (PENDING CoS): claim proves prior channel generation
+                    // is dead; settle expired orphans for this holder_channel only.
+                    lifecycle::auto_settle_orphaned_channel_leases(
+                        &mut tx,
+                        channel_id,
+                        &process_id,
+                    )?
+                } else {
+                    0
+                };
                 tx.commit().map_err(map_sql)?;
                 if let ChannelClaim::Claimed { generation, .. } = claim {
                     self.channels.insert(channel_id, generation);
                     self.holder_channel = Some(channel_id);
+                }
+                if settled > 0 {
+                    eprintln!(
+                        "PURGATORY continuity auto-settled orphans={settled} channel={channel_id} (ADR-0087 pending CoS)"
+                    );
                 }
                 Ok(claim)
             }
@@ -3654,7 +3671,7 @@ mod tls_policy_tests {
         // Shared local / disable cases. Unix-socket URLs are platform-gated below:
         // on Windows the postgres crate has no Host::Unix, so `host=/path` parses
         // as Tcp and correctly requires TLS (see windows_path_like_host_requires_tls).
-        let mut urls = vec![
+        let urls = [
             "postgres://runtime@127.0.0.1:5432/purgatory_test",
             "postgres://runtime@127.0.0.2/purgatory_test",
             "postgres://runtime@localhost/purgatory_test",
@@ -3663,9 +3680,9 @@ mod tls_policy_tests {
             "dbname=purgatory_test user=runtime",
             "postgres://runtime@db.example.com/purgatory_test?sslmode=disable",
             "postgres://runtime@10.0.0.5/purgatory_test?sslmode=disable",
+            #[cfg(unix)]
+            "host=/var/run/postgresql dbname=purgatory_test user=runtime",
         ];
-        #[cfg(unix)]
-        urls.push("host=/var/run/postgresql dbname=purgatory_test user=runtime");
         for url in urls {
             assert_eq!(mode(url), None, "{url}");
         }

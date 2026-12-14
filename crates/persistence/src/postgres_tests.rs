@@ -1798,6 +1798,94 @@ fn crash_child_admits_and_aborts() {
     std::process::abort();
 }
 
+/// ADR-0087 (PENDING CoS): claiming a channel after the prior generation expired
+/// settles that channel's expired live orphans exactly once, fenced by generation.
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn channel_claim_auto_settles_expired_orphans_once() {
+    with_db(|dir, settings| {
+        let mut crashed = open(dir, settings);
+        let ChannelClaim::Claimed { .. } = crashed.claim_channel(2, None).unwrap() else {
+            panic!("channel 2 should be claimed");
+        };
+        let alice = login("alice");
+        let entry = crashed.create_character(&alice, "Orphan").unwrap();
+        let (lease, _) = granted(crashed.admit(&alice, entry.character_id).unwrap());
+        let prior_generation = lease.generation;
+        assert_eq!(
+            crashed.live_holder(&alice).unwrap().unwrap().holder_channel,
+            Some(2)
+        );
+        // Crash fence: drop the process without releasing the character lease,
+        // then expire both the character lease and the channel generation.
+        drop(crashed);
+        let mut survivor = open(dir, settings);
+        survivor.expire_lease_for_test(&alice).unwrap();
+        survivor.expire_channel_for_test(2).unwrap();
+        assert!(matches!(
+            survivor.admit(&alice, entry.character_id).unwrap(),
+            SessionAdmission::Unresolved(_)
+        ));
+        assert_eq!(survivor.list_unresolved_leases().unwrap().len(), 1);
+
+        let ChannelClaim::Claimed { .. } = survivor.claim_channel(2, None).unwrap() else {
+            panic!("restarted channel 2 should claim after expiry");
+        };
+        assert!(
+            survivor.list_unresolved_leases().unwrap().is_empty(),
+            "auto-settle must clear expired live orphans for the claimed channel"
+        );
+        let (after, _) = granted(survivor.admit(&alice, entry.character_id).unwrap());
+        assert!(
+            after.generation > prior_generation,
+            "admit after auto-settle must advance past the crashed generation"
+        );
+
+        // Idempotent: release, expire, reclaim — no second settlement side effect.
+        survivor.release_lease(&after).unwrap();
+        survivor.expire_channel_for_test(2).unwrap();
+        let ChannelClaim::Claimed { .. } = survivor.claim_channel(2, None).unwrap() else {
+            panic!("second claim should succeed");
+        };
+        assert!(survivor.list_unresolved_leases().unwrap().is_empty());
+        let (again, _) = granted(survivor.admit(&alice, entry.character_id).unwrap());
+        assert!(again.generation > after.generation);
+    });
+}
+
+/// ADR-0087: an unexpired live lease on the channel is not auto-cleared by claim.
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn channel_claim_does_not_auto_settle_unexpired_live_leases() {
+    with_db(|dir, settings| {
+        let mut holder = open(dir, settings);
+        let ChannelClaim::Claimed { .. } = holder.claim_channel(2, None).unwrap() else {
+            panic!("channel 2 should be claimed");
+        };
+        let alice = login("alice");
+        let entry = holder.create_character(&alice, "Live").unwrap();
+        let _ = granted(holder.admit(&alice, entry.character_id).unwrap());
+        // Channel generation expires while the character lease is still live.
+        holder.expire_channel_for_test(2).unwrap();
+        let mut other = open(dir, settings);
+        let ChannelClaim::Claimed { .. } = other.claim_channel(2, None).unwrap() else {
+            panic!("channel 2 reclaim should succeed");
+        };
+        assert_eq!(
+            other.list_unresolved_leases().unwrap().len(),
+            1,
+            "unexpired live must remain unresolved"
+        );
+        assert!(
+            matches!(
+                other.admit(&alice, entry.character_id).unwrap(),
+                SessionAdmission::Held
+            ),
+            "unexpired live lease must stay Held, not auto-settled"
+        );
+    });
+}
+
 #[test]
 #[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
 fn randomized_lease_steps_keep_one_authority() {
