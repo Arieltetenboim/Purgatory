@@ -1406,7 +1406,7 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             self.log_hub(
                 "WARNING: client already running; cannot rebuild (exe locked). Stop clients first to pick up a new build. Launching existing exe.",
             );
-            self.drain_client_queue(now);
+            self.drain_client_queue_inner(now, true);
             return CommandOutcome::Accepted;
         }
         if let Some(cargo) = self.cargo_path.clone() {
@@ -1414,13 +1414,24 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             self.set_running(id, JobOp::Build);
             if !self.start_build(cargo, &[CLIENT_PACKAGE], BuildReason::OpenClient, id, now) {
                 self.clear_job();
-                self.drain_client_queue(now);
+                self.drain_client_queue_inner(now, true);
             }
         }
         CommandOutcome::Accepted
     }
 
     fn drain_client_queue(&mut self, now: Instant) {
+        self.drain_client_queue_inner(now, false);
+    }
+
+    /// Launch queued clients.
+    ///
+    /// `skip_rebuild` is for a launch that already ran Open Client cargo, or
+    /// for the locked-exe fallback. A client requested while the server is
+    /// still building must not start whatever `purgatory-client.exe` is
+    /// already on disk: that binary can predate the workspace the Hub just
+    /// labeled (#145 channel picker and map fade).
+    fn drain_client_queue_inner(&mut self, now: Instant, skip_rebuild: bool) {
         if self.state != ServerState::Ready {
             return;
         }
@@ -1438,15 +1449,22 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
         {
             return;
         }
-        if !self.paths.client_exe().is_file() {
-            if self.build.is_none()
-                && let Some(cargo) = self.cargo_path.clone()
-            {
+        let locked = self.client_exe_locked_or_running();
+        if !skip_rebuild && !locked {
+            if self.build.is_some() {
+                return;
+            }
+            if let Some(cargo) = self.cargo_path.clone() {
                 let id = self.alloc_job();
                 self.set_running(id, JobOp::Build);
-                let _ =
-                    self.start_build(cargo, &[CLIENT_PACKAGE], BuildReason::OpenClient, id, now);
+                if self.start_build(cargo, &[CLIENT_PACKAGE], BuildReason::OpenClient, id, now) {
+                    self.log_hub("Queued client waits for a fresh client build");
+                    return;
+                }
+                self.clear_job();
             }
+        }
+        if !self.paths.client_exe().is_file() {
             return;
         }
         if self.start_one_client() {
@@ -2790,7 +2808,7 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
                         self.log_hub(
                             "Client build failed; launching existing exe (Stop clients first to rebuild)",
                         );
-                        self.drain_client_queue(now);
+                        self.drain_client_queue_inner(now, true);
                     } else {
                         self.log_hub("Client build failed; queued clients not launched");
                     }
@@ -2814,7 +2832,7 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             BuildReason::ValidatePrep => self.begin_print_server_env(now),
             BuildReason::OpenClient => {
                 self.clear_job();
-                self.drain_client_queue(now);
+                self.drain_client_queue_inner(now, true);
             }
             BuildReason::OpenAnimationLab => {
                 self.clear_job();
@@ -4565,6 +4583,23 @@ PURGATORY_DATABASE_ADMIN_USER=postgres
                 .lifetimes
                 .contains(&ProcessLifetime::Detached)
         );
+        let build_pos = session
+            .backend
+            .spawn_log
+            .iter()
+            .position(|line| line.contains("build") && line.contains("purgatory-client"))
+            .expect("queued client builds before launch");
+        let launch_pos = session
+            .backend
+            .spawn_log
+            .iter()
+            .rposition(|line| line.contains("purgatory-client") && !line.contains("build"))
+            .expect("client exe launch");
+        assert!(
+            build_pos < launch_pos,
+            "stale client exe must not launch before its build: {:?}",
+            session.backend.spawn_log
+        );
     }
 
     #[test]
@@ -5087,7 +5122,9 @@ PURGATORY_DATABASE_ADMIN_USER=postgres
         let now = drive_to_ready(&mut session, now);
         assert_eq!(session.state, ServerState::Ready);
         session.pending_clients = 1;
-        session.drain_client_queue(now + CLIENT_STAGGER);
+        let t = now + CLIENT_STAGGER;
+        session.run_lifecycle(t);
+        session.run_lifecycle(t + Duration::from_millis(1));
         assert_eq!(session.pending_clients, 0);
         assert!(session.clients.is_empty());
     }
