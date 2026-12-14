@@ -93,6 +93,9 @@ pub struct SoakStats {
     pub errors: BTreeMap<String, u64>,
     /// Milliseconds since soak start for each login failure / connect error.
     pub error_events: Vec<ErrorEvent>,
+    /// Milliseconds since soak start for each ChangeChannel that did not
+    /// complete as a successful transfer (refuse, no reply, lost, ticket fail).
+    pub transfer_fail_events: Vec<ErrorEvent>,
     pub started: Instant,
 }
 
@@ -123,6 +126,7 @@ impl SoakStats {
             equip_rejected: 0,
             errors: BTreeMap::new(),
             error_events: Vec::new(),
+            transfer_fail_events: Vec::new(),
             started,
         }
     }
@@ -132,6 +136,13 @@ impl SoakStats {
         self.error_events.push(ErrorEvent {
             t_ms: us(self.started.elapsed()) / 1000,
             kind: what.to_string(),
+        });
+    }
+
+    fn transfer_fail(&mut self, kind: &str) {
+        self.transfer_fail_events.push(ErrorEvent {
+            t_ms: us(self.started.elapsed()) / 1000,
+            kind: kind.to_string(),
         });
     }
 
@@ -210,6 +221,10 @@ impl SoakStats {
             "equip_rejected": self.equip_rejected,
             "errors": self.errors,
             "error_events": self.error_events.iter().map(|e| serde_json::json!({
+                "t_ms": e.t_ms,
+                "kind": e.kind,
+            })).collect::<Vec<_>>(),
+            "transfer_fail_events": self.transfer_fail_events.iter().map(|e| serde_json::json!({
                 "t_ms": e.t_ms,
                 "kind": e.kind,
             })).collect::<Vec<_>>(),
@@ -330,6 +345,7 @@ async fn bot_loop(
                     s.login_failures += 1;
                     if ticket {
                         s.ticket_failures += 1;
+                        s.transfer_fail("ticket_failure");
                     }
                     s.error(&err);
                 });
@@ -588,28 +604,40 @@ async fn hold_and_change(
     .await
     .is_err()
     {
-        record(stats, |s| s.connection_lost += 1);
+        record(stats, |s| {
+            s.connection_lost += 1;
+            s.transfer_fail("connection_lost");
+        });
         return HoldEnd::Lost;
     }
     let reply_by = tokio::time::Instant::now() + CHANGE_REPLY_TIMEOUT;
     loop {
         let message = tokio::select! {
             _ = tokio::time::sleep_until(reply_by) => {
-                record(stats, |s| s.no_reply += 1);
+                record(stats, |s| {
+                    s.no_reply += 1;
+                    s.transfer_fail("no_reply");
+                });
                 live.connection.close(0u32.into(), b"no reply");
                 return HoldEnd::Lost;
             }
             message = live.control.recv() => message,
         };
         let Some(message) = message else {
-            record(stats, |s| s.connection_lost += 1);
+            record(stats, |s| {
+                s.connection_lost += 1;
+                s.transfer_fail("connection_lost");
+            });
             return HoldEnd::Lost;
         };
         match message {
             ServerControl::TransferTo(transfer) => {
                 let source_us = us(asked.elapsed());
                 let Ok(address) = transfer.address.parse::<SocketAddr>() else {
-                    record(stats, |s| s.error("bad_transfer_address"));
+                    record(stats, |s| {
+                        s.error("bad_transfer_address");
+                        s.transfer_fail("bad_transfer_address");
+                    });
                     return HoldEnd::Lost;
                 };
                 return HoldEnd::Transfer {
@@ -624,6 +652,7 @@ async fn hold_and_change(
             ServerControl::ChangeChannelRejected(reason) => {
                 record(stats, |s| {
                     *s.refused.entry(reason.as_str().to_string()).or_default() += 1;
+                    s.transfer_fail(&format!("refused_{}", reason.as_str()));
                 });
                 return HoldEnd::Refused;
             }
@@ -728,6 +757,7 @@ fn observe(message: ServerControl, live: &mut Live, stats: &Mutex<SoakStats>) ->
             record(stats, |s| {
                 if reason.code == DisconnectReasonCode::TransferFailed {
                     s.transfer_failed_disconnects += 1;
+                    s.transfer_fail("transfer_failed_disconnect");
                 } else {
                     s.connection_lost += 1;
                     s.error(&format!("disconnect_{}", reason.code));

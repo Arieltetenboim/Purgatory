@@ -2,7 +2,7 @@
 
 Current-status reading rule: this file preserves historical gate entries with the status that was true when they were recorded. For current project sequencing use [`README.md`](README.md), [`ROADMAP.md`](ROADMAP.md), and root `PHASE`. The current gate is whatever `scripts/check.sh` / `scripts/check.ps1` run; early entries (for example Gate 0D) list the smaller gate that existed at that time.
 
-## 2026-12-14 — ADR-0087 CoS blockers (PR #160 → integration / #159)
+## 2026-12-14 — ADR-0087 accepted (CoS sign-off at `fcc2c6a`; PR #159)
 
 - Head `f89a7b7` on `cursor/cos-0087-blockers-345e` (`VERSION` **12.4.5**). Scratch PostgreSQL **16.16** (not `Purgatory_dev`).
 - **Local full gate** (`./scripts/check.sh`, clean env): **PASS** (`/tmp/full-gate-cos.log`).
@@ -10,7 +10,7 @@ Current-status reading rule: this file preserves historical gate entries with th
 - Companion normal soak (earlier head): `target/channel-soak/normal-6787757` — **454/454**, equips **2472**, errors **0**.
 - **PostgreSQL fresh** (`purgatory_12a_test`): persistence ignored suite re-run on this head (`target/evidence/pg-fresh-f89a7b7.log`).
 
-## 2026-12-14 — integration/#159 soak + PostgreSQL evidence (ADR-0087 PENDING CoS) — superseded by CoS blockers above
+## 2026-12-14 — integration/#159 soak + PostgreSQL evidence (historical; ADR-0087 now accepted)
 
 - Branch head at evidence collection: `6787757`; evidence docs commit `8a4af68`. Scratch PostgreSQL **16.16** on the agent host (not `Purgatory_dev`).
 - **Local full gate** (`./scripts/check.sh`, clean env without `PURGATORY_*` database URLs): **PASS** all steps (`target/evidence/local-full-gate-6787757.log`).
