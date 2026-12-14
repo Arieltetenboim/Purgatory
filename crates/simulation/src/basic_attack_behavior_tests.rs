@@ -21,7 +21,7 @@ fn basic_strike() -> AbilityDefinition {
             windup_ticks: 3,
             active_ticks: 2,
             recovery_ticks: 4,
-            cooldown_ticks: 12,
+            cooldown_ticks: 15,
         },
         activation: AbilityActivation::Independent,
         delivery: AbilityDelivery::ForwardQuery {

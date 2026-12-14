@@ -43,8 +43,8 @@ Unchanged. Binding-scoped anti-spam only.
 
 | Ability id | `cooldown_ticks` | Wall time at 30 Hz |
 |---|---:|---:|
-| `skill.basic.strike` | 12 | 0.40 s |
-| `skill.debug.practice_sword_strike` | 12 | 0.40 s |
+| `skill.basic.strike` | 15 | 0.50 s |
+| `skill.debug.practice_sword_strike` | 15 | 0.50 s |
 | `skill.movement.dash` | 60 | 2.00 s |
 
 All of the above now use the C7R durable path.

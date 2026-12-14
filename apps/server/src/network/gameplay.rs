@@ -1076,8 +1076,9 @@ pub enum InputUpdate {
         connection_id: ConnectionId,
         request: AbilityActivateRequest,
     },
-    /// Rate-limiter dropped the activate before gameplay saw it. Reject so the
-    /// client can rewind ability_seq instead of permanent Gap lockout (#149).
+    /// Rate-limiter dropped the activate before gameplay saw it. The gameplay
+    /// owner still answers so a consecutive drop consumes the seq (#149)
+    /// without replacing an older command's cached result.
     AbilityActivateDropped {
         connection_id: ConnectionId,
         seq: u32,
@@ -4555,28 +4556,48 @@ impl GameplayOwner {
     }
 
     fn handle_ability_activate_dropped(&mut self, connection_id: ConnectionId, seq: u32) {
-        let interact_tx = self
-            .bindings
-            .get(&connection_id)
-            .and_then(|b| b.interact.clone());
-        let event = ServerAbility::Rejected {
-            seq,
-            reason: AbilityCommandReject::Busy,
-        };
-        // Advance last_ability_seq so the client's next consecutive seq is
-        // Accept rather than Gap after a rate-limit drop (#149).
-        if let Some(binding) = self.bindings.get_mut(&connection_id) {
+        let reply = {
+            let Some(binding) = self.bindings.get_mut(&connection_id) else {
+                return;
+            };
+            let tx = binding.interact.clone();
             match SessionInput::classify(binding.last_ability_seq, seq) {
-                SeqDecision::Accept | SeqDecision::Duplicate => {
+                // The dropped command is the next legal seq. Consume it so the
+                // client's following seq is Accept, and cache this Busy result
+                // with that seq (#149).
+                SeqDecision::Accept => {
+                    let event = ServerAbility::Rejected {
+                        seq,
+                        reason: AbilityCommandReject::Busy,
+                    };
                     binding.last_ability_seq = Some(seq);
                     binding.last_ability_result = Some(event);
+                    Some((tx, event))
                 }
-                _ => {
-                    binding.last_ability_result = Some(event);
-                }
+                // Idempotent replay. A second copy must not replace the cached
+                // result of the command this seq already names.
+                SeqDecision::Duplicate => binding.last_ability_result.map(|event| (tx, event)),
+                // Gap and stale do not consume a seq. Leave the previous
+                // command's seq and cached result paired.
+                SeqDecision::Stale => Some((
+                    tx,
+                    ServerAbility::Rejected {
+                        seq,
+                        reason: AbilityCommandReject::StaleRequest,
+                    },
+                )),
+                SeqDecision::Gap | SeqDecision::Overflow | SeqDecision::OldEpoch => Some((
+                    tx,
+                    ServerAbility::Rejected {
+                        seq,
+                        reason: AbilityCommandReject::InvalidRequest,
+                    },
+                )),
             }
+        };
+        if let Some((tx, event)) = reply {
+            self.send_ability_result(tx.as_ref(), event);
         }
-        self.send_ability_result(interact_tx.as_ref(), event);
     }
 
     fn handle_ability_activate(
@@ -13015,6 +13036,215 @@ mod tests {
         assert_eq!(
             owner.world().health_of(actor).unwrap().current,
             PLAYER_HEALTH_MAX
+        );
+    }
+
+    #[test]
+    fn ability_seq_gap_stale_and_drop_keep_one_cached_result_across_100_strikes() {
+        let mut owner = GameplayOwner::new();
+        let id = ConnectionId::from_raw(1);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        owner.attach(id);
+        owner.bindings.get_mut(&id).unwrap().interact = Some(tx);
+        let actor = owner.entity_of(id).unwrap();
+        let pos = owner.world().transform_of(actor).unwrap().position;
+        let address = owner.world().address_of(actor).unwrap();
+        let dummy = owner
+            .world_mut()
+            .spawn(
+                RuntimeSpawnRequest::transient_at(address)
+                    .with_transform(Transform::from_position([pos[0] + 1.0, pos[1]]))
+                    .with_health(Health::full(1_000.0))
+                    .visible(),
+            )
+            .expect("dummy");
+
+        let cached = |owner: &GameplayOwner| {
+            let binding = owner.bindings.get(&id).unwrap();
+            (binding.last_ability_seq, binding.last_ability_result)
+        };
+        let health = |owner: &GameplayOwner| owner.world().health_of(dummy).unwrap().current;
+
+        for seq in 1..=4 {
+            activate_strike(&mut owner, id, seq, None);
+            assert_eq!(recv_ability(&mut rx), ServerAbility::Accepted { seq });
+            tick_ability(&mut owner, 16);
+            assert_eq!(
+                cached(&owner),
+                (Some(seq), Some(ServerAbility::Accepted { seq }))
+            );
+        }
+        let health_after_four = health(&owner);
+        assert!((health_after_four - 980.0).abs() < 1e-3);
+
+        activate_strike(&mut owner, id, 7, None);
+        assert_eq!(
+            recv_ability(&mut rx),
+            ServerAbility::Rejected {
+                seq: 7,
+                reason: AbilityCommandReject::InvalidRequest,
+            }
+        );
+        assert_eq!(
+            cached(&owner),
+            (Some(4), Some(ServerAbility::Accepted { seq: 4 }))
+        );
+        assert!((health(&owner) - health_after_four).abs() < 1e-3);
+
+        activate_strike(&mut owner, id, 2, None);
+        assert_eq!(
+            recv_ability(&mut rx),
+            ServerAbility::Rejected {
+                seq: 2,
+                reason: AbilityCommandReject::StaleRequest,
+            }
+        );
+        assert_eq!(
+            cached(&owner),
+            (Some(4), Some(ServerAbility::Accepted { seq: 4 }))
+        );
+
+        activate_strike(&mut owner, id, 4, None);
+        assert_eq!(recv_ability(&mut rx), ServerAbility::Accepted { seq: 4 });
+        assert!((health(&owner) - health_after_four).abs() < 1e-3);
+
+        owner.apply_input(InputUpdate::AbilityActivateDropped {
+            connection_id: id,
+            seq: 9,
+        });
+        assert_eq!(
+            recv_ability(&mut rx),
+            ServerAbility::Rejected {
+                seq: 9,
+                reason: AbilityCommandReject::InvalidRequest,
+            }
+        );
+        assert_eq!(
+            cached(&owner),
+            (Some(4), Some(ServerAbility::Accepted { seq: 4 }))
+        );
+
+        owner.apply_input(InputUpdate::AbilityActivateDropped {
+            connection_id: id,
+            seq: 4,
+        });
+        assert_eq!(recv_ability(&mut rx), ServerAbility::Accepted { seq: 4 });
+        assert_eq!(
+            cached(&owner),
+            (Some(4), Some(ServerAbility::Accepted { seq: 4 }))
+        );
+
+        // Client walk: 7 was a gap, so the next probes are 6 then 5.
+        activate_strike(&mut owner, id, 6, None);
+        assert_eq!(
+            recv_ability(&mut rx),
+            ServerAbility::Rejected {
+                seq: 6,
+                reason: AbilityCommandReject::InvalidRequest,
+            }
+        );
+        assert_eq!(
+            cached(&owner),
+            (Some(4), Some(ServerAbility::Accepted { seq: 4 }))
+        );
+        activate_strike(&mut owner, id, 5, None);
+        assert_eq!(recv_ability(&mut rx), ServerAbility::Accepted { seq: 5 });
+        tick_ability(&mut owner, 16);
+        assert!((health(&owner) - (health_after_four - 5.0)).abs() < 1e-3);
+
+        owner.apply_input(InputUpdate::AbilityActivateDropped {
+            connection_id: id,
+            seq: 6,
+        });
+        assert_eq!(
+            recv_ability(&mut rx),
+            ServerAbility::Rejected {
+                seq: 6,
+                reason: AbilityCommandReject::Busy,
+            }
+        );
+        assert_eq!(
+            cached(&owner),
+            (
+                Some(6),
+                Some(ServerAbility::Rejected {
+                    seq: 6,
+                    reason: AbilityCommandReject::Busy,
+                })
+            )
+        );
+        let health_after_drop = health(&owner);
+
+        let mut accepts = 0_u32;
+        for seq in 7..=106 {
+            // Map contact can kill the actor during a long run. Restore health
+            // first so each iteration is a legal activation, not an ActorDead reject.
+            assert!(owner.world_mut().set_health(
+                actor,
+                Health {
+                    current: PLAYER_HEALTH_MAX,
+                    max: PLAYER_HEALTH_MAX,
+                },
+            ));
+            activate_strike(&mut owner, id, seq, None);
+            assert_eq!(recv_ability(&mut rx), ServerAbility::Accepted { seq });
+            tick_ability(&mut owner, 16);
+            while rx.try_recv().is_ok() {}
+            accepts = accepts.saturating_add(1);
+            assert_eq!(
+                cached(&owner),
+                (Some(seq), Some(ServerAbility::Accepted { seq }))
+            );
+        }
+        assert_eq!(accepts, 100);
+        let health_after_run = health(&owner);
+        assert!(health_after_run < health_after_drop);
+
+        activate_strike(&mut owner, id, 106, None);
+        assert_eq!(recv_ability(&mut rx), ServerAbility::Accepted { seq: 106 });
+        assert!((health(&owner) - health_after_run).abs() < 1e-3);
+        assert_eq!(
+            cached(&owner),
+            (Some(106), Some(ServerAbility::Accepted { seq: 106 }))
+        );
+
+        assert!(owner.world_mut().set_health(
+            actor,
+            Health {
+                current: 0.0,
+                max: PLAYER_HEALTH_MAX,
+            },
+        ));
+        activate_strike(&mut owner, id, 107, None);
+        assert_eq!(
+            recv_ability(&mut rx),
+            ServerAbility::Rejected {
+                seq: 107,
+                reason: AbilityCommandReject::ActorDead,
+            }
+        );
+        assert_eq!(
+            cached(&owner),
+            (
+                Some(107),
+                Some(ServerAbility::Rejected {
+                    seq: 107,
+                    reason: AbilityCommandReject::ActorDead,
+                })
+            )
+        );
+        assert!(owner.world_mut().set_health(
+            actor,
+            Health {
+                current: PLAYER_HEALTH_MAX,
+                max: PLAYER_HEALTH_MAX,
+            },
+        ));
+        activate_strike(&mut owner, id, 108, None);
+        assert_eq!(recv_ability(&mut rx), ServerAbility::Accepted { seq: 108 });
+        assert_eq!(
+            cached(&owner),
+            (Some(108), Some(ServerAbility::Accepted { seq: 108 }))
         );
     }
 

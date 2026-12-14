@@ -1169,12 +1169,15 @@ impl ClientApp {
                         if self.pending_basic_attack_seq == Some(seq) {
                             self.pending_basic_attack_seq = None;
                         }
-                        // Gap/invalid often means a prior AbilityActivate was
-                        // silently dropped (control rate limit). Rewind so the
-                        // next emit retries a consecutive seq instead of locking
-                        // out Basic Attack until reconnect (#149).
-                        if rewind_ability_seq_on_reject(reason) && seq == self.ability_seq {
-                            self.ability_seq = seq.saturating_sub(1);
+                        // A gap reject did not consume this seq. Stepping the
+                        // cursor down by one makes the next emit a lower seq.
+                        // Subtracting one and then adding one would retry the
+                        // same rejected seq forever (#149). Stale rejects keep
+                        // the cursor so the next emit walks upward.
+                        let recovered =
+                            ability_seq_after_sequencing_reject(self.ability_seq, seq, reason);
+                        if recovered != self.ability_seq {
+                            self.ability_seq = recovered;
                             self.basic_attack_ready_at_tick = 0;
                         }
                     }
@@ -2929,6 +2932,20 @@ impl ClientApp {
         self.ability_seq = seq;
     }
 
+    /// Timing of the equipped weapon's basic attack, when that ability is loaded.
+    /// Punch timing remains the fallback for unarmed attacks and unknown weapons.
+    fn equipped_weapon_basic_attack_timing(&self) -> Option<purgatory_simulation::AbilityTiming> {
+        let weapon = self.replica.local_entity().and_then(|entity| {
+            entity.equipment.and_then(|equipment| {
+                equipment.get(purgatory_simulation::EquipmentSlot::Weapon as u8)
+            })
+        })?;
+        let ability_id = purgatory_common::weapon_basic_attack(weapon)?;
+        self.registry
+            .ability_by_id(ability_id)
+            .map(|definition| definition.timing)
+    }
+
     fn send_ability_for_tick(&mut self, command: InputCommand) {
         let dash_requested = self.actions.consume_dash_edge();
         let strike_edge = self.actions.consume_ability_edge();
@@ -3044,11 +3061,9 @@ impl ClientApp {
                 continue;
             }
             let strike_cadence = if authored == "skill.basic.strike" {
-                Some(basic_attack_cadence_ticks(
-                    definition.timing.windup_ticks,
-                    definition.timing.active_ticks,
-                    definition.timing.recovery_ticks,
-                    definition.timing.cooldown_ticks,
+                Some(basic_attack_cadence_ticks_for_loadout(
+                    definition.timing,
+                    self.equipped_weapon_basic_attack_timing(),
                 ))
             } else {
                 None
@@ -7100,14 +7115,52 @@ fn basic_attack_cadence_ticks(
     cooldown_ticks.max(action_span).max(1)
 }
 
-/// True when a rejected ability seq should rewind the local counter (#149).
+/// Cadence for the attack the server will actually resolve.
+/// Weapon timing wins when the equipped weapon maps to a loaded ability.
 #[must_use]
-fn rewind_ability_seq_on_reject(reason: purgatory_protocol::AbilityCommandReject) -> bool {
-    matches!(
-        reason,
-        purgatory_protocol::AbilityCommandReject::InvalidRequest
-            | purgatory_protocol::AbilityCommandReject::StaleRequest
+fn basic_attack_cadence_ticks_for_loadout(
+    generic: purgatory_simulation::AbilityTiming,
+    weapon_attack: Option<purgatory_simulation::AbilityTiming>,
+) -> u64 {
+    let timing = weapon_attack.unwrap_or(generic);
+    basic_attack_cadence_ticks(
+        timing.windup_ticks,
+        timing.active_ticks,
+        timing.recovery_ticks,
+        timing.cooldown_ticks,
     )
+}
+
+/// Local ability counter after a sequencing reject.
+///
+/// `ability_seq` is the last committed seq. The next emit is `ability_seq + 1`.
+/// Only a reject of that latest seq may move the cursor.
+///
+/// `InvalidRequest` is a gap: the server did not consume `rejected_seq`, and
+/// that seq is strictly above the authoritative cursor. The next emit must be
+/// `rejected_seq - 1`. Setting the counter to `rejected_seq - 1` would peek
+/// the same seq again and never resynchronize.
+///
+/// `StaleRequest` is below the cursor. The next emit (`rejected_seq + 1`)
+/// walks upward. Rewinding would retry the same stale seq.
+///
+/// Busy, cooldown, death, and other consumed rejects leave the counter alone
+/// so the following command stays consecutive (#149).
+#[must_use]
+fn ability_seq_after_sequencing_reject(
+    ability_seq: u32,
+    rejected_seq: u32,
+    reason: purgatory_protocol::AbilityCommandReject,
+) -> u32 {
+    if rejected_seq != ability_seq {
+        return ability_seq;
+    }
+    match reason {
+        purgatory_protocol::AbilityCommandReject::InvalidRequest if rejected_seq >= 2 => {
+            rejected_seq - 2
+        }
+        _ => ability_seq,
+    }
 }
 
 /// Simulate held Basic Attack eligibility over many ticks without network.
@@ -7250,8 +7303,10 @@ mod tests {
 
     #[test]
     fn basic_attack_cadence_matches_strike_definition() {
-        // skill.basic.strike: 3+2+4 action, 12 cooldown → 12.
+        // Action span stays 9. Cooldown is the gap. Previous authored cooldown
+        // 12 was 400 ms; punch and practice sword are now 15 ticks (500 ms).
         assert_eq!(super::basic_attack_cadence_ticks(3, 2, 4, 12), 12);
+        assert_eq!(super::basic_attack_cadence_ticks(3, 2, 4, 15), 15);
         assert_eq!(super::basic_attack_cadence_ticks(3, 2, 4, 5), 9);
         assert_eq!(super::basic_attack_cadence_ticks(0, 0, 0, 0), 1);
     }
@@ -7273,20 +7328,161 @@ mod tests {
     }
 
     #[test]
-    fn ability_seq_rewinds_only_on_gap_style_rejects() {
+    fn ability_seq_gap_steps_down_and_stale_walks_up() {
         use purgatory_protocol::AbilityCommandReject;
-        assert!(super::rewind_ability_seq_on_reject(
-            AbilityCommandReject::InvalidRequest
-        ));
-        assert!(super::rewind_ability_seq_on_reject(
-            AbilityCommandReject::StaleRequest
-        ));
-        assert!(!super::rewind_ability_seq_on_reject(
-            AbilityCommandReject::Busy
-        ));
-        assert!(!super::rewind_ability_seq_on_reject(
-            AbilityCommandReject::OnCooldown
-        ));
+
+        // Server last = 4, client emitted 7. Rewind-by-one would emit 7 again.
+        let after_gap =
+            super::ability_seq_after_sequencing_reject(7, 7, AbilityCommandReject::InvalidRequest);
+        assert_eq!(after_gap.saturating_add(1), 6);
+
+        let after_stale =
+            super::ability_seq_after_sequencing_reject(4, 4, AbilityCommandReject::StaleRequest);
+        assert_eq!(after_stale.saturating_add(1), 5);
+
+        let after_busy =
+            super::ability_seq_after_sequencing_reject(5, 5, AbilityCommandReject::Busy);
+        assert_eq!(after_busy, 5);
+
+        let after_cooldown =
+            super::ability_seq_after_sequencing_reject(5, 5, AbilityCommandReject::OnCooldown);
+        assert_eq!(after_cooldown, 5);
+
+        // An older in-flight gap must not pull a newer commit backward.
+        assert_eq!(
+            super::ability_seq_after_sequencing_reject(8, 7, AbilityCommandReject::InvalidRequest),
+            8
+        );
+    }
+
+    #[test]
+    fn basic_attack_cadence_follows_resolved_weapon_timing() {
+        use purgatory_simulation::AbilityTiming;
+        let punch = AbilityTiming {
+            windup_ticks: 3,
+            active_ticks: 2,
+            recovery_ticks: 4,
+            cooldown_ticks: 12,
+        };
+        let slower_weapon = AbilityTiming {
+            windup_ticks: 4,
+            active_ticks: 4,
+            recovery_ticks: 6,
+            cooldown_ticks: 20,
+        };
+        assert_eq!(
+            super::basic_attack_cadence_ticks_for_loadout(punch, None),
+            12
+        );
+        assert_eq!(
+            super::basic_attack_cadence_ticks_for_loadout(punch, Some(slower_weapon)),
+            20
+        );
+        // Authored practice-sword timing currently matches Punch, so equipping
+        // it must not retune the local cadence.
+        assert_eq!(
+            super::basic_attack_cadence_ticks_for_loadout(punch, Some(punch)),
+            12
+        );
+    }
+
+    /// Mirror of `SessionInput::classify`. The server test owns the live
+    /// classifier; this copy lets the client cursor walk against the same rules.
+    fn classify_ability_seq(last: Option<u32>, next: u32) -> &'static str {
+        match last {
+            None if next == 1 => "accept",
+            None => "gap",
+            Some(prev) if next == prev => "duplicate",
+            Some(prev) if next > prev && next == prev.saturating_add(1) => "accept",
+            Some(prev) if next > prev => "gap",
+            Some(_) => "stale",
+        }
+    }
+
+    #[test]
+    fn ability_cursor_recovers_a_gap_then_sustains_100_legal_attacks() {
+        use purgatory_protocol::AbilityCommandReject;
+
+        let mut client_seq = 0_u32;
+        let mut server_last: Option<u32> = None;
+        let mut cached_seq: Option<u32> = None;
+        let mut applied = std::collections::BTreeSet::new();
+
+        let emit_legal = |client_seq: &mut u32,
+                          server_last: &mut Option<u32>,
+                          cached_seq: &mut Option<u32>,
+                          applied: &mut std::collections::BTreeSet<u32>| {
+            let seq = client_seq.saturating_add(1);
+            assert_eq!(
+                classify_ability_seq(*server_last, seq),
+                "accept",
+                "legal emit seq={seq} last={server_last:?}"
+            );
+            *client_seq = seq;
+            *server_last = Some(seq);
+            *cached_seq = Some(seq);
+            assert!(applied.insert(seq), "gameplay applied seq {seq} twice");
+        };
+
+        for _ in 0..4 {
+            emit_legal(
+                &mut client_seq,
+                &mut server_last,
+                &mut cached_seq,
+                &mut applied,
+            );
+        }
+        assert_eq!(server_last, Some(4));
+
+        // Jump the client ahead, the way a skipped command would.
+        client_seq = 6;
+        let mut guard = 0_u32;
+        loop {
+            guard = guard.saturating_add(1);
+            assert!(guard < 16, "gap recovery did not reach the server cursor");
+            let seq = client_seq.saturating_add(1);
+            client_seq = seq;
+            match classify_ability_seq(server_last, seq) {
+                "gap" => {
+                    let reason = AbilityCommandReject::InvalidRequest;
+                    let next = super::ability_seq_after_sequencing_reject(client_seq, seq, reason);
+                    assert_ne!(
+                        next.saturating_add(1),
+                        seq,
+                        "gap recovery retried rejected seq {seq}"
+                    );
+                    client_seq = next;
+                    assert_eq!(cached_seq, Some(4), "gap corrupted the cached command");
+                }
+                "accept" => {
+                    server_last = Some(seq);
+                    cached_seq = Some(seq);
+                    assert!(applied.insert(seq));
+                    break;
+                }
+                other => panic!("unexpected {other} while recovering seq {seq}"),
+            }
+        }
+        assert_eq!(server_last, Some(5));
+        assert_eq!(cached_seq, server_last);
+
+        for _ in 0..100 {
+            emit_legal(
+                &mut client_seq,
+                &mut server_last,
+                &mut cached_seq,
+                &mut applied,
+            );
+        }
+        assert_eq!(applied.len(), 105);
+        assert_eq!(server_last, Some(105));
+        assert_eq!(cached_seq, server_last);
+
+        // Duplicate replay does not apply again and does not move the cache.
+        let duplicate = server_last.expect("cursor");
+        assert_eq!(classify_ability_seq(server_last, duplicate), "duplicate");
+        assert!(!applied.insert(duplicate));
+        assert_eq!(cached_seq, Some(duplicate));
     }
 
     #[test]

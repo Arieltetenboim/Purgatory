@@ -2023,8 +2023,9 @@ async fn serve_connection(live: LiveSession) {
                                 stats
                                     .input_rate_limited
                                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                // Still reject so the client can rewind seq instead of
-                                // treating a silent drop as an unrecoverable Gap.
+                                // Still tell gameplay. A consecutive drop consumes the
+                                // seq; a gap or stale drop must not rewrite the
+                                // previous command's cached result.
                                 if let Some(tx) = &gameplay
                                     && !queue_update(
                                         tx,
