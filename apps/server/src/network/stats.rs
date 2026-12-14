@@ -17,7 +17,17 @@ pub struct ServerNetStats {
     pub transport_loss: AtomicU64,
     pub rejected_oversized: AtomicU64,
     pub admission_refused: AtomicU64,
+    /// QUIC Retry packets sent to unvalidated addresses (ADR-0080).
+    pub address_retries: AtomicU64,
+    /// Hellos refused for a bad, expired, replayed or revoked session token,
+    /// or a development login in a build without them (ADR-0079).
+    pub unauthenticated: AtomicU64,
+    /// Accepted pre-game sessions closed for not entering in time (ADR-0080).
+    pub pre_game_timeouts: AtomicU64,
     pub rate_limited: AtomicU64,
+    /// `Dev*` control messages refused because this build or config does not
+    /// allow player dev commands (Phase 0, B8).
+    pub dev_commands_refused: AtomicU64,
     pub max_inflight: AtomicU64,
     pub max_handshakes: AtomicU64,
     pub session_created: AtomicU64,
@@ -33,8 +43,23 @@ pub struct ServerNetStats {
     pub input_queue_overflow: AtomicU64,
     pub input_invalid: AtomicU64,
     pub input_rate_limited: AtomicU64,
+    /// Input updates that found their connection's mailbox full and waited
+    /// in the connection task (Phase 1, review M6). Nothing is dropped.
+    pub input_mailbox_stalls: AtomicU64,
     pub input_handoff_dropped: AtomicU64,
+    /// Results the client waits for (pickup, inventory, equipment, ability,
+    /// interact, dialogue) dropped because the owner-to-client interact
+    /// channel was full. Each one is a lost answer.
+    pub interact_results_dropped: AtomicU64,
+    /// Presentation one-shots dropped by their per-connection budget. These
+    /// are cosmetic and lossy by design; kept apart so they cannot hide a
+    /// real `interact_results_dropped`.
+    pub oneshots_dropped: AtomicU64,
+    /// Deepest input queue (shared queue or any one connection's mailbox) at
+    /// the start of the owner's last drain.
     pub input_queue_current: AtomicU64,
+    /// Highest `input_queue_current` seen. A connection mailbox holds at most
+    /// `CONNECTION_INPUT_MAILBOX_CAP` (64); the shared queue `input_cap`.
     pub input_queue_max: AtomicU64,
     pub session_queue_max: AtomicU64,
     pub snapshots_built: AtomicU64,
@@ -136,7 +161,12 @@ impl ServerNetStats {
             DisconnectReasonCode::UnexpectedMessage => {
                 self.unexpected.fetch_add(1, Ordering::Relaxed);
             }
-            DisconnectReasonCode::ServerShutdown => {}
+            DisconnectReasonCode::Unauthenticated => {
+                self.unauthenticated.fetch_add(1, Ordering::Relaxed);
+            }
+            DisconnectReasonCode::ServerShutdown
+            | DisconnectReasonCode::PreGameTimeout
+            | DisconnectReasonCode::TransferFailed => {}
             DisconnectReasonCode::AlreadyConnected | DisconnectReasonCode::UnknownUser => {}
         }
     }
@@ -145,7 +175,7 @@ impl ServerNetStats {
     /// after churn. Every other field is cumulative and only grows.
     pub fn summary(&self, active_sessions: usize, inflight: u64, peak_sessions: usize) -> String {
         format!(
-            "sessions={active_sessions} entities={} inflight={inflight} handshakes={} accepted={} rejected={} mismatch={} malformed={} oversized={} hs_timeout={} unexpected={} admission_refused={} rate_limited={} clean_dc={} transport_loss={} max_sessions={peak_sessions} max_inflight={} max_handshakes={} input_rx={} input_ok={} input_dup={} input_stale={} input_ovf={} input_bad={} input_rl={} input_drop={} life_drop={} snap_built={} snap_build_n={} snap_seq={} snap_ents={} snap_fail={} snap_enc_fail={} snap_sent={} bytes_in={} bytes_out={} tick={} overrun={} admission_cap={}",
+            "sessions={active_sessions} entities={} inflight={inflight} handshakes={} accepted={} rejected={} mismatch={} malformed={} oversized={} hs_timeout={} unexpected={} admission_refused={} rate_limited={} clean_dc={} transport_loss={} max_sessions={peak_sessions} max_inflight={} max_handshakes={} input_rx={} input_ok={} input_dup={} input_stale={} input_ovf={} input_bad={} input_rl={} input_drop={} life_drop={} snap_built={} snap_build_n={} snap_seq={} snap_ents={} snap_fail={} snap_enc_fail={} snap_sent={} bytes_in={} bytes_out={} tick={} overrun={} admission_cap={} input_stall={} interact_drop={} oneshot_drop={}",
             self.active_player_entities.load(Ordering::Relaxed),
             self.active_handshakes.load(Ordering::Relaxed),
             self.total_accepted.load(Ordering::Relaxed),
@@ -182,6 +212,9 @@ impl ServerNetStats {
             self.tick_count.load(Ordering::Relaxed),
             self.tick_overrun_count.load(Ordering::Relaxed),
             self.admission_cap.load(Ordering::Relaxed),
+            self.input_mailbox_stalls.load(Ordering::Relaxed),
+            self.interact_results_dropped.load(Ordering::Relaxed),
+            self.oneshots_dropped.load(Ordering::Relaxed),
         )
     }
 }
@@ -214,5 +247,12 @@ mod tests {
         assert!(line.contains("inflight=2"));
         assert!(line.contains("max_sessions=3"));
         assert!(line.contains("max_handshakes=1"));
+        stats
+            .interact_results_dropped
+            .fetch_add(3, Ordering::Relaxed);
+        stats.oneshots_dropped.fetch_add(7, Ordering::Relaxed);
+        let line = stats.summary(1, 2, 3);
+        assert!(line.contains("interact_drop=3"));
+        assert!(line.contains("oneshot_drop=7"));
     }
 }

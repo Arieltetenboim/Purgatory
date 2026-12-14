@@ -1699,6 +1699,126 @@
     }
 
     #[test]
+    fn one_reserved_deferred_item_does_not_starve_other_ground_expiry() {
+        // Phase 0, F3: a reserved item on the deferred queue used to be popped
+        // and re-deferred for the whole batch, so nothing else ever expired.
+        let mut owner = GameplayOwner::new();
+        fund_ids(&mut owner, 82_500, 4);
+        let killer = CharacterId::from_raw(210);
+        let address = purgatory_common::WorldAddress::DEV;
+        let held = owner
+            .manifest_monster_loot(killer, address, [0.0, 1.0], sword(), 1)
+            .unwrap();
+        owner.reserved_items.insert(held);
+        owner.advance_ground_clock(Duration::from_secs(200));
+        let _ = owner.take_durable_commits();
+        assert!(
+            owner.ground_deferred_member.contains(&held),
+            "setup: the reserved due item waits on the deferred queue"
+        );
+        let other = owner
+            .manifest_monster_loot(killer, address, [0.0, 1.0], sword(), 1)
+            .unwrap();
+        owner.advance_ground_clock(Duration::from_secs(200));
+        settle_ground_retires(&mut owner);
+        assert!(
+            owner.world().world_drop_entity_for_item(other).is_none(),
+            "an unreserved due item expires while another stays reserved"
+        );
+        assert!(
+            owner.world().world_drop_entity_for_item(held).is_some(),
+            "the reserved item still waits"
+        );
+        assert!(owner.ground_wake_ops as usize <= GROUND_RETIRE_BATCH);
+    }
+
+    #[test]
+    fn a_failed_loot_drop_returns_its_id_and_does_not_block_the_queue() {
+        // Phase 0, F6: a non-`SpawnFailed` error used to drop the reserved id
+        // and leave the plan at the head of the queue for ever.
+        let mut owner = GameplayOwner::new();
+        fund_ids(&mut owner, 82_700, 1);
+        let killer = CharacterId::from_raw(211);
+        let address = purgatory_common::WorldAddress::DEV;
+        let bad = purgatory_content::RolledMonsterDrop {
+            item: sword(),
+            quantity: 0,
+        };
+        let good = purgatory_content::RolledMonsterDrop {
+            item: sword(),
+            quantity: 1,
+        };
+        assert!(
+            owner
+                .manifest_monster_loot(killer, address, [0.0, 1.0], bad.item, bad.quantity)
+                .is_err()
+        );
+        assert_eq!(owner.id_pool.len(), 1, "an unused reserved id goes back");
+
+        owner.enqueue_monster_loot(PendingMonsterLoot {
+            killer,
+            address,
+            position: [0.0, 1.0],
+            remaining: vec![bad],
+        });
+        owner.enqueue_monster_loot(PendingMonsterLoot {
+            killer,
+            address,
+            position: [0.0, 1.0],
+            remaining: vec![good],
+        });
+        assert!(owner.pending_loot.is_empty(), "the bad plan must not block the next one");
+        assert_eq!(owner.loot_abandoned_count(), 1);
+        assert!(owner.id_pool.is_empty(), "the good drop used the one id");
+        assert!(
+            owner
+                .world()
+                .world_drop_entity_for_item(purgatory_common::ItemInstanceId::from_raw(82_700))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_duplicate_reserved_id_is_discarded_and_the_drop_uses_the_next_id() {
+        // Review-fix branch (2aa8cc6), ported at the merge: a reserved id that
+        // is already live in World is the id's fault, not the drop's. The id
+        // is discarded and the same drop takes the next one instead of being
+        // abandoned.
+        let mut owner = GameplayOwner::new();
+        let connection = ConnectionId::from_raw(212);
+        owner.attach(connection);
+        let actor = owner.entity_of(connection).unwrap();
+        let killer = CharacterId::from_raw(212);
+        let address = owner.world().address_of(actor).unwrap();
+        let taken = purgatory_common::ItemInstanceId::from_raw(82_800);
+        owner
+            .world_mut()
+            .restore_inventory_item(actor, taken, sword(), 1, 1, 0)
+            .unwrap();
+        let next = purgatory_common::ItemInstanceId::from_raw(82_801);
+        owner.id_pool.push_back(taken);
+        owner.id_pool.push_back(next);
+        owner.pending_loot.push_back(PendingMonsterLoot {
+            killer,
+            address,
+            position: [0.0, 1.0],
+            remaining: vec![purgatory_content::RolledMonsterDrop {
+                item: sword(),
+                quantity: 1,
+            }],
+        });
+        owner.flush_pending_monster_loot();
+        assert_eq!(owner.pending_loot_len(), 0);
+        assert_eq!(owner.loot_abandoned_count(), 0, "the drop was not abandoned");
+        assert!(owner.world().world_drop_entity_for_item(next).is_some());
+        assert!(
+            !owner.id_pool.contains(&taken),
+            "an id that is already live in World is not put back in the pool"
+        );
+        assert!(owner.world().inventory_contains(actor, taken));
+    }
+
+    #[test]
     fn removing_one_ground_item_does_not_scan_its_deadline_bucket() {
         let mut owner = GameplayOwner::new();
         fund_ids(&mut owner, 83_000, 64);
@@ -2401,6 +2521,49 @@
                     .any(|entry| entry.item_instance_id == bag)
             );
             assert!(rx.try_recv().is_err());
+        });
+    }
+
+    #[test]
+    #[ignore]
+    fn postgres_12c_logout_after_a_pending_drop_releases_the_lease() {
+        // Phase 0, F4: logout during a pending command saves and releases once
+        // the command settles, so the next login is granted at once.
+        with_db(|pg| {
+            let a = pg.enter("Lior");
+            let item = pg.seed_item(&a, sword(), 0);
+            pg.owner.apply_input(InputUpdate::Drop {
+                connection_id: a.connection,
+                request: DropRequest {
+                    seq: 1,
+                    item_instance_id: item,
+                },
+            });
+            assert_eq!(
+                pg.owner.prepare_logout(a.connection).unwrap_err(),
+                EnterError::Pending
+            );
+            pg.settle_next();
+            let (authority, snapshot) = pg
+                .owner
+                .prepare_logout(a.connection)
+                .unwrap()
+                .expect("leased handoff after the command settled");
+            pg.service
+                .save_snapshot_leased(snapshot, Some(&authority))
+                .unwrap();
+            pg.service.release_lease(&authority).unwrap();
+            let admission = pg.service.admit(&pg.login, a.character).unwrap();
+            assert!(
+                matches!(
+                    admission,
+                    SessionAdmission::Granted {
+                        authority: Some(_),
+                        ..
+                    }
+                ),
+                "the released character must admit without waiting for expiry"
+            );
         });
     }
 
@@ -3769,6 +3932,62 @@
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    /// Phase 3 review: a channel change saves under the lease, then the
+    /// Director refuses. The thawed character's next durable command must
+    /// expect the saved revision and commit (it was `StateBlocked` before).
+    #[test]
+    #[ignore]
+    fn postgres_12c_refused_channel_change_thaws_at_the_saved_revision() {
+        with_db(|pg| {
+            let hero = pg.enter("Mira");
+            let weapon = pg.seed_item(&hero, sword(), 0);
+            let (authority, snapshot) = pg.owner.freeze_for_transfer(hero.connection).unwrap();
+            let saved = snapshot.persistence_revision;
+            pg.service
+                .save_snapshot_leased(snapshot, Some(&authority))
+                .expect("handoff save under the lease");
+            // The Director refuses (channel full); nothing moved.
+            pg.owner
+                .complete_transfer_stop(hero.connection, false, Some(saved))
+                .unwrap();
+            let stored = pg
+                .service
+                .load_owned_character(&pg.login, hero.character)
+                .unwrap()
+                .unwrap()
+                .persistence_revision;
+            assert_eq!(stored, saved);
+
+            pg.owner.apply_input(InputUpdate::Equip {
+                connection_id: hero.connection,
+                request: EquipRequest {
+                    seq: 1,
+                    slot: purgatory_simulation::EquipmentSlot::Weapon as u8,
+                    item_instance_id: weapon,
+                },
+            });
+            let staged = pg.owner.take_durable_commits();
+            assert_eq!(staged.len(), 1, "equip is staged after the thaw");
+            assert_eq!(
+                staged[0].command.expected_revisions,
+                vec![(hero.character, saved)],
+                "equip expects the revision the handoff save committed"
+            );
+            let equipped = pg
+                .service
+                .commit_durable_leased(&staged[0].command, staged[0].lease.as_ref())
+                .expect("equip after a refused channel change");
+            pg.owner.settle_durable(staged[0].token, Ok(equipped));
+            assert_eq!(
+                pg.owner.world().equipped_instance(
+                    hero.actor,
+                    purgatory_simulation::EquipmentSlot::Weapon,
+                ),
+                Some(weapon)
+            );
+        });
     }
 
     /// Damage, then a portal save, each followed by a durable command in the

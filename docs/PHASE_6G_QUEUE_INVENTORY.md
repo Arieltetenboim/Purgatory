@@ -11,7 +11,8 @@ Untrusted/runtime input that can grow indefinitely should be bounded. Otherwise 
 | Deferred drain | due Deferred jobs | budget 32 / tick | No | FIFO progress | Bounded by live scheduler slots | yes | keep |
 | Session `InputCommand` queue | validated network commands | `take_for_tick` | Yes (untrusted) | epoch bump, HeldCancel, detach | `SESSION_QUEUE_CAP` 128 → Overflow | yes | keep |
 | Lifecycle mpsc | handshake tasks | `GameplayOwner::drain` | Indirect | disconnect | `lifecycle_cap` from admission | channel cap | keep |
-| Input handoff mpsc | connection tasks | sim drain | Yes | disconnect | `input_cap` from admission | channel cap | keep |
+| Input handoff mpsc (shared) | DEV_ADMIN listener commands (connection tasks use their own mailbox) | sim drain | Yes | disconnect | `input_cap` from admission | channel cap | keep |
+| Per-connection input mailbox (Phase 1, M6) | one connection task (every control-stream update) | `GameplayOwner::drain_input_mailboxes`, every tick | Yes | disconnect; the owner forgets a closed mailbox | `CONNECTION_INPUT_MAILBOX_CAP` 64 per connection | `try_send`; on full the connection stashes one update and pauses its control reader (`input_mailbox_stalls`) | keep |
 | Persist save mpsc | sim `try_save` | persist worker | No | shutdown drain | channel 64; `try_send` can drop | yes | keep; shutdown drain tested in **temp dir** |
 | Replication writer queue | sim publish | async writer | No (derived) | detach | `WRITER_QUEUE_CAP` 4; sim does not encode-and-drop | yes | keep |
 | Observer pending Enter/Update | AOI / DomainRevs | frame encode | No | Leave / epoch | per-observer mailbox + cadence | existing 6D policy | keep |
@@ -30,3 +31,7 @@ Untrusted/runtime input that can grow indefinitely should be bounded. Otherwise 
 - Cadence bindings — not entity-owned; callers must not register unbounded keys. Load-validation registers once.
 
 No arbitrary quality-audit caps were added.
+
+## Input queue stats (Phase 0/1 review fixes)
+
+`input_queue_current` in the `PURGATORY server stats` line and in the capacity artifacts is the deepest input queue at the start of the owner's last drain: the larger of the shared handoff queue and the fullest single connection mailbox. Before the review fixes it read only the shared queue, which carries no gameplay input since Phase 1, so it was always about 0. `input_queue_max` is the highest `input_queue_current` seen in the run. Compare it with 64 (`CONNECTION_INPUT_MAILBOX_CAP`) for a connection mailbox, or with `input_cap` (twice the admission cap, at least 128) for the shared queue.

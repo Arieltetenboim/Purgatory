@@ -4,12 +4,16 @@ members = [
     "apps/client",
     "apps/server",
     "apps/dev_hub",
+    "apps/auth",
+    "apps/world_director",
     "crates/common",
     "crates/dev_runtime",
     "crates/simulation",
     "crates/protocol",
     "crates/content",
     "crates/persistence",
+    "crates/auth_token",
+    "crates/world_link",
     "crates/skeleton",
     "crates/animation",
     "crates/character_presentation",
@@ -33,6 +37,16 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rcgen = "0.13"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+# OS CSPRNG for the DEV_ADMIN token. 0.3 is already in Cargo.lock (via quinn/rustls deps).
+getrandom = "0.3"
+# Fast non-cryptographic hashing for simulation and replication hot-path maps
+# keyed by trusted, server-allocated ids (Phase 1, ADR-0077). Already in
+# Cargo.lock through quinn.
+rustc-hash = "2.1"
+# Phase 2 (ADR-0079). ring and base64 are already in Cargo.lock through
+# rustls and rcgen; the token crate uses them directly.
+ring = "0.17"
+base64 = "0.22"
 tiled = { version = "0.16.0", default-features = false }
 clap = { version = "4", features = ["derive"] }
 tracing = "0.1"

@@ -4,11 +4,13 @@ Custom-built native 2D side-scrolling MMORPG in Rust.
 
 Built from scratch around a server-authoritative simulation, native desktop client, QUIC networking, shared content, persistence, animation, and development tooling.
 
+> **MMO overhaul handoff (branch `feat/mmo-overhaul`):** start with [`docs/PURGATORY_MMO_OVERHAUL_PLAN.md`](docs/PURGATORY_MMO_OVERHAUL_PLAN.md), the authoritative plan with status, numbered tasks and owner questions; evidence is in [`docs/MMO_OVERHAUL_PROGRESS.md`](docs/MMO_OVERHAUL_PROGRESS.md). The L tasks in the plan may be taken freely; starting a Phase 4–9 or content-track task needs explicit owner instruction.
+
 This README is intentionally small. It is the project entry point, not the project history. The documentation authority/index is [`docs/README.md`](docs/README.md), and the compact project orientation is [`docs/WIKI.md`](docs/WIKI.md).
 
 ## Current
 
-- **Version:** `12.1.24` (root [`VERSION`](VERSION); see [`docs/VERSIONING.md`](docs/VERSIONING.md))
+- **Version:** `12.4.3` (root [`VERSION`](VERSION); see [`docs/VERSIONING.md`](docs/VERSIONING.md))
 - **Branches:** `DEV` = newest development; `master` = PROD stable cut (see [`VERSIONING.md`](docs/VERSIONING.md))
 - **Phase:** Phase 13 — Player Experience Foundation officially active ([scope and acceptance](docs/PHASE_13_ENTRY.md), [#145](https://github.com/Arieltetenboim/Purgatory/issues/145)); implementation branch pending acceptance. Root `PHASE` remains `12.closeout`, the last integrated gameplay checkpoint; Phase 12 is engineering-closed, not production-certified.
 - **FORGE M:** M4 implementation is merged; GitHub Issue #75 remains open for the recorded manual two-Monster visual smoke and final M4/M5 closeout evidence
@@ -19,7 +21,7 @@ This README is intentionally small. It is the project entry point, not the proje
 - **Main gameplay:** Phase 12 Character Continuity engineering-closed ([final closeout](docs/PHASE_12_FINAL_CLOSEOUT.md)); [lifecycle](docs/PHASE_12B_LIFECYCLE.md), [gameplay](docs/PHASE_12C_GAMEPLAY.md), [PostgreSQL contract](docs/PHASE_12_POSTGRESQL_CONTINUITY_CONTRACT.md). Native dual-GUI isolation and production ops remain deferred.
 - **Item Lab V1:** merged with Mob Lab drop authoring and runtime loot. The owner's practice-sword smoke works after icon import. PR #127 isolated the editable-content test fixtures; both the canonical Quality and PostgreSQL CI jobs passed on the repair. Full Item Lab acceptance remains open only for the remaining recorded manual smoke/chooser evidence. See [the current audit](docs/ITEM_LAB_CLOSEOUT_2026-10-03.md).
 - **Dash / learned ability:** authoritative Dash + NPC `GrantAbility` integration restored; Shift activates Dash after it has been granted
-- **Protocol:** v34
+- **Protocol:** v37 (authoritative: [`docs/PROTOCOL.md`](docs/PROTOCOL.md#version))
 - **Simulation:** server authoritative
 - **Client:** native `winit` + `wgpu`
 - **Networking:** QUIC via Quinn
@@ -51,6 +53,23 @@ Fallback developer shell:
 DEV.BAT
 ```
 
+### macOS
+
+Windows is the primary host. macOS (Apple silicon) works for building, running and the quality gate (the CI macOS job is still non-blocking). The `.BAT` / `.vbs` launchers are Windows-only, so run everything with `cargo` and `python3`.
+
+- Toolchain: install `rustup` (for example `brew install rustup`), then run `rustup show` in the repository root; it installs the channel and components from [`rust-toolchain.toml`](rust-toolchain.toml).
+- PostgreSQL: `brew install postgresql@18`, then follow the macOS notes in [`docs/POSTGRESQL_LOCAL_RUN.md`](docs/POSTGRESQL_LOCAL_RUN.md).
+- Run the pieces from the repository root:
+
+```bash
+cargo run -p purgatory-server
+cargo run -p purgatory-client
+cargo run -p purgatory-dev-hub
+```
+
+- Python labs (Mob Lab, Item Lab, NPC Lab) run with `python3 tools/<lab>/server.py --root . --port <port> --open`. Ports: NPC Lab 8765, Mob Lab 8766, Item Lab 8767. Item Lab has no `--root` option, and NPC Lab's current entry point is `tools/npc_lab/server_n6.py`; see each lab's README. Developer Hub starts them for you (it needs `python3` on `PATH`).
+- Quality gate: `./scripts/check.sh`.
+
 ### Direct client
 
 ```powershell
@@ -66,6 +85,14 @@ cargo run -p purgatory-server
 ```
 
 The server listens on `127.0.0.1:5001` by default. Bootstrap the empty database once before the first start.
+
+### Local world with several channels (macOS / Linux)
+
+```bash
+scripts/start_world.sh --channels 3 [--release] [--no-auth]
+```
+
+Starts the World Director (`127.0.0.1:7790`), channels 1..N (channel N on `127.0.0.1:5001 + 10*(N-1)`) and, when `PURGATORY_AUTH_SIGNING_KEY_FILE` is set, the account service. It needs the same database settings as a single server (database migrated to `0008_channel_leases`). Stop it with Ctrl-C or SIGTERM. In game, `C` opens the channel picker (`PURGATORY_CLIENT_CHANNELS`, default 3). Channel settings: `PURGATORY_CHANNEL_ID`, `PURGATORY_CHANNEL_NAME`, `PURGATORY_CHANNEL_PUBLIC_ADDR`, `PURGATORY_CHANNEL_SERVER_NAME`, `PURGATORY_CHANNEL_CAPACITY`, `PURGATORY_DIRECTOR_URL`, `PURGATORY_DIRECTOR_SERVICE_TOKEN`, `PURGATORY_DIRECTOR_PUBLIC_KEYS` (the last two are required with the URL); Director: `PURGATORY_DIRECTOR_BIND`, `PURGATORY_DIRECTOR_SIGNING_KEY_FILE`, `PURGATORY_DIRECTOR_KEY_ID`, `PURGATORY_DIRECTOR_SERVICE_TOKEN`; auth: `PURGATORY_AUTH_DIRECTOR_URL`. See ADR-0081..0083 in [`docs/DECISIONS.md`](docs/DECISIONS.md). `scripts/channel_soak.sh --scratch-database` runs the Phase 3 channel-change soak with its item ledger against a scratch database (see the script header).
 
 To run the current Phase 12 gameplay with the local PostgreSQL database,
 follow [the Windows database runbook](docs/POSTGRESQL_LOCAL_RUN.md). It covers
@@ -84,25 +111,33 @@ does not parse TMX/TSX at runtime.
 
 ## Project map
 
+Entries are Cargo workspace members except those marked **non-Cargo** (Python or browser/JS tools launched by Developer Hub or scripts; see the `members` list in [`Cargo.toml`](Cargo.toml)).
+
 | Path | Role |
 |---|---|
 | `apps/client` | Native game client |
 | `apps/server` | Headless authoritative server |
+| `apps/auth` | Account service: register, login, refresh, signed session tokens (ADR-0079) |
+| `apps/world_director` | World Director: channel list, channel change lease moves and tickets (ADR-0081) |
 | `apps/dev_hub` | Developer Hub |
 | `crates/common` | Shared primitives |
 | `crates/simulation` | Authoritative gameplay simulation |
 | `crates/protocol` | Client/server protocol |
 | `crates/content` | Content definitions |
-| `crates/persistence` | Character persistence |
+| `crates/persistence` | Character and account persistence |
+| `crates/auth_token` | Ed25519 session token and channel ticket format, signing and verification |
+| `crates/world_link` | Director link message types and client |
 | `crates/skeleton` | Character skeleton and pose math |
 | `crates/animation` | Animation runtime |
+| `crates/character_presentation` | Shared Master V1 retarget and CPU skinning (client and Animation Lab) |
 | `crates/dev_runtime` | Developer Hub orchestration |
 | `tools/animation_lab` | Animation authoring/debug tool |
 | `tools/map_lab` | Visual map compilation/calibration tool |
-| `tools/Character part lab` | Character Lab authoring/conversion tool |
-| `tools/mob_lab` | Monster authoring / creature-manifest tool |
-| `tools/item_lab` | Item presentation, metadata, icons, and drop-source inspection |
-| `tools/npc_lab` | NPC authoring/test tool |
+| `tools/Character part lab` | Character Lab authoring/conversion tool (**non-Cargo**: browser HTML/JS) |
+| `tools/asset_slicer` | Asset slicing helper (**non-Cargo**: browser HTML/JS) |
+| `tools/mob_lab` | Monster authoring / creature-manifest tool (**non-Cargo**: Python) |
+| `tools/item_lab` | Item presentation, metadata, icons, and drop-source inspection (**non-Cargo**: Python) |
+| `tools/npc_lab` | NPC authoring/test tool (**non-Cargo**: Python) |
 | `tools/bot_client` | Headless load-testing client |
 | `tools/content_validator` | Content validation |
 
@@ -139,8 +174,8 @@ Authoritative detail: [`docs/VERSIONING.md`](docs/VERSIONING.md) and ADR-0074.
 
 - `DEV` is the active development branch. Start feature/fix work from `DEV` and merge back into `DEV`.
 - `master` is PROD: the latest stable cut, advanced only by merging from `DEV` when accepted.
-- Until the first distinct stable cut, `master` matches `DEV`.
-- Root `VERSION` is the human-facing `MAJOR.MINOR.PATCH` label (see root [`VERSION`](VERSION)), shared by client and server builds.
+- `master` trails `DEV` between stable cuts; it is not assumed to match `DEV`.
+- Root `VERSION` is the human-facing `MAJOR.MINOR.PATCH` label (currently `12.4.3`), shared by client and server builds.
 - Bump `VERSION` for capability merges, contract changes, important observable fixes, and PROD cuts — not for docs-only, formatting-only, or one-line mechanical edits.
 - Feature/fix/salvage branches are temporary. Delete them after useful work is on `DEV` or explicitly rejected.
 - Cargo package `version` fields remain technical SemVer and stay independent of the human-facing label. Wire `PROTOCOL_VERSION` is independent of both.
@@ -186,7 +221,7 @@ The detailed validation policy and extended network/load gates live in the docs 
 - Rust stable via `rustup` — see [`rust-toolchain.toml`](rust-toolchain.toml)
 - `rustfmt`
 - `clippy`
-- Windows is the primary development host
+- Windows is the primary development host; macOS also works (see [macOS](#macos))
 
 ---
 

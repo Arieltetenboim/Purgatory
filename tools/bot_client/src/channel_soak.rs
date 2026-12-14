@@ -1,0 +1,679 @@
+//! Channel-change soak (MMO overhaul Phase 3, ADR-0081).
+//!
+//! Each bot is its own task: log in on a channel with a development login,
+//! enter its character, then keep asking for a channel change. A granted
+//! change (`TransferTo`) is followed by a reconnect with the ticket to the
+//! named channel; the time from `ChangeChannel` to the target's `Welcome` is
+//! the transfer latency. While waiting, bots equip and unequip an item so
+//! durable item commands overlap channel changes. A bot whose transfer fails
+//! (a killed channel, a refused ticket) logs in again with its development
+//! login on another channel and records how long that took.
+//!
+//! The run prints a JSON summary: transfers, latency p50/p95/max, refusals by
+//! reason, failures and recoveries. Item conservation is checked outside, in
+//! the database (`scripts/channel_soak.sh`).
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use purgatory_common::{CharacterId, ContentId, ItemInstanceId};
+use purgatory_protocol::{
+    ChangeChannel, ClientControl, DisconnectReasonCode, EquipRequest, HANDSHAKE_TIMEOUT, Hello,
+    HelloCredential, PROTOCOL_VERSION, ServerControl, UnequipRequest,
+};
+use quinn::{Connection, Endpoint, SendStream};
+
+use crate::prng::Lcg;
+use crate::session::{read_server_control, write_client_control};
+
+/// Item the soak toggles (equipped in the headwear slot, wire slot 0).
+pub const TOGGLE_ITEM: ContentId = ContentId::from_raw(30000);
+const HEADWEAR_SLOT: u8 = 0;
+/// How long a bot waits for the answer to `ChangeChannel`.
+const CHANGE_REPLY_TIMEOUT: Duration = Duration::from_secs(15);
+/// Retry pace after a failed login.
+const RELOGIN_BACKOFF: Duration = Duration::from_millis(1000);
+
+#[derive(Clone, Debug)]
+pub struct SoakConfig {
+    /// Channel id and address, in order.
+    pub channels: Vec<(u32, SocketAddr)>,
+    pub bots: u32,
+    pub duration: Duration,
+    pub hold_min: Duration,
+    pub hold_max: Duration,
+    pub login_prefix: String,
+    pub seed: u64,
+    pub toggle_items: bool,
+}
+
+/// Parse `1=127.0.0.1:5001,2=127.0.0.1:5011`.
+pub fn parse_channels(text: &str) -> Result<Vec<(u32, SocketAddr)>, String> {
+    let mut out = Vec::new();
+    for part in text.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let (id, addr) = part
+            .split_once('=')
+            .ok_or_else(|| format!("channel entry {part:?} must be id=host:port"))?;
+        let id: u32 = id
+            .trim()
+            .parse()
+            .map_err(|_| format!("channel id {id:?} is not a number"))?;
+        let addr: SocketAddr = addr
+            .trim()
+            .parse()
+            .map_err(|_| format!("channel address {addr:?} is not ip:port"))?;
+        out.push((id, addr));
+    }
+    if out.len() < 2 {
+        return Err("a channel soak needs at least two channels".into());
+    }
+    Ok(out)
+}
+
+#[derive(Default, Debug)]
+pub struct SoakStats {
+    pub logins: u64,
+    pub login_failures: u64,
+    pub change_requests: u64,
+    pub transfers: u64,
+    pub transfer_us: Vec<u64>,
+    pub source_us: Vec<u64>,
+    pub refused: BTreeMap<String, u64>,
+    pub transfer_failed_disconnects: u64,
+    pub ticket_failures: u64,
+    pub connection_lost: u64,
+    pub no_reply: u64,
+    pub recoveries: u64,
+    pub recovery_us: Vec<u64>,
+    pub equip_sent: u64,
+    pub equip_accepted: u64,
+    pub equip_rejected: u64,
+    pub errors: BTreeMap<String, u64>,
+}
+
+impl SoakStats {
+    fn error(&mut self, what: &str) {
+        *self.errors.entry(what.to_string()).or_default() += 1;
+    }
+}
+
+pub fn percentile(sorted: &[u64], p: f64) -> u64 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let rank = ((p / 100.0) * (sorted.len() as f64)).ceil() as usize;
+    sorted[rank.clamp(1, sorted.len()) - 1]
+}
+
+fn ms(us: u64) -> f64 {
+    us as f64 / 1000.0
+}
+
+impl SoakStats {
+    pub fn summary_json(&self, wall: Duration) -> serde_json::Value {
+        let mut transfer = self.transfer_us.clone();
+        transfer.sort_unstable();
+        let mut source = self.source_us.clone();
+        source.sort_unstable();
+        let mut recovery = self.recovery_us.clone();
+        recovery.sort_unstable();
+        serde_json::json!({
+            "wall_secs": wall.as_secs_f64(),
+            "logins": self.logins,
+            "login_failures": self.login_failures,
+            "change_requests": self.change_requests,
+            "transfers": self.transfers,
+            "transfer_ms": {
+                "p50": ms(percentile(&transfer, 50.0)),
+                "p95": ms(percentile(&transfer, 95.0)),
+                "p99": ms(percentile(&transfer, 99.0)),
+                "max": ms(transfer.last().copied().unwrap_or(0)),
+            },
+            "source_ms": {
+                "p50": ms(percentile(&source, 50.0)),
+                "p95": ms(percentile(&source, 95.0)),
+                "max": ms(source.last().copied().unwrap_or(0)),
+            },
+            "refused": self.refused,
+            "transfer_failed_disconnects": self.transfer_failed_disconnects,
+            "ticket_failures": self.ticket_failures,
+            "connection_lost": self.connection_lost,
+            "no_reply": self.no_reply,
+            "recoveries": self.recoveries,
+            "recovery_ms": {
+                "p50": ms(percentile(&recovery, 50.0)),
+                "max": ms(recovery.last().copied().unwrap_or(0)),
+            },
+            "equip_sent": self.equip_sent,
+            "equip_accepted": self.equip_accepted,
+            "equip_rejected": self.equip_rejected,
+            "errors": self.errors,
+        })
+    }
+}
+
+/// One live connection with its character entered.
+struct Live {
+    connection: Connection,
+    send: SendStream,
+    control: tokio::sync::mpsc::Receiver<ServerControl>,
+    channel: u32,
+    character_id: CharacterId,
+    /// Where the toggle item is, as far as this connection knows.
+    item: ItemState,
+    /// Equipment sequence numbers are per connection, from 1, without gaps.
+    seq: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ItemState {
+    /// No inventory seen yet.
+    Unknown,
+    InBag(ItemInstanceId),
+    /// Not in the bag: worn (or absent; an unequip of an empty slot is
+    /// refused harmlessly).
+    Worn,
+}
+
+enum Credential {
+    Dev,
+    Ticket(Vec<u8>),
+}
+
+/// What ended a hold.
+enum HoldEnd {
+    Transfer {
+        channel: u32,
+        address: SocketAddr,
+        server_name: String,
+        ticket: Vec<u8>,
+        asked: Instant,
+        source_us: u64,
+    },
+    Refused,
+    Lost,
+    Deadline,
+}
+
+pub async fn run(config: SoakConfig, endpoint: Endpoint) -> SoakStats {
+    let stats = Arc::new(Mutex::new(SoakStats::default()));
+    let deadline = tokio::time::Instant::now() + config.duration;
+    let config = Arc::new(config);
+    let mut tasks = Vec::new();
+    for bot in 0..config.bots {
+        let stats = Arc::clone(&stats);
+        let config = Arc::clone(&config);
+        let endpoint = endpoint.clone();
+        tasks.push(tokio::spawn(async move {
+            // Spread logins so they do not all land in one tick.
+            tokio::time::sleep(Duration::from_millis(u64::from(bot) * 50)).await;
+            bot_loop(bot, &config, &endpoint, &stats, deadline).await;
+        }));
+    }
+    for task in tasks {
+        let _ = task.await;
+    }
+    Arc::try_unwrap(stats)
+        .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
+        .unwrap_or_default()
+}
+
+fn record(stats: &Mutex<SoakStats>, f: impl FnOnce(&mut SoakStats)) {
+    f(&mut stats.lock().unwrap_or_else(|e| e.into_inner()));
+}
+
+async fn bot_loop(
+    bot: u32,
+    config: &SoakConfig,
+    endpoint: &Endpoint,
+    stats: &Mutex<SoakStats>,
+    deadline: tokio::time::Instant,
+) {
+    let login = format!("{}.{:04}", config.login_prefix, bot);
+    let mut rng = Lcg::new(config.seed ^ (u64::from(bot) << 20) ^ 0x5eed);
+    let mut index = (bot as usize) % config.channels.len();
+    let (mut channel, mut address) = config.channels[index];
+    let mut server_name = "localhost".to_string();
+    let mut credential = Credential::Dev;
+    let mut known_character: Option<CharacterId> = None;
+    // Set while a transfer is in flight: (asked at, source part).
+    let mut pending: Option<(Instant, u64)> = None;
+    // Set when a transfer failed: recovery clock.
+    let mut recovering: Option<Instant> = None;
+    while tokio::time::Instant::now() < deadline {
+        let entered = enter(
+            endpoint,
+            address,
+            &server_name,
+            &login,
+            &credential,
+            known_character,
+            channel,
+        )
+        .await;
+        let mut live = match entered {
+            Ok(live) => live,
+            Err(err) => {
+                let ticket = matches!(credential, Credential::Ticket(_));
+                record(stats, |s| {
+                    s.login_failures += 1;
+                    if ticket {
+                        s.ticket_failures += 1;
+                    }
+                    s.error(&err);
+                });
+                if pending.take().is_some() || ticket {
+                    recovering.get_or_insert_with(Instant::now);
+                }
+                // Log in again with the development login on another channel.
+                credential = Credential::Dev;
+                server_name = "localhost".into();
+                index = (index + 1) % config.channels.len();
+                (channel, address) = config.channels[index];
+                tokio::time::sleep(RELOGIN_BACKOFF).await;
+                continue;
+            }
+        };
+        known_character = Some(live.character_id);
+        record(stats, |s| {
+            s.logins += 1;
+            if let Some((asked, source_us)) = pending.take() {
+                s.transfers += 1;
+                s.transfer_us.push(us(asked.elapsed()));
+                s.source_us.push(source_us);
+            }
+            if let Some(started) = recovering.take() {
+                s.recoveries += 1;
+                s.recovery_us.push(us(started.elapsed()));
+            }
+        });
+        // Change channel until one is granted or the connection ends.
+        loop {
+            let hold = range_duration(&mut rng, config.hold_min, config.hold_max);
+            let end = hold_and_change(&mut live, config, &mut rng, hold, stats, deadline).await;
+            match end {
+                HoldEnd::Refused => continue,
+                HoldEnd::Transfer {
+                    channel: to,
+                    address: to_address,
+                    server_name: to_name,
+                    ticket,
+                    asked,
+                    source_us,
+                } => {
+                    live.connection.close(0u32.into(), b"transfer");
+                    pending = Some((asked, source_us));
+                    credential = Credential::Ticket(ticket);
+                    channel = to;
+                    address = to_address;
+                    server_name = to_name;
+                    if let Some(i) = config.channels.iter().position(|(id, _)| *id == to) {
+                        index = i;
+                    }
+                    break;
+                }
+                HoldEnd::Lost => {
+                    recovering.get_or_insert_with(Instant::now);
+                    credential = Credential::Dev;
+                    server_name = "localhost".into();
+                    index = (index + 1) % config.channels.len();
+                    (channel, address) = config.channels[index];
+                    tokio::time::sleep(RELOGIN_BACKOFF).await;
+                    break;
+                }
+                HoldEnd::Deadline => {
+                    // Normal logout: the server saves and releases.
+                    let _ = live.send.finish();
+                    live.connection.close(0u32.into(), b"done");
+                    return;
+                }
+            }
+        }
+    }
+}
+
+async fn enter(
+    endpoint: &Endpoint,
+    address: SocketAddr,
+    server_name: &str,
+    login: &str,
+    credential: &Credential,
+    known_character: Option<CharacterId>,
+    channel: u32,
+) -> Result<Live, String> {
+    let connecting = endpoint
+        .connect(address, server_name)
+        .map_err(|e| format!("connect: {e}"))?;
+    let connection = tokio::time::timeout(HANDSHAKE_TIMEOUT, connecting)
+        .await
+        .map_err(|_| "quic_timeout".to_string())?
+        .map_err(|_| "quic_failed".to_string())?;
+    let (mut send, mut recv) = connection
+        .open_bi()
+        .await
+        .map_err(|_| "open_bi".to_string())?;
+    let credential = match credential {
+        Credential::Dev => HelloCredential::DevLogin(login.to_string()),
+        Credential::Ticket(ticket) => HelloCredential::TransferTicket(ticket.clone()),
+    };
+    write_client_control(
+        &mut send,
+        &ClientControl::Hello(Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_build: format!("purgatory-channel-soak-{}", crate::version()),
+            credential,
+        }),
+    )
+    .await?;
+    let ready = match read_handshake(&mut recv).await? {
+        ServerControl::FrontendSessionReady(ready) => ready,
+        ServerControl::Disconnect(reason) => return Err(format!("hello_{}", reason.code)),
+        _ => return Err("hello_unexpected".into()),
+    };
+    let character_id = match known_character
+        .filter(|id| ready.roster.iter().any(|c| c.character_id == *id))
+        .or_else(|| ready.roster.first().map(|c| c.character_id))
+    {
+        Some(id) => id,
+        None => {
+            let hash = login.bytes().fold(0xcbf29ce484222325_u64, |h, b| {
+                (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+            });
+            let name = format!("S{:011}", hash % 100_000_000_000);
+            write_client_control(&mut send, &ClientControl::CreateCharacter { name }).await?;
+            match read_handshake(&mut recv).await? {
+                ServerControl::CreateCharacterResult(
+                    purgatory_protocol::CreateCharacterResult::Created { roster },
+                ) => roster.first().ok_or("empty_roster")?.character_id,
+                _ => return Err("create_failed".into()),
+            }
+        }
+    };
+    write_client_control(
+        &mut send,
+        &ClientControl::EnterCharacter {
+            character_id,
+            channel: 0,
+        },
+    )
+    .await?;
+    let (tx, control) = tokio::sync::mpsc::channel(64);
+    loop {
+        match read_handshake(&mut recv).await? {
+            ServerControl::Welcome(_) => break,
+            ServerControl::EnterCharacterRejected(reason) => {
+                return Err(format!("enter_{reason:?}"));
+            }
+            ServerControl::Disconnect(reason) => return Err(format!("enter_{}", reason.code)),
+            // Owner messages sent with the entry (inventory, grants) go on.
+            other => {
+                let _ = tx.try_send(other);
+            }
+        }
+    }
+    // Control reader and replication drain.
+    tokio::spawn(async move {
+        while let Ok(message) = read_server_control(&mut recv).await {
+            if tx.send(message).await.is_err() {
+                break;
+            }
+        }
+    });
+    let drain = connection.clone();
+    tokio::spawn(async move {
+        while let Ok(mut stream) = drain.accept_uni().await {
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16 * 1024];
+                while let Ok(Some(_)) = stream.read(&mut buf).await {}
+            });
+        }
+    });
+    Ok(Live {
+        connection,
+        send,
+        control,
+        channel,
+        character_id,
+        item: ItemState::Unknown,
+        seq: 0,
+    })
+}
+
+async fn read_handshake(recv: &mut quinn::RecvStream) -> Result<ServerControl, String> {
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, read_server_control(recv))
+        .await
+        .map_err(|_| "handshake_timeout".to_string())?
+}
+
+/// Hold for `hold` (toggling the item), then ask for another channel and
+/// wait for the answer.
+async fn hold_and_change(
+    live: &mut Live,
+    config: &SoakConfig,
+    rng: &mut Lcg,
+    hold: Duration,
+    stats: &Mutex<SoakStats>,
+    deadline: tokio::time::Instant,
+) -> HoldEnd {
+    let until = (tokio::time::Instant::now() + hold).min(deadline);
+    let mut toggle_at = tokio::time::Instant::now() + Duration::from_millis(700);
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(until) => break,
+            _ = tokio::time::sleep_until(toggle_at), if config.toggle_items => {
+                toggle_at = tokio::time::Instant::now() + Duration::from_millis(900 + below(rng, 800));
+                if let Some(request) = toggle(live.item, &mut live.seq) {
+                    record(stats, |s| s.equip_sent += 1);
+                    if write_client_control(&mut live.send, &request).await.is_err() {
+                        record(stats, |s| s.connection_lost += 1);
+                        return HoldEnd::Lost;
+                    }
+                }
+            }
+            message = live.control.recv() => match message {
+                Some(message) => {
+                    if let Some(end) = observe(message, &mut live.item, stats) {
+                        return end;
+                    }
+                }
+                None => {
+                    record(stats, |s| s.connection_lost += 1);
+                    return HoldEnd::Lost;
+                }
+            },
+        }
+    }
+    if tokio::time::Instant::now() >= deadline {
+        return HoldEnd::Deadline;
+    }
+    // Sometimes start a durable command right before the change, so the
+    // server must wait for it.
+    if config.toggle_items
+        && below(rng, 3) == 0
+        && let Some(request) = toggle(live.item, &mut live.seq)
+    {
+        record(stats, |s| s.equip_sent += 1);
+        let _ = write_client_control(&mut live.send, &request).await;
+    }
+    let others: Vec<u32> = config
+        .channels
+        .iter()
+        .map(|(id, _)| *id)
+        .filter(|id| *id != live.channel)
+        .collect();
+    let target = others[below(rng, others.len() as u64) as usize];
+    let asked = Instant::now();
+    record(stats, |s| s.change_requests += 1);
+    if write_client_control(
+        &mut live.send,
+        &ClientControl::ChangeChannel(ChangeChannel { channel: target }),
+    )
+    .await
+    .is_err()
+    {
+        record(stats, |s| s.connection_lost += 1);
+        return HoldEnd::Lost;
+    }
+    let reply_by = tokio::time::Instant::now() + CHANGE_REPLY_TIMEOUT;
+    loop {
+        let message = tokio::select! {
+            _ = tokio::time::sleep_until(reply_by) => {
+                record(stats, |s| s.no_reply += 1);
+                live.connection.close(0u32.into(), b"no reply");
+                return HoldEnd::Lost;
+            }
+            message = live.control.recv() => message,
+        };
+        let Some(message) = message else {
+            record(stats, |s| s.connection_lost += 1);
+            return HoldEnd::Lost;
+        };
+        match message {
+            ServerControl::TransferTo(transfer) => {
+                let source_us = us(asked.elapsed());
+                let Ok(address) = transfer.address.parse::<SocketAddr>() else {
+                    record(stats, |s| s.error("bad_transfer_address"));
+                    return HoldEnd::Lost;
+                };
+                return HoldEnd::Transfer {
+                    channel: transfer.channel,
+                    address,
+                    server_name: transfer.server_name,
+                    ticket: transfer.ticket,
+                    asked,
+                    source_us,
+                };
+            }
+            ServerControl::ChangeChannelRejected(reason) => {
+                record(stats, |s| {
+                    *s.refused.entry(reason.as_str().to_string()).or_default() += 1;
+                });
+                return HoldEnd::Refused;
+            }
+            other => {
+                if let Some(end) = observe(other, &mut live.item, stats) {
+                    return end;
+                }
+            }
+        }
+    }
+}
+
+fn toggle(item: ItemState, seq: &mut u32) -> Option<ClientControl> {
+    let next = seq.wrapping_add(1);
+    let request = match item {
+        ItemState::Unknown => return None,
+        ItemState::InBag(id) => ClientControl::Equip(EquipRequest {
+            seq: next,
+            slot: HEADWEAR_SLOT,
+            item_instance_id: id,
+        }),
+        ItemState::Worn => ClientControl::Unequip(UnequipRequest {
+            seq: next,
+            slot: HEADWEAR_SLOT,
+        }),
+    };
+    *seq = next;
+    Some(request)
+}
+
+/// Track the toggle item and equipment answers; end the hold on a close.
+fn observe(
+    message: ServerControl,
+    item: &mut ItemState,
+    stats: &Mutex<SoakStats>,
+) -> Option<HoldEnd> {
+    match message {
+        ServerControl::Inventory(inventory) => {
+            *item = inventory
+                .entries
+                .iter()
+                .find(|entry| entry.definition == TOGGLE_ITEM)
+                .map_or(ItemState::Worn, |entry| {
+                    ItemState::InBag(entry.item_instance_id)
+                });
+            None
+        }
+        ServerControl::Equipment(purgatory_protocol::ServerEquipment::Accepted { .. }) => {
+            record(stats, |s| s.equip_accepted += 1);
+            None
+        }
+        ServerControl::Equipment(purgatory_protocol::ServerEquipment::Rejected {
+            reason, ..
+        }) => {
+            record(stats, |s| {
+                s.equip_rejected += 1;
+                s.error(&format!("equip_{reason:?}"));
+            });
+            None
+        }
+        ServerControl::Disconnect(reason) => {
+            record(stats, |s| {
+                if reason.code == DisconnectReasonCode::TransferFailed {
+                    s.transfer_failed_disconnects += 1;
+                } else {
+                    s.connection_lost += 1;
+                    s.error(&format!("disconnect_{}", reason.code));
+                }
+            });
+            Some(HoldEnd::Lost)
+        }
+        _ => None,
+    }
+}
+
+fn below(rng: &mut Lcg, n: u64) -> u64 {
+    if n == 0 { 0 } else { rng.next_u64() % n }
+}
+
+fn range_duration(rng: &mut Lcg, min: Duration, max: Duration) -> Duration {
+    let span = u64::try_from(max.saturating_sub(min).as_millis()).unwrap_or(0);
+    min + Duration::from_millis(below(rng, span.saturating_add(1)))
+}
+
+fn us(d: Duration) -> u64 {
+    u64::try_from(d.as_micros()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn channel_lists_parse_and_need_two_channels() {
+        let channels = parse_channels("1=127.0.0.1:5001, 2=127.0.0.1:5011").unwrap();
+        assert_eq!(channels.len(), 2);
+        assert_eq!(channels[1].0, 2);
+        assert!(parse_channels("1=127.0.0.1:5001").is_err());
+        assert!(parse_channels("x=127.0.0.1:5001,2=127.0.0.1:5011").is_err());
+        assert!(parse_channels("1=nowhere,2=127.0.0.1:5011").is_err());
+    }
+
+    #[test]
+    fn percentiles_use_nearest_rank() {
+        let samples: Vec<u64> = (1..=100).collect();
+        assert_eq!(percentile(&samples, 50.0), 50);
+        assert_eq!(percentile(&samples, 95.0), 95);
+        assert_eq!(percentile(&samples, 100.0), 100);
+        assert_eq!(percentile(&[], 95.0), 0);
+        assert_eq!(percentile(&[7], 95.0), 7);
+    }
+
+    #[test]
+    fn the_toggle_follows_the_inventory() {
+        let mut seq = 0;
+        assert!(toggle(ItemState::Unknown, &mut seq).is_none());
+        assert_eq!(seq, 0, "nothing sent, nothing spent");
+        let id = ItemInstanceId::from_raw(9);
+        assert!(matches!(
+            toggle(ItemState::InBag(id), &mut seq),
+            Some(ClientControl::Equip(EquipRequest { seq: 1, .. }))
+        ));
+        assert!(matches!(
+            toggle(ItemState::Worn, &mut seq),
+            Some(ClientControl::Unequip(UnequipRequest { seq: 2, .. }))
+        ));
+    }
+}

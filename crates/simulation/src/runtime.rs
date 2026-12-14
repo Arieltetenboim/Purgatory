@@ -1191,10 +1191,15 @@ impl World {
                     let mut max_x = npc.home[0] + npc.hotspot_radius;
                     if npc.grounded
                         && let Some(support_id) = npc.grounded_on
-                        && let Some(support) = self.iter_platforms().find(|view| {
-                            view.id == support_id && self.address_of(view.id) == self.address_of(id)
-                        })
+                        && self.address_of(support_id) == self.address_of(id)
+                        && let Some((&support_transform, &support_platform)) =
+                            self.get_platform(support_id)
                     {
+                        let support = PlatformView {
+                            id: support_id,
+                            transform: support_transform,
+                            platform: support_platform,
+                        };
                         min_x = min_x.max(
                             support.platform.min_x(support.transform)
                                 + npc.runtime_config.half_extents[0]
@@ -1280,10 +1285,10 @@ impl World {
         let previous_top = previous[1] + npc.runtime_config.half_extents[1];
         let previous_left = previous[0] - npc.runtime_config.half_extents[0];
         let previous_right = previous[0] + npc.runtime_config.half_extents[0];
-        let platforms: Vec<PlatformView> = self
-            .iter_platforms()
-            .filter(|view| self.address_of(view.id) == self.address_of(id))
-            .collect();
+        let Some(address) = self.address_of(id) else {
+            return;
+        };
+        let platforms = self.take_platform_scratch(address);
 
         let _ = recover_solid_penetration(&mut transform, npc, platforms.iter().copied());
         if npc.grounded {
@@ -1325,6 +1330,7 @@ impl World {
                 npc.last_contact = crate::footnote::ContactEvent::Landed { platform };
             }
         }
+        self.return_platform_scratch(platforms);
         let _ = self.set_transform(id, npc.entity_transform_from_collision(transform));
     }
 

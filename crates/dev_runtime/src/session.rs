@@ -99,6 +99,9 @@ pub struct HubSession<B: ProcessBackend, H: HealthSource> {
     /// Administrator password held only so Hub logs can redact it. Cleared when the
     /// Create or Reset operation ends. Never written to the local configuration file.
     database_admin_secret: Option<String>,
+    /// Per-launch DEV_ADMIN secret for the server this Hub started (ADR-0085).
+    /// Regenerated on every server start; `None` until the first start.
+    dev_admin_token: Option<purgatory_common::DevAdminToken>,
 }
 
 pub(crate) struct BuildSlot {
@@ -168,6 +171,9 @@ pub struct HubSnapshot {
     pub database_status: String,
     pub database_detail: String,
     pub database_busy: bool,
+    /// Token for the DEV_ADMIN plane of the server this Hub launched. `None`
+    /// for an adopted server, whose token the Hub never saw. `Debug` redacts it.
+    pub dev_admin_token: Option<purgatory_common::DevAdminToken>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -292,6 +298,7 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             validation: None,
             load: None,
             server_launch: ServerLaunchOptions::default(),
+            dev_admin_token: None,
             validation_restart_after_stop: false,
             load_restart_after_stop: false,
             server_log,
@@ -561,6 +568,7 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             database_status: self.database_status.clone(),
             database_detail: self.redact_secrets(&self.database_detail),
             database_busy: self.database_pid.is_some() || self.database_shutdown_deadline.is_some(),
+            dev_admin_token: self.dev_admin_token.clone(),
         }
     }
 
@@ -745,7 +753,7 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
                 }
                 self.release_adopted_server_for_phase78_gate();
             }
-            self.tracked = None;
+            self.clear_tracked_server();
             self.set_state(ServerState::Stopped, None);
             self.reset_health();
             self.clear_job();
@@ -767,7 +775,7 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             self.backend.kill_tree(d.pid);
         }
         if killed == 0 && !was_building {
-            self.tracked = None;
+            self.clear_tracked_server();
             self.set_state(ServerState::Stopped, None);
             self.reset_health();
             self.clear_job();
@@ -1258,19 +1266,32 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             return CommandOutcome::Ignored;
         }
         let py = find_in_path("python").or_else(|| find_in_path("py"));
+        // macOS/Linux ship `python3`; on Windows `python3` is often a Store stub.
+        #[cfg(not(windows))]
+        let py = py.or_else(|| find_in_path("python3"));
         let Some(py) = py else {
             self.log_hub("Python not found on PATH for analyzer");
             return CommandOutcome::Ignored;
         };
-        let cmd = format!(
-            "\"{}\" \"{}\" \"{}\" & echo. & echo Analyzer finished. & pause",
-            py.display(),
-            analyzer.display(),
-            dir.display()
+        #[cfg(windows)]
+        let (program, args) = {
+            let cmd = format!(
+                "\"{}\" \"{}\" \"{}\" & echo. & echo Analyzer finished. & pause",
+                py.display(),
+                analyzer.display(),
+                dir.display()
+            );
+            (PathBuf::from("cmd.exe"), vec!["/k".to_string(), cmd])
+        };
+        #[cfg(not(windows))]
+        let (program, args) = logged_unix_command(
+            &self.paths.dev_log_dir().join("analyze.log"),
+            &py,
+            &[analyzer.as_path(), dir.as_path()],
         );
         let spec = SpawnSpec {
-            program: PathBuf::from("cmd.exe"),
-            args: vec!["/k".to_string(), cmd],
+            program,
+            args,
             cwd: self.paths.root.clone(),
             env: self.child_env(),
             env_remove: inherited_database_keys(),
@@ -1557,12 +1578,18 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
         }
         let gate = self.paths.check_script();
         if !gate.is_file() {
-            self.log_hub("scripts/check.ps1 missing");
+            self.log_hub(&format!(
+                "scripts/{} missing",
+                gate.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("check script")
+            ));
             return CommandOutcome::Ignored;
         }
-        let spec = SpawnSpec {
-            program: PathBuf::from("powershell.exe"),
-            args: vec![
+        #[cfg(windows)]
+        let (program, args) = (
+            PathBuf::from("powershell.exe"),
+            vec![
                 "-NoProfile".to_string(),
                 "-ExecutionPolicy".to_string(),
                 "Bypass".to_string(),
@@ -1570,6 +1597,18 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
                 "-File".to_string(),
                 gate.display().to_string(),
             ],
+        );
+        // No console window to show on macOS/Linux: run check.sh with its
+        // output captured in the same log the Logs tab and pipeline read.
+        #[cfg(not(windows))]
+        let (program, args) = logged_unix_command(
+            &self.paths.dev_log_dir().join("quality-gate.log"),
+            std::path::Path::new("bash"),
+            &[gate.as_path()],
+        );
+        let spec = SpawnSpec {
+            program,
+            args,
             cwd: self.paths.root.clone(),
             env: self.child_env(),
             env_remove: inherited_database_keys(),
@@ -1673,8 +1712,16 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             return CommandOutcome::Ignored;
         }
         // Exit with the script (no -NoExit) so Hub can clear ladder isolation when the gate ends.
+        // The gate is a PowerShell script: Windows PowerShell on Windows,
+        // PowerShell 7 (`pwsh`) elsewhere. A missing `pwsh` surfaces as the
+        // "failed to start" log line below.
+        let powershell = if cfg!(windows) {
+            "powershell.exe"
+        } else {
+            "pwsh"
+        };
         let spec = SpawnSpec {
-            program: PathBuf::from("powershell.exe"),
+            program: PathBuf::from(powershell),
             args: vec![
                 "-NoProfile".to_string(),
                 "-ExecutionPolicy".to_string(),
@@ -1735,8 +1782,15 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
         }
     }
 
+    /// Forgets the tracked server and the DEV_ADMIN token that belonged to it.
+    fn clear_tracked_server(&mut self) {
+        self.tracked = None;
+        self.dev_admin_token = None;
+    }
+
     fn release_adopted_server_for_phase78_gate(&mut self) {
         self.stop_probe();
+        self.dev_admin_token = None;
         if let Some(t) = self.tracked.take() {
             self.backend.detach(t.pid);
             self.log_hub(&format!(
@@ -1829,6 +1883,7 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
         for d in servers {
             self.backend.kill_tree(d.pid);
         }
+        self.dev_admin_token = None;
         if let Some(t) = self.tracked.take() {
             self.backend.kill_tree(t.pid);
         }
@@ -2024,6 +2079,12 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             "PURGATORY_SHUTDOWN_FILE".to_string(),
             shutdown.to_string_lossy().replace('\\', "/"),
         ));
+        if let Some(token) = &self.dev_admin_token {
+            env.push((
+                purgatory_common::DEV_ADMIN_TOKEN_ENV.to_string(),
+                token.as_str().to_string(),
+            ));
+        }
         env
     }
 
@@ -2554,6 +2615,7 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             self.set_state(ServerState::Starting, None);
             return;
         }
+        self.dev_admin_token = Some(purgatory_common::DevAdminToken::generate());
         let spec = SpawnSpec {
             program: exe.clone(),
             args: Vec::new(),
@@ -2590,6 +2652,7 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
                 self.log_hub(&format!("Starting server (debug) EXE={}", exe.display()));
             }
             Err(e) => {
+                self.dev_admin_token = None;
                 self.set_state(
                     ServerState::Failed,
                     Some(&format!("server executable failed to start: {e}")),
@@ -2787,7 +2850,7 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
 
         if self.state == ServerState::Stopping {
             if !alive {
-                self.tracked = None;
+                self.clear_tracked_server();
                 self.seen_alive = false;
                 self.set_state(ServerState::Stopped, None);
                 self.reset_health();
@@ -2828,7 +2891,7 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
                 self.set_state(ServerState::Stopped, None);
                 self.reset_health();
             }
-            self.tracked = None;
+            self.clear_tracked_server();
             self.seen_alive = false;
             if self.validation_is_active() {
                 self.finish_validation(
@@ -3051,6 +3114,8 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
     }
 
     fn adopt_server(&mut self, found: crate::process::DiscoveredProcess, _now: Instant) {
+        // An adopted server was not started by this Hub, so no token is known.
+        self.dev_admin_token = None;
         self.tracked = Some(TrackedProcess {
             pid: found.pid,
             origin: ProcessOrigin::Adopted,
@@ -3214,10 +3279,34 @@ fn open_explorer(path: &std::path::Path) {
     {
         let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(path).spawn();
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         let _ = std::process::Command::new("xdg-open").arg(path).spawn();
     }
+}
+
+/// `sh -c` wrapper that runs `program args...` with stdout and stderr
+/// truncated into `log`, for Hub-launched jobs that have no console window on
+/// macOS/Linux.
+#[cfg(not(windows))]
+fn logged_unix_command(
+    log: &std::path::Path,
+    program: &std::path::Path,
+    args: &[&std::path::Path],
+) -> (PathBuf, Vec<String>) {
+    let mut sh_args = vec![
+        "-c".to_string(),
+        r#"log="$1"; shift; exec "$@" >"$log" 2>&1"#.to_string(),
+        "sh".to_string(),
+        log.display().to_string(),
+        program.display().to_string(),
+    ];
+    sh_args.extend(args.iter().map(|arg| arg.display().to_string()));
+    (PathBuf::from("sh"), sh_args)
 }
 
 fn exe_appears_locked(path: &std::path::Path) -> bool {
@@ -3733,6 +3822,68 @@ PURGATORY_DATABASE_ADMIN_USER=postgres
                 .as_deref()
                 .is_some_and(|s| s.contains("exited unexpectedly"))
         );
+    }
+
+    #[test]
+    fn dev_admin_token_reaches_the_server_env_and_is_forgotten_on_exit() {
+        let mut backend = FakeProcessBackend::new();
+        backend.probe_exit = Some(0);
+        let (mut session, now) = harness("dev-admin-token", backend, FakeHealthSource::none());
+        drive_to_ready(&mut session, now);
+        let server = captured(&session, "purgatory-server", false);
+        let in_env: Vec<String> = server
+            .1
+            .iter()
+            .filter(|(key, _)| key == purgatory_common::DEV_ADMIN_TOKEN_ENV)
+            .map(|(_, value)| value.clone())
+            .collect();
+        assert_eq!(in_env.len(), 1, "exactly one token variable");
+        let passed = in_env[0].as_str();
+        assert!(passed.len() >= purgatory_common::DEV_ADMIN_MIN_TOKEN_BYTES);
+        let held = session.snapshot(now).dev_admin_token.expect("token held");
+        assert_eq!(held.as_str(), passed, "Hub holds the token it passed");
+        assert!(
+            !session.activity.view_lines().join("\n").contains(passed),
+            "token must not reach the Hub log"
+        );
+
+        let pid = session.tracked.as_ref().unwrap().pid;
+        session.backend.alive.remove(&pid);
+        session.run_lifecycle(now + LIFECYCLE_IDLE);
+        assert_eq!(session.state, ServerState::Failed);
+        assert!(
+            session.snapshot(now).dev_admin_token.is_none(),
+            "an exited server's token must be forgotten"
+        );
+    }
+
+    #[test]
+    fn dev_admin_token_is_replaced_on_restart() {
+        let mut backend = FakeProcessBackend::new();
+        backend.probe_exit = Some(0);
+        let (mut session, now) = harness("dev-admin-restart", backend, FakeHealthSource::none());
+        let now = drive_to_ready(&mut session, now);
+        let first = session
+            .snapshot(now)
+            .dev_admin_token
+            .expect("first token")
+            .as_str()
+            .to_owned();
+        session.command(HubCommand::Stop, now);
+        let pid = session.tracked.as_ref().map(|t| t.pid);
+        if let Some(pid) = pid {
+            session.backend.alive.remove(&pid);
+        }
+        session.run_lifecycle(now + LIFECYCLE_IDLE);
+        assert!(session.snapshot(now).dev_admin_token.is_none());
+        let now = drive_to_ready(&mut session, now + LIFECYCLE_IDLE);
+        let second = session
+            .snapshot(now)
+            .dev_admin_token
+            .expect("second token")
+            .as_str()
+            .to_owned();
+        assert_ne!(first, second);
     }
 
     #[test]
@@ -4577,10 +4728,10 @@ PURGATORY_DATABASE_ADMIN_USER=postgres
     #[test]
     fn quality_gate_spawns_visible() {
         let (mut session, now) = harness("qg", FakeProcessBackend::new(), FakeHealthSource::none());
-        // Create fake check.ps1
-        let scripts = session.paths.root.join("scripts");
-        fs::create_dir_all(&scripts).unwrap();
-        fs::write(scripts.join("check.ps1"), "echo ok\n").unwrap();
+        // Create the platform's fake gate script (check.ps1 / check.sh).
+        let gate = session.paths.check_script();
+        fs::create_dir_all(gate.parent().unwrap()).unwrap();
+        fs::write(&gate, "echo ok\n").unwrap();
         assert_eq!(
             session.command(HubCommand::QualityGate, now),
             CommandOutcome::Accepted
@@ -4590,7 +4741,7 @@ PURGATORY_DATABASE_ADMIN_USER=postgres
                 .backend
                 .spawn_log
                 .iter()
-                .any(|s| s.contains("visible") && s.contains("check.ps1"))
+                .any(|s| s.contains("visible") && s.contains("check."))
         );
     }
 

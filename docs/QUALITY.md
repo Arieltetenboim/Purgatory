@@ -5,8 +5,8 @@ This document is the concise repository-level policy for quality, ownership, tes
 ## Quality gates
 
 - Windows canonical gate: `./scripts/check.ps1`.
-- Linux / macOS canonical gate: `./scripts/check.sh`.
-- CI runs the canonical gate and is a safety net, not a replacement for proportional local validation. A separate Quality Gate job runs the ignored PostgreSQL 12A tests against a disposable `postgres:18` service. That job does not replace `./scripts/check.sh`.
+- Linux / macOS canonical gate: `./scripts/check.sh`. Both scripts run the same 15 steps in the same order (see the scripts; they are the source of truth; `apps/dev_hub/src/ui/gate_pipeline.rs` lists the same step ids). Developer Hub runs `check.ps1` on Windows and `check.sh` elsewhere.
+- CI (`.github/workflows/quality.yml`, on pushes and pull requests to `master` and `DEV`, plus manual `workflow_dispatch`) runs the canonical gate in one matrix job on `ubuntu-latest`, `macos-latest` and `windows-latest` (`check.sh`, or `check.ps1` on Windows), with read-only `contents` permission, a concurrency group that cancels superseded runs, and job timeouts. Only the Ubuntu leg blocks; the macOS and Windows legs are `continue-on-error` until each has been proven green. CI is a safety net, not a replacement for proportional local validation. A separate Quality Gate job runs the ignored PostgreSQL 12A/12B/12C and server-startup tests against a disposable `postgres:18` service. That job does not replace `./scripts/check.sh`.
 - Every meaningful code change should pass the smallest relevant test first, then the affected crate/package tests.
 - Run the full repository quality gate when justified by scope and before important integration/push.
 - Warnings, formatting failures, test failures, content-validation failures, and compilation failures are not GREEN.

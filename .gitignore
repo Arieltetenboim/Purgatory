@@ -46,3 +46,8 @@ lcov.info
 /secrets/
 
 # Do not ignore Cargo.lock — this application workspace commits it.
+
+# Phase 2 (ADR-0079/0080): auth signing keys and TLS material made for local runs.
+/config/local/auth/
+/config/local/tls/
+*.key

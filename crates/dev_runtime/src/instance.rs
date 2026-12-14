@@ -53,6 +53,19 @@ mod tests {
         let second = WorkspaceLock::acquire(&paths);
         assert!(second.is_err(), "second Hub must be refused");
         drop(first);
-        WorkspaceLock::acquire(&paths).expect("lock released after drop");
+        // Other tests in this process spawn children. A child forked while
+        // `first` was open holds the flock until its exec closes the
+        // descriptor, so the release can lag the drop by a moment (seen on
+        // macOS). Retry briefly instead of failing on that window.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match WorkspaceLock::acquire(&paths) {
+                Ok(_) => break,
+                Err(err) if std::time::Instant::now() >= deadline => {
+                    panic!("lock released after drop: {err}")
+                }
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+        }
     }
 }

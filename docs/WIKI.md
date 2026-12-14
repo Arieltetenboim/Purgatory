@@ -43,11 +43,11 @@ Core direction:
 | `tools/mob_lab` | monster/drop authoring |
 | `tools/item_lab` | item metadata/presentation/icon authoring |
 
-## Current state — 2026-10-03
+## Current state
 
-- Version: `0.12.A`
-- Phase marker: `12.12C`
-- Protocol: v34
+- Version: see root `VERSION` ([VERSIONING.md](VERSIONING.md))
+- Phase marker: see root `PHASE` (`12.12C` at time of writing)
+- Protocol: see [PROTOCOL.md](PROTOCOL.md#version) (v37 at time of writing)
 - 12A PostgreSQL foundation: accepted
 - 12B save/load lifecycle: accepted
 - 12C durable gameplay commands: accepted

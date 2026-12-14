@@ -9,6 +9,7 @@ description = "Authoritative simulation core. Must not depend on windowing or GP
 
 [dependencies]
 purgatory-common = { path = "../common" }
+rustc-hash = { workspace = true }
 
 [lints]
 workspace = true

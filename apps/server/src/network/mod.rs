@@ -10,7 +10,9 @@
 //! Every remote peer remains untrusted after QUIC connect and Hello/Welcome.
 
 mod abuse;
+mod auth;
 mod cert;
+mod channel;
 mod config;
 mod connection_lifecycle;
 mod cooldown_continuity;
@@ -34,6 +36,7 @@ mod session;
 mod snapshot;
 mod stats;
 mod tick_domains;
+mod tick_histogram;
 
 pub use config::ServerEndpointConfig;
 
@@ -63,9 +66,27 @@ pub(crate) struct IncomingDispatch {
     /// False after this process loses its channel generation. New gameplay
     /// admission stops. File mode leaves this true.
     pub channel_live: Arc<AtomicBool>,
+    /// Account service public keys. `None` refuses every session token.
+    pub auth_keys: Option<Arc<purgatory_auth_token::VerifyingKeys>>,
+    /// World Director ticket keys. `None` refuses every channel ticket.
+    pub ticket_keys: Option<Arc<purgatory_auth_token::VerifyingKeys>>,
+    /// This process's channel identity and Director link (ADR-0081).
+    pub channel: Arc<channel::ChannelRuntime>,
 }
 
 pub(crate) fn dispatch_incoming(incoming: quinn::Incoming, ctx: IncomingDispatch) {
+    // ADR-0080: prove the source address before it can hold an admission
+    // slot. The client repeats its Initial with the Retry token; that second
+    // attempt is validated.
+    if ctx.abuse.require_address_validation && !incoming.remote_address_validated() {
+        if incoming.may_retry() {
+            ctx.stats.address_retries.fetch_add(1, Ordering::Relaxed);
+            let _ = incoming.retry();
+        } else {
+            incoming.ignore();
+        }
+        return;
+    }
     let limiter = ctx.limiter.clone();
     let inflight = ctx.inflight.clone();
     let Ok(permit) = limiter.try_acquire_owned() else {
@@ -94,10 +115,36 @@ pub fn run_blocking(config: ServerEndpointConfig) -> Result<(), String> {
     runtime.block_on(run(config))
 }
 
+#[cfg(feature = "dev-login")]
+fn announce_dev_login(config: &ServerEndpointConfig) {
+    if config.abuse.allow_dev_login {
+        eprintln!(
+            "PURGATORY WARNING: development logins are enabled (dev-login feature); a shipping build uses --no-default-features"
+        );
+    }
+}
+
+#[cfg(not(feature = "dev-login"))]
+fn announce_dev_login(_config: &ServerEndpointConfig) {}
+
 pub(crate) fn install_crypto_provider() -> Result<(), String> {
     // Err means a provider is already installed; that is fine for tests.
     let _ = rustls::crypto::ring::default_provider().install_default();
     Ok(())
+}
+
+/// Entropy for `World::with_item_mint_epoch`: wall clock mixed with the process
+/// id. Lives here (composition root) because the simulation crate must not
+/// read the clock. Durable non-reuse across restarts comes from the reserved
+/// id ranges, not from this epoch.
+fn item_mint_epoch() -> u32 {
+    let nanos = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(duration) => duration.as_nanos(),
+        Err(_) => 1,
+    };
+    let mixed = nanos ^ (u128::from(std::process::id()) << 32);
+    let folded = (mixed as u64) ^ ((mixed >> 64) as u64);
+    ((folded & 0xffff_ffff) as u32).max(1)
 }
 
 fn spawn_id_replenish(
@@ -171,6 +218,42 @@ fn spawn_durable_commits(
 }
 
 async fn run(config: ServerEndpointConfig) -> Result<(), String> {
+    let auth_keys = auth::keys_from_env()?;
+    match &auth_keys {
+        Some(keys) => println!(
+            "PURGATORY auth session tokens accepted keys={} audience={}",
+            keys.len(),
+            keys.audience()
+        ),
+        None => {
+            println!("PURGATORY auth PURGATORY_AUTH_PUBLIC_KEYS unset; session tokens are refused")
+        }
+    }
+    let ticket_keys = auth::ticket_keys_from_env()?;
+    let channel = Arc::new(channel::ChannelRuntime::from_env(config.bind)?);
+    println!(
+        "PURGATORY channel id={} name={:?} public_addr={} director={} tickets={}",
+        channel.id,
+        channel.name,
+        channel.public_addr,
+        if channel.director.is_some() {
+            "configured"
+        } else {
+            "none"
+        },
+        if ticket_keys.is_some() {
+            "accepted"
+        } else {
+            "refused"
+        }
+    );
+    announce_dev_login(&config);
+    if auth_keys.is_none() && !config.abuse.allow_dev_login {
+        return Err(
+            "no way to log in: set PURGATORY_AUTH_PUBLIC_KEYS (this build has no development login)"
+                .into(),
+        );
+    }
     let bound = endpoint::bind(&config)?;
     let persist = persist::PersistenceHandle::spawn_from_env().await?;
     println!("network listening on {}", bound.local_addr());
@@ -184,12 +267,28 @@ async fn run(config: ServerEndpointConfig) -> Result<(), String> {
 
     let (gameplay_tx, mut life_rx, mut input_rx) =
         gameplay::gameplay_channels(config.lifecycle_cap, config.input_cap);
-    if let Err(err) = dev_admin::spawn(gameplay_tx.clone(), bound.sessions.clone()) {
-        eprintln!("DEV_ADMIN unavailable: {err}");
+    // Phase 0 (ADR-0085): the admin plane exists only in `dev-admin` builds.
+    // `cfg!` keeps the handler type-checked in both builds without dead code.
+    if cfg!(feature = "dev-admin") {
+        if let Err(err) = dev_admin::spawn(gameplay_tx.clone(), bound.sessions.clone()) {
+            eprintln!("DEV_ADMIN unavailable: {err}");
+        }
+    } else {
+        println!("DEV_ADMIN not built (feature dev-admin is off)");
     }
     let channel_live = Arc::new(AtomicBool::new(true));
-    let held_channel = claim_startup_channel(&persist, &channel_live).await?;
+    let held_channel =
+        claim_startup_channel(&persist, &channel_live, i64::from(channel.id)).await?;
     let (stop_channel_tx, stop_channel_rx) = tokio::sync::watch::channel(false);
+    if let Some((_, generation, _)) = &held_channel {
+        channel.set_generation(*generation);
+        let _ = channel::spawn_heartbeat(
+            channel.clone(),
+            bound.sessions.clone(),
+            channel_live.clone(),
+            stop_channel_rx.clone(),
+        );
+    }
     let mut owner = gameplay::GameplayOwner::new();
     if let Some((channel_id, generation, deadline)) = held_channel {
         owner.set_channel_deadline(Some(deadline));
@@ -211,7 +310,6 @@ async fn run(config: ServerEndpointConfig) -> Result<(), String> {
     let pressure = Arc::new(network_pressure::NetworkPressureBook::new());
     let lifecycle = Arc::new(connection_lifecycle::ConnectionLifecycleBook::new());
     owner.set_pressure(pressure.clone());
-    let input_cap = config.input_cap;
 
     spawn_metrics_export(
         config.metrics_port,
@@ -237,7 +335,7 @@ async fn run(config: ServerEndpointConfig) -> Result<(), String> {
         println!("PURGATORY capacity artifacts dir={}", dir.display());
     }
     let outer_period = Duration::from_millis(8);
-    let (shutdown_file_tx, mut shutdown_file_rx) = tokio::sync::watch::channel(false);
+    let (shutdown_file_tx, shutdown_file_rx) = tokio::sync::watch::channel(false);
     if let Some(path) = std::env::var_os("PURGATORY_SHUTDOWN_FILE") {
         let path = std::path::PathBuf::from(path);
         tokio::spawn(async move {
@@ -250,6 +348,10 @@ async fn run(config: ServerEndpointConfig) -> Result<(), String> {
             }
         });
     }
+    // Created and pinned once, outside the loop: a request that arrives while
+    // the loop body runs a tick stays latched until the next `select!`.
+    let shutdown = wait_for_shutdown(shutdown_file_rx, tokio::signal::ctrl_c());
+    tokio::pin!(shutdown);
 
     loop {
         tokio::select! {
@@ -272,6 +374,9 @@ async fn run(config: ServerEndpointConfig) -> Result<(), String> {
                         lifecycle: lifecycle.clone(),
                         pressure: pressure.clone(),
                         channel_live: channel_live.clone(),
+                        auth_keys: auth_keys.clone(),
+                        ticket_keys: ticket_keys.clone(),
+                        channel: channel.clone(),
                     },
                 );
             }
@@ -286,7 +391,7 @@ async fn run(config: ServerEndpointConfig) -> Result<(), String> {
                 owner.drain(&mut life_rx, &mut input_rx);
                 spawn_id_replenish(&mut owner, &persist, &gameplay_tx);
                 spawn_durable_commits(&mut owner, &persist, &gameplay_tx);
-                let input_depth = input_cap.saturating_sub(input_rx.capacity()) as u64;
+                let input_depth = owner.input_depth_at_drain();
                 bound.stats.input_queue_current.store(input_depth, Ordering::Relaxed);
                 bound.stats.input_queue_max.fetch_max(input_depth, Ordering::Relaxed);
 
@@ -316,18 +421,15 @@ async fn run(config: ServerEndpointConfig) -> Result<(), String> {
                     samples.push(work, lateness);
                     domain.total = work;
                     domain.finalize(purgatory_common::capacity_detail_enabled());
-                    domains.push(domain);
-                    domains.note_interest_locality(owner.world_interest_locality());
-                    domains.note_replication_fanout(owner.replication_fanout_snapshot());
-                    domains.note_gameplay_workload(gameplay_workload_from_runtime(
-                        owner.runtime_stats(),
-                    ));
+                    // Artifact-only snapshots copy and sort rings: build them
+                    // only on the tick that hands a batch to the writer.
+                    domains.push_with(domain, |d| note_domain_snapshots(d, &owner));
                     // Drain between ticks so long snapshot work does not starve
                     // awaiting producers on the input handoff.
                     owner.drain(&mut life_rx, &mut input_rx);
                     spawn_id_replenish(&mut owner, &persist, &gameplay_tx);
                     spawn_durable_commits(&mut owner, &persist, &gameplay_tx);
-                    let depth = input_cap.saturating_sub(input_rx.capacity()) as u64;
+                    let depth = owner.input_depth_at_drain();
                     bound.stats.input_queue_current.store(depth, Ordering::Relaxed);
                     bound.stats.input_queue_max.fetch_max(depth, Ordering::Relaxed);
                 }
@@ -339,25 +441,9 @@ async fn run(config: ServerEndpointConfig) -> Result<(), String> {
 
                 mirror_owner_stats(&bound.stats, &owner);
             }
-            _ = tokio::signal::ctrl_c() => {
-                println!("PURGATORY server shutting down");
-                finish_shutdown(
-                    &bound,
-                    &mut owner,
-                    &mut domains,
-                    &stop_channel_tx,
-                    &persist,
-                    config.persistence_shutdown_timeout,
-                    held_channel.as_ref().map(|(id, generation, _)| (*id, *generation)),
-                )
-                .await;
-                break;
-            }
-            result = shutdown_file_rx.changed(), if !*shutdown_file_rx.borrow() => {
-                if result.is_err() || !*shutdown_file_rx.borrow() {
-                    continue;
-                }
-                println!("PURGATORY server shutting down");
+            cause = &mut shutdown => {
+                println!("PURGATORY server shutting down cause={}", cause.as_str());
+                println!("PURGATORY channel stats id={} {}", channel.id, channel.summary());
                 finish_shutdown(
                     &bound,
                     &mut owner,
@@ -373,6 +459,49 @@ async fn run(config: ServerEndpointConfig) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// What asked the server to stop.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ShutdownCause {
+    Signal,
+    File,
+}
+
+impl ShutdownCause {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Signal => "signal",
+            Self::File => "file",
+        }
+    }
+}
+
+/// Resolves once on Ctrl-C or once the shutdown-file watcher sets its flag.
+///
+/// The caller creates this future once and pins it outside its `select!`
+/// loop. Before, the loop built a fresh `ctrl_c()` future each iteration (a
+/// SIGINT that arrived while a tick ran had no listener) and guarded the file
+/// arm with `if !*rx.borrow()` (a flag set while a tick ran disabled the arm
+/// for good). `wait_for` checks the current value first, so a flag that is
+/// already set resolves at once. A closed watch (no shutdown file configured)
+/// waits only for the signal.
+async fn wait_for_shutdown<S>(
+    mut file: tokio::sync::watch::Receiver<bool>,
+    signal: S,
+) -> ShutdownCause
+where
+    S: std::future::Future,
+{
+    let file_flag = async move {
+        if file.wait_for(|stop| *stop).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        _ = signal => ShutdownCause::Signal,
+        () = file_flag => ShutdownCause::File,
+    }
 }
 
 async fn finish_shutdown(
@@ -399,7 +528,20 @@ async fn finish_shutdown(
             .summary(active, bound.inflight_tasks.load(Ordering::Relaxed), peak,)
     );
     owner.flush_persistent_snapshots();
+    note_domain_snapshots(domains, owner);
     domains.force_write();
+    let run = domains.run_tick_percentiles();
+    println!(
+        "PURGATORY tick histogram run ticks={} mean_ms={:.3} p50_ms={:.3} p95_ms={:.3} p99_ms={:.3} p999_ms={:.3} max_ms={:.3} artifact_batches_dropped={}",
+        run.count,
+        run.mean_ms,
+        run.p50_ms,
+        run.p95_ms,
+        run.p99_ms,
+        run.p999_ms,
+        run.max_ms,
+        domains.dropped_artifact_batches()
+    );
     let _ = stop_channel_tx.send(true);
     let status = persist.clone().shutdown(timeout, held_channel).await;
     match status {
@@ -441,6 +583,7 @@ async fn finish_shutdown(
 async fn claim_startup_channel(
     persist: &persist::PersistenceHandle,
     channel_live: &AtomicBool,
+    channel_id: i64,
 ) -> Result<Option<(i64, u64, lease_clock::LocalLeaseDeadline)>, String> {
     if purgatory_persistence::PostgresSettings::from_env()
         .map_err(|err| format!("postgresql settings: {err}"))?
@@ -450,7 +593,7 @@ async fn claim_startup_channel(
     }
     let sent = tokio::time::Instant::now();
     match persist
-        .claim_channel(0)
+        .claim_channel(channel_id)
         .await
         .map_err(|err| format!("channel claim: {err}"))?
     {
@@ -526,6 +669,12 @@ pub(crate) fn spawn_channel_renewal(
     });
 }
 
+fn note_domain_snapshots(domains: &mut TickDomainAccounting, owner: &gameplay::GameplayOwner) {
+    domains.note_interest_locality(owner.world_interest_locality());
+    domains.note_replication_fanout(owner.replication_fanout_snapshot());
+    domains.note_gameplay_workload(gameplay_workload_from_runtime(owner.runtime_stats()));
+}
+
 fn gameplay_workload_from_runtime(
     rt: purgatory_simulation::RuntimeStats,
 ) -> purgatory_common::GameplayWorkloadSnapshot {
@@ -593,6 +742,12 @@ fn mirror_owner_stats(stats: &stats::ServerNetStats, owner: &gameplay::GameplayO
     stats
         .snapshot_build_time_max_micros
         .store(owner.snapshot_build_time_max_us, Ordering::Relaxed);
+    stats
+        .interact_results_dropped
+        .store(owner.interact_results_dropped(), Ordering::Relaxed);
+    stats
+        .oneshots_dropped
+        .store(owner.oneshots_dropped(), Ordering::Relaxed);
     stats.aoi_enters.store(owner.aoi_enters, Ordering::Relaxed);
     stats.aoi_leaves.store(owner.aoi_leaves, Ordering::Relaxed);
     stats
@@ -712,3 +867,82 @@ fn mirror_owner_stats(stats: &stats::ServerNetStats, owner: &gameplay::GameplayO
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod shutdown_tests {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::Poll;
+
+    use super::{ShutdownCause, wait_for_shutdown};
+
+    /// Poll once without waiting, as one pass of the server's `select!` does.
+    async fn poll_once<F: Future + ?Sized>(fut: Pin<&mut F>) -> Option<F::Output> {
+        let mut fut = fut;
+        std::future::poll_fn(|cx| match fut.as_mut().poll(cx) {
+            Poll::Ready(value) => Poll::Ready(Some(value)),
+            Poll::Pending => Poll::Ready(None),
+        })
+        .await
+    }
+
+    /// The race the old loop lost: the file watcher sets the flag while the
+    /// loop body runs a tick, so nothing is polling the shutdown arm.
+    #[tokio::test]
+    async fn a_file_flag_set_between_polls_is_not_missed() {
+        let (file, rx) = tokio::sync::watch::channel(false);
+        let shutdown = wait_for_shutdown(rx, std::future::pending::<()>());
+        tokio::pin!(shutdown);
+        assert!(poll_once(shutdown.as_mut()).await.is_none());
+        file.send(true).unwrap();
+        assert_eq!(
+            poll_once(shutdown.as_mut()).await,
+            Some(ShutdownCause::File)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_flag_already_set_resolves_on_the_first_poll() {
+        let (_file, rx) = tokio::sync::watch::channel(true);
+        let shutdown = wait_for_shutdown(rx, std::future::pending::<()>());
+        tokio::pin!(shutdown);
+        assert_eq!(
+            poll_once(shutdown.as_mut()).await,
+            Some(ShutdownCause::File)
+        );
+    }
+
+    /// A signal that fires while nobody polls is kept by the one pinned
+    /// future (the old loop made a new `ctrl_c()` each pass and lost it).
+    #[tokio::test]
+    async fn a_signal_between_polls_is_latched() {
+        let (_file, rx) = tokio::sync::watch::channel(false);
+        let (fire, signal) = tokio::sync::oneshot::channel::<()>();
+        let shutdown = wait_for_shutdown(rx, signal);
+        tokio::pin!(shutdown);
+        assert!(poll_once(shutdown.as_mut()).await.is_none());
+        fire.send(()).unwrap();
+        assert_eq!(
+            poll_once(shutdown.as_mut()).await,
+            Some(ShutdownCause::Signal)
+        );
+    }
+
+    /// No shutdown file configured: the watch sender is gone, and only the
+    /// signal stops the server (a closed watch must not read as a request).
+    #[tokio::test]
+    async fn without_a_shutdown_file_only_the_signal_stops_the_server() {
+        let (file, rx) = tokio::sync::watch::channel(false);
+        drop(file);
+        let (fire, signal) = tokio::sync::oneshot::channel::<()>();
+        let shutdown = wait_for_shutdown(rx, signal);
+        tokio::pin!(shutdown);
+        assert!(poll_once(shutdown.as_mut()).await.is_none());
+        assert!(poll_once(shutdown.as_mut()).await.is_none());
+        fire.send(()).unwrap();
+        assert_eq!(
+            poll_once(shutdown.as_mut()).await,
+            Some(ShutdownCause::Signal)
+        );
+    }
+}

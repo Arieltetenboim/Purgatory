@@ -33,8 +33,9 @@ pub use content_catalog::{
     allocated_id_for_label, label_for_allocated_id, weapon_basic_attack,
 };
 pub use dev_admin::{
-    DEFAULT_DEV_ADMIN_PORT, DEV_ADMIN_MAX_LINE_BYTES, DEV_ADMIN_PORT_ENV, DevAdminContentEntry,
-    DevAdminMapEntry, DevAdminPlayer, DevAdminRequest, DevAdminResponse, DevAdminSnapshot,
+    DEFAULT_DEV_ADMIN_PORT, DEV_ADMIN_MAX_LINE_BYTES, DEV_ADMIN_MIN_TOKEN_BYTES,
+    DEV_ADMIN_PORT_ENV, DEV_ADMIN_TOKEN_ENV, DevAdminAuth, DevAdminContentEntry, DevAdminMapEntry,
+    DevAdminPlayer, DevAdminRequest, DevAdminResponse, DevAdminSnapshot, DevAdminToken,
 };
 pub use identity::{
     AuthoredIdError, CHARACTER_NAME_MAX_LEN, CHARACTER_NAME_MIN_LEN, CONTENT_ABILITY_END,

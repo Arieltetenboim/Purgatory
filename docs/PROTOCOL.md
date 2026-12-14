@@ -1,9 +1,9 @@
 # Protocol
 
-Current protocol version is **36**. The historical phase summary below
+Current protocol version is **38** (`PROTOCOL_VERSION` in `crates/protocol/src/version.rs`; see [Version](#version) below). This document is the single source for the current wire version; other docs link here. The historical phase summary below
 retains its original version references.
 
-Phase 5.2 adds **authoritative gameplay replication**. Protocol version is **15**. The client sends per-tick `InputCommand` values identified by `(input_epoch, sequence)`. Phase 5.3 is client-only remote interpolation. Phase 5.4 is client-only local prediction. Phase 5.5 adds acknowledgement, continuation debt, late-collapse compaction, and local restore+replay. Phase 5.6 adds a **development-only** network impairment lab (delay/stall/HOL on the existing reliable streams). Phase 5.7 adds off-protocol localhost load metrics and raises the mechanical entity decode bound to 256. Phase 6.0 adds runtime/replication **contracts**; 6A composition; **6B** adds reliable interaction control envelopes and optional `ReplicatedKind::Interactable`; **6C** adds observer `WorldAddress`, `ReplicatedKind::Portal`, and `PortalActivate`. **6D** replaces full `WorldSnapshot` on the gameplay uni stream with `ReplicationFrame` (Enter/Update/Leave) and server interest-policy AOI, then adds DEV-only `DevSetChannel` (tag 17) so a Channel change is an authoritative `WorldAddress` boundary. **6E** adds DEV `Hello.dev_login` (temporary lookup identity) and `DisconnectReasonCode::AlreadyConnected`. Phase **6F** adds server-side runtime services without a protocol bump. Phase **7.2** adds `ReplicatedKind::Npc` (kind `4`) so visible Generics/NPCs Enter AOI on the wire (ADR-0054). Protocol **v12** adds equipment request envelopes and an optional equipment domain on Enter/Update. Protocol **v13** adds DEV presentation Attack/Hurt oneshot control envelopes (tags 22/23); Enter/Update snapshot layout is unchanged. Historical v1–v12 Hello/Welcome and earlier snapshot goldens stay frozen. Health on v8+ frames proves multi-domain deltas; 7.2 uses Health as a workload mutation domain. Phase **9A** locks ability authority (client requests ability id + targeting; server applies `AbilityEffect`) without adding wire tags. Phase **9B** executes `skill.basic.strike` in simulation only. Protocol **v15** adds ability activation envelopes (tags 25–27).
+Phase 5.2 adds **authoritative gameplay replication** (this summary runs through protocol v15; later versions are listed under Version). The client sends per-tick `InputCommand` values identified by `(input_epoch, sequence)`. Phase 5.3 is client-only remote interpolation. Phase 5.4 is client-only local prediction. Phase 5.5 adds acknowledgement, continuation debt, late-collapse compaction, and local restore+replay. Phase 5.6 adds a **development-only** network impairment lab (delay/stall/HOL on the existing reliable streams). Phase 5.7 adds off-protocol localhost load metrics and raises the mechanical entity decode bound to 256. Phase 6.0 adds runtime/replication **contracts**; 6A composition; **6B** adds reliable interaction control envelopes and optional `ReplicatedKind::Interactable`; **6C** adds observer `WorldAddress`, `ReplicatedKind::Portal`, and `PortalActivate`. **6D** replaces full `WorldSnapshot` on the gameplay uni stream with `ReplicationFrame` (Enter/Update/Leave) and server interest-policy AOI, then adds DEV-only `DevSetChannel` (tag 17) so a Channel change is an authoritative `WorldAddress` boundary. **6E** adds DEV `Hello.dev_login` (temporary lookup identity) and `DisconnectReasonCode::AlreadyConnected`. Phase **6F** adds server-side runtime services without a protocol bump. Phase **7.2** adds `ReplicatedKind::Npc` (kind `4`) so visible Generics/NPCs Enter AOI on the wire (ADR-0054). Protocol **v12** adds equipment request envelopes and an optional equipment domain on Enter/Update. Protocol **v13** adds DEV presentation Attack/Hurt oneshot control envelopes (tags 22/23); Enter/Update snapshot layout is unchanged. Historical v1–v12 Hello/Welcome and earlier snapshot goldens stay frozen. Health on v8+ frames proves multi-domain deltas; 7.2 uses Health as a workload mutation domain. Phase **9A** locks ability authority (client requests ability id + targeting; server applies `AbilityEffect`) without adding wire tags. Phase **9B** executes `skill.basic.strike` in simulation only. Protocol **v15** adds ability activation envelopes (tags 25–27).
 
 ## Trust boundary
 
@@ -40,13 +40,17 @@ Permanent invariants:
 
 ## Version
 
-`PROTOCOL_VERSION: u32 = 35` in `purgatory-protocol`. Independent from crate / game release version (`0.1.0`).
+`PROTOCOL_VERSION: u32 = 38` in `purgatory-protocol`. Independent from crate / game release version (`0.1.0`).
+
+Protocol v37 (ADR-0081, ADR-0083) adds the player channel change. A channel is one server process (1-based id, 1..=99); the in-process `DevSetChannel` stays a development tool and the client no longer sends it. Client `ChangeChannel` (tag `50`, `u32` LE channel) asks the current channel to move the entered character. The server answers either `TransferTo` (tag `51`: `u32` LE channel, bounded string address `host:port`, bounded string TLS server name, `u16` LE ticket length 1..=1024, ASCII ticket) and then closes the connection, or `ChangeChannelRejected` (tag `52`, one byte: `1` cooldown, `2` same channel, `3` unknown channel, `4` channel down, `5` channel full, `6` busy (dead, in a dialogue, in a private instance, or a durable action still pending after 5 s), `7` Director unavailable, `8` storage failure, `9` unavailable); after a refusal the player stays where they are. `HelloCredential` kind `3` is a channel ticket (same length rules as a session token), accepted only in a v37 Hello: the client opens a new connection to the `TransferTo` address, sends the ticket, gets `FrontendSessionReady`, and enters the same character at once; the server admits the ticket only for its own channel and that character, once. New `DisconnectReasonCode` `TransferFailed` (10): the move could not finish (the lease was lost during the change, or the client could not enter on the target within 10 s); the player logs in again and finds the character at the snapshot saved before the move. `Debug` output never prints a ticket. The server refuses a change for 5 s after entering a channel and after each attempt (`cooldown`).
+
+Protocol v36 (ADR-0079, ADR-0080) replaces `Hello.dev_login` with `Hello.credential`, a `HelloCredential`. On the wire it is one kind byte then the value: kind `1` is a session token (u16 little-endian length, 1..=1024 bytes, ASCII) issued by `apps/auth`; kind `2` is a development login (the bounded string used before). A token is rejected in a Hello below v36; older Hellos still decode as development logins so the version check can reject them. The server verifies the token's Ed25519 signature with `PURGATORY_AUTH_PUBLIC_KEYS` and that its `aud` claim is the server's deployment id (`PURGATORY_DEPLOYMENT_ID`), then admits its token id once (account and session live, no replay). The `aud` claim (added by the Phase 2 review fixes) is inside the token, which `Hello` carries as opaque bytes, so it did not change the wire format or the protocol version. A development login is accepted only by servers built with the `dev-login` feature, and never for a name that is an account. New `DisconnectReasonCode`s: `Unauthenticated` (8; detail is a short code such as `expired`, `replayed`, `bad_signature`, `wrong_audience`, `session_inactive`, `development login is disabled`) and `PreGameTimeout` (9; no character entered within 180 s of `FrontendSessionReady`). `Debug` output never prints a token.
 
 Protocol v35 adds semantic `RespawnRecovery` to server `PresentationOneShot` kind (`4`). Post-respawn recovery duration remains simulation-owned via `until_tick`; no bones or clip timing on the wire.
 
 Protocol v34 adds `DisconnectReasonCode::UnknownUser` (discriminant 7). The server sends it when a development username is not in `dev_users`, before `FrontendSessionReady`. `CharacterCreateRejection::Unregistered` (discriminant 5) is the same fence on character creation. The username is a development allowlist, not authentication. The reserved login `dev.probe` is a readiness probe (`client_build` prefix `purgatory-probe`) and is not a playable account.
 
-v26 is an intentional incompatible bump: v1–v25 peers are rejected with `DisconnectReasonCode::VersionMismatch`. Mismatches are never accepted silently. Hello is decoded **version-first**: an older Hello still decodes, then fails version check.
+The server and client accept exactly `PROTOCOL_VERSION`; every other `protocol_version` (older or newer) is rejected with `DisconnectReasonCode::VersionMismatch`. Mismatches are never accepted silently. Hello is decoded **version-first**: an older Hello still decodes, then fails version check.
 
 Client Hello includes `protocol_version`. The server rejects mismatches with `DisconnectReasonCode::VersionMismatch`.
 
@@ -416,9 +420,9 @@ Peer disappearance without a close frame is detected via the explicit `IDLE_TIME
 | TransportLost | cleanup + frontend `Connection lost` |
 | VersionMismatch | Rejected, retryable=false |
 | MalformedMessage | reject/close; server stays up; healthy peers unaffected |
-| UnexpectedMessage | reject/close (known message in illegal lifecycle state) |
+| UnexpectedMessage | reject/close (known message in illegal lifecycle state). A Dev* control message to a server built without its `dev-commands` feature is refused without an answer and does not close the connection (ADR-0085) |
 | ServerShutdown | controlled close code when possible; frontend `Server shutting down` |
-| AlreadyConnected | reject new session; existing Character session stays; frontend `Already connected` |
+| AlreadyConnected | reject new session; existing Character session stays; frontend `Already connected`. Exception: a same-process reconnect that supersedes the old session sends `Disconnect(AlreadyConnected, "superseded")` to the old connection and lets the new one in (`PHASE_12B_LIFECYCLE.md`) |
 | ClientRequestedDisconnect | clean close + frontend `Disconnected` (not a failure) |
 | LocalShutdown | local teardown; not a failure; no "connection lost" |
 | InternalNetworkError | log + local teardown + frontend `Connection lost` |
@@ -585,14 +589,14 @@ The client tags control events with local ConnectionAttemptId and reliably deliv
 `purgatory-load --probe` now checks pre-game readiness. Gameplay scenarios explicitly report that selected-character entry is deferred; they must not be used as gameplay load gates in R5B.
 
 
-## R5C / protocol v36: explicit selected-character entry and production channel transfer
+## Integrated protocol v38: explicit selected-character entry and production channel transfer
 
 The same reliable control stream accepts `EnterCharacter { character_id, channel }`
 (tag 48, 64-bit little-endian CharacterId plus little-endian `u32` runtime
 channel). The session's validated DevLogin owns the lookup: entry verifies the
 existing roster and loads/defaults exactly that character; it never allocates an
 identity or implicitly selects slot zero. The requested channel is validated
-authoritatively against `0..=DEV_CHANNEL_MAX` before gameplay admission. Restore
+against `0..=DEV_CHANNEL_MAX` on standalone servers. Director-managed servers admit their own channel ID or zero (current endpoint). Restore
 intent remains authored map/point data; runtime channel stays a placement choice
 for the live session and is not written back as durable restore identity.
 
@@ -603,14 +607,7 @@ uses the existing Welcome and enables normal replication on that connection.
 Occupancy teardown is owned only after successful entry and is disarmed after
 normal detach, with the existing Drop fallback for interrupted tasks.
 
-`ChangeChannel { channel: u32 }` (tag 50) is the production same-map runtime
-transfer request. It reuses the authoritative `WorldAddress` relocation path
-instead of the DEV-only overlay command. The server validates the requested
-channel, preserves map and instance, clears old observer interest, bumps the
-replication epoch, closes any world-bound interaction session with
-`AddressChanged`, and keeps the existing transition input barrier and readiness
-reveal contract. `ChannelChangeRejected` (tag 51, one-byte reason) returns
-InvalidSelection (1), Busy (2), or GameplayFailure (3) without ending the session.
+In v38, tag 50 requests a channel. Standalone servers use in-process relocation including channel zero. Director-managed servers require one-based destinations and send a transfer ticket (51) after committing the source snapshot and moving the lease. Both modes send ChangeChannelRejected (52) on refusal. Phase 13 preview tag 51 must never be interpreted as a refusal here. Earlier clients must reconnect using a matching build.
 
 The client sends entry once after its 0.30-second FadeOut. Welcome emits the existing
 GameplayReady, but the overlay stays black until applied local-player replication,

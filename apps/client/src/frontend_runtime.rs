@@ -948,6 +948,7 @@ mod pregame_tests {
                 connection_id: purgatory_protocol::ConnectionId::from_raw(9),
                 roster: roster(count),
             },
+            channel: None,
         };
         assert!(life.apply(ready(a, 0)));
         assert_eq!(life.view().state, ConnectionState::Connected);

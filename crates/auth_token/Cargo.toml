@@ -1,0 +1,18 @@
+[package]
+name = "purgatory-auth-token"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Ed25519-signed session tokens shared by the auth service and channel servers (ADR-0079)."
+
+[dependencies]
+purgatory-common = { path = "../common" }
+base64 = { workspace = true }
+ring = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

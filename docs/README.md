@@ -28,6 +28,7 @@ Do not treat every old Phase report as a statement about current `master`.
 9. [`PHASE_12_POSTGRESQL_CONTINUITY_CONTRACT.md`](PHASE_12_POSTGRESQL_CONTINUITY_CONTRACT.md) and [`PHASE_12_FINAL_CLOSEOUT.md`](PHASE_12_FINAL_CLOSEOUT.md) — accepted continuity foundation and deferred verification.
 9a. [`PHASE_13_ENTRY.md`](PHASE_13_ENTRY.md) — official active phase scope, evidence and acceptance boundary.
 10. [`WIKI.md`](WIKI.md) — compact orientation only; it deliberately does not replace the sources above.
+11. [`MMO_OVERHAUL_PROGRESS.md`](MMO_OVERHAUL_PROGRESS.md) — MMO overhaul on `feat/mmo-overhaul`: phase status, gate results, open questions. The plan it follows is [`PURGATORY_MMO_OVERHAUL_PLAN.md`](PURGATORY_MMO_OVERHAUL_PLAN.md) (dated status note at the top; the text below it is the 2026-12-11 plan) and the review behind it is [`PURGATORY_REVIEW_2026-12-11.md`](PURGATORY_REVIEW_2026-12-11.md); both are dated reference documents.
 
 An **ADR (Architecture Decision Record)** records an important architectural decision and its rationale.
 

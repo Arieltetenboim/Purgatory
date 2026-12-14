@@ -80,6 +80,21 @@ Or:
 
 If an older NPC Lab server is still occupying port 8765, stop its terminal/server first and launch again.
 
+macOS / Linux (the Developer Hub runs the same command; `run.ps1` starts `server_n6.py`):
+
+```bash
+python3 tools/npc_lab/server_n6.py --root . --port 8765 --open
+```
+
+## HTTP guard
+
+The server is a localhost tool that writes repository content without authentication, so every request is checked (`tools/lab_http_guard.py`, shared by Mob Lab, Item Lab and NPC Lab):
+
+- The `Host` header must be `127.0.0.1:<port>` or `localhost:<port>` (DNS-rebinding guard); anything else gets 403.
+- A `POST` (or other state-changing method) must send `Content-Type: application/json` (415 otherwise). If it carries an `Origin` header, that must be this server's own origin (`http://127.0.0.1:<port>` or `http://localhost:<port>`); a cross-origin request gets 403.
+- A JSON request body must have a `Content-Length` between 1 byte and 4 MiB.
+- `--host` defaults to `127.0.0.1`. A non-loopback `--host` is refused at startup unless `--allow-remote` is also passed. `--allow-remote` turns off the Host/Origin checks; the JSON content-type and body-size rules still apply. Do not use it on a network you do not trust.
+
 ## Tests
 
 ```powershell

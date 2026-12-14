@@ -7,7 +7,7 @@
 | `DEV` | Active development line. Always the newest integrated work. Feature and fix branches start from `DEV` and merge back into `DEV`. |
 | `master` (PROD) | Latest stable production checkpoint. Advanced only by merging from `DEV` when the owner accepts a stable cut. |
 
-Until the first deliberate stable cut, `master` tracks `DEV` at the same tip.
+`master` trails `DEV` between stable cuts, so do not assume the two tips match.
 
 Do not develop on `master`. Do not treat `DEVELOPMENT` as a live line; that old checkpoint name is retired in favor of `DEV` / `master`.
 

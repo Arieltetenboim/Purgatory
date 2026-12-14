@@ -1,5 +1,7 @@
 # PURGATORY — First Playable Slice
 
+> **Superseded in part.** The canonical design for the Welcome opening area is [`WELCOME_AREA_ARC.md`](WELCOME_AREA_ARC.md), which supersedes earlier interpretations of the area and its arc. Where this brief and `WELCOME_AREA_ARC.md` differ, follow `WELCOME_AREA_ARC.md`. The body below is kept as the original working brief and is not rewritten.
+
 ## Status
 
 **Working design brief.**

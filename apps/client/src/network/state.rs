@@ -82,10 +82,40 @@ pub enum NetworkCommand {
     },
     Connect {
         attempt_id: ConnectionAttemptId,
-        dev_login: String,
+        login: LoginRequest,
     },
     Disconnect,
     Shutdown,
+}
+
+/// How a Connect proves who the player is (ADR-0079).
+#[derive(Clone, Eq, PartialEq)]
+pub enum LoginRequest {
+    /// Development login (servers built with `dev-login` only).
+    Dev(String),
+    /// Sign in to the account service, optionally registering first, then
+    /// enter the first listed channel with the session token.
+    Account {
+        username: String,
+        password: String,
+        register: bool,
+    },
+}
+
+impl std::fmt::Debug for LoginRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Dev(login) => f.debug_tuple("Dev").field(login).finish(),
+            Self::Account {
+                username, register, ..
+            } => f
+                .debug_struct("Account")
+                .field("username", username)
+                .field("password", &"<redacted>")
+                .field("register", register)
+                .finish(),
+        }
+    }
 }
 
 /// Semantic events consumed by presentation. No Quinn types.
@@ -95,13 +125,13 @@ pub enum NetworkEvent {
         attempt_id: ConnectionAttemptId,
         reason: purgatory_protocol::CharacterEnterRejection,
     },
-    ChannelChangeRejected {
-        attempt_id: ConnectionAttemptId,
-        reason: purgatory_protocol::ChannelChangeRejectReason,
-    },
     FrontendSessionReady {
         attempt_id: ConnectionAttemptId,
         ready: purgatory_protocol::FrontendSessionReady,
+        /// Channel id of the connect target, when the login named one
+        /// (an account login's channel list); `None` for a development
+        /// login to a configured address.
+        channel: Option<u32>,
     },
     CharacterCreateResult {
         attempt_id: ConnectionAttemptId,
@@ -122,6 +152,8 @@ pub enum NetworkEvent {
         connection_id: ConnectionId,
         protocol_version: u32,
         server_tick_rate: u32,
+        /// Channel id of the connect target, when known.
+        channel: Option<u32>,
     },
     Rejected {
         attempt_id: ConnectionAttemptId,
@@ -171,6 +203,24 @@ pub enum NetworkEvent {
         attempt_id: ConnectionAttemptId,
         event: purgatory_protocol::ServerAbilityGrants,
     },
+    /// The server moved this character's lease to `channel` (protocol v37):
+    /// the runtime is reconnecting there with the ticket. Gameplay state of
+    /// the old channel is gone; UI state stays.
+    ChannelTransferStarted {
+        attempt_id: ConnectionAttemptId,
+        channel: u32,
+    },
+    /// The target channel admitted the ticket and entered the character.
+    ChannelChanged {
+        attempt_id: ConnectionAttemptId,
+        channel: u32,
+        connection_id: ConnectionId,
+    },
+    /// The server refused a channel change; the character stays.
+    ChannelChangeRejected {
+        attempt_id: ConnectionAttemptId,
+        reason: purgatory_protocol::ChangeChannelRejection,
+    },
 }
 
 impl NetworkEvent {
@@ -179,7 +229,6 @@ impl NetworkEvent {
         match *self {
             Self::FrontendSessionReady { attempt_id, .. }
             | Self::CharacterEnterRejected { attempt_id, .. }
-            | Self::ChannelChangeRejected { attempt_id, .. }
             | Self::CharacterCreateResult { attempt_id, .. }
             | Self::GameplayReady { attempt_id }
             | Self::Connecting { attempt_id }
@@ -196,7 +245,10 @@ impl NetworkEvent {
             | Self::Inventory { attempt_id, .. }
             | Self::PresentationOneShot { attempt_id, .. }
             | Self::Ability { attempt_id, .. }
-            | Self::AbilityGrants { attempt_id, .. } => attempt_id,
+            | Self::AbilityGrants { attempt_id, .. }
+            | Self::ChannelTransferStarted { attempt_id, .. }
+            | Self::ChannelChanged { attempt_id, .. }
+            | Self::ChannelChangeRejected { attempt_id, .. } => attempt_id,
         }
     }
 
@@ -239,6 +291,11 @@ pub struct NetworkView {
     pub inventory_failure_label: Option<String>,
     /// Owner-private authoritative ability grants. Empty until the baseline arrives.
     pub ability_grants: Vec<purgatory_common::ContentId>,
+    /// Channel of the current session, when known: the connect target's
+    /// channel (account login) or the channel a change arrived on.
+    pub channel: Option<u32>,
+    /// Set while the runtime reconnects to another channel.
+    pub transferring_to: Option<u32>,
     next_attempt: u64,
 }
 
@@ -267,6 +324,8 @@ impl NetworkView {
             last_equipment_result: None,
             inventory_failure_label: None,
             ability_grants: Vec::new(),
+            channel: None,
+            transferring_to: None,
             next_attempt: 0,
         }
     }
@@ -370,21 +429,27 @@ impl NetworkView {
         self.last_equipment_result = None;
         self.inventory_failure_label = None;
         self.ability_grants.clear();
+        self.channel = None;
+        self.transferring_to = None;
     }
 
     pub fn apply_trusted(&mut self, event: NetworkEvent) {
         match event {
-            NetworkEvent::FrontendSessionReady { attempt_id, ready } => {
+            NetworkEvent::FrontendSessionReady {
+                attempt_id,
+                ready,
+                channel,
+            } => {
                 self.apply_trusted(NetworkEvent::Connected {
                     attempt_id,
                     connection_id: ready.connection_id,
                     protocol_version: purgatory_protocol::PROTOCOL_VERSION,
                     server_tick_rate: 0,
+                    channel,
                 });
                 self.server_tick_rate = None;
             }
             NetworkEvent::CharacterEnterRejected { .. }
-            | NetworkEvent::ChannelChangeRejected { .. }
             | NetworkEvent::CharacterCreateResult { .. }
             | NetworkEvent::GameplayReady { .. } => {}
             NetworkEvent::Connecting { attempt_id } => {
@@ -405,10 +470,11 @@ impl NetworkView {
                 connection_id,
                 protocol_version,
                 server_tick_rate,
-                ..
+                channel,
             } => {
                 self.state = ConnectionState::Connected;
                 self.connection_id = Some(connection_id);
+                self.channel = channel;
                 self.protocol_version = Some(protocol_version);
                 self.server_tick_rate = Some(server_tick_rate);
                 self.connected_since = Some(Instant::now());
@@ -533,6 +599,30 @@ impl NetworkView {
             NetworkEvent::Ability { .. } => {}
             NetworkEvent::AbilityGrants { event, .. } => {
                 self.ability_grants = event.abilities;
+                self.messages_rx = self.messages_rx.saturating_add(1);
+            }
+            NetworkEvent::ChannelTransferStarted { channel, .. } => {
+                // The old channel's owner state is gone; the target sends
+                // its own baselines after entry.
+                self.transferring_to = Some(channel);
+                self.inventory.clear();
+                self.ability_grants.clear();
+                self.rtt = None;
+                self.rtt_stats.reset();
+                self.counters.lifecycle_events = self.counters.lifecycle_events.saturating_add(1);
+            }
+            NetworkEvent::ChannelChanged {
+                channel,
+                connection_id,
+                ..
+            } => {
+                self.transferring_to = None;
+                self.channel = Some(channel);
+                self.connection_id = Some(connection_id);
+                self.connected_since = Some(Instant::now());
+                self.counters.lifecycle_events = self.counters.lifecycle_events.saturating_add(1);
+            }
+            NetworkEvent::ChannelChangeRejected { .. } => {
                 self.messages_rx = self.messages_rx.saturating_add(1);
             }
         }

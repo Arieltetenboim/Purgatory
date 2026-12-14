@@ -3,11 +3,19 @@
 //! Lives on the sim thread. Writes JSON artifacts when
 //! `PURGATORY_CAPACITY_ARTIFACT_DIR` is set. Domain timings are file artifacts;
 //! they do not belong on the UDP `PURGSTAT` datagram.
+//!
+//! Phase 1 (review M5): the tick thread only builds and serializes the
+//! snapshots once a second; a dedicated `purgatory-artifacts` thread does the
+//! file writes. Every tick also goes into a whole-run [`TickHistogram`], so
+//! `tick_histogram.json` reports a real p99 instead of the window's
+//! second-largest sample.
 
+use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -24,6 +32,10 @@ use super::network_pressure::NetworkPressureBook;
 use super::replication::WRITER_QUEUE_CAP;
 use super::session::SessionTable;
 use super::stats::ServerNetStats;
+use super::tick_histogram::{
+    TICK_HISTOGRAM_RELATIVE_PRECISION, TICK_HISTOGRAM_SCHEMA, TickHistogram, TickHistogramArtifact,
+    TickHistogramInterval,
+};
 
 const RING_CAP: usize = TICK_DOMAIN_WINDOW_SAMPLES as usize;
 const WRITE_INTERVAL: Duration = Duration::from_secs(1);
@@ -100,13 +112,118 @@ impl TickDomainSample {
     }
 }
 
+/// One artifact file update, already serialized on the tick thread.
+enum ArtifactWrite {
+    Replace(PathBuf, Vec<u8>),
+    Append(PathBuf, Vec<u8>),
+}
+
+struct ArtifactBatch {
+    writes: Vec<ArtifactWrite>,
+    /// Signalled after the batch is on disk (shutdown flush).
+    done: Option<std::sync::mpsc::Sender<()>>,
+}
+
+/// Batches waiting for the writer thread. A slow disk drops a whole second's
+/// batch (counted) rather than block the tick.
+const ARTIFACT_QUEUE_CAP: usize = 4;
+/// How long the shutdown flush waits for the writer thread, in total.
+const ARTIFACT_FLUSH_WAIT: Duration = Duration::from_secs(5);
+/// Retry period while the shutdown flush waits for a queue slot.
+const ARTIFACT_FLUSH_POLL: Duration = Duration::from_millis(10);
+
+/// Off-tick-thread artifact writer (Phase 1, review M5).
+#[derive(Debug)]
+struct ArtifactWriter {
+    tx: SyncSender<ArtifactBatch>,
+    dropped_batches: u64,
+}
+
+impl std::fmt::Debug for ArtifactBatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ArtifactBatch")
+            .field("writes", &self.writes.len())
+            .finish()
+    }
+}
+
+impl ArtifactWriter {
+    fn spawn() -> Option<Self> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(ARTIFACT_QUEUE_CAP);
+        std::thread::Builder::new()
+            .name("purgatory-artifacts".into())
+            .spawn(move || run_artifact_writer(&rx))
+            .ok()?;
+        Some(Self {
+            tx,
+            dropped_batches: 0,
+        })
+    }
+
+    /// Queue a batch without waiting. Returns false when it was dropped.
+    fn submit(&mut self, writes: Vec<ArtifactWrite>) -> bool {
+        match self.tx.try_send(ArtifactBatch { writes, done: None }) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
+                self.dropped_batches = self.dropped_batches.saturating_add(1);
+                false
+            }
+        }
+    }
+
+    /// Queue a batch and wait until it and everything before it is written,
+    /// for at most `limit` in total. Shutdown only. A writer stuck on a slow
+    /// disk keeps its queue full, so queueing uses `try_send` against the same
+    /// deadline instead of a blocking `send`. Returns false when the batch was
+    /// not queued (counted as dropped) or not confirmed in time.
+    fn submit_and_wait(&mut self, writes: Vec<ArtifactWrite>, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        let (done, wait) = std::sync::mpsc::channel();
+        let mut batch = ArtifactBatch {
+            writes,
+            done: Some(done),
+        };
+        loop {
+            match self.tx.try_send(batch) {
+                Ok(()) => break,
+                Err(TrySendError::Full(back)) if Instant::now() < deadline => {
+                    batch = back;
+                    std::thread::sleep(ARTIFACT_FLUSH_POLL);
+                }
+                Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
+                    self.dropped_batches = self.dropped_batches.saturating_add(1);
+                    return false;
+                }
+            }
+        }
+        wait.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .is_ok()
+    }
+}
+
+fn run_artifact_writer(rx: &Receiver<ArtifactBatch>) {
+    while let Ok(batch) = rx.recv() {
+        for write in batch.writes {
+            let _ = match write {
+                ArtifactWrite::Replace(path, body) => {
+                    fs::write(&path, body).map_err(|e| e.to_string())
+                }
+                ArtifactWrite::Append(path, line) => append_line(&path, &line),
+            };
+        }
+        if let Some(done) = batch.done {
+            let _ = done.send(());
+        }
+    }
+}
+
 fn us(d: Duration) -> u64 {
     u64::try_from(d.as_micros()).unwrap_or(u64::MAX)
 }
 
 #[derive(Debug)]
 pub struct TickDomainAccounting {
-    ring: Vec<TickDomainSample>,
+    ring: VecDeque<TickDomainSample>,
     cap: usize,
     tick_count: u64,
     tick_overrun_count: u64,
@@ -132,6 +249,13 @@ pub struct TickDomainAccounting {
     pressure: Option<Arc<NetworkPressureBook>>,
     lifecycle: Option<Arc<ConnectionLifecycleBook>>,
     sessions: Option<Arc<Mutex<SessionTable>>>,
+    /// Every tick of the run (Phase 1, B10/M5).
+    run_histogram: TickHistogram,
+    /// Ticks since the last artifact write.
+    interval_histogram: TickHistogram,
+    writer: Option<ArtifactWriter>,
+    /// The one process-resource sample taken per artifact write.
+    last_resources: Option<purgatory_common::ProcessResources>,
 }
 
 impl Default for TickDomainAccounting {
@@ -160,7 +284,7 @@ impl TickDomainAccounting {
             .unwrap_or_else(purgatory_common::logical_cpu_count)
             .max(1);
         Self {
-            ring: Vec::with_capacity(RING_CAP),
+            ring: VecDeque::with_capacity(RING_CAP),
             cap: RING_CAP,
             tick_count: 0,
             tick_overrun_count: 0,
@@ -195,6 +319,10 @@ impl TickDomainAccounting {
             pressure: None,
             lifecycle: None,
             sessions: None,
+            run_histogram: TickHistogram::new(),
+            interval_histogram: TickHistogram::new(),
+            writer: None,
+            last_resources: res,
         }
     }
 
@@ -232,7 +360,17 @@ impl TickDomainAccounting {
         self.tick_overrun_count = self.tick_overrun_count.saturating_add(1);
     }
 
+    #[cfg(test)]
     pub fn push(&mut self, sample: TickDomainSample) {
+        self.push_with(sample, |_| {});
+    }
+
+    /// Like [`Self::push`], but runs `refresh` first on a tick that writes
+    /// artifacts. The artifact-only snapshots (interest locality, fan-out,
+    /// workload) copy and sort rings, so they are built only when a batch is
+    /// about to be handed to the writer, not on every tick. (Ported from the
+    /// review-fix branch, 2f29271.)
+    pub fn push_with(&mut self, sample: TickDomainSample, refresh: impl FnOnce(&mut Self)) {
         self.tick_count = self.tick_count.saturating_add(1);
         let budget = Duration::from_nanos(CAPACITY_TICK_BUDGET_NS);
         if sample.total > budget {
@@ -244,29 +382,54 @@ impl TickDomainAccounting {
         if sample.accounting_error {
             self.accounting_error_ticks = self.accounting_error_ticks.saturating_add(1);
         }
+        let total_us = us(sample.total);
+        self.run_histogram.record(total_us);
+        self.interval_histogram.record(total_us);
         if self.ring.len() >= self.cap {
-            self.ring.remove(0);
+            self.ring.pop_front();
         }
-        self.ring.push(sample);
-        self.maybe_write(false);
+        self.ring.push_back(sample);
+        // One clock read decides both the refresh and the write, so a batch
+        // is never written with snapshots from an earlier interval.
+        if self.write_due(Instant::now()) {
+            refresh(self);
+            self.write_now(false);
+        }
+    }
+
+    /// Whole-run tick percentiles (every tick since start).
+    #[must_use]
+    pub fn run_tick_percentiles(&self) -> super::tick_histogram::TickPercentilesMs {
+        self.run_histogram.percentiles()
+    }
+
+    /// Artifact batches dropped because the writer thread fell behind.
+    #[must_use]
+    pub fn dropped_artifact_batches(&self) -> u64 {
+        self.writer.as_ref().map_or(0, |w| w.dropped_batches)
     }
 
     pub fn force_write(&mut self) {
-        self.maybe_write(true);
+        self.write_now(true);
     }
 
-    fn maybe_write(&mut self, force: bool) {
+    /// Whether an artifact write is due at `now` (an artifact directory is
+    /// set and the write interval has passed).
+    fn write_due(&self, now: Instant) -> bool {
+        self.artifact_dir.is_some()
+            && self
+                .last_write
+                .is_none_or(|t| now.saturating_duration_since(t) >= WRITE_INTERVAL)
+    }
+
+    /// Builds and hands one artifact batch to the writer now. Callers decide
+    /// whether a write is due ([`Self::write_due`]) or forced (shutdown);
+    /// `force` also waits for the writer to finish the batch.
+    fn write_now(&mut self, force: bool) {
         let Some(dir) = self.artifact_dir.clone() else {
             return;
         };
         let now = Instant::now();
-        if !force
-            && self
-                .last_write
-                .is_some_and(|t| now.saturating_duration_since(t) < WRITE_INTERVAL)
-        {
-            return;
-        }
         self.last_write = Some(now);
         self.refresh_resources();
         let domains = self.snapshot_domains();
@@ -284,41 +447,82 @@ impl TickDomainAccounting {
             .map(|p| p.snapshot(domains.wall_secs, connected));
         let life = self.lifecycle.as_ref().map(|b| b.snapshot());
         let live = self.snapshot_live(&domains, &resources, net.as_ref(), connected);
-        let _ = write_json(&dir.join("tick_domains.json"), &domains);
-        let _ = write_json(&dir.join("process_resources.json"), &resources);
-        let _ = write_json(&dir.join("aoi_locality.json"), &self.last_interest_locality);
-        let _ = write_json(
-            &dir.join("replication_fanout.json"),
-            &self.last_replication_fanout,
-        );
-        if let Some(net) = &net {
-            let _ = write_json(&dir.join("network_pressure.json"), net);
-            let _ = append_ndjson(&dir.join("network_pressure.ndjson"), net);
-        }
-        if let Some(life) = &life {
-            let _ = write_json(&dir.join("connection_lifecycle.json"), life);
-            let _ = append_ndjson(&dir.join("connection_lifecycle.ndjson"), life);
-        }
-        let _ = write_json(&dir.join("capacity_live.json"), &live);
         let mut workload = self.last_gameplay_workload.clone();
         workload.schema = GameplayWorkloadSnapshot::SCHEMA;
         workload.wall_secs = domains.wall_secs;
-        let _ = write_json(&dir.join("gameplay_workload.json"), &workload);
-        let _ = append_ndjson(&dir.join("tick_domains.ndjson"), &domains);
-        let _ = append_ndjson(&dir.join("gameplay_workload.ndjson"), &workload);
-        let _ = append_ndjson(&dir.join("process_resources.ndjson"), &resources);
-        let _ = append_ndjson(
-            &dir.join("aoi_locality.ndjson"),
-            &self.last_interest_locality,
-        );
-        let _ = append_ndjson(
-            &dir.join("replication_fanout.ndjson"),
-            &self.last_replication_fanout,
-        );
+        let histogram = TickHistogramArtifact {
+            schema: TICK_HISTOGRAM_SCHEMA,
+            wall_secs: domains.wall_secs,
+            unit: "us",
+            relative_precision: TICK_HISTOGRAM_RELATIVE_PRECISION,
+            run: self.run_histogram.percentiles(),
+            buckets: self.run_histogram.sparse_buckets(),
+            artifact_batches_dropped: self.dropped_artifact_batches(),
+        };
+        let interval = TickHistogramInterval {
+            schema: TICK_HISTOGRAM_SCHEMA,
+            wall_secs: domains.wall_secs,
+            interval: self.interval_histogram.percentiles(),
+            run: histogram.run,
+            buckets: self.interval_histogram.sparse_buckets(),
+            artifact_batches_dropped: histogram.artifact_batches_dropped,
+        };
+
+        let mut batch = ArtifactBatchBuilder::new(&dir);
+        batch.json("tick_domains.json", &domains);
+        batch.json("process_resources.json", &resources);
+        batch.json("aoi_locality.json", &self.last_interest_locality);
+        batch.json("replication_fanout.json", &self.last_replication_fanout);
+        if let Some(net) = &net {
+            batch.json("network_pressure.json", net);
+            batch.ndjson("network_pressure.ndjson", net);
+        }
+        if let Some(life) = &life {
+            batch.json("connection_lifecycle.json", life);
+            batch.ndjson("connection_lifecycle.ndjson", life);
+        }
+        batch.json("capacity_live.json", &live);
+        batch.json("gameplay_workload.json", &workload);
+        batch.json("tick_histogram.json", &histogram);
+        batch.ndjson("tick_histogram.ndjson", &interval);
+        batch.ndjson("tick_domains.ndjson", &domains);
+        batch.ndjson("gameplay_workload.ndjson", &workload);
+        batch.ndjson("process_resources.ndjson", &resources);
+        batch.ndjson("aoi_locality.ndjson", &self.last_interest_locality);
+        batch.ndjson("replication_fanout.ndjson", &self.last_replication_fanout);
+        let writes = batch.writes;
+
+        if self.writer.is_none() {
+            self.writer = ArtifactWriter::spawn();
+        }
+        let queued = match self.writer.as_mut() {
+            Some(writer) if force => writer.submit_and_wait(writes, ARTIFACT_FLUSH_WAIT),
+            Some(writer) => writer.submit(writes),
+            // No thread could be started: write inline rather than lose data.
+            None => {
+                for write in writes {
+                    let _ = match write {
+                        ArtifactWrite::Replace(path, body) => {
+                            fs::write(&path, body).map_err(|e| e.to_string())
+                        }
+                        ArtifactWrite::Append(path, line) => append_line(&path, &line),
+                    };
+                }
+                true
+            }
+        };
+        // Clear only once the interval line is on its way. A dropped batch
+        // keeps these ticks, and the next line reports both intervals.
+        if queued {
+            self.interval_histogram.clear();
+        }
     }
 
     fn refresh_resources(&mut self) {
-        let Some(res) = current_process_resources() else {
+        // One sample per write, reused by `snapshot_resources` (Phase 1, M5:
+        // this used to query the OS four times a second on the tick thread).
+        self.last_resources = current_process_resources();
+        let Some(res) = self.last_resources else {
             return;
         };
         self.mem_peak_bytes = self.mem_peak_bytes.max(res.memory.working_set_bytes);
@@ -473,9 +677,8 @@ impl TickDomainAccounting {
 
     #[must_use]
     pub fn snapshot_resources(&self) -> ProcessResourceSnapshot {
-        let ws = current_process_resources()
-            .map(|r| r.memory.working_set_bytes)
-            .unwrap_or(0);
+        let sample = self.last_resources;
+        let ws = sample.map(|r| r.memory.working_set_bytes).unwrap_or(0);
         let cpus = self.logical_cpus.max(1);
         let raw = self.last_cpu_util_pct;
         ProcessResourceSnapshot {
@@ -492,8 +695,8 @@ impl TickDomainAccounting {
             cpu_time_delta_secs: self.last_cpu_delta_secs,
             sample_interval_secs: self.last_cpu_interval_secs,
             working_set_delta_bytes: ws as i64 - self.mem_start_bytes as i64,
-            thread_count: current_process_resources().and_then(|r| r.thread_count),
-            handle_count: current_process_resources().and_then(|r| r.handle_count),
+            thread_count: sample.and_then(|r| r.thread_count),
+            handle_count: sample.and_then(|r| r.handle_count),
         }
     }
 
@@ -631,7 +834,7 @@ impl TickDomainAccounting {
 }
 
 fn percentile_field(
-    ring: &[TickDomainSample],
+    ring: &VecDeque<TickDomainSample>,
     pick: impl Fn(&TickDomainSample) -> Duration,
 ) -> DomainTimingMs {
     if ring.is_empty() {
@@ -662,20 +865,43 @@ fn micros_to_ms(v: u64) -> f64 {
     v as f64 / 1000.0
 }
 
-fn write_json<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), String> {
-    let body = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
-    fs::write(path, body).map_err(|e| e.to_string())
+/// Serializes artifact files on the tick thread into one writer batch.
+struct ArtifactBatchBuilder<'a> {
+    dir: &'a Path,
+    writes: Vec<ArtifactWrite>,
 }
 
-fn append_ndjson<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), String> {
-    let mut line = serde_json::to_vec(value).map_err(|e| e.to_string())?;
-    line.push(b'\n');
+impl<'a> ArtifactBatchBuilder<'a> {
+    fn new(dir: &'a Path) -> Self {
+        Self {
+            dir,
+            writes: Vec::with_capacity(20),
+        }
+    }
+
+    fn json<T: serde::Serialize>(&mut self, name: &str, value: &T) {
+        if let Ok(body) = serde_json::to_vec_pretty(value) {
+            self.writes
+                .push(ArtifactWrite::Replace(self.dir.join(name), body));
+        }
+    }
+
+    fn ndjson<T: serde::Serialize>(&mut self, name: &str, value: &T) {
+        if let Ok(mut line) = serde_json::to_vec(value) {
+            line.push(b'\n');
+            self.writes
+                .push(ArtifactWrite::Append(self.dir.join(name), line));
+        }
+    }
+}
+
+fn append_line(path: &Path, line: &[u8]) -> Result<(), String> {
     let mut f = OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
         .map_err(|e| e.to_string())?;
-    f.write_all(&line).map_err(|e| e.to_string())
+    f.write_all(line).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -747,5 +973,187 @@ mod tests {
         assert_eq!(snap.tick_total.sample_count, 10);
         assert!(snap.tick_total.p99_ms >= snap.tick_total.p50_ms);
         assert!(snap.spatial_aoi.max_ms >= snap.commands_input.max_ms);
+    }
+
+    #[test]
+    fn run_histogram_sees_every_tick_beyond_the_window() {
+        let mut acc = TickDomainAccounting::new();
+        // 1000 fast ticks and 20 slow ones: the 120-sample window forgets the
+        // slow ticks, the run histogram does not.
+        for _ in 0..20 {
+            acc.push(TickDomainSample {
+                total: Duration::from_millis(40),
+                ..TickDomainSample::default()
+            });
+        }
+        for _ in 0..1000 {
+            acc.push(TickDomainSample {
+                total: Duration::from_millis(2),
+                ..TickDomainSample::default()
+            });
+        }
+        let run = acc.run_tick_percentiles();
+        assert_eq!(run.count, 1020);
+        assert!((run.max_ms - 40.0).abs() < 1e-9);
+        assert!(
+            run.p99_ms > 39.0,
+            "20 of 1020 ticks are slow: p99 {}",
+            run.p99_ms
+        );
+        let window = acc.snapshot_domains();
+        assert!(window.tick_total.max_ms < 3.0, "window lost the slow ticks");
+    }
+
+    #[test]
+    fn artifacts_are_written_by_the_writer_thread() {
+        let dir = std::env::temp_dir().join(format!(
+            "purgatory-tick-artifacts-{}-{}",
+            std::process::id(),
+            std::thread::current()
+                .name()
+                .unwrap_or("t")
+                .replace("::", "_")
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut acc = TickDomainAccounting::new();
+        acc.artifact_dir = Some(dir.clone());
+        for _ in 0..5 {
+            acc.push(TickDomainSample {
+                total: Duration::from_millis(3),
+                ..TickDomainSample::default()
+            });
+        }
+        acc.force_write();
+        assert!(acc.writer.is_some(), "writes go through the writer thread");
+        assert_eq!(acc.dropped_artifact_batches(), 0);
+        let body = fs::read_to_string(dir.join("tick_histogram.json")).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json["run"]["count"], 5);
+        let lines = fs::read_to_string(dir.join("tick_histogram.ndjson")).unwrap();
+        assert!(lines.lines().count() >= 1);
+        assert!(dir.join("tick_domains.json").is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A writer whose queue never drains (the receiver is held, not read).
+    fn stuck_writer(cap: usize) -> (ArtifactWriter, Receiver<ArtifactBatch>) {
+        let (tx, rx) = std::sync::mpsc::sync_channel(cap);
+        (
+            ArtifactWriter {
+                tx,
+                dropped_batches: 0,
+            },
+            rx,
+        )
+    }
+
+    #[test]
+    fn shutdown_flush_gives_up_when_the_writer_queue_stays_full() {
+        let (mut writer, _rx) = stuck_writer(1);
+        assert!(writer.submit(Vec::new()), "fills the only slot");
+        let start = Instant::now();
+        assert!(!writer.submit_and_wait(Vec::new(), Duration::from_millis(50)));
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "bounded by the limit, not a blocking send"
+        );
+        assert_eq!(writer.dropped_batches, 1);
+    }
+
+    #[test]
+    fn shutdown_flush_waits_at_most_the_limit_for_confirmation() {
+        // Queued, but nobody writes it: the confirmation wait is bounded too.
+        let (mut writer, _rx) = stuck_writer(2);
+        let start = Instant::now();
+        assert!(!writer.submit_and_wait(Vec::new(), Duration::from_millis(50)));
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(writer.dropped_batches, 0, "it was queued, not dropped");
+    }
+
+    #[test]
+    fn snapshots_are_refreshed_only_on_the_tick_that_writes() {
+        // Review-fix branch (2f29271), ported at the merge.
+        let mut acc = TickDomainAccounting::new();
+        let mut refreshes = 0;
+        // No artifact directory: nothing is written, nothing is refreshed.
+        acc.artifact_dir = None;
+        acc.push_with(TickDomainSample::default(), |_| refreshes += 1);
+        assert_eq!(refreshes, 0);
+
+        acc.artifact_dir = Some(std::env::temp_dir().join("purgatory-tick-refresh-unused"));
+        let (writer, rx) = stuck_writer(4);
+        acc.writer = Some(writer);
+        for _ in 0..5 {
+            acc.push_with(TickDomainSample::default(), |_| refreshes += 1);
+        }
+        assert_eq!(
+            refreshes, 1,
+            "only the first push fell outside the interval"
+        );
+        assert!(rx.try_recv().is_ok(), "that push handed a batch over");
+        assert!(rx.try_recv().is_err(), "and only that one");
+
+        acc.last_write = None;
+        acc.push_with(TickDomainSample::default(), |_| refreshes += 1);
+        assert_eq!(refreshes, 2);
+        assert_eq!(acc.ring.len(), 7);
+    }
+
+    #[test]
+    fn a_dropped_batch_keeps_its_ticks_for_the_next_interval_line() {
+        let dir = std::env::temp_dir().join(format!(
+            "purgatory-tick-drop-{}-{}",
+            std::process::id(),
+            std::thread::current()
+                .name()
+                .unwrap_or("t")
+                .replace("::", "_")
+        ));
+        let mut acc = TickDomainAccounting::new();
+        acc.artifact_dir = Some(dir.clone());
+        let (mut writer, rx) = stuck_writer(1);
+        assert!(writer.submit(Vec::new()));
+        acc.writer = Some(writer);
+        // The first push writes (nothing written yet) and finds the queue
+        // full; the next five fall inside the write interval.
+        for _ in 0..6 {
+            acc.push(TickDomainSample {
+                total: Duration::from_millis(3),
+                ..TickDomainSample::default()
+            });
+        }
+        assert_eq!(acc.dropped_artifact_batches(), 1);
+        assert_eq!(acc.interval_histogram.percentiles().count, 6);
+
+        rx.recv().unwrap();
+        acc.last_write = None;
+        acc.push(TickDomainSample {
+            total: Duration::from_millis(3),
+            ..TickDomainSample::default()
+        });
+        assert_eq!(
+            acc.interval_histogram.percentiles().count,
+            0,
+            "cleared once queued"
+        );
+        let batch = rx.recv().unwrap();
+        let line = batch
+            .writes
+            .iter()
+            .find_map(|write| match write {
+                ArtifactWrite::Append(path, line) if path.ends_with("tick_histogram.ndjson") => {
+                    Some(line.clone())
+                }
+                _ => None,
+            })
+            .expect("interval line");
+        let json: serde_json::Value = serde_json::from_slice(&line).unwrap();
+        assert_eq!(
+            json["interval"]["count"], 7,
+            "the dropped interval rides along"
+        );
+        assert_eq!(json["artifact_batches_dropped"], 1);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

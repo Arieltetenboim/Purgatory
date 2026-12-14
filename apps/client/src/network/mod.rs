@@ -15,12 +15,14 @@
 //! One session task at a time on the `purgatory-net` thread. Extra Connect
 //! commands during a session are consumed and ignored (no parallel QUIC).
 
+mod auth_client;
 mod cert;
 mod config;
 mod diagnostics;
 mod failure;
 mod runtime;
 pub mod state;
+mod stream_reader;
 
 pub use config::ClientEndpointConfig;
 #[allow(unused_imports)] // DEV diagnostics / impairment UI; shipping keeps types available
@@ -32,4 +34,4 @@ pub use purgatory_common::impairment::{
 };
 pub use runtime::NetworkHandle;
 #[allow(unused_imports)] // NetworkSnapshot is for DEV diagnostics consumers
-pub use state::{NetworkCommand, NetworkSnapshot};
+pub use state::{LoginRequest, NetworkCommand, NetworkSnapshot};

@@ -17,7 +17,11 @@ use purgatory_persistence::{
     PersistenceService, PersistentCharacterSnapshot,
 };
 
+#[cfg(test)]
+type AccountsBody = Box<dyn FnOnce(&mut dyn purgatory_persistence::accounts::AccountStore) + Send>;
+
 enum PersistCmd {
+    KickPendingRetry,
     #[allow(dead_code)]
     LoadOwned {
         login: DevLogin,
@@ -47,9 +51,23 @@ enum PersistCmd {
         name: String,
         reply: tokio::sync::oneshot::Sender<purgatory_protocol::CreateCharacterResult>,
     },
-    UserRegistered {
+    /// A development login may enter: in `dev_users` and not an account.
+    DevLoginAllowed {
         login: DevLogin,
         reply: tokio::sync::oneshot::Sender<Result<bool, PersistError>>,
+    },
+    /// Channel admission of a verified session token (ADR-0079).
+    AdmitSessionToken {
+        request: purgatory_persistence::accounts::SessionTokenAdmission,
+        now: u64,
+        reply: tokio::sync::oneshot::Sender<
+            Result<purgatory_persistence::accounts::TokenAdmission, PersistError>,
+        >,
+    },
+    #[cfg(test)]
+    AccountsForTest {
+        body: AccountsBody,
+        reply: tokio::sync::oneshot::Sender<()>,
     },
     #[cfg(test)]
     ProvisionDevUser {
@@ -102,6 +120,15 @@ enum PersistCmd {
             Result<purgatory_persistence::SessionAdmission, PersistError>,
         >,
     },
+    AdmitTransfer {
+        login: DevLogin,
+        character_id: purgatory_common::CharacterId,
+        generation: u64,
+        channel: i64,
+        reply: tokio::sync::oneshot::Sender<
+            Result<purgatory_persistence::TransferAdmission, PersistError>,
+        >,
+    },
     Supersede {
         authority: purgatory_persistence::LeaseAuthority,
         reply: tokio::sync::oneshot::Sender<
@@ -142,10 +169,6 @@ enum PersistCmd {
         channel: Option<(i64, u64)>,
         reply: tokio::sync::oneshot::Sender<PersistenceShutdown>,
     },
-    /// Wake the worker to attempt pending-handoff settlement without requiring
-    /// unrelated persistence traffic. Inserted when process-local pending state
-    /// is reserved off the worker thread.
-    KickPendingRetry,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -222,6 +245,7 @@ pub struct PendingHandoff {
     /// inside `snapshot` are never adjusted by retries.
     next_attempt_at: Instant,
     fail_count: u32,
+    awaiting_unlink: bool,
 }
 
 impl PendingHandoff {
@@ -235,6 +259,7 @@ impl PendingHandoff {
             snapshot,
             next_attempt_at: Instant::now(),
             fail_count: 0,
+            awaiting_unlink: false,
         }
     }
 }
@@ -517,8 +542,36 @@ pub struct ScriptedDurableCalls {
     rx: tokio::sync::mpsc::Receiver<PersistCmd>,
 }
 
+/// A scripted call of a channel change (save, lease renewal).
+#[cfg(test)]
+pub enum ScriptedLinkCall {
+    Save {
+        revision: u64,
+        reply: tokio::sync::oneshot::Sender<
+            Result<purgatory_persistence::SnapshotSaveOutcome, PersistError>,
+        >,
+    },
+    Renew {
+        reply: tokio::sync::oneshot::Sender<Result<(), PersistError>>,
+    },
+}
+
 #[cfg(test)]
 impl ScriptedDurableCalls {
+    /// The next awaited save or lease renewal.
+    pub async fn recv_link(&mut self) -> ScriptedLinkCall {
+        match self.rx.recv().await.expect("persistence call") {
+            PersistCmd::SaveFinalCharacterHandoff {
+                snapshot, reply, ..
+            } => ScriptedLinkCall::Save {
+                revision: snapshot.persistence_revision,
+                reply,
+            },
+            PersistCmd::RenewLease { reply, .. } => ScriptedLinkCall::Renew { reply },
+            _ => panic!("unexpected persistence command"),
+        }
+    }
+
     pub async fn recv(
         &mut self,
     ) -> (
@@ -745,8 +798,23 @@ fn run_worker(
                 };
                 let _ = reply.send(result);
             }
-            PersistCmd::UserRegistered { login, reply } => {
-                let _ = reply.send(service.user_registered(&login));
+            PersistCmd::DevLoginAllowed { login, reply } => {
+                let _ = reply.send(service.dev_login_allowed(&login));
+            }
+            PersistCmd::AdmitSessionToken {
+                request,
+                now,
+                reply,
+            } => {
+                let _ = reply.send(service.admit_session_token(&request, now));
+            }
+            #[cfg(test)]
+            PersistCmd::AccountsForTest { body, reply } => {
+                let _ = service.with_accounts(|accounts| {
+                    body(accounts);
+                    Ok(())
+                });
+                let _ = reply.send(());
             }
             #[cfg(test)]
             PersistCmd::ProvisionDevUser { login, reply } => {
@@ -780,11 +848,19 @@ fn run_worker(
                 );
                 save_snapshot_observed(&mut service, &worker_shared, snapshot, lease);
             }
+            PersistCmd::KickPendingRetry => {
+                retry_eligible_pending_handoffs(&mut service, &worker_shared)
+            }
             PersistCmd::SaveFinalCharacterHandoff {
                 authority,
                 snapshot,
                 reply,
             } => {
+                #[cfg(test)]
+                pause_receiver(
+                    &worker_shared.command_save_stall,
+                    &worker_shared.command_save_stall_entered,
+                );
                 let result = run_final_character_handoff(
                     &mut service,
                     &worker_shared,
@@ -824,6 +900,16 @@ fn run_worker(
                 let result = service.admit(&login, character_id);
                 let _ = reply.send(result);
             }
+            PersistCmd::AdmitTransfer {
+                login,
+                character_id,
+                generation,
+                channel,
+                reply,
+            } => {
+                let _ =
+                    reply.send(service.admit_transfer(&login, character_id, generation, channel));
+            }
             PersistCmd::Supersede { authority, reply } => {
                 let _ = reply.send(service.supersede(&authority));
             }
@@ -853,9 +939,6 @@ fn run_worker(
                 reply,
             } => {
                 let _ = reply.send(service.release_channel(channel_id, generation));
-            }
-            PersistCmd::KickPendingRetry => {
-                retry_eligible_pending_handoffs(&mut service, &worker_shared);
             }
             PersistCmd::Shutdown { channel, reply } => {
                 while let Ok(extra) = rx.try_recv() {
@@ -957,13 +1040,51 @@ impl PersistenceHandle {
         rx.await.map_err(|_| R::StorageFailure)?
     }
 
-    pub async fn user_registered(&self, login: DevLogin) -> Result<bool, PersistError> {
+    pub async fn dev_login_allowed(&self, login: DevLogin) -> Result<bool, PersistError> {
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.tx
-            .send(PersistCmd::UserRegistered { login, reply })
+            .send(PersistCmd::DevLoginAllowed { login, reply })
             .await
             .map_err(|_| worker_closed())?;
         rx.await.map_err(|_| worker_closed())?
+    }
+
+    pub async fn admit_session_token(
+        &self,
+        request: purgatory_persistence::accounts::SessionTokenAdmission,
+        now: u64,
+    ) -> Result<purgatory_persistence::accounts::TokenAdmission, PersistError> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(PersistCmd::AdmitSessionToken {
+                request,
+                now,
+                reply,
+            })
+            .await
+            .map_err(|_| worker_closed())?;
+        rx.await.map_err(|_| worker_closed())?
+    }
+
+    /// Run account operations on the worker's store (tests only).
+    #[cfg(test)]
+    pub async fn accounts_for_test<T: Send + 'static>(
+        &self,
+        body: impl FnOnce(&mut dyn purgatory_persistence::accounts::AccountStore) -> T + Send + 'static,
+    ) -> T {
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(PersistCmd::AccountsForTest {
+                body: Box::new(move |accounts| {
+                    let _ = result_tx.send(body(accounts));
+                }),
+                reply,
+            })
+            .await
+            .expect("persistence worker");
+        rx.await.expect("persistence worker reply");
+        result_rx.recv().expect("account body ran")
     }
 
     #[cfg(test)]
@@ -1260,6 +1381,12 @@ impl PersistenceHandle {
         authority: purgatory_persistence::LeaseAuthority,
         snapshot: PersistentCharacterSnapshot,
     ) -> Result<purgatory_persistence::SnapshotSaveOutcome, PersistError> {
+        // If delivery is cancelled while waiting for queue capacity, the
+        // owner is already detached. Leave settlement to the idle worker.
+        let mut guard = DetachedLogout {
+            handle: self,
+            pending: Some((authority.clone(), snapshot.clone())),
+        };
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.tx
             .send(PersistCmd::CompleteLogoutHandoff {
@@ -1269,6 +1396,7 @@ impl PersistenceHandle {
             })
             .await
             .map_err(|_| worker_closed())?;
+        guard.pending = None;
         rx.await.map_err(|_| worker_closed())?
     }
 
@@ -1290,8 +1418,18 @@ impl PersistenceHandle {
     }
 
     /// Reserve process-local recovery state before runtime ownership is
-    /// surrendered. Does not perform database I/O. Nudges the worker so
-    /// settlement can proceed without unrelated persistence traffic.
+    /// surrendered. Reservation only. Settlement begins after the owner confirms unlink.
+    pub fn reserve_logout(
+        &self,
+        authority: purgatory_persistence::LeaseAuthority,
+        snapshot: PersistentCharacterSnapshot,
+    ) -> Result<(), PersistError> {
+        let mut pending = PendingHandoff::new(authority, snapshot);
+        pending.awaiting_unlink = true;
+        remember_pending_handoff(&self.shared, pending)
+    }
+
+    /// An already detached character can be settled even without subsequent traffic.
     pub fn remember_pending_handoff(
         &self,
         authority: purgatory_persistence::LeaseAuthority,
@@ -1458,6 +1596,28 @@ impl PersistenceHandle {
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.tx
             .send(PersistCmd::Supersede { authority, reply })
+            .await
+            .map_err(|_| worker_closed())?;
+        rx.await.map_err(|_| worker_closed())?
+    }
+
+    /// Take over a lease the World Director moved to this channel (ADR-0083).
+    pub async fn admit_transfer(
+        &self,
+        login: DevLogin,
+        character_id: purgatory_common::CharacterId,
+        generation: u64,
+        channel: i64,
+    ) -> Result<purgatory_persistence::TransferAdmission, PersistError> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(PersistCmd::AdmitTransfer {
+                login,
+                character_id,
+                generation,
+                channel,
+                reply,
+            })
             .await
             .map_err(|_| worker_closed())?;
         rx.await.map_err(|_| worker_closed())?
@@ -1688,15 +1848,16 @@ fn run_final_character_handoff(
     snapshot: PersistentCharacterSnapshot,
     release_lease: bool,
 ) -> Result<purgatory_persistence::SnapshotSaveOutcome, PersistError> {
+    // Transfers and reconnects thaw on failure. A logout retry here would
+    // release the lease of a character that has resumed playing.
+    if !release_lease {
+        return service.save_live_handoff(&authority, snapshot);
+    }
     let pending = PendingHandoff::new(authority.clone(), snapshot.clone());
     // Capacity or stale refusal must not proceed into a settle that could be
     // reported successful while process-local recovery state was rejected.
     remember_pending_handoff(shared, pending)?;
-    let result = if release_lease {
-        service.complete_logout_handoff(&authority, snapshot)
-    } else {
-        service.save_final_character_handoff(&authority, snapshot)
-    };
+    let result = service.complete_logout_handoff(&authority, snapshot);
     match &result {
         Ok(_) => clear_pending_handoff(shared, authority.character_id),
         Err(_) => {
@@ -1710,6 +1871,21 @@ fn run_final_character_handoff(
     result
 }
 
+struct DetachedLogout<'a> {
+    handle: &'a PersistenceHandle,
+    pending: Option<(
+        purgatory_persistence::LeaseAuthority,
+        PersistentCharacterSnapshot,
+    )>,
+}
+impl Drop for DetachedLogout<'_> {
+    fn drop(&mut self) {
+        if let Some((authority, snapshot)) = self.pending.take() {
+            let _ = self.handle.remember_pending_handoff(authority, snapshot);
+        }
+    }
+}
+
 fn retry_eligible_pending_handoffs(service: &mut PersistenceService, shared: &SharedSaveState) {
     if shared.stop_writer.load(Ordering::SeqCst) {
         return;
@@ -1721,7 +1897,7 @@ fn retry_eligible_pending_handoffs(service: &mut PersistenceService, shared: &Sh
             .lock()
             .unwrap_or_else(|err| err.into_inner());
         map.values()
-            .filter(|handoff| handoff.next_attempt_at <= now)
+            .filter(|handoff| !handoff.awaiting_unlink && handoff.next_attempt_at <= now)
             .take(PENDING_RETRY_BATCH)
             .cloned()
             .collect()
@@ -1757,6 +1933,7 @@ fn settle_pending_handoffs_on_shutdown(service: &mut PersistenceService, shared:
         .lock()
         .unwrap_or_else(|err| err.into_inner())
         .values()
+        .filter(|handoff| !handoff.awaiting_unlink)
         .cloned()
         .collect();
     for handoff in pending {

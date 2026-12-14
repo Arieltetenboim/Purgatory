@@ -2411,7 +2411,7 @@ fn current_health_migration_keeps_existing_rows() {
             !name.eq_ignore_ascii_case("purgatory_dev"),
             "refusing Purgatory_dev"
         );
-        let mut client = postgres::install_pre_health_schema(settings).unwrap();
+        let mut client = postgres::install_schema_prefix(settings, 3).unwrap();
         postgres::bootstrap_empty(&mut client, &settings.deployment_id).unwrap();
         let character_id = 1u64.to_be_bytes();
         let item_id = 1u64.to_be_bytes();
@@ -2500,6 +2500,271 @@ fn current_health_migration_keeps_existing_rows() {
         assert_eq!(loaded.health_revision, 0);
         assert_eq!(loaded.restore.map_authored, "map.map2");
         assert!(service.item(ItemInstanceId::from_raw(1)).unwrap().is_some());
+        // Migration 5 leaves existing development characters without an account.
+        let unowned: i64 = client
+            .query_one(
+                "SELECT count(*)::bigint FROM characters WHERE account_id IS NULL",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(unowned, 1);
+        assert!(service.dev_login_allowed(&login("alice")).unwrap());
+    });
+}
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn account_contract_holds_on_postgresql() {
+    with_db(|dir, settings| {
+        let mut service = open(dir, settings);
+        service
+            .with_accounts(|accounts| {
+                crate::accounts::contract::run(accounts);
+                Ok(())
+            })
+            .unwrap();
+        let mut client = postgres::connect_url(&settings.url).unwrap();
+        postgres::prepare_schema(&mut client, &settings.schema, false).unwrap();
+        let revoked: Vec<String> = client
+            .query(
+                "SELECT revoke_reason FROM account_sessions ORDER BY created_at",
+                &[],
+            )
+            .unwrap()
+            .iter()
+            .map(|row| row.get::<_, Option<String>>(0).unwrap_or_default())
+            .collect();
+        assert_eq!(revoked, ["refresh_reuse", "superseded", "logout", ""]);
+        let stored: Vec<u8> = client
+            .query_one("SELECT token_hash FROM refresh_tokens LIMIT 1", &[])
+            .unwrap()
+            .get(0);
+        assert_eq!(stored.len(), 32, "refresh tokens are stored as hashes");
+    });
+}
+
+/// Review fix (Phase 2, S9): login attempts are reserved atomically before
+/// the password check, so many connections racing on one account cannot
+/// check more passwords than the lock policy allows. Before the fix the lock
+/// was read first and the failure written after hashing, so every racer
+/// passed the read.
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn concurrent_login_attempts_on_separate_connections_reserve_at_most_the_policy() {
+    use crate::accounts::{
+        AccountStore, LoginAttempt, LoginLockPolicy, PostgresAccounts, RegisterOutcome,
+    };
+    const THREADS: usize = 8;
+    const ATTEMPTS: usize = 5;
+    let policy = LoginLockPolicy {
+        max_failures: 5,
+        lock_secs: 900,
+    };
+    with_db(|dir, settings| {
+        drop(open(dir, settings));
+        let now = crate::accounts::contract::NOW;
+        let mut setup = PostgresAccounts::open(settings).unwrap();
+        let RegisterOutcome::Created { .. } = setup
+            .register(&login("race"), crate::accounts::contract::HASH, now)
+            .unwrap()
+        else {
+            panic!("race was not created");
+        };
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+        let workers: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let settings = settings.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    let mut store = PostgresAccounts::open(&settings).unwrap();
+                    barrier.wait();
+                    (0..ATTEMPTS)
+                        .map(|_| store.begin_login(&login("race"), policy, now).unwrap())
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let outcomes: Vec<LoginAttempt> = workers
+            .into_iter()
+            .flat_map(|worker| worker.join().unwrap())
+            .collect();
+        let reserved: Vec<Option<u64>> = outcomes
+            .iter()
+            .filter_map(|outcome| match outcome {
+                LoginAttempt::Reserved { locks_until, .. } => Some(*locks_until),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            reserved.len(),
+            policy.max_failures as usize,
+            "exactly the policy's attempts were let through"
+        );
+        assert_eq!(
+            reserved.iter().filter(|lock| lock.is_some()).count(),
+            1,
+            "exactly one attempt took the last slot and locked"
+        );
+        let locked = outcomes
+            .iter()
+            .filter(|outcome| {
+                **outcome
+                    == LoginAttempt::Locked {
+                        until: now + policy.lock_secs,
+                    }
+            })
+            .count();
+        assert_eq!(locked, THREADS * ATTEMPTS - policy.max_failures as usize);
+    });
+}
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn runtime_role_registers_accounts_and_characters_name_their_account() {
+    use crate::accounts::{AccountStore, RegisterOutcome};
+    with_db(|_dir, settings| {
+        let roles = postgres::provision_ephemeral_roles(settings).expect("distinct test roles");
+        PersistenceService::bootstrap_postgresql(&roles.runtime).expect("migration-role bootstrap");
+        let migration = PostgresSettings {
+            url: roles.runtime.migration_url.clone().expect("migration url"),
+            migration_url: None,
+            schema: roles.runtime.schema.clone(),
+            deployment_id: roles.runtime.deployment_id.clone(),
+        };
+        {
+            let mut admin = PersistenceService::open_postgresql(&migration).expect("migrator");
+            assert!(admin.provision_dev_user(&login("alice")).unwrap());
+        }
+        let hash = crate::accounts::contract::HASH;
+        let now = crate::accounts::contract::NOW;
+        // The auth service's own connection, as the runtime role.
+        let mut auth = crate::accounts::PostgresAccounts::open(&roles.runtime).unwrap();
+        let RegisterOutcome::Created { account_id } =
+            auth.register(&login("carol"), hash, now).unwrap()
+        else {
+            panic!("carol was not created");
+        };
+        assert_eq!(
+            auth.register(&login("alice"), hash, now).unwrap(),
+            RegisterOutcome::LoginTaken,
+            "a development login cannot be taken over by registration"
+        );
+        assert_eq!(
+            auth.register(&login("dev.probe"), hash, now).unwrap(),
+            RegisterOutcome::LoginTaken
+        );
+
+        let mut service = PersistenceService::open_postgresql(&roles.runtime).unwrap();
+        service.set_durable_content_rules(rules());
+        assert!(service.dev_login_allowed(&login("alice")).unwrap());
+        assert!(
+            !service.dev_login_allowed(&login("carol")).unwrap(),
+            "an account name never enters by development login"
+        );
+        assert!(!service.dev_login_allowed(&login("nobody")).unwrap());
+        assert!(service.user_registered(&login("carol")).unwrap());
+        let carol = service.create_character(&login("carol"), "Carol").unwrap();
+        let dev = service.create_character(&login("alice"), "Alice").unwrap();
+
+        let mut client = postgres::connect_url(&roles.runtime.url).unwrap();
+        postgres::prepare_schema(&mut client, &roles.runtime.schema, false).unwrap();
+        let account_of = |client: &mut ::postgres::Client, id: CharacterId| -> Option<i64> {
+            client
+                .query_one(
+                    "SELECT account_id FROM characters WHERE character_id = $1",
+                    &[&id.raw().to_be_bytes().as_slice()],
+                )
+                .unwrap()
+                .get(0)
+        };
+        assert_eq!(
+            account_of(&mut client, carol.character_id),
+            Some(i64::try_from(account_id).unwrap())
+        );
+        assert_eq!(account_of(&mut client, dev.character_id), None);
+        // The pair must match an account row: a character cannot be pointed
+        // at another login's account.
+        let moved = client.execute(
+            "UPDATE characters SET account_id = $1 WHERE character_id = $2",
+            &[
+                &i64::try_from(account_id).unwrap(),
+                &dev.character_id.raw().to_be_bytes().as_slice(),
+            ],
+        );
+        assert!(
+            moved.is_err(),
+            "foreign key must refuse a mismatched account"
+        );
+        // The auth service's whole flow works under the narrowed grants.
+        {
+            use crate::accounts::{LoginAttempt, LoginLockPolicy, RefreshOutcome};
+            let policy = LoginLockPolicy {
+                max_failures: 5,
+                lock_secs: 900,
+            };
+            assert!(matches!(
+                auth.begin_login(&login("carol"), policy, now).unwrap(),
+                LoginAttempt::Reserved { .. }
+            ));
+            assert!(auth.unlock_login(&login("carol")).unwrap());
+            auth.open_session(account_id, [7; 16], [70; 32], now)
+                .unwrap();
+            assert!(matches!(
+                auth.rotate_refresh([70; 32], [71; 32], now + 1).unwrap(),
+                RefreshOutcome::Rotated { .. }
+            ));
+            assert_eq!(
+                auth.rotate_refresh([70; 32], [72; 32], now + 2).unwrap(),
+                RefreshOutcome::Reused
+            );
+            auth.open_session(account_id, [8; 16], [80; 32], now + 3)
+                .unwrap();
+            // The game server's only account writes: token admission.
+            let admission = crate::accounts::SessionTokenAdmission {
+                account_id,
+                login: login("carol"),
+                session_id: [8; 16],
+                token_id: [9; 16],
+                keep_until: now + 1_000,
+            };
+            assert_eq!(
+                auth.admit_session_token(&admission, now + 3).unwrap(),
+                crate::accounts::TokenAdmission::Admitted
+            );
+            assert_eq!(
+                auth.admit_session_token(&admission, now + 3).unwrap(),
+                crate::accounts::TokenAdmission::Replayed
+            );
+            assert!(auth.revoke_by_refresh([80; 32], now + 4).unwrap());
+        }
+        // The runtime role cannot write accounts or development users
+        // directly, and its UPDATE grants are column-level (review fix,
+        // ADR-0079): only lockout counters, revocation and spending.
+        for sql in [
+            "INSERT INTO dev_users (login) VALUES ('mallory')",
+            "INSERT INTO accounts (login, password_hash, created_at) VALUES ('alice', 'xxxxxxxxxxxxxxxxxxxxxxxxx', 0)",
+            "DELETE FROM accounts",
+            "UPDATE accounts SET password_hash = 'xxxxxxxxxxxxxxxxxxxxxxxxx'",
+            "UPDATE accounts SET disabled = false",
+            "UPDATE accounts SET login = 'alice'",
+            "UPDATE account_sessions SET expires_at = 9223372036854775807",
+            "UPDATE account_sessions SET account_id = 1",
+            "UPDATE refresh_tokens SET expires_at = 9223372036854775807",
+            "UPDATE refresh_tokens SET session_id = session_id",
+            "UPDATE consumed_session_tokens SET keep_until = 0",
+        ] {
+            let err = client.batch_execute(sql).unwrap_err();
+            assert!(
+                err.to_string()
+                    .to_ascii_lowercase()
+                    .contains("permission denied")
+                    || err
+                        .as_db_error()
+                        .is_some_and(|db| db.code().code() == "42501"),
+                "{sql}: {err}"
+            );
+        }
     });
 }
 
@@ -2684,5 +2949,303 @@ fn c0_stale_snapshot_returns_success_without_changing_committed_revision() {
         assert_eq!(after.restore.map_authored, "map.map2");
         assert_eq!(after.current_health_milli, Some(4_000));
         assert_eq!(after.health_revision, 2);
+    });
+}
+
+// ---------------------------------------------------------------- Phase 3
+
+fn claimed(service: &mut PersistenceService, channel: i64) -> u64 {
+    match service.claim_channel(channel, None).unwrap() {
+        ChannelClaim::Claimed { generation, .. } => generation,
+        other => panic!("channel {channel} not claimed: {other:?}"),
+    }
+}
+
+fn lease_move(lease: &LeaseAuthority, from: i64, to: i64) -> crate::LeaseMove {
+    crate::LeaseMove {
+        login: lease.login.clone(),
+        character_id: lease.character_id,
+        generation: lease.generation,
+        from_channel: from,
+        to_channel: to,
+    }
+}
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn a_moved_lease_fences_the_source_and_admits_the_target_once() {
+    use crate::{LeaseMoveOutcome, LeaseMoveRefusal, TransferAdmission, TransferRefusal};
+    with_db(|dir, settings| {
+        let mut source = open(dir, settings);
+        let mut target = open(dir, settings);
+        let mut director = open(dir, settings);
+        claimed(&mut source, 1);
+        claimed(&mut target, 2);
+        let alice = login("alice");
+        let entry = source.create_character(&alice, "Alpha").unwrap();
+        let (lease, restore) = granted(source.admit(&alice, entry.character_id).unwrap());
+        let holder = director.live_holder(&alice).unwrap().unwrap();
+        assert_eq!(holder.holder_channel, Some(1));
+        assert_eq!(holder.character_id, entry.character_id);
+        // The source saves first, then asks for the move.
+        let mut snapshot = PersistentCharacterSnapshot::from_character(&restore.character);
+        snapshot.persistence_revision = restore.character.persistence_revision + 1;
+        snapshot.restore.point_id = "before-move".into();
+        source
+            .save_snapshot_leased(snapshot.clone(), Some(&lease))
+            .unwrap();
+        // Wrong source, same channel and a stale generation are refused and
+        // change nothing.
+        assert_eq!(
+            director.move_lease(&lease_move(&lease, 3, 2)).unwrap(),
+            LeaseMoveOutcome::Refused(LeaseMoveRefusal::WrongHolder)
+        );
+        assert_eq!(
+            director.move_lease(&lease_move(&lease, 1, 1)).unwrap(),
+            LeaseMoveOutcome::Refused(LeaseMoveRefusal::SameChannel)
+        );
+        let mut stale = lease_move(&lease, 1, 2);
+        stale.generation += 1;
+        assert_eq!(
+            director.move_lease(&stale).unwrap(),
+            LeaseMoveOutcome::Refused(LeaseMoveRefusal::LeaseLost)
+        );
+        assert_eq!(
+            director.move_lease(&lease_move(&lease, 1, 9)).unwrap(),
+            LeaseMoveOutcome::Refused(LeaseMoveRefusal::TargetDown)
+        );
+        source.renew_lease(&lease).unwrap();
+        let LeaseMoveOutcome::Moved { generation } =
+            director.move_lease(&lease_move(&lease, 1, 2)).unwrap()
+        else {
+            panic!("move refused");
+        };
+        assert_eq!(generation, lease.generation + 1);
+        assert_eq!(
+            director
+                .live_holder(&alice)
+                .unwrap()
+                .unwrap()
+                .holder_channel,
+            Some(2)
+        );
+        // Every source write is fenced from the move on.
+        assert!(matches!(
+            source.renew_lease(&lease),
+            Err(PersistError::LeaseLost)
+        ));
+        let mut late = snapshot.clone();
+        late.persistence_revision += 1;
+        late.restore.point_id = "after-move".into();
+        assert!(matches!(
+            source.save_snapshot_leased(late, Some(&lease)),
+            Err(PersistError::LeaseLost)
+        ));
+        let err = source
+            .commit_durable_leased(&mint(entry.character_id, 2, "fenced"), Some(&lease))
+            .unwrap_err();
+        assert!(matches!(err, PersistError::LeaseLost), "{err}");
+        assert!(matches!(
+            source.release_lease(&lease),
+            Err(PersistError::LeaseLost)
+        ));
+        // A login on another channel is still refused while the arrival waits.
+        assert!(matches!(
+            source.admit(&alice, entry.character_id).unwrap(),
+            SessionAdmission::Held
+        ));
+        // The wrong channel cannot use the ticket; the target can, once.
+        assert_eq!(
+            source
+                .admit_transfer(&alice, entry.character_id, generation, 1)
+                .unwrap(),
+            TransferAdmission::Refused(TransferRefusal::WrongChannel)
+        );
+        assert_eq!(
+            target
+                .admit_transfer(&login("bob"), entry.character_id, generation, 2)
+                .unwrap(),
+            TransferAdmission::Refused(TransferRefusal::NotOwned)
+        );
+        let TransferAdmission::Granted { authority, restore } = target
+            .admit_transfer(&alice, entry.character_id, generation, 2)
+            .unwrap()
+        else {
+            panic!("arrival refused");
+        };
+        assert_eq!(authority.generation, generation + 1);
+        assert_eq!(restore.character.restore.point_id, "before-move");
+        assert_eq!(
+            target
+                .admit_transfer(&alice, entry.character_id, generation, 2)
+                .unwrap(),
+            TransferAdmission::Refused(TransferRefusal::Spent)
+        );
+        // A transferred character must not be recoverable by the source process.
+        assert!(matches!(
+            source.reclaim_outage_lease(&authority),
+            Err(PersistError::LeaseLost)
+        ));
+        target.reclaim_outage_lease(&authority).unwrap();
+        target.renew_lease(&authority).unwrap();
+        let committed = target
+            .commit_durable_leased(&mint(entry.character_id, 2, "arrived"), Some(&authority))
+            .unwrap();
+        assert_eq!(committed.revisions, vec![(entry.character_id, 3)]);
+        // The new holder can move it on again.
+        assert!(matches!(
+            director.move_lease(&lease_move(&authority, 2, 1)).unwrap(),
+            LeaseMoveOutcome::Moved { .. }
+        ));
+    });
+}
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn an_unclaimed_arrival_expires_and_the_character_logs_in_anywhere() {
+    use crate::{LeaseMoveOutcome, TransferAdmission, TransferRefusal};
+    with_db(|dir, settings| {
+        let mut source = open(dir, settings);
+        let mut target = open(dir, settings);
+        let mut director = open(dir, settings);
+        claimed(&mut source, 1);
+        claimed(&mut target, 2);
+        let alice = login("alice");
+        let entry = source.create_character(&alice, "Alpha").unwrap();
+        let (lease, _) = granted(source.admit(&alice, entry.character_id).unwrap());
+        let LeaseMoveOutcome::Moved { generation } =
+            director.move_lease(&lease_move(&lease, 1, 2)).unwrap()
+        else {
+            panic!("move refused");
+        };
+        // The player never arrives: the arrival window passes.
+        director.expire_lease_for_test(&alice).unwrap();
+        assert_eq!(
+            target
+                .admit_transfer(&alice, entry.character_id, generation, 2)
+                .unwrap(),
+            TransferAdmission::Refused(TransferRefusal::Expired)
+        );
+        assert!(director.live_holder(&alice).unwrap().is_none());
+        let (again, _) = granted(source.admit(&alice, entry.character_id).unwrap());
+        assert!(again.generation > generation);
+        assert_eq!(
+            director
+                .live_holder(&alice)
+                .unwrap()
+                .unwrap()
+                .holder_channel,
+            Some(1)
+        );
+        // The late ticket stays dead after the new login.
+        assert_eq!(
+            target
+                .admit_transfer(&alice, entry.character_id, generation, 2)
+                .unwrap(),
+            TransferAdmission::Refused(TransferRefusal::Spent)
+        );
+    });
+}
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn concurrent_moves_of_one_lease_admit_exactly_one() {
+    use crate::LeaseMoveOutcome;
+    with_db(|dir, settings| {
+        let mut source = open(dir, settings);
+        let mut two = open(dir, settings);
+        let mut three = open(dir, settings);
+        claimed(&mut source, 1);
+        claimed(&mut two, 2);
+        claimed(&mut three, 3);
+        let alice = login("alice");
+        let entry = source.create_character(&alice, "Alpha").unwrap();
+        let (lease, _) = granted(source.admit(&alice, entry.character_id).unwrap());
+        let mut handles = Vec::new();
+        for to in [2, 3, 2, 3] {
+            let settings = settings.clone();
+            let request = lease_move(&lease, 1, to);
+            handles.push(std::thread::spawn(move || {
+                let mut director = PersistenceService::open_postgresql(&settings).unwrap();
+                director.move_lease(&request).unwrap()
+            }));
+        }
+        let outcomes: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let moved = outcomes
+            .iter()
+            .filter(|o| matches!(o, LeaseMoveOutcome::Moved { .. }))
+            .count();
+        assert_eq!(moved, 1, "{outcomes:?}");
+    });
+}
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn the_runtime_role_can_move_and_admit_leases() {
+    use crate::{LeaseMoveOutcome, TransferAdmission};
+    with_db(|_dir, settings| {
+        let roles = postgres::provision_ephemeral_roles(settings).expect("distinct test roles");
+        PersistenceService::bootstrap_postgresql(&roles.runtime).expect("migration-role bootstrap");
+        let migration = PostgresSettings {
+            url: roles.runtime.migration_url.clone().expect("migration url"),
+            migration_url: None,
+            schema: roles.runtime.schema.clone(),
+            deployment_id: roles.runtime.deployment_id.clone(),
+        };
+        let alice = login("alice");
+        {
+            let mut admin = PersistenceService::open_postgresql(&migration).expect("migrator");
+            assert!(admin.provision_dev_user(&alice).unwrap());
+        }
+        let mut source = PersistenceService::open_postgresql(&roles.runtime).unwrap();
+        let mut target = PersistenceService::open_postgresql(&roles.runtime).unwrap();
+        let mut director = PersistenceService::open_postgresql(&roles.runtime).unwrap();
+        claimed(&mut source, 1);
+        claimed(&mut target, 2);
+        let entry = source.create_character(&alice, "Alpha").unwrap();
+        let (lease, _) = granted(source.admit(&alice, entry.character_id).unwrap());
+        let LeaseMoveOutcome::Moved { generation } =
+            director.move_lease(&lease_move(&lease, 1, 2)).unwrap()
+        else {
+            panic!("move refused");
+        };
+        assert!(matches!(
+            target
+                .admit_transfer(&alice, entry.character_id, generation, 2)
+                .unwrap(),
+            TransferAdmission::Granted { .. }
+        ));
+        assert_eq!(
+            director
+                .live_holder(&alice)
+                .unwrap()
+                .unwrap()
+                .holder_channel,
+            Some(2)
+        );
+    });
+}
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn upgrade_from_dev_preserves_continuity_and_rejects_divergent_history() {
+    with_db(|_, settings| {
+        let mut db = postgres::install_schema_prefix(settings, 6).unwrap();
+        db.execute("INSERT INTO dev_users (login) VALUES ('early_user')", &[])
+            .unwrap();
+        assert!(postgres::require_exact_migrations(&mut db).is_err());
+        postgres::migrate(&mut db).unwrap();
+        postgres::require_exact_migrations(&mut db).unwrap();
+        assert!(
+            db.query_opt("SELECT login FROM dev_users WHERE login='early_user'", &[])
+                .unwrap()
+                .is_some()
+        );
+        db.execute(
+            "UPDATE schema_migrations SET body='divergent branch' WHERE version=5",
+            &[],
+        )
+        .unwrap();
+        assert!(postgres::migrate(&mut db).is_err());
     });
 }

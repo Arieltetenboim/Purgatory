@@ -3,7 +3,7 @@
 Status: **future work**. Not started in Phase 12. Root `PHASE` is independent.
 
 This roadmap records operator/control-plane needs exposed by Phase 12 continuity
-(ADR-0075). Do not build the administration GUI during Phase 12.
+(ADR-0085). Do not build the administration GUI during Phase 12.
 
 ## Required capabilities
 

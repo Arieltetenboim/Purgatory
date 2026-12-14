@@ -11,14 +11,36 @@ description = "Headless PURGATORY dedicated server."
 name = "purgatory-server"
 path = "src/main.rs"
 
+[features]
+# Phase 0 (B8; ADR-0085). Both are developer surfaces and are on by default so
+# the Hub, bots and capacity scripts keep working. A shipping build uses
+# `--no-default-features`: the server then refuses every `Dev*` control
+# message and never opens the DEV_ADMIN listener.
+default = ["dev-commands", "dev-admin", "dev-login", "dev-tls"]
+# Accept `Dev*` gameplay control messages from connected players.
+dev-commands = []
+# Open the loopback DEV_ADMIN control plane (token-authenticated).
+dev-admin = []
+# Phase 2 (ADR-0079). Accept `HelloCredential::DevLogin` for development
+# users that are not accounts, and the `dev.probe` readiness probe. Without
+# it only signed session tokens from the account service are accepted.
+dev-login = []
+# Phase 2 (ADR-0080). With no PURGATORY_TLS_CERT_FILE, generate an
+# in-memory self-signed certificate. Without it the server refuses to start
+# without a certificate and key.
+dev-tls = ["dep:rcgen"]
+
 [dependencies]
 purgatory-common = { path = "../../crates/common" }
 purgatory-content = { path = "../../crates/content" }
 purgatory-persistence = { path = "../../crates/persistence" }
 purgatory-protocol = { path = "../../crates/protocol" }
 purgatory-simulation = { path = "../../crates/simulation" }
+purgatory-auth-token = { path = "../../crates/auth_token" }
+purgatory-world-link = { path = "../../crates/world_link" }
 quinn = { workspace = true }
-rcgen = { workspace = true }
+rcgen = { workspace = true, optional = true }
+rustc-hash = { workspace = true }
 rustls = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -31,6 +53,7 @@ windows-sys = { workspace = true }
 
 [dev-dependencies]
 purgatory-persistence = { path = "../../crates/persistence" }
+rcgen = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]

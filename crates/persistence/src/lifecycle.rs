@@ -27,6 +27,11 @@ pub const CHANNEL_GENERATION_EXPIRY: Duration = Duration::from_secs(60);
 /// How often the holding process renews its channel generation.
 pub const CHANNEL_GENERATION_RENEWAL: Duration = Duration::from_secs(10);
 
+/// How long a moved lease waits for the player to arrive on the target
+/// channel (ADR-0083). After this the lease is simply expired and the
+/// character is admitted wherever the player next logs in.
+pub const TRANSFER_ARRIVAL_WINDOW: Duration = Duration::from_secs(10);
+
 /// Test hook. The transaction sends on `entered` after it locks the row and
 /// before it reads `clock_timestamp()`, then waits for `release`.
 #[derive(Debug)]
@@ -138,6 +143,93 @@ pub enum ChannelClaim {
     Busy { channel_id: i64, generation: u64 },
 }
 
+/// A World Director request to move a lease from one channel to another
+/// (ADR-0083).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LeaseMove {
+    pub login: DevLogin,
+    pub character_id: CharacterId,
+    /// The source channel's lease generation.
+    pub generation: u64,
+    pub from_channel: i64,
+    pub to_channel: i64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LeaseMoveOutcome {
+    /// The lease now names the target and this generation, and expires
+    /// after [`TRANSFER_ARRIVAL_WINDOW`] unless the target admits it.
+    Moved {
+        generation: u64,
+    },
+    Refused(LeaseMoveRefusal),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LeaseMoveRefusal {
+    SameChannel,
+    /// No live lease for this character at this generation.
+    LeaseLost,
+    /// The lease is held by another channel (or by none recorded).
+    WrongHolder,
+    /// The target has no live channel generation.
+    TargetDown,
+}
+
+impl LeaseMoveRefusal {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SameChannel => "same_channel",
+            Self::LeaseLost => "lease_lost",
+            Self::WrongHolder => "wrong_holder",
+            Self::TargetDown => "channel_down",
+        }
+    }
+}
+
+/// The target channel's admission of a moved lease.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TransferAdmission {
+    Granted {
+        authority: LeaseAuthority,
+        restore: Box<OwnedRestore>,
+    },
+    Refused(TransferRefusal),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TransferRefusal {
+    /// The character is not this login's.
+    NotOwned,
+    /// The generation moved on: the ticket was used, or the lease was taken
+    /// again after it expired.
+    Spent,
+    /// The lease was moved to another channel.
+    WrongChannel,
+    /// The arrival window passed.
+    Expired,
+}
+
+impl TransferRefusal {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NotOwned => "not_owned",
+            Self::Spent => "ticket_spent",
+            Self::WrongChannel => "wrong_channel",
+            Self::Expired => "ticket_expired",
+        }
+    }
+}
+
+/// Who holds a login's lease right now (presence).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LeaseHolder {
+    pub character_id: CharacterId,
+    pub holder_channel: Option<i64>,
+}
+
 fn expiry_secs(duration: Duration) -> Result<f64, PersistError> {
     // `make_interval(secs => ...)` is `double precision`, not `integer`.
     let secs = i32::try_from(duration.as_secs())
@@ -158,6 +250,7 @@ pub(crate) fn admit(
     login: &DevLogin,
     character_id: CharacterId,
     holder_process_id: &str,
+    holder: Option<i64>,
     barrier: &mut Option<LeaseBarrier>,
 ) -> Result<Admission, PersistError> {
     validate_holder_process_id(holder_process_id)?;
@@ -168,7 +261,7 @@ pub(crate) fn admit(
     let existing = lock_lease(tx, login)?;
     pause(barrier);
     let Some(row) = existing else {
-        insert_lease(tx, login, character_id, 1, secs, holder_process_id)?;
+        insert_lease(tx, login, character_id, 1, holder, secs, holder_process_id)?;
         let restore = load_restore(tx, character_id)?;
         return Ok(Admission::Granted {
             authority: LeaseAuthority {
@@ -209,7 +302,7 @@ pub(crate) fn admit(
              SET character_id = $2, generation = $3,
                  expires_at = clock_timestamp() + make_interval(secs => $4),
                  continuity = 'live',
-                 holder_process_id = $5
+                 holder_process_id = $5, holder_channel = $6
              WHERE owner_login = $1
                AND expires_at <= clock_timestamp()
                AND continuity = 'settled'",
@@ -219,6 +312,7 @@ pub(crate) fn admit(
                 &next_i,
                 &secs,
                 &holder_process_id,
+                &holder,
             ],
         )
         .map_err(map_sql)?;
@@ -240,6 +334,7 @@ pub(crate) fn supersede(
     tx: &mut Transaction<'_>,
     authority: &LeaseAuthority,
     holder_process_id: &str,
+    holder: Option<i64>,
     barrier: &mut Option<LeaseBarrier>,
 ) -> Result<(LeaseAuthority, OwnedRestore), PersistError> {
     validate_holder_process_id(holder_process_id)?;
@@ -271,7 +366,7 @@ pub(crate) fn supersede(
              SET generation = $3,
                  expires_at = clock_timestamp() + make_interval(secs => $4),
                  continuity = 'live',
-                 holder_process_id = $6
+                 holder_process_id = $6, holder_channel = $7
              WHERE owner_login = $1 AND character_id = $2 AND generation = $5
                AND continuity = 'live'
                AND expires_at > clock_timestamp()",
@@ -282,6 +377,7 @@ pub(crate) fn supersede(
                 &secs,
                 &revision_i64(row.generation)?,
                 &holder_process_id,
+                &holder,
             ],
         )
         .map_err(map_sql)?;
@@ -860,6 +956,188 @@ pub(crate) fn lock_live_channel(
     }
 }
 
+/// The World Director's move (ADR-0083): the source's generation `g` at the
+/// source channel becomes `g + 1` at the target, held for the arrival window.
+/// The source must commit its final snapshot including cooldowns before calling.
+/// The timed reservation is settled, with no gameplay writer until target admission.
+/// From this commit the source's writes fail with `LeaseLost`.
+pub(crate) fn move_lease(
+    tx: &mut Transaction<'_>,
+    request: &LeaseMove,
+    barrier: &mut Option<LeaseBarrier>,
+) -> Result<LeaseMoveOutcome, PersistError> {
+    use LeaseMoveRefusal as R;
+    if request.from_channel == request.to_channel {
+        return Ok(LeaseMoveOutcome::Refused(R::SameChannel));
+    }
+    if request.from_channel < 0 || request.to_channel < 0 {
+        return Err(PersistError::conflict(db_path(), "channel id is negative"));
+    }
+    let existing = lock_lease_holder(tx, &request.login)?;
+    pause(barrier);
+    let Some((character_id, generation, holder)) = existing else {
+        return Ok(LeaseMoveOutcome::Refused(R::LeaseLost));
+    };
+    if character_id != request.character_id || generation != request.generation {
+        return Ok(LeaseMoveOutcome::Refused(R::LeaseLost));
+    }
+    if lease_expired(tx, &request.login)? {
+        return Ok(LeaseMoveOutcome::Refused(R::LeaseLost));
+    }
+    if holder != Some(request.from_channel) {
+        return Ok(LeaseMoveOutcome::Refused(R::WrongHolder));
+    }
+    let target_live: Option<bool> = tx
+        .query_opt(
+            "SELECT expires_at > clock_timestamp() FROM channel_generations
+             WHERE channel_id = $1 FOR SHARE",
+            &[&request.to_channel],
+        )
+        .map_err(map_sql)?
+        .map(|row| row.get(0));
+    if target_live != Some(true) {
+        return Ok(LeaseMoveOutcome::Refused(R::TargetDown));
+    }
+    let next = generation.checked_add(1).ok_or_else(|| {
+        PersistError::integrity(db_path(), "character lease generation exhausted")
+    })?;
+    let secs = expiry_secs(TRANSFER_ARRIVAL_WINDOW)?;
+    let updated = tx
+        .execute(
+            "UPDATE character_leases
+             SET generation = $3, holder_channel = $5, continuity = 'settled', holder_process_id = NULL,
+                 expires_at = clock_timestamp() + make_interval(secs => $4)
+             WHERE owner_login = $1 AND character_id = $2 AND generation = $6
+               AND continuity = 'live' AND holder_channel = $7 AND expires_at > clock_timestamp()",
+            &[
+                &request.login.as_str(),
+                &id_bytes(request.character_id.raw()).as_slice(),
+                &revision_i64(next)?,
+                &secs,
+                &request.to_channel,
+                &revision_i64(generation)?,
+                &request.from_channel,
+            ],
+        )
+        .map_err(map_sql)?;
+    if updated != 1 {
+        return Ok(LeaseMoveOutcome::Refused(R::LeaseLost));
+    }
+    Ok(LeaseMoveOutcome::Moved { generation: next })
+}
+
+/// The target channel's admission of a moved lease (ADR-0083): generation
+/// `g + 1` held for `channel` becomes `g + 2` with the normal expiry.
+pub(crate) fn admit_transfer(
+    tx: &mut Transaction<'_>,
+    login: &DevLogin,
+    character_id: CharacterId,
+    generation: u64,
+    channel: i64,
+    process_id: &str,
+    barrier: &mut Option<LeaseBarrier>,
+) -> Result<TransferAdmission, PersistError> {
+    use TransferRefusal as R;
+    validate_holder_process_id(process_id)?;
+    if !lock_owned(tx, login, character_id)? {
+        return Ok(TransferAdmission::Refused(R::NotOwned));
+    }
+    let existing = lock_lease_holder(tx, login)?;
+    pause(barrier);
+    let Some((leased, current, holder)) = existing else {
+        return Ok(TransferAdmission::Refused(R::Spent));
+    };
+    if leased != character_id || current != generation {
+        return Ok(TransferAdmission::Refused(R::Spent));
+    }
+    if holder != Some(channel) {
+        return Ok(TransferAdmission::Refused(R::WrongChannel));
+    }
+    if lease_expired(tx, login)? {
+        return Ok(TransferAdmission::Refused(R::Expired));
+    }
+    let next = generation.checked_add(1).ok_or_else(|| {
+        PersistError::integrity(db_path(), "character lease generation exhausted")
+    })?;
+    let secs = expiry_secs(CHARACTER_LEASE_EXPIRY)?;
+    let updated = tx
+        .execute(
+            "UPDATE character_leases
+             SET generation = $3, continuity = 'live', holder_process_id = $7,
+                 expires_at = clock_timestamp() + make_interval(secs => $4)
+             WHERE owner_login = $1 AND character_id = $2 AND generation = $5
+               AND continuity = 'settled' AND holder_channel = $6 AND expires_at > clock_timestamp()",
+            &[
+                &login.as_str(),
+                &id_bytes(character_id.raw()).as_slice(),
+                &revision_i64(next)?,
+                &secs,
+                &revision_i64(generation)?,
+                &channel,
+                &process_id,
+            ],
+        )
+        .map_err(map_sql)?;
+    if updated != 1 {
+        return Ok(TransferAdmission::Refused(R::Spent));
+    }
+    let restore = load_restore(tx, character_id)?;
+    Ok(TransferAdmission::Granted {
+        authority: LeaseAuthority {
+            login: login.clone(),
+            character_id,
+            generation: next,
+        },
+        restore: Box::new(restore),
+    })
+}
+
+/// The live lease of `login`, if any (presence; ADR-0082). Not locked.
+pub(crate) fn live_holder(
+    tx: &mut Transaction<'_>,
+    login: &DevLogin,
+) -> Result<Option<LeaseHolder>, PersistError> {
+    let row = tx
+        .query_opt(
+            "SELECT character_id, holder_channel FROM character_leases
+             WHERE owner_login = $1 AND expires_at > clock_timestamp()",
+            &[&login.as_str()],
+        )
+        .map_err(map_sql)?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let bytes: Vec<u8> = row.get(0);
+    Ok(Some(LeaseHolder {
+        character_id: CharacterId::from_raw(id_from_bytes(&bytes)?),
+        holder_channel: row.get(1),
+    }))
+}
+
+fn lock_lease_holder(
+    tx: &mut Transaction<'_>,
+    login: &DevLogin,
+) -> Result<Option<(CharacterId, u64, Option<i64>)>, PersistError> {
+    let row = tx
+        .query_opt(
+            "SELECT character_id, generation, holder_channel FROM character_leases
+             WHERE owner_login = $1 FOR UPDATE",
+            &[&login.as_str()],
+        )
+        .map_err(map_sql)?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let bytes: Vec<u8> = row.get(0);
+    let generation: i64 = row.get(1);
+    Ok(Some((
+        CharacterId::from_raw(id_from_bytes(&bytes)?),
+        u64::try_from(generation)
+            .map_err(|_| PersistError::integrity(db_path(), "lease generation is negative"))?,
+        row.get(2),
+    )))
+}
+
 fn lock_owned(
     tx: &mut Transaction<'_>,
     login: &DevLogin,
@@ -929,19 +1207,21 @@ fn insert_lease(
     login: &DevLogin,
     character_id: CharacterId,
     generation: i64,
+    holder: Option<i64>,
     secs: f64,
     holder_process_id: &str,
 ) -> Result<(), PersistError> {
     tx.execute(
         "INSERT INTO character_leases
-            (owner_login, character_id, generation, expires_at, continuity, holder_process_id)
-         VALUES ($1, $2, $3, clock_timestamp() + make_interval(secs => $4), 'live', $5)",
+            (owner_login, character_id, generation, expires_at, continuity, holder_process_id, holder_channel)
+         VALUES ($1, $2, $3, clock_timestamp() + make_interval(secs => $4), 'live', $5, $6)",
         &[
             &login.as_str(),
             &id_bytes(character_id.raw()).as_slice(),
             &generation,
             &secs,
             &holder_process_id,
+            &holder,
         ],
     )
     .map_err(map_sql)?;

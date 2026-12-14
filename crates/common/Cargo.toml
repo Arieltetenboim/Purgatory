@@ -10,6 +10,7 @@ description = "Shared primitives for PURGATORY client, server, and tools."
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
+getrandom = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true }

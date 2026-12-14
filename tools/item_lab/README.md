@@ -8,6 +8,23 @@ Developer Hub → **Item Lab**, on the dashboard or the Content page. The button
 
 Closing the Item Lab PowerShell window stops the server.
 
+macOS / Linux (the Developer Hub runs the same command; the script finds the workspace from its own location and has no `--root`):
+
+```bash
+python3 tools/item_lab/server.py --port 8767 --open
+```
+
+Options: `--host` (default `127.0.0.1`), `--port`, `--open`, `--allow-remote` (see HTTP guard below; `--host` and `--allow-remote` are new).
+
+## HTTP guard
+
+The server is a localhost tool that writes repository content without authentication, so every request is checked (`tools/lab_http_guard.py`, shared by Mob Lab, Item Lab and NPC Lab):
+
+- The `Host` header must be `127.0.0.1:<port>` or `localhost:<port>` (DNS-rebinding guard); anything else gets 403.
+- A `POST` (or other state-changing method) must send `Content-Type: application/json` (415 otherwise). If it carries an `Origin` header, that must be this server's own origin (`http://127.0.0.1:<port>` or `http://localhost:<port>`); a cross-origin request gets 403.
+- A JSON request body must have a `Content-Length` between 1 byte and 4 MiB.
+- `--host` defaults to `127.0.0.1`. A non-loopback `--host` is refused at startup unless `--allow-remote` is also passed. `--allow-remote` turns off the Host/Origin checks; the JSON content-type and body-size rules still apply. Do not use it on a network you do not trust.
+
 ## Requirements
 
 Python 3 on `PATH` (`py -3` or `python`). No database credentials and no migrations.

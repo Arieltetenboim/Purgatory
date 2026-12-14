@@ -49,14 +49,17 @@ not reset the database.
 In pgAdmin the tables are under `Purgatory_dev` → Schemas → `purgatory_game`
 → Tables. After Create, expect `schema_migrations`, `durable_meta`,
 `dev_users`, `characters`, `item_instances`, `character_leases`,
-`channel_generations`, `item_id_reservations`, and the narrative tables.
-`dev_users` contains only usernames you provisioned. `characters` stays empty
+`channel_generations`, `item_id_reservations`, the narrative tables, and the
+account tables from migration 5 (`accounts`, `account_sessions`,
+`refresh_tokens`, `consumed_session_tokens`; ADR-0079). `dev_users` contains
+the usernames you provisioned plus the login name of every registered account. `characters` stays empty
 until the client creates one.
 
 **Reset** asks you to type `Purgatory_dev`. It stops the Hub-managed server
 and continues only after that process reports a drained shutdown with zero
 save failures. It then deletes that database and creates a new empty one.
-Users, characters, items, leases, command results, and reservations are gone.
+Users, accounts, sessions, characters, items, leases, command results, and
+reservations are gone.
 An old "shutdown drained" line in `server.log` does not authorize the delete.
 If recreation fails after the drop, Hub reports the database as absent and
 does not start the server.
@@ -185,6 +188,17 @@ or the id you configured. Check the game-server log for a
 persistence-open or channel-claim error before interpreting tables as a
 successful gameplay start. `pgAdmin` may show rows only after refreshing.
 It does not itself make the server use the database.
+
+## macOS notes
+
+This runbook is written for Windows; on macOS the database steps are the same and only the host setup differs.
+
+- Install: `brew install postgresql@18`, and start it as a Homebrew service. It listens on `127.0.0.1:5432` by default.
+- There is no `DEV_HUB.BAT`. Start Developer Hub with `cargo run -p purgatory-dev-hub` from the repository root, after creating `config/local/database.env` as in section 3 (the Hub reads that file itself).
+- Create and Reset need an administrator role. The example file names `postgres` (`PURGATORY_DATABASE_ADMIN_USER`). On a Homebrew-initialised cluster the superuser is normally your macOS user name rather than `postgres` (not checked here); set `PURGATORY_DATABASE_ADMIN_USER` in `config/local/database.env` to the superuser that exists on your machine. The administrator password is still typed into the Hub panel, not stored.
+- The Windows service commands in section 2 (`Get-Service`) do not apply. Check the service with `brew services list`, and use pgAdmin or `psql` against `127.0.0.1:5432`.
+- Headless commands in section 3 are the same (`cargo run -p purgatory-server -- --database-status`, and so on).
+- The local example URLs keep `sslmode=disable`, which is only valid for loopback. A non-loopback host uses TLS automatically; see [`POSTGRESQL_HOST_MOVE.md`](POSTGRESQL_HOST_MOVE.md).
 
 ## When something fails
 

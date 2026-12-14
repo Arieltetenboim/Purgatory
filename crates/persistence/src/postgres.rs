@@ -45,6 +45,8 @@ const MIGRATIONS: &[(i32, &str)] = &[
         6,
         include_str!("../migrations/0006_character_lease_continuity.sql"),
     ),
+    (7, include_str!("../migrations/0007_accounts.sql")),
+    (8, include_str!("../migrations/0008_channel_leases.sql")),
 ];
 const IMPORT_LOCK_KEY: i64 = 0x120A_0001;
 /// Reserved readiness login. It is not inserted into `dev_users` and it is not
@@ -236,6 +238,9 @@ pub(crate) struct PostgresStore {
     reconnect_failures_remaining: u32,
     /// Channel generations this process claimed. Ground writes stamp one of them.
     channels: std::collections::BTreeMap<i64, u64>,
+    /// The channel this process serves (its last claim). Leases it admits
+    /// name it as their holder (ADR-0083).
+    holder_channel: Option<i64>,
     #[cfg(test)]
     lease_barrier: Option<LeaseBarrier>,
     /// Disposable-schema test hook: next character snapshot write fails closed.
@@ -270,6 +275,31 @@ impl PostgresStore {
 
     pub(crate) fn set_rules(&mut self, rules: DurableContentRules) {
         self.rules = rules;
+    }
+
+    /// Account operations on this store's connection (ADR-0079).
+    pub(crate) fn accounts(
+        &mut self,
+    ) -> Result<crate::accounts::PostgresAccountsRef<'_>, PersistError> {
+        self.ensure_connection()?;
+        Ok(crate::accounts::PostgresAccounts::from_client(
+            &mut self.client,
+        ))
+    }
+
+    /// A development login is allowed only when it is in `dev_users` and is
+    /// not a password account.
+    pub(crate) fn dev_login_allowed(&mut self, login: &DevLogin) -> Result<bool, PersistError> {
+        let allowed: bool = self
+            .client
+            .query_one(
+                "SELECT EXISTS(SELECT 1 FROM dev_users WHERE login = $1)
+                    AND NOT EXISTS(SELECT 1 FROM accounts WHERE login = $1)",
+                &[&login.as_str()],
+            )
+            .map_err(map_sql)?
+            .get(0);
+        Ok(allowed)
     }
 
     pub(crate) fn read_item(
@@ -639,7 +669,14 @@ impl PostgresStore {
         for _ in 0..2 {
             let mut barrier = self.take_barrier();
             let mut tx = self.client.transaction().map_err(map_sql)?;
-            match lifecycle::admit(&mut tx, login, character_id, &process_id, &mut barrier) {
+            match lifecycle::admit(
+                &mut tx,
+                login,
+                character_id,
+                &process_id,
+                self.holder_channel,
+                &mut barrier,
+            ) {
                 Ok(admission) => {
                     tx.commit().map_err(|err| ambiguous_commit(map_sql(err)))?;
                     return Ok(admission);
@@ -666,7 +703,13 @@ impl PostgresStore {
         let process_id = self.process_id.clone();
         let mut barrier = self.take_barrier();
         let mut tx = self.client.transaction().map_err(map_sql)?;
-        match lifecycle::supersede(&mut tx, authority, &process_id, &mut barrier) {
+        match lifecycle::supersede(
+            &mut tx,
+            authority,
+            &process_id,
+            self.holder_channel,
+            &mut barrier,
+        ) {
             Ok(next) => {
                 tx.commit().map_err(map_sql)?;
                 Ok(next)
@@ -687,6 +730,30 @@ impl PostgresStore {
         let mut tx = self.client.transaction().map_err(map_sql)?;
         match lifecycle::reclaim_outage_lease(&mut tx, authority, &process_id, &mut barrier) {
             Ok(()) => tx.commit().map_err(map_sql),
+            Err(err) => {
+                let _ = tx.rollback();
+                Err(err)
+            }
+        }
+    }
+
+    /// World Director lease move (ADR-0083).
+    pub(crate) fn move_lease(
+        &mut self,
+        request: &lifecycle::LeaseMove,
+    ) -> Result<lifecycle::LeaseMoveOutcome, PersistError> {
+        self.ensure_connection()?;
+        let mut barrier = self.take_barrier();
+        let mut tx = self.client.transaction().map_err(map_sql)?;
+        match lifecycle::move_lease(&mut tx, request, &mut barrier) {
+            Ok(outcome @ lifecycle::LeaseMoveOutcome::Moved { .. }) => {
+                tx.commit().map_err(|err| ambiguous_commit(map_sql(err)))?;
+                Ok(outcome)
+            }
+            Ok(refused) => {
+                let _ = tx.rollback();
+                Ok(refused)
+            }
             Err(err) => {
                 let _ = tx.rollback();
                 Err(err)
@@ -784,6 +851,53 @@ impl PostgresStore {
         }
     }
 
+    /// Target channel admission of a moved lease (ADR-0083).
+    pub(crate) fn admit_transfer(
+        &mut self,
+        login: &DevLogin,
+        character_id: CharacterId,
+        generation: u64,
+        channel: i64,
+    ) -> Result<lifecycle::TransferAdmission, PersistError> {
+        self.ensure_connection()?;
+        let mut barrier = self.take_barrier();
+        let mut tx = self.client.transaction().map_err(map_sql)?;
+        match lifecycle::admit_transfer(
+            &mut tx,
+            login,
+            character_id,
+            generation,
+            channel,
+            &self.process_id,
+            &mut barrier,
+        ) {
+            Ok(admission @ lifecycle::TransferAdmission::Granted { .. }) => {
+                tx.commit().map_err(|err| ambiguous_commit(map_sql(err)))?;
+                Ok(admission)
+            }
+            Ok(refused) => {
+                let _ = tx.rollback();
+                Ok(refused)
+            }
+            Err(err) => {
+                let _ = tx.rollback();
+                Err(err)
+            }
+        }
+    }
+
+    /// Who holds `login`'s lease now (presence).
+    pub(crate) fn live_holder(
+        &mut self,
+        login: &DevLogin,
+    ) -> Result<Option<lifecycle::LeaseHolder>, PersistError> {
+        self.ensure_connection()?;
+        let mut tx = self.client.transaction().map_err(map_sql)?;
+        let holder = lifecycle::live_holder(&mut tx, login);
+        let _ = tx.rollback();
+        holder
+    }
+
     pub(crate) fn renew_lease(&mut self, authority: &LeaseAuthority) -> Result<(), PersistError> {
         let mut barrier = self.take_barrier();
         let mut tx = self.client.transaction().map_err(map_sql)?;
@@ -820,6 +934,7 @@ impl PostgresStore {
                 tx.commit().map_err(map_sql)?;
                 if let ChannelClaim::Claimed { generation, .. } = claim {
                     self.channels.insert(channel_id, generation);
+                    self.holder_channel = Some(channel_id);
                 }
                 Ok(claim)
             }
@@ -1095,7 +1210,8 @@ pub(crate) fn connect_url(url: &str) -> Result<Client, PersistError> {
     if config.get_connect_timeout().is_none() {
         config.connect_timeout(Duration::from_secs(10));
     }
-    if tls_required(url) {
+    if let Some(mode) = tls_mode(&config) {
+        config.ssl_mode(mode);
         let connector = native_tls::TlsConnector::builder()
             .build()
             .map_err(|_| PersistError::storage("tls connector failed"))?;
@@ -1106,15 +1222,33 @@ pub(crate) fn connect_url(url: &str) -> Result<Client, PersistError> {
     }
 }
 
-fn tls_required(url: &str) -> bool {
-    let lower = url.to_ascii_lowercase();
-    [
-        "sslmode=require",
-        "sslmode=verify-ca",
-        "sslmode=verify-full",
-    ]
-    .iter()
-    .any(|mode| lower.contains(mode))
+/// TLS policy for one parsed connection string. `None` connects without TLS.
+///
+/// `sslmode=disable` is always plain. `sslmode=require` always uses TLS.
+/// The default (`prefer`, explicit or absent) stays plain only when every
+/// target is local: a Unix socket, `localhost`, or a loopback address, with
+/// any `hostaddr` also loopback. Any other target requires TLS, so a remote
+/// server cannot be reached in plain text unless the URL says `disable`.
+fn tls_mode(config: &Config) -> Option<postgres::config::SslMode> {
+    use postgres::config::{Host, SslMode};
+    match config.get_ssl_mode() {
+        SslMode::Disable => return None,
+        SslMode::Require => return Some(SslMode::Require),
+        _ => {}
+    }
+    let local_host = |host: &Host| match host {
+        Host::Tcp(name) => {
+            name.eq_ignore_ascii_case("localhost")
+                || name
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|addr| addr.is_loopback())
+        }
+        #[cfg(unix)]
+        Host::Unix(_) => true,
+    };
+    let local = config.get_hosts().iter().all(local_host)
+        && config.get_hostaddrs().iter().all(|addr| addr.is_loopback());
+    if local { None } else { Some(SslMode::Require) }
 }
 
 pub(crate) fn database_name(url: &str) -> Result<String, PersistError> {
@@ -1152,9 +1286,19 @@ pub(crate) fn grant_runtime(
         .get(0);
     // Runtime can read the migration history and change character-owned rows.
     // It cannot create or drop objects, and it cannot insert development users.
-    // Fact clears are the only deletes.
+    // Registration goes through register_account (SECURITY DEFINER), which
+    // only creates a login together with its password account (ADR-0079).
+    // Character fact clears and account housekeeping are the only deletes.
     // Command retry locks the stored row with SELECT FOR UPDATE, which
     // requires UPDATE on durable_commands even though the row is not rewritten.
+    //
+    // Account tables (ADR-0079, Phase 2 review fixes): the auth service and
+    // the channel servers share this role, so it gets what both need and no
+    // more. UPDATE is column-level: lockout counters on accounts, revocation
+    // on sessions, spending on refresh tokens. Login names, password hashes,
+    // `disabled`, owners and expiry times cannot be rewritten; consumed token
+    // ids can only be added and pruned. Earlier table-wide grants are revoked
+    // first, so bootstrapping an existing deployment narrows them.
     let sql = format!(
         "GRANT USAGE ON SCHEMA {schema_sql} TO {user_sql};
          GRANT SELECT ON {schema_sql}.schema_migrations TO {user_sql};
@@ -1165,7 +1309,15 @@ pub(crate) fn grant_runtime(
          GRANT SELECT, INSERT, UPDATE ON {schema_sql}.durable_commands TO {user_sql};
          GRANT SELECT, INSERT, UPDATE, DELETE ON {schema_sql}.character_facts TO {user_sql};
          GRANT SELECT, INSERT, UPDATE, DELETE ON {schema_sql}.character_leases, {schema_sql}.channel_generations TO {user_sql};
-         GRANT SELECT, INSERT ON {schema_sql}.item_id_reservations TO {user_sql};"
+         GRANT SELECT, INSERT ON {schema_sql}.item_id_reservations TO {user_sql};
+         REVOKE ALL ON {schema_sql}.accounts, {schema_sql}.account_sessions, {schema_sql}.refresh_tokens, {schema_sql}.consumed_session_tokens FROM {user_sql};
+         GRANT SELECT ON {schema_sql}.accounts TO {user_sql};
+         GRANT UPDATE (failed_logins, locked_until) ON {schema_sql}.accounts TO {user_sql};
+         GRANT SELECT, INSERT, DELETE ON {schema_sql}.account_sessions, {schema_sql}.refresh_tokens TO {user_sql};
+         GRANT UPDATE (revoked_at, revoke_reason) ON {schema_sql}.account_sessions TO {user_sql};
+         GRANT UPDATE (used_at) ON {schema_sql}.refresh_tokens TO {user_sql};
+         GRANT SELECT, INSERT, DELETE ON {schema_sql}.consumed_session_tokens TO {user_sql};
+         GRANT EXECUTE ON FUNCTION {schema_sql}.register_account(text, text, bigint) TO {user_sql};"
     );
     client.batch_execute(&sql).map_err(map_sql)
 }
@@ -1265,14 +1417,15 @@ pub(crate) fn migrate(client: &mut Client) -> Result<(), PersistError> {
 /// Install migrations 1–3 only, so a test can prove migration 4 adds columns
 /// without deleting rows. Does not connect to a reserved database name.
 #[cfg(test)]
-pub(crate) fn install_pre_health_schema(
+pub(crate) fn install_schema_prefix(
     settings: &PostgresSettings,
+    count: usize,
 ) -> Result<Client, PersistError> {
     settings.refuse_reserved_database()?;
     let mut client = connect_url(&settings.url)?;
     prepare_schema(&mut client, &settings.schema, true)?;
     let mut tx = client.transaction().map_err(map_sql)?;
-    for (version, body) in MIGRATIONS.iter().take(3) {
+    for (version, body) in MIGRATIONS.iter().take(count) {
         tx.batch_execute(body).map_err(map_sql)?;
         tx.execute(
             "INSERT INTO schema_migrations (version, body) VALUES ($1, $2)",
@@ -1358,11 +1511,20 @@ fn store_from_client(client: Client, settings: &PostgresSettings) -> PostgresSto
         #[cfg(test)]
         reconnect_failures_remaining: 0,
         channels: std::collections::BTreeMap::new(),
+        holder_channel: None,
         #[cfg(test)]
         lease_barrier: None,
         fail_next_snapshot_save: false,
         fail_next_cooldown_replace: false,
     }
+}
+
+/// A runtime connection to an initialized deployment whose migration history
+/// matches this build. The auth service uses this; it never migrates.
+pub(crate) fn open_runtime_client(settings: &PostgresSettings) -> Result<Client, PersistError> {
+    let mut client = connect_prepared(settings, false)?;
+    require_deployment(&mut client, &settings.deployment_id)?;
+    Ok(client)
 }
 
 pub(crate) fn validate_deployment_id(id: &str) -> Result<(), PersistError> {
@@ -1543,8 +1705,9 @@ fn insert_character_row(
         "INSERT INTO characters (
             character_id, owner_login, display_name, name_key, roster_position,
             persistence_revision, restore_revision, restore_map_authored, restore_point_id,
-            restore_checkpoint_id, instance_exit_reason
-        ) VALUES ($1, $2, $3, $4, $5, $6, $6, $7, $8, $9, $10)",
+            restore_checkpoint_id, instance_exit_reason, account_id
+        ) VALUES ($1, $2, $3, $4, $5, $6, $6, $7, $8, $9, $10,
+                  (SELECT account_id FROM accounts WHERE login = $2))",
         &[
             &id.as_slice() as &(dyn ToSql + Sync),
             &login,
@@ -3469,6 +3632,57 @@ pub(crate) fn runtime_cannot_create_table(
             } else {
                 Err(mapped)
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tls_policy_tests {
+    use std::str::FromStr;
+
+    use postgres::Config;
+    use postgres::config::SslMode;
+
+    use super::tls_mode;
+
+    fn mode(url: &str) -> Option<SslMode> {
+        tls_mode(&Config::from_str(url).expect("test url parses"))
+    }
+
+    #[test]
+    fn loopback_and_unix_socket_keep_plain_connections_unless_tls_is_required() {
+        for url in [
+            "postgres://runtime@127.0.0.1:5432/purgatory_test",
+            "postgres://runtime@127.0.0.2/purgatory_test",
+            "postgres://runtime@localhost/purgatory_test",
+            "postgres://runtime@LOCALHOST/purgatory_test?sslmode=prefer",
+            "postgres://runtime@[::1]:5432/purgatory_test",
+            "host=/var/run/postgresql dbname=purgatory_test user=runtime",
+            "dbname=purgatory_test user=runtime",
+            "postgres://runtime@db.example.com/purgatory_test?sslmode=disable",
+            "postgres://runtime@10.0.0.5/purgatory_test?sslmode=disable",
+        ] {
+            assert_eq!(mode(url), None, "{url}");
+        }
+        assert_eq!(
+            mode("postgres://runtime@127.0.0.1/purgatory_test?sslmode=require"),
+            Some(SslMode::Require)
+        );
+    }
+
+    #[test]
+    fn a_remote_host_uses_required_tls_unless_disabled_explicitly() {
+        for url in [
+            "postgres://runtime@db.example.com/purgatory_test",
+            "postgres://runtime@db.example.com/purgatory_test?sslmode=prefer",
+            "postgres://runtime@db.example.com/purgatory_test?sslmode=require",
+            "postgres://runtime@10.0.0.5:5432/purgatory_test",
+            "postgres://runtime@[2001:db8::1]/purgatory_test",
+            "postgres://runtime@localhost,db.example.com/purgatory_test",
+            "postgres://runtime@localhost/purgatory_test?hostaddr=10.1.2.3",
+            "host=db.example.com dbname=purgatory_test user=runtime",
+        ] {
+            assert_eq!(mode(url), Some(SslMode::Require), "{url}");
         }
     }
 }

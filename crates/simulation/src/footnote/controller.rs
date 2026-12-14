@@ -11,41 +11,6 @@ use crate::motion_debug::{CorrectionAxis, PlayerMotionDebug, ResponseKind};
 use crate::platform::{Approach, PlatformKind, PlatformView};
 use crate::transform::Transform;
 use crate::world::World;
-#[derive(Clone, Copy)]
-struct PlatformScratch {
-    data: [Option<PlatformView>; Self::CAP],
-    len: usize,
-}
-
-impl PlatformScratch {
-    // Phase 4.6 FOOTNOTE arena can exceed 30 platforms; keep stack-only.
-    const CAP: usize = 64;
-
-    fn push(&mut self, view: PlatformView) {
-        if self.len < Self::CAP {
-            self.data[self.len] = Some(view);
-            self.len += 1;
-        }
-    }
-
-    fn iter(&self) -> impl Iterator<Item = PlatformView> + '_ {
-        self.data[..self.len].iter().filter_map(|slot| *slot)
-    }
-
-    fn find(&self, id: EntityId) -> Option<PlatformView> {
-        self.iter().find(|view| view.id == id)
-    }
-}
-
-impl Default for PlatformScratch {
-    fn default() -> Self {
-        Self {
-            data: [None; Self::CAP],
-            len: 0,
-        }
-    }
-}
-
 impl World {
     /// Integrate one fixed simulation tick for the local player via FOOTNOTE.
     pub fn tick(&mut self, dt_seconds: f32, input: PlayerInput) {
@@ -119,14 +84,12 @@ impl World {
         let support_platform =
             prev_grounded_on.and_then(|id| self.get_platform(id).map(|(_, platform)| *platform));
 
-        let mut scratch = PlatformScratch::default();
-        let addr = self.address_of(id);
-        for view in self.iter_platforms() {
-            if addr.is_some_and(|a| self.address_of(view.id) != Some(a)) {
-                continue;
-            }
-            scratch.push(view);
-        }
+        // Phase 1 (review M2/#12): this address's platforms come from the
+        // per-address list into a reused buffer. No slot scan, no cap.
+        let Some(addr) = self.address_of(id) else {
+            return;
+        };
+        let scratch = self.take_platform_scratch(addr);
 
         let mut collision_candidate = None;
         let mut correction = [0.0_f32, 0.0];
@@ -136,11 +99,13 @@ impl World {
 
         {
             let Some((transform, player)) = self.player_parts_mut_for(id) else {
+                self.return_platform_scratch(scratch);
                 return;
             };
 
             // Exceptional recovery only when already meaningfully inside a Solid.
-            if let Some(rec) = recover_solid_penetration(transform, player, scratch.iter()) {
+            if let Some(rec) = recover_solid_penetration(transform, player, scratch.iter().copied())
+            {
                 collision_candidate = Some(rec.platform);
                 correction = rec.correction;
                 correction_axis = if rec.correction[0].abs() >= rec.correction[1].abs() {
@@ -214,7 +179,7 @@ impl World {
             if let Some((id, dx)) = resolve_horizontal(
                 transform,
                 player,
-                scratch.iter(),
+                scratch.iter().copied(),
                 previous_bottom,
                 previous_left,
                 previous_right,
@@ -227,7 +192,7 @@ impl World {
             }
 
             if stay_grounded {
-                match glue_to_support(transform, player, scratch.iter(), previous_bottom) {
+                match glue_to_support(transform, player, scratch.iter().copied(), previous_bottom) {
                     Some((id, dy)) => {
                         collision_candidate = Some(id);
                         if dy.abs() > correction[1].abs() {
@@ -252,7 +217,7 @@ impl World {
                         let (contact, dy) = resolve_vertical(
                             transform,
                             player,
-                            scratch.iter(),
+                            scratch.iter().copied(),
                             previous_bottom,
                             previous_top,
                         );
@@ -272,7 +237,7 @@ impl World {
                 let (contact, dy) = resolve_vertical(
                     transform,
                     player,
-                    scratch.iter(),
+                    scratch.iter().copied(),
                     previous_bottom,
                     previous_top,
                 );
@@ -302,6 +267,7 @@ impl World {
             }
             expire_ignored(player, transform.position, &scratch);
         }
+        self.return_platform_scratch(scratch);
 
         let before_bounds = self
             .player_body_of(id)
@@ -630,11 +596,11 @@ fn apply_grounding(
     }
 }
 
-fn expire_ignored(player: &mut PlayerState, position: [f32; 2], platforms: &PlatformScratch) {
+fn expire_ignored(player: &mut PlayerState, position: [f32; 2], platforms: &[PlatformView]) {
     let Some(ignored) = player.ignored_platform else {
         return;
     };
-    let Some(view) = platforms.find(ignored) else {
+    let Some(view) = platforms.iter().find(|view| view.id == ignored) else {
         player.ignored_platform = None;
         return;
     };

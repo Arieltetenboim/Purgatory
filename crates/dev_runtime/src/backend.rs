@@ -130,6 +130,7 @@ impl ProcessBackend for StdProcessBackend {
         } else {
             cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
             apply_session_flags(&mut cmd);
+            apply_own_process_group(&mut cmd);
             cmd.spawn()
                 .map_err(|e| format!("failed to start {}: {e}", spec.program.display()))?
         };
@@ -327,12 +328,18 @@ fn redact_process_text(text: &str, secrets: &[String]) -> String {
     text
 }
 
-/// Passwords embedded in connection URLs this child received. Used only to
-/// redact process output. The returned values must not be logged.
+/// Passwords embedded in connection URLs this child received, plus the
+/// DEV_ADMIN token. Used only to redact process output. The returned values
+/// must not be logged.
 fn connection_secrets(env: &[(String, String)]) -> Vec<String> {
     let mut secrets = Vec::new();
-    for (_, value) in env {
-        let Some(secret) = password_in_connection_url(value) else {
+    for (key, value) in env {
+        let secret = if key == purgatory_common::DEV_ADMIN_TOKEN_ENV {
+            Some(value.clone())
+        } else {
+            password_in_connection_url(value)
+        };
+        let Some(secret) = secret else {
             continue;
         };
         if secret.len() >= 4 && !secrets.iter().any(|known| known == &secret) {
@@ -362,11 +369,14 @@ fn percent_decode(text: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
+        // Parse hex digits on bytes: slicing `text` here would panic when the
+        // two bytes after `%` split a multi-byte UTF-8 character.
         if bytes[index] == b'%'
             && index + 2 < bytes.len()
-            && let Ok(value) = u8::from_str_radix(&text[index + 1..index + 3], 16)
+            && let (Some(high), Some(low)) =
+                (hex_digit(bytes[index + 1]), hex_digit(bytes[index + 2]))
         {
-            out.push(value);
+            out.push(high << 4 | low);
             index += 3;
             continue;
         }
@@ -374,6 +384,15 @@ fn percent_decode(text: &str) -> String {
         index += 1;
     }
     String::from_utf8(out).unwrap_or_else(|_| text.to_string())
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn configure_child_env(cmd: &mut Command, spec: &SpawnSpec) {
@@ -396,6 +415,18 @@ pub(crate) fn apply_session_flags(cmd: &mut Command) {
     let _ = cmd;
 }
 
+/// Unix: start the child as leader of its own process group so the whole tree
+/// (cargo, rustc, the server) can be signalled together. No-op on Windows,
+/// where `taskkill /T` walks the tree instead.
+fn apply_own_process_group(cmd: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let _ = cmd;
+}
+
 fn apply_detached_flags(cmd: &mut Command, breakaway: bool) {
     #[cfg(windows)]
     {
@@ -406,7 +437,8 @@ fn apply_detached_flags(cmd: &mut Command, breakaway: bool) {
         }
         cmd.creation_flags(flags);
     }
-    let _ = (cmd, breakaway);
+    apply_own_process_group(cmd);
+    let _ = breakaway;
 }
 
 fn spawn_detached(spec: &SpawnSpec, log_path: &Path) -> Result<Child, String> {
@@ -449,8 +481,18 @@ fn kill_process_tree(pid: u32) {
     }
     #[cfg(not(windows))]
     {
-        let _ = Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
+        // Children are spawned as process-group leaders (see
+        // `apply_own_process_group`), so `-pid` signals the whole tree (cargo,
+        // rustc, the server). A pid that is not a group leader (an adopted
+        // process) has no group of that id, so fall back to signalling it
+        // directly.
+        let _ = Command::new("sh")
+            .args([
+                "-c",
+                r#"kill -s TERM -- "-$1" 2>/dev/null || kill -s TERM -- "$1" 2>/dev/null"#,
+                "sh",
+                &pid.to_string(),
+            ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -806,6 +848,16 @@ mod tests {
         let secrets = connection_secrets(&encoded);
         let line = redact_process_text("authentication failed for p@ssword", &secrets);
         assert!(!line.contains("p@ssword"));
+    }
+
+    #[test]
+    fn percent_decode_handles_multibyte_after_percent() {
+        // `%` followed by a multi-byte character must not panic.
+        assert_eq!(percent_decode("a%\u{e9}b"), "a%\u{e9}b");
+        assert_eq!(percent_decode("%\u{e9}"), "%\u{e9}");
+        assert_eq!(percent_decode("p%40ss%2"), "p@ss%2");
+        assert_eq!(percent_decode("%4"), "%4");
+        assert_eq!(percent_decode("%zz%41"), "%zzA");
     }
 
     #[cfg(windows)]
