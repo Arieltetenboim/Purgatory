@@ -1,6 +1,6 @@
 # PURGATORY docs — current authority
 
-Current phase status rebaseline: **2026-12-13** (DEV).
+Current phase status rebaseline: **2026-12-14** (DEV).
 
 This directory contains both current contracts and historical development evidence.
 Do not treat every old Phase report as a statement about current `master`.
@@ -9,7 +9,7 @@ Do not treat every old Phase report as a statement about current `master`.
 
 - Root [`PHASE`](../PHASE) and [`VERSION`](../VERSION) describe the integrated revision.
 - Phase 12 is formally closed for engineering; production readiness remains unverified ([final closeout](PHASE_12_FINAL_CLOSEOUT.md)).
-- Phase 13 is the officially active development phase; implementation is on its dedicated branch pending acceptance ([entry](PHASE_13_ENTRY.md)).
+- Phase 13 — Player Experience & Character Systems Foundation is active on `DEV` after #159; native acceptance of the integrated foundation remains open. Character systems are the next scope ([entry](PHASE_13_ENTRY.md), [design record](PHASE_13_CHARACTER_SYSTEMS.md)). Phase 14 UI is a candidate, not an active phase.
 - PostgreSQL is the only game database.
 - Item Lab V1, Mob Lab drop authoring, and runtime monster loot are integrated.
 - The two CI jobs that regressed on 2026-10-03 were traced to tests depending on editable authored content. PR #127 isolated those fixtures; both canonical Quality and PostgreSQL jobs passed in run `37142280327`. The remaining Item Lab closure evidence is manual and stays explicit in [the Item Lab closeout audit](ITEM_LAB_CLOSEOUT_2026-10-03.md).

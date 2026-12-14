@@ -4,15 +4,15 @@ Custom-built native 2D side-scrolling MMORPG in Rust.
 
 Built from scratch around a server-authoritative simulation, native desktop client, QUIC networking, shared content, persistence, animation, and development tooling.
 
-> **MMO overhaul handoff (branch `feat/mmo-overhaul`):** start with [`docs/PURGATORY_MMO_OVERHAUL_PLAN.md`](docs/PURGATORY_MMO_OVERHAUL_PLAN.md), the authoritative plan with status, numbered tasks and owner questions; evidence is in [`docs/MMO_OVERHAUL_PROGRESS.md`](docs/MMO_OVERHAUL_PROGRESS.md). The L tasks in the plan may be taken freely; starting a Phase 4–9 or content-track task needs explicit owner instruction.
+> **MMO overhaul handoff (historical source branch `feat/mmo-overhaul`; integrated by #159):** start with [`docs/PURGATORY_MMO_OVERHAUL_PLAN.md`](docs/PURGATORY_MMO_OVERHAUL_PLAN.md), the authoritative plan with status, numbered tasks and owner questions; evidence is in [`docs/MMO_OVERHAUL_PROGRESS.md`](docs/MMO_OVERHAUL_PROGRESS.md). The L tasks in the plan may be taken freely; starting a Phase 4–9 or content-track task needs explicit owner instruction.
 
 This README is intentionally small. It is the project entry point, not the project history. The documentation authority/index is [`docs/README.md`](docs/README.md), and the compact project orientation is [`docs/WIKI.md`](docs/WIKI.md).
 
 ## Current
 
-- **Version:** `13.0.0` (root [`VERSION`](VERSION); Phase 13 baseline on the integration line — not Phase 13 completion; see [`docs/VERSIONING.md`](docs/VERSIONING.md))
+- **Version:** `13.0.0` (root [`VERSION`](VERSION); Phase 13 baseline on `DEV` — not Phase 13 completion; see [`docs/VERSIONING.md`](docs/VERSIONING.md))
 - **Branches:** `DEV` = newest development; `master` = PROD stable cut at `12.0.0` until a later owner-authorized promotion (see [`VERSIONING.md`](docs/VERSIONING.md))
-- **Phase:** Phase 13 — Player Experience Foundation **Active** on `integration/unified-mmo-foundation` ([scope and acceptance](docs/PHASE_13_ENTRY.md), [#145](https://github.com/Arieltetenboim/Purgatory/issues/145)). Root `PHASE` is `13`. Stages 13A–13E and corrective F1–F4 are implemented; **owner visual acceptance remains pending**. Phase 12 is engineering-closed, not production-certified.
+- **Phase:** Phase 13 — Player Experience & Character Systems Foundation **Active** on `DEV` ([scope and acceptance](docs/PHASE_13_ENTRY.md), [#145](https://github.com/Arieltetenboim/Purgatory/issues/145)). PR #159 integrated the existing 13A–13G foundation and corrective F1–F4; native acceptance remains open. Character attributes, modifiers, combat formulas and skills are the next design/implementation scope ([design record](docs/PHASE_13_CHARACTER_SYSTEMS.md)). Phase 14 UI foundation is a candidate follow-up, not active.
 - **FORGE M:** M4 implementation is merged; GitHub Issue #75 remains open for the recorded manual two-Monster visual smoke and final M4/M5 closeout evidence
 - **FORGE N:** NPC authoring/runtime N10a-N10f complete and merged
 - **Character Lab:** Hub launch, Humanoid v0 contract export, Template V1 (2048×2048) import/validation/conversion, and the current visual-pack/atlas path are present
