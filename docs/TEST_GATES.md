@@ -4,11 +4,11 @@ Current-status reading rule: this file preserves historical gate entries with th
 
 ## 2026-12-14 — ADR-0087 accepted (CoS sign-off at `fcc2c6a`; PR #159)
 
-- Head `f89a7b7` on `cursor/cos-0087-blockers-345e` (`VERSION` **12.4.5**). Scratch PostgreSQL **16.16** (not `Purgatory_dev`).
-- **Local full gate** (`./scripts/check.sh`, clean env): **PASS** (`/tmp/full-gate-cos.log`).
-- **Forced-restart chaos** (`target/channel-soak/chaos-kill2-cos-f89a7b7`, `--kill-channel 2 --kill-at 30`): script **exit 0**. Holders at kill on ch2 = auto-settled `character_ids` = **[2, 4, 7, 8, 13, 16]**. Windowed gate: 144 `error_events` all ≤ 96113 ms (window end 112000); after-window **0**. Explain: `quic_timeout=48` (dead ch2 connects), `enter_Occupied=96` (unresolved until claim), failed transfers **79** ≈ `refused{channel down}=67` + `ticket_failures=6` + `connection_lost=5`. Ledger **54** identical; checker **0**; all 18 leases `settled`. Character **6** was not a ch2 holder at kill (not auto-path evidence).
-- Companion normal soak (earlier head): `target/channel-soak/normal-6787757` — **454/454**, equips **2472**, errors **0**.
-- **PostgreSQL fresh** (`purgatory_12a_test`): persistence ignored suite re-run on this head (`target/evidence/pg-fresh-f89a7b7.log`).
+- Sign-off head `fcc2c6a`; follow-ups head `3ecb172` (`VERSION` **12.4.6**). Scratch PostgreSQL **16.16** (not `Purgatory_dev`).
+- **Local full gate** (blockers head): **PASS** (`/tmp/full-gate-cos.log`).
+- **Forced-restart chaos** (`target/channel-soak/chaos-kill2-cos-a87b42d` on follow-ups): script **exit 0**. Window **[30000, 112000] ms** (kill_at=30s, observed restart=97s, grace=15s). Holders at kill = auto-settled = **[2, 4, 7, 8, 13, 16]**. `error_events` all inside window (min 35968); `transfer_fail_events` 79 = failed_transfers. **78-vs-79**: 67 `channel down` + 6 ticket + 5 connection_lost + **1 no_reply** = 79. Ledger **54**; checker **0**.
+- Companion normal soak (earlier): `normal-6787757` — **454/454**, equips **2472**, errors **0**.
+- **PostgreSQL fresh**: persistence ignored **53/0** on blockers head (`target/evidence/pg-fresh-f89a7b7.log`).
 
 ## 2026-12-14 — integration/#159 soak + PostgreSQL evidence (historical; ADR-0087 now accepted)
 
