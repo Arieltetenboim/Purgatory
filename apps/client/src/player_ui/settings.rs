@@ -722,9 +722,7 @@ fn settings_control_enabled(
 ) -> bool {
     match control {
         SettingsControl::Resolution => settings.window_mode == WindowMode::Windowed,
-        SettingsControl::ChangeChannel => {
-            session.pending_channel.is_none() && next_settings_channel(session).is_some()
-        }
+        SettingsControl::ChangeChannel => session.pending_channel.is_none(),
         _ => true,
     }
 }
@@ -819,8 +817,10 @@ fn settings_action(
                 UI_SCALE_PRESETS[(current + 1) % UI_SCALE_PRESETS.len()],
             ))
         }
+        // Always emit — App opens the picker (or "no other channel" dialog).
+        // Do not silently cycle into unregistered ids when max_channel is wrong.
         SettingsControl::ChangeChannel => {
-            next_settings_channel(session).map(SettingsAction::ChangeChannel)
+            Some(SettingsAction::ChangeChannel(session.current_channel))
         }
         #[cfg(feature = "dev-diagnostics")]
         SettingsControl::ReturnToLogin => Some(SettingsAction::ReturnToLogin),

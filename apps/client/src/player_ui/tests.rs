@@ -321,9 +321,10 @@
             settings_action(SettingsControl::UiScale, settings, session),
             Some(SettingsAction::SetUiScale(UiScale::P110))
         );
+        // Opens the picker path (App ignores the id); never invents a next id.
         assert_eq!(
             settings_action(SettingsControl::ChangeChannel, settings, session),
-            Some(SettingsAction::ChangeChannel(1))
+            Some(SettingsAction::ChangeChannel(0))
         );
         #[cfg(feature = "dev-diagnostics")]
         assert_eq!(

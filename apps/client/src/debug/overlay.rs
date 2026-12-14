@@ -2981,7 +2981,7 @@ fn draw_network_tab(ui: &mut egui::Ui, frame: &DiagnosticsFrame, ui_state: &mut 
             ui.label(format!("EWMA: {}", format_rtt_ms(net.rtt_ewma)));
             ui.small("Measured Ping/Pong RTT. Unimpaired. Not artificial delay.");
             ui.small("DEV ONLY: self-signed cert + skip-verify. Authoritative snapshots; remotes interpolated; local predicted.");
-            ui.small("Channel [1]..[N]: compact chrome beside Map / Channel / Instance. Sends ChangeChannel (same as C in game).");
+            ui.small("Channel [1]..[N]: compact chrome beside Map / Channel / Instance. Sends ChangeChannel (same as Settings).");
             ui.horizontal(|ui| {
                 if net.client_screen != "Connection" {
                     ui.add_enabled_ui(net.can_connect, |ui| {

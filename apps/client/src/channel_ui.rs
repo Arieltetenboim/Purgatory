@@ -1,9 +1,9 @@
 //! Channel change dialogs (MMO overhaul Phase 3, ADR-0081).
 //!
-//! `C` in game opens the channel picker; a pick sends `ChangeChannel`. While
-//! the network runtime reconnects with the ticket, a "Changing channel"
-//! dialog covers the game (the loading screen); open windows stay open. A
-//! refusal is shown with its reason.
+//! Channel change is opened from Settings (not the `C` Attributes shortcut).
+//! A pick sends `ChangeChannel`. While the network runtime reconnects with the
+//! ticket, a "Changing channel" dialog covers the game (the loading screen);
+//! open windows stay open. A refusal is shown with its reason.
 
 use crate::ui_dialog::{DialogAction, DialogButton, MessageDialogRequest, MessageDialogResult};
 
@@ -12,10 +12,11 @@ pub(crate) const CHANNEL_TRANSFER_DIALOG_ID: u64 = 0xC4A7_0002;
 pub(crate) const CHANNEL_REFUSED_DIALOG_ID: u64 = 0xC4A7_0003;
 /// A dialog shows at most three buttons.
 const MAX_PICKER_BUTTONS: usize = 3;
-const DEFAULT_CHANNEL_COUNT: u32 = 3;
+const DEFAULT_CHANNEL_COUNT: u32 = 1;
 
-/// Channels offered by the picker: `PURGATORY_CLIENT_CHANNELS` (1..=99),
-/// default 3. The server refuses ids it does not know.
+/// Channels offered by the picker: `PURGATORY_CLIENT_CHANNELS` (1..=99).
+/// Default **1** so a single Hub/server process is not offered fake destinations
+/// that the Director rejects as `UnknownChannel` (#145 / 13C).
 pub(crate) fn channel_count_from_env() -> u32 {
     std::env::var("PURGATORY_CLIENT_CHANNELS")
         .ok()
@@ -88,7 +89,9 @@ pub(crate) fn refused_dialog(
     let why = match reason {
         R::Cooldown => "Please wait a few seconds before changing channel again.",
         R::SameChannel => "You are already on that channel.",
-        R::UnknownChannel => "That channel does not exist.",
+        R::UnknownChannel => {
+            "That channel is not registered or not running."
+        }
         R::ChannelDown => "That channel is not available right now.",
         R::ChannelFull => "That channel is full.",
         R::Busy => "Finish what you are doing, then try again.",
@@ -123,7 +126,11 @@ mod tests {
         assert_eq!(picker_choices(Some(2), 3), [1, 3]);
         assert_eq!(picker_choices(None, 3), [1, 2, 3]);
         assert_eq!(picker_choices(Some(1), 9), [2, 3, 4]);
-        assert!(picker_dialog(Some(1), 1).is_none(), "nowhere to go");
+        assert!(picker_dialog(Some(1), 1).is_none(), "single-channel Hub: nowhere to go");
+        assert!(
+            picker_dialog(Some(1), DEFAULT_CHANNEL_COUNT).is_none(),
+            "default count must not invent destinations beyond a single Hub process"
+        );
         let dialog = picker_dialog(Some(2), 3).unwrap();
         assert_eq!(dialog.buttons.len(), 2);
         assert_eq!(
@@ -145,6 +152,12 @@ mod tests {
         ] {
             assert_eq!(picked_channel(other), None);
         }
+    }
+
+    #[test]
+    fn default_channel_count_is_single_process_safe() {
+        // Unset env in unit tests: default must be 1 (not 3).
+        assert_eq!(DEFAULT_CHANNEL_COUNT, 1);
     }
 
     #[test]

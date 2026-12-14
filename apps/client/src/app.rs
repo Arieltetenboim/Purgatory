@@ -1288,16 +1288,27 @@ impl ClientApp {
         }
     }
 
-    /// Open the channel picker (`C` in game).
+    /// Open the channel picker (Settings → Change Channel).
     fn open_channel_picker(&mut self) {
         if self.message_dialog.is_active() {
             return;
         }
         let current = self.lifecycle.view().channel;
-        if let Some(request) =
-            crate::channel_ui::picker_dialog(current, crate::channel_ui::channel_count_from_env())
-        {
+        let count = crate::channel_ui::channel_count_from_env();
+        if let Some(request) = crate::channel_ui::picker_dialog(current, count) {
             let _ = self.message_dialog.open(request);
+        } else {
+            // Only one configured channel (typical single-process Hub): nothing
+            // to move to — avoid inventing destinations that UnknownChannel.
+            self.message_dialog.open(MessageDialogRequest {
+                id: crate::channel_ui::CHANNEL_REFUSED_DIALOG_ID,
+                title: "Change Channel".into(),
+                body: "No other channel is available. Start additional channel processes and set PURGATORY_CLIENT_CHANNELS to match.".into(),
+                buttons: vec![DialogButton::new("OK", DialogAction::Ok)],
+                default_action: Some(DialogAction::Ok),
+                cancel_action: Some(DialogAction::Ok),
+                dismissible: true,
+            });
         }
     }
 
@@ -1389,15 +1400,15 @@ impl ClientApp {
     }
 
     fn settings_session_state(&self) -> SettingsSessionState {
+        // Use the process channel id from the session (1-based), not WorldAddress
+        // ChannelId (DEFAULT=0). Offer only PURGATORY_CLIENT_CHANNELS destinations.
+        let current = self.lifecycle.view().channel.unwrap_or(1);
+        let max_channel = crate::channel_ui::channel_count_from_env().max(current);
         SettingsSessionState {
-            first_channel: u32::from(self.lifecycle.view().channel.is_some()),
-            current_channel: self.replica.observer_address().1,
+            first_channel: 1,
+            current_channel: current,
             pending_channel: self.pending_channel_change.map(|(channel, _)| channel),
-            max_channel: if self.lifecycle.view().channel.is_some() {
-                crate::channel_ui::channel_count_from_env()
-            } else {
-                purgatory_protocol::DEV_CHANNEL_MAX
-            },
+            max_channel,
         }
     }
 
@@ -3562,25 +3573,10 @@ impl ClientApp {
                     scale.percent()
                 );
             }
-            SettingsAction::ChangeChannel(channel) => {
-                if self.pending_channel_change.is_some() {
-                    // Keep a single outstanding request; do not spam retries.
-                } else if let Some(network) = &self.network
-                    && network.try_send_change_channel(channel)
-                {
-                    self.pending_channel_change = Some((channel, Instant::now()));
-                    println!("6D_CHANNEL send ChangeChannel channel={channel}");
-                } else {
-                    self.message_dialog.open(MessageDialogRequest {
-                        id: 13_000_302,
-                        title: "Channel Change Unavailable".to_string(),
-                        body: "The client could not send the channel change request.".to_string(),
-                        buttons: vec![DialogButton::new("OK", DialogAction::Confirm)],
-                        default_action: Some(DialogAction::Confirm),
-                        cancel_action: Some(DialogAction::Confirm),
-                        dismissible: true,
-                    });
-                }
+            SettingsAction::ChangeChannel(_channel) => {
+                // Open the explicit picker (production ChangeChannel path) instead
+                // of silently cycling through possibly unregistered ids.
+                self.open_channel_picker();
             }
             #[cfg(feature = "dev-diagnostics")]
             SettingsAction::ReturnToLogin => {
@@ -6610,14 +6606,7 @@ impl ApplicationHandler for ClientApp {
                         window.request_redraw();
                         return;
                     }
-                    if event.state == ElementState::Pressed
-                        && !event.repeat
-                        && event.physical_key == PhysicalKey::Code(KeyCode::KeyC)
-                    {
-                        self.open_channel_picker();
-                        window.request_redraw();
-                        return;
-                    }
+                    // `C` is Attributes (13A contract). Channel change is Settings-only.
                     let inventory_key = self.inventory_window.apply_key(
                         event.physical_key,
                         event.state,
