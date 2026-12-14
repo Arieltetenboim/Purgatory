@@ -580,7 +580,10 @@ fn topmost_normal_window(
 enum EscapeCloseTarget {
     None,
     Modal,
-    Window(NormalWindowKind),
+    /// Close every visible production player window, including Settings.
+    CloseAllWindows,
+    /// No player window was visible; open Settings (never on the same press that closed).
+    OpenSettings,
 }
 
 fn escape_close_target(
@@ -596,9 +599,11 @@ fn escape_close_target(
             EscapeCloseTarget::None
         };
     }
-    topmost_normal_window(order, visible)
-        .map(EscapeCloseTarget::Window)
-        .unwrap_or(EscapeCloseTarget::None)
+    if topmost_normal_window(order, visible).is_some() {
+        EscapeCloseTarget::CloseAllWindows
+    } else {
+        EscapeCloseTarget::OpenSettings
+    }
 }
 
 impl ClientApp {
@@ -3510,27 +3515,35 @@ impl ClientApp {
         }
     }
 
+    fn toggle_normal_window(&mut self, kind: NormalWindowKind) {
+        if self.normal_window_visible(kind) {
+            self.close_normal_window(kind);
+            return;
+        }
+        match kind {
+            NormalWindowKind::Inventory => self.inventory_window.open(),
+            NormalWindowKind::Equipment => self.equipment_window.open(),
+            NormalWindowKind::Settings => self.settings_window.open(),
+            NormalWindowKind::Attributes => self.attributes_window.open(),
+            NormalWindowKind::Skills => self.skills_window.open(),
+        }
+        self.focus_normal_window(kind);
+    }
+
     fn apply_gameplay_hud_action(&mut self, action: GameplayHudAction) {
         match action {
-            GameplayHudAction::OpenSkills => {
-                self.skills_window.open();
-                self.focus_normal_window(NormalWindowKind::Skills);
-            }
+            GameplayHudAction::OpenSkills => self.toggle_normal_window(NormalWindowKind::Skills),
             GameplayHudAction::OpenAttributes => {
-                self.attributes_window.open();
-                self.focus_normal_window(NormalWindowKind::Attributes);
+                self.toggle_normal_window(NormalWindowKind::Attributes)
             }
             GameplayHudAction::OpenInventory => {
-                self.inventory_window.open();
-                self.focus_normal_window(NormalWindowKind::Inventory);
+                self.toggle_normal_window(NormalWindowKind::Inventory)
             }
             GameplayHudAction::OpenEquipment => {
-                self.equipment_window.open();
-                self.focus_normal_window(NormalWindowKind::Equipment);
+                self.toggle_normal_window(NormalWindowKind::Equipment)
             }
             GameplayHudAction::OpenSettings => {
-                self.settings_window.open();
-                self.focus_normal_window(NormalWindowKind::Settings);
+                self.toggle_normal_window(NormalWindowKind::Settings)
             }
         }
         if let Some(window) = &self.window {
@@ -6451,7 +6464,11 @@ impl ApplicationHandler for ClientApp {
                         |kind| self.normal_window_visible(kind),
                     ) {
                         EscapeCloseTarget::Modal => self.cancel_active_modal(),
-                        EscapeCloseTarget::Window(kind) => self.close_normal_window(kind),
+                        EscapeCloseTarget::CloseAllWindows => self.close_all_normal_windows(),
+                        EscapeCloseTarget::OpenSettings => {
+                            self.settings_window.open();
+                            self.focus_normal_window(NormalWindowKind::Settings);
+                        }
                         EscapeCloseTarget::None => {}
                     }
                     window.request_redraw();
@@ -8291,7 +8308,7 @@ mod tests {
     }
 
     #[test]
-    fn escape_closes_only_the_topmost_visible_window() {
+    fn escape_closes_all_visible_player_windows() {
         let order = vec![
             super::NormalWindowKind::Inventory,
             super::NormalWindowKind::Equipment,
@@ -8304,7 +8321,19 @@ mod tests {
                     super::NormalWindowKind::Inventory | super::NormalWindowKind::Settings
                 )
             }),
-            super::EscapeCloseTarget::Window(super::NormalWindowKind::Settings)
+            super::EscapeCloseTarget::CloseAllWindows
+        );
+    }
+
+    #[test]
+    fn escape_opens_settings_when_no_player_window_is_visible() {
+        let order = vec![
+            super::NormalWindowKind::Inventory,
+            super::NormalWindowKind::Settings,
+        ];
+        assert_eq!(
+            super::escape_close_target(false, false, &order, |_| false),
+            super::EscapeCloseTarget::OpenSettings
         );
     }
 
