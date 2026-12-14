@@ -89,9 +89,7 @@ pub(crate) fn refused_dialog(
     let why = match reason {
         R::Cooldown => "Please wait a few seconds before changing channel again.",
         R::SameChannel => "You are already on that channel.",
-        R::UnknownChannel => {
-            "That channel is not registered or not running."
-        }
+        R::UnknownChannel => "That channel is not registered or not running.",
         R::ChannelDown => "That channel is not available right now.",
         R::ChannelFull => "That channel is full.",
         R::Busy => "Finish what you are doing, then try again.",
@@ -126,7 +124,10 @@ mod tests {
         assert_eq!(picker_choices(Some(2), 3), [1, 3]);
         assert_eq!(picker_choices(None, 3), [1, 2, 3]);
         assert_eq!(picker_choices(Some(1), 9), [2, 3, 4]);
-        assert!(picker_dialog(Some(1), 1).is_none(), "single-channel Hub: nowhere to go");
+        assert!(
+            picker_dialog(Some(1), 1).is_none(),
+            "single-channel Hub: nowhere to go"
+        );
         assert!(
             picker_dialog(Some(1), DEFAULT_CHANNEL_COUNT).is_none(),
             "default count must not invent destinations beyond a single Hub process"

@@ -5710,9 +5710,7 @@ fn visible_npc_quads(
     live: impl FnOnce() -> Vec<DrawQuad>,
 ) -> Vec<DrawQuad> {
     if hold_source {
-        frozen
-            .map(|f| f.npc_quads.clone())
-            .unwrap_or_default()
+        frozen.map(|f| f.npc_quads.clone()).unwrap_or_default()
     } else if replica_live {
         live()
     } else {
@@ -8482,7 +8480,11 @@ mod tests {
         let npcs = super::visible_npc_quads(true, Some(&frozen), false, || {
             panic!("live dest NPC path must not run during visible FadeOut")
         });
-        assert_eq!(npcs.len(), 1, "source NPC sprites must remain during FadeOut");
+        assert_eq!(
+            npcs.len(),
+            1,
+            "source NPC sprites must remain during FadeOut"
+        );
     }
 
     #[test]
