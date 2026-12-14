@@ -31,7 +31,11 @@ Follow the canonical [DEV integration gate](../../docs/VERSIONING.md#dev-integra
 
 ## `VERSION` bumps
 
-Root `VERSION` is human-facing `MAJOR.MINOR.PATCH`, shared by client and server builds (`purgatory_common::version()`).
+Root `VERSION` is human-facing `MAJOR.MINOR.PATCH`, shared by client and server builds (`purgatory_common::version()`). Semantics (authoritative detail in `docs/VERSIONING.md`):
+
+- **MAJOR** — development Phase (owner decision to open a new Phase only).
+- **MINOR** — scoped Phase sub-stage / capability milestone.
+- **PATCH** — progress, fixes, and improvements within the current minor.
 
 **Bump** when landing on `DEV` (or cutting PROD) work that:
 
@@ -42,6 +46,6 @@ Root `VERSION` is human-facing `MAJOR.MINOR.PATCH`, shared by client and server 
 
 **Do not bump** for docs-only wording, comments, formatting, tests-only with no product change, or tiny one-line mechanical edits that do not change observable behavior.
 
-Default: PATCH for small accepted increments/fixes; MINOR for a capability bundle; MAJOR only with an explicit owner decision.
+Default: PATCH for in-minor progress/fixes; MINOR for an explicitly scoped Phase milestone; MAJOR only with an explicit owner Phase decision.
 
-Cargo package SemVer and wire `PROTOCOL_VERSION` stay independent. Do not scatter duplicate release numbers into Cursor rules.
+Cargo package SemVer, wire `PROTOCOL_VERSION`, and standalone editor versions (for example Animation Lab) stay independent. Do not scatter duplicate release numbers into Cursor rules.

@@ -10,18 +10,18 @@ This README is intentionally small. It is the project entry point, not the proje
 
 ## Current
 
-- **Version:** `12.4.4` (root [`VERSION`](VERSION); see [`docs/VERSIONING.md`](docs/VERSIONING.md))
-- **Branches:** `DEV` = newest development; `master` = PROD stable cut (see [`VERSIONING.md`](docs/VERSIONING.md))
-- **Phase:** Phase 13 — Player Experience Foundation in progress on `integration/unified-mmo-foundation` ([scope and acceptance](docs/PHASE_13_ENTRY.md), [#145](https://github.com/Arieltetenboim/Purgatory/issues/145)). Root `PHASE` is `13`. Stages 13A–13E and corrective F1–F4 are implemented; **owner visual acceptance remains pending**. Phase 12 is engineering-closed, not production-certified.
+- **Version:** `13.0.0` (root [`VERSION`](VERSION); Phase 13 baseline on the integration line — not Phase 13 completion; see [`docs/VERSIONING.md`](docs/VERSIONING.md))
+- **Branches:** `DEV` = newest development; `master` = PROD stable cut at `12.0.0` until a later owner-authorized promotion (see [`VERSIONING.md`](docs/VERSIONING.md))
+- **Phase:** Phase 13 — Player Experience Foundation **Active** on `integration/unified-mmo-foundation` ([scope and acceptance](docs/PHASE_13_ENTRY.md), [#145](https://github.com/Arieltetenboim/Purgatory/issues/145)). Root `PHASE` is `13`. Stages 13A–13E and corrective F1–F4 are implemented; **owner visual acceptance remains pending**. Phase 12 is engineering-closed, not production-certified.
 - **FORGE M:** M4 implementation is merged; GitHub Issue #75 remains open for the recorded manual two-Monster visual smoke and final M4/M5 closeout evidence
 - **FORGE N:** NPC authoring/runtime N10a-N10f complete and merged
 - **Character Lab:** Hub launch, Humanoid v0 contract export, Template V1 (2048×2048) import/validation/conversion, and the current visual-pack/atlas path are present
-- **Character presentation:** Master V1 + Animation Lab editor `0.4.2` (Timeline Authoring + icon toolbar) integrated on `DEV`
+- **Character presentation:** Master V1 + Animation Lab editor `0.4.3` (Timeline Authoring + icon toolbar) integrated on `DEV`
 - **Production client UI:** Inventory foundation, player-facing Settings, and the Glyphon production-text foundation are merged
 - **Main gameplay:** Phase 12 Character Continuity engineering-closed ([final closeout](docs/PHASE_12_FINAL_CLOSEOUT.md)); [lifecycle](docs/PHASE_12B_LIFECYCLE.md), [gameplay](docs/PHASE_12C_GAMEPLAY.md), [PostgreSQL contract](docs/PHASE_12_POSTGRESQL_CONTINUITY_CONTRACT.md). Native dual-GUI isolation and production ops remain deferred.
 - **Item Lab V1:** merged with Mob Lab drop authoring and runtime loot. The owner's practice-sword smoke works after icon import. PR #127 isolated the editable-content test fixtures; both the canonical Quality and PostgreSQL CI jobs passed on the repair. Full Item Lab acceptance remains open only for the remaining recorded manual smoke/chooser evidence. See [the current audit](docs/ITEM_LAB_CLOSEOUT_2026-10-03.md).
 - **Dash / learned ability:** authoritative Dash + NPC `GrantAbility` integration restored; Shift activates Dash after it has been granted
-- **Protocol:** v37 (authoritative: [`docs/PROTOCOL.md`](docs/PROTOCOL.md#version))
+- **Protocol:** v38 (authoritative: [`docs/PROTOCOL.md`](docs/PROTOCOL.md#version); independent of root `VERSION`)
 - **Simulation:** server authoritative
 - **Client:** native `winit` + `wgpu`
 - **Networking:** QUIC via Quinn
@@ -175,10 +175,10 @@ Authoritative detail: [`docs/VERSIONING.md`](docs/VERSIONING.md) and ADR-0074.
 - `DEV` is the active development branch. Start feature/fix work from `DEV` and merge back into `DEV`.
 - `master` is PROD: the latest stable cut, advanced only by merging from `DEV` when accepted.
 - `master` trails `DEV` between stable cuts; it is not assumed to match `DEV`.
-- Root `VERSION` is the human-facing `MAJOR.MINOR.PATCH` label (currently `12.4.3`), shared by client and server builds.
-- Bump `VERSION` for capability merges, contract changes, important observable fixes, and PROD cuts — not for docs-only, formatting-only, or one-line mechanical edits.
+- Root `VERSION` is the human-facing `MAJOR.MINOR.PATCH` label (currently `13.0.0`), shared by client and server builds. **MAJOR** = development Phase; **MINOR** = scoped Phase milestone; **PATCH** = in-minor progress/fixes.
+- Bump `VERSION` for capability merges, contract changes, important observable fixes, and PROD cuts — not for docs-only, formatting-only, or one-line mechanical edits. Opening a new Phase (**MAJOR**) needs an explicit owner decision.
 - Feature/fix/salvage branches are temporary. Delete them after useful work is on `DEV` or explicitly rejected.
-- Cargo package `version` fields remain technical SemVer and stay independent of the human-facing label. Wire `PROTOCOL_VERSION` is independent of both.
+- Cargo package `version` fields remain technical SemVer (`0.1.0`) and stay independent of the human-facing label. Wire `PROTOCOL_VERSION` and Animation Lab `tools/animation_lab/VERSION` are independent of both.
 
 
 Select a local quality gate by topic. For example, run `./scripts/check.ps1 character` for character presentation or `./scripts/check.sh character-lab` for Character Lab. Use `--list` for all topics, `--plan` to preview a selection, and `full` for integration. The Developer Hub exposes the same profiles under **Quality Gate**. See [Test gates](docs/TEST_GATES.md) for coverage and prerequisites.

@@ -38,6 +38,6 @@ The branch report records implementation for 13A–13G and F1–F4, plus UI modu
 1. Record the native normal-player checks above with diagnostics closed and the actual revision; exercise failure/retry paths as appropriate.
 2. Run relevant regression checks and the repository integration gate on the candidate; retain exact results and limitations.
 3. Resolve or explicitly defer findings with owner approval. Record manual acceptance separately from automated results.
-4. Integration into DEV still requires explicit owner merge of #159. PHASE/VERSION/README/ROADMAP on the integration branch already reflect Phase 13 in progress. Owner visual acceptance (#145) remains open. No master/PROD promotion is implied.
+4. Integration into DEV still requires explicit owner merge of #159. Root `VERSION` **`13.0.0`** is the Phase 13 DEV baseline (not Phase completion); `PHASE` stays `13`. PROD `master` remains at its last stable cut (`12.0.0`) until a later owner promotion. Owner visual acceptance (#145) remains open. No master/PROD promotion is implied.
 
 Phase 13 remains active/open until its acceptance is recorded. Do not rewrite earlier dated reports.

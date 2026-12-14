@@ -539,9 +539,9 @@ ECS = Entity Component System: an architecture that stores entity data as compon
 ## ADR-0074: DEV development line and master PROD checkpoint
 
 - Status: accepted
-- Decision: `DEV` is the active development branch. Feature and fix work starts from `DEV` and merges back into `DEV`. `master` is the PROD stable checkpoint and advances only by merge from `DEV` when the owner accepts a stable cut. Root `VERSION` uses human-facing `MAJOR.MINOR.PATCH` (Phase 12 era starts at `12.0.0`). Bump rules and display policy live in [`VERSIONING.md`](VERSIONING.md).
-- Reason: A single “canonical master” that mixed newest work with stable cuts made branch cleanup and Hub launches ambiguous. Separating the newest line from the stable cut keeps development continuous while PROD remains an intentional promotion.
-- Consequences: Agents and contributors default to `DEV`. Temporary branches are deleted after merge or explicit rejection. Until the first distinct stable cut, `master` may match `DEV`. The old `DEVELOPMENT` checkpoint name is retired.
+- Decision: `DEV` is the active development branch. Feature and fix work starts from `DEV` and merges back into `DEV`. `master` is the PROD stable checkpoint and advances only by merge from `DEV` when the owner accepts a stable cut. Root `VERSION` uses human-facing `MAJOR.MINOR.PATCH` where **MAJOR** is the development Phase, **MINOR** is a scoped Phase milestone, and **PATCH** is in-minor progress/fixes ([`VERSIONING.md`](VERSIONING.md)). Phase 13’s DEV baseline is `13.0.0` (not Phase completion); PROD remains at its last stable cut (`12.0.0` on `master`) until a later owner promotion.
+- Reason: A single “canonical master” that mixed newest work with stable cuts made branch cleanup and Hub launches ambiguous. Separating the newest line from the stable cut keeps development continuous while PROD remains an intentional promotion. Aligning MAJOR with the Phase marker makes the human-facing label match the active development Phase without implying Phase completion.
+- Consequences: Agents and contributors default to `DEV`. Temporary branches are deleted after merge or explicit rejection. Until the first distinct stable cut, `master` may match `DEV`. The old `DEVELOPMENT` checkpoint name is retired. Wire protocol, Cargo package SemVer, and standalone editor versions stay independent of root `VERSION`.
 
 ## ADR-0075: Admission-time lease continuity and fenced crash recovery
 

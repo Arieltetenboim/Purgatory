@@ -100,10 +100,19 @@ mod tests {
     fn version_is_major_minor_patch() {
         let parts: Vec<_> = version().split('.').collect();
         assert_eq!(parts.len(), 3, "VERSION must be MAJOR.MINOR.PATCH");
-        for part in parts {
+        for part in &parts {
             assert!(
                 !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()),
                 "VERSION segment {part:?} must be decimal digits"
+            );
+        }
+        // When PHASE is a bare phase number, VERSION major must match it
+        // (docs/VERSIONING.md: MAJOR = development Phase).
+        let phase = phase();
+        if !phase.is_empty() && phase.chars().all(|c| c.is_ascii_digit()) {
+            assert_eq!(
+                parts[0], phase,
+                "VERSION major must match numeric PHASE marker"
             );
         }
     }

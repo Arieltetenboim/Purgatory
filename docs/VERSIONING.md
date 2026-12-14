@@ -56,13 +56,17 @@ Repository administrators should require PRs, successful required checks for bot
 
 Root `VERSION` is the single human-facing game version for client and server builds in this workspace.
 
-Current scheme: **`MAJOR.MINOR.PATCH`** (example: `12.0.0`).
+Current scheme: **`MAJOR.MINOR.PATCH`**.
 
-- **MAJOR** — product era / phase family (Phase 12 → `12`).
-- **MINOR** — accepted capability bundle or milestone on that era.
-- **PATCH** — stable-cut polish, important fixes, or small accepted increments that still deserve a visible bump.
+| Component | Meaning |
+|---|---|
+| **MAJOR** | Development **Phase** family (Phase 13 → `13`). Owner-approved Phase transitions only. |
+| **MINOR** | Sub-phase or scoped capability **milestone** within that Phase (for example a Stage close or named integration milestone). Do not invent a mapping for unapproved stages; do not retrospectively renumber historical evidence. |
+| **PATCH** | Progress, fixes, and improvements within the current minor. |
 
-`purgatory_common::version()` reads this file. Cargo crate `version = "0.1.0"` fields stay technical SemVer for packages and are independent of the human-facing label. Wire `PROTOCOL_VERSION` is independent of both.
+`13.0.0` is the official **baseline** of Phase 13 on `DEV`, not a mark that Phase 13 is complete. Subsequent minors require explicitly scoped milestones. PROD (`master`) stays on its last stable cut until an explicit owner promotion.
+
+`purgatory_common::version()` reads this file. Cargo crate `version = "0.1.0"` fields stay technical SemVer for packages and are independent of the human-facing label. Wire `PROTOCOL_VERSION` and standalone editor versions (for example Animation Lab) are independent of both.
 
 ## When to bump `VERSION`
 
@@ -70,11 +74,12 @@ Bump when landing work on `DEV` that changes player-visible or operator-visible 
 
 **Bump required**
 
-- New gameplay, presentation, or tooling capability merged as a coherent unit
+- New gameplay, presentation, or tooling capability merged as a coherent unit (**MINOR** when it is an explicitly scoped Phase milestone; otherwise **PATCH**)
 - Protocol-visible behavior change (usually with `PROTOCOL_VERSION` as well)
 - Persistence / identity / authority contract change
 - Stable cut from `DEV` → `master` when content differs from the previous PROD label
-- Important bugfix that changes observable runtime behavior
+- Important bug fix that changes observable runtime behavior (**PATCH**)
+- Opening a new development Phase (**MAJOR**, explicit owner decision only)
 
 **No bump**
 
@@ -83,7 +88,7 @@ Bump when landing work on `DEV` that changes player-visible or operator-visible 
 - Tiny constant / typo / one-line mechanical edits that do not change behavior players or operators can notice
 - Branch housekeeping and deletion
 
-Default increment: **PATCH** for fixes and small accepted increments; **MINOR** for a capability bundle; **MAJOR** only with an explicit owner decision to open a new era.
+Default increment: **PATCH** for fixes and in-minor progress; **MINOR** for an explicitly scoped Phase milestone; **MAJOR** only with an explicit owner decision to open a new Phase.
 
 Record the new value in root `VERSION`. Update status lines in `README.md` / `docs/ROADMAP.md` when those documents state the current version. Do not scatter duplicate version numbers into Cursor rules.
 

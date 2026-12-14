@@ -9,16 +9,16 @@ The root [`PHASE`](../PHASE) file is the exact gameplay-phase marker. Parallel t
 - **ERA II — Combat & First Playable Loop**
 - **Phase 12 — Character Continuity: formally closed for engineering development**
 - **Phase 13 — Player Experience Foundation: in progress on the integration branch; owner visual acceptance pending** ([entry](PHASE_13_ENTRY.md), [#145](https://github.com/Arieltetenboim/Purgatory/issues/145))
-- **Root `PHASE`: `13`** (Phase 13 active on `integration/unified-mmo-foundation`; 13A–13E and F1–F4 implemented; acceptance still open; Phase 12 not production-certified)
-- **Version:** `12.4.4` on branch `integration/unified-mmo-foundation` (root [`VERSION`](../VERSION)); see [`PHASE_13_PLAYER_EXPERIENCE.md`](PHASE_13_PLAYER_EXPERIENCE.md) and [`VERSIONING.md`](VERSIONING.md).
+- **Root `PHASE`: `13`** (Phase 13 Active on `integration/unified-mmo-foundation`; 13A–13E and F1–F4 implemented; acceptance still open; Phase 12 not production-certified)
+- **Version:** `13.0.0` Phase 13 baseline on `integration/unified-mmo-foundation` (root [`VERSION`](../VERSION); not Phase 13 completion). PROD `master` remains `12.0.0` until a later owner cut. See [`PHASE_13_PLAYER_EXPERIENCE.md`](PHASE_13_PLAYER_EXPERIENCE.md) and [`VERSIONING.md`](VERSIONING.md).
 - **FORGE M:** M4 implementation merged; #75 remains open for manual two-Monster visual/runtime acceptance evidence before final M4/M5 closeout
 - **Character Lab:** current Hub-launched Template V1 / visual-pack authoring path is integrated
-- **Character presentation:** smooth arm + full-body V1 owner-art path on `DEV`
+- **Character presentation:** smooth arm + full-body V1 owner-art path on `DEV`; Animation Lab editor **`0.4.3`** (independent of root `VERSION`)
 - **Production client UI:** Inventory foundation + player-facing Settings + production Glyphon text foundation are merged
 - **Item Lab / loot:** Item Lab V1, Mob Lab drop authoring, and runtime monster loot are integrated; PR #127 isolates two CI fixtures that had coupled runtime tests to editable sword/drop content. The dated Item Lab closeout audit owns the remaining acceptance evidence.
 - **Main gameplay:** Phase 12 engineering closed ([`PHASE_12_FINAL_CLOSEOUT.md`](PHASE_12_FINAL_CLOSEOUT.md)); native dual-GUI isolation and production ops remain deferred
 - **Dash / learned abilities:** authoritative Dash + NPC `GrantAbility` restored; presentation polish continues on `DEV`
-- **Protocol: v37** (authoritative: [`PROTOCOL.md`](PROTOCOL.md#version))
+- **Protocol: v38** (authoritative: [`PROTOCOL.md`](PROTOCOL.md#version); independent of root `VERSION`)
 
 ---
 
