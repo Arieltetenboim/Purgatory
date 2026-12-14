@@ -110,6 +110,55 @@
         assert!(owner.world().inventory_contains(actor, potion_item));
     }
 
+    /// Overlapping durable equip: a second equip while the first item is still
+    /// reserved must reject with InvalidRequest and stage nothing extra.
+    #[test]
+    fn overlapping_equip_while_reserved_is_invalid_request() {
+        let mut owner = GameplayOwner::new();
+        let id = ConnectionId::from_raw(1);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        owner.attach(id);
+        owner.bindings.get_mut(&id).unwrap().interact = Some(tx);
+        let actor = owner.entity_of(id).unwrap();
+        let first = owned_debug_sword(&mut owner, actor);
+        let second = owned_debug_sword(&mut owner, actor);
+        let character = CharacterId::from_raw(41);
+        owner.lease_for_test(id, character, 1, "dev.local", 1, &[first, second]);
+
+        owner.apply_input(InputUpdate::Equip {
+            connection_id: id,
+            request: EquipRequest {
+                seq: 1,
+                slot: purgatory_simulation::EquipmentSlot::Weapon as u8,
+                item_instance_id: first,
+            },
+        });
+        assert_eq!(owner.take_durable_commits().len(), 1);
+        assert!(rx.try_recv().is_err(), "no accept before settle");
+
+        owner.apply_input(InputUpdate::Equip {
+            connection_id: id,
+            request: EquipRequest {
+                seq: 2,
+                slot: purgatory_simulation::EquipmentSlot::Weapon as u8,
+                item_instance_id: second,
+            },
+        });
+        assert_eq!(
+            recv_equipment(&mut rx),
+            ServerEquipment::Rejected {
+                seq: 2,
+                reason: EquipmentRejectReason::InvalidRequest,
+            }
+        );
+        assert!(
+            owner.take_durable_commits().is_empty(),
+            "overlapping equip must not stage a second durable command"
+        );
+        assert!(owner.world().inventory_contains(actor, first));
+        assert!(owner.world().inventory_contains(actor, second));
+    }
+
     #[test]
     fn pending_durable_detach_waits_for_the_outcome() {
         let mut owner = GameplayOwner::new();

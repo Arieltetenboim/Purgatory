@@ -1836,20 +1836,298 @@ fn channel_claim_auto_settles_expired_orphans_once() {
             "auto-settle must clear expired live orphans for the claimed channel"
         );
         let (after, _) = granted(survivor.admit(&alice, entry.character_id).unwrap());
-        assert!(
-            after.generation > prior_generation,
-            "admit after auto-settle must advance past the crashed generation"
+        assert_eq!(
+            after.generation,
+            prior_generation + 2,
+            "settle uses prior+1; next live admit is prior+2"
         );
 
-        // Idempotent: release, expire, reclaim — no second settlement side effect.
-        survivor.release_lease(&after).unwrap();
+        // Idempotent without a clean release first: expire channel and reclaim
+        // while the character is still live under `after`.
         survivor.expire_channel_for_test(2).unwrap();
         let ChannelClaim::Claimed { .. } = survivor.claim_channel(2, None).unwrap() else {
             panic!("second claim should succeed");
         };
+        let unresolved = survivor.list_unresolved_leases().unwrap();
+        assert!(
+            unresolved.iter().all(|row| !row.expired),
+            "second claim must not leave expired orphans: {unresolved:?}"
+        );
+        assert_eq!(
+            unresolved.len(),
+            1,
+            "live holder remains listed; must not be settled again"
+        );
+        // Still held by survivor under `after`; no second settlement side effect.
+        assert!(matches!(
+            survivor.admit(&alice, entry.character_id).unwrap(),
+            SessionAdmission::Held
+        ));
+        assert_eq!(
+            survivor
+                .list_unresolved_leases()
+                .unwrap()
+                .iter()
+                .find(|row| row.character_id == entry.character_id)
+                .map(|row| row.generation),
+            Some(after.generation),
+            "generation must stay prior+2 across the idempotent reclaim"
+        );
+    });
+}
+
+/// ADR-0087: concurrent claims on an expired channel — one Claimed, one Busy,
+/// orphan settled once, character generation advances by exactly +2.
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn concurrent_channel_claims_settle_orphan_once() {
+    with_db(|dir, settings| {
+        let mut crashed = open(dir, settings);
+        let ChannelClaim::Claimed {
+            generation: first_channel_gen,
+            ..
+        } = crashed.claim_channel(2, None).unwrap()
+        else {
+            panic!("channel 2 should be claimed");
+        };
+        let alice = login("alice");
+        let entry = crashed.create_character(&alice, "Race").unwrap();
+        let (lease, _) = granted(crashed.admit(&alice, entry.character_id).unwrap());
+        let prior_generation = lease.generation;
+        drop(crashed);
+        let mut preparer = open(dir, settings);
+        preparer.expire_lease_for_test(&alice).unwrap();
+        preparer.expire_channel_for_test(2).unwrap();
+        drop(preparer);
+
+        let settings_a = settings.clone();
+        let settings_b = settings.clone();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let barrier_a = std::sync::Arc::clone(&barrier);
+        let barrier_b = std::sync::Arc::clone(&barrier);
+        let handle_a = std::thread::spawn(move || {
+            let mut a = PersistenceService::open_postgresql(&settings_a).unwrap();
+            a.set_durable_content_rules(rules());
+            barrier_a.wait();
+            a.claim_channel(2, None)
+        });
+        let handle_b = std::thread::spawn(move || {
+            let mut b = PersistenceService::open_postgresql(&settings_b).unwrap();
+            b.set_durable_content_rules(rules());
+            barrier_b.wait();
+            b.claim_channel(2, None)
+        });
+        let claim_a = handle_a.join().expect("thread a").expect("claim a");
+        let claim_b = handle_b.join().expect("thread b").expect("claim b");
+        let claimed = matches!(claim_a, ChannelClaim::Claimed { .. }) as u8
+            + matches!(claim_b, ChannelClaim::Claimed { .. }) as u8;
+        let busy = matches!(claim_a, ChannelClaim::Busy { .. }) as u8
+            + matches!(claim_b, ChannelClaim::Busy { .. }) as u8;
+        assert_eq!(claimed, 1, "exactly one Claimed: {claim_a:?} / {claim_b:?}");
+        assert_eq!(busy, 1, "exactly one Busy: {claim_a:?} / {claim_b:?}");
+        let channel_gen = match (&claim_a, &claim_b) {
+            (ChannelClaim::Claimed { generation, .. }, _)
+            | (_, ChannelClaim::Claimed { generation, .. }) => *generation,
+            _ => panic!("expected a Claimed result"),
+        };
+        assert_eq!(
+            channel_gen,
+            first_channel_gen + 1,
+            "channel generation advances once"
+        );
+
+        let mut winner = open(dir, settings);
+        assert!(
+            winner.list_unresolved_leases().unwrap().is_empty(),
+            "orphan settled exactly once across the race"
+        );
+        let (after, _) = granted(winner.admit(&alice, entry.character_id).unwrap());
+        assert_eq!(after.generation, prior_generation + 2);
+    });
+}
+
+/// ADR-0087: after auto-settlement the crashed holder's leased ops are LeaseLost
+/// with no item writes. Keep the crashed store alive while probing.
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn auto_settle_makes_crashed_holder_ops_lease_lost() {
+    with_db(|dir, settings| {
+        let mut crashed = open(dir, settings);
+        let ChannelClaim::Claimed { .. } = crashed.claim_channel(2, None).unwrap() else {
+            panic!("channel 2 should be claimed");
+        };
+        let alice = login("alice");
+        let entry = crashed.create_character(&alice, "Fence").unwrap();
+        let (lease, restore) = granted(crashed.admit(&alice, entry.character_id).unwrap());
+        let items_before = postgres::count_table(settings, "item_instances").unwrap();
+        let seeded = crashed
+            .commit_durable_leased(
+                &DurableCommand {
+                    key: "seed-fence".into(),
+                    expected_revisions: vec![(
+                        entry.character_id,
+                        restore.character.persistence_revision,
+                    )],
+                    place_new: vec![place(entry.character_id, 0)],
+                    moves: Vec::new(),
+                    retire: Vec::new(),
+                    narrative: Vec::new(),
+                    learned: Vec::new(),
+                    reserved_uses: Vec::new(),
+                },
+                Some(&lease),
+            )
+            .unwrap();
+        assert_eq!(seeded.minted_item_ids.len(), 1);
+        let items_seeded = postgres::count_table(settings, "item_instances").unwrap();
+        assert_eq!(items_seeded, items_before + 1);
+
+        let mut survivor = open(dir, settings);
+        survivor.expire_lease_for_test(&alice).unwrap();
+        survivor.expire_channel_for_test(2).unwrap();
+        let ChannelClaim::Claimed { .. } = survivor.claim_channel(2, None).unwrap() else {
+            panic!("survivor claim");
+        };
         assert!(survivor.list_unresolved_leases().unwrap().is_empty());
-        let (again, _) = granted(survivor.admit(&alice, entry.character_id).unwrap());
-        assert!(again.generation > after.generation);
+
+        assert!(matches!(
+            crashed.renew_lease(&lease),
+            Err(PersistError::LeaseLost)
+        ));
+        assert!(matches!(
+            crashed.save_snapshot_leased(
+                PersistentCharacterSnapshot {
+                    character_id: entry.character_id,
+                    persistence_revision: restore.character.persistence_revision + 1,
+                    restore: restore.character.restore.clone(),
+                    instance_exit: None,
+                    current_health_milli: None,
+                    health_revision: 0,
+                    ability_cooldowns: None,
+                },
+                Some(&lease),
+            ),
+            Err(PersistError::LeaseLost)
+        ));
+        assert!(matches!(
+            crashed.commit_durable_leased(
+                &DurableCommand {
+                    key: "after-settle".into(),
+                    expected_revisions: vec![(
+                        entry.character_id,
+                        restore.character.persistence_revision + 1
+                    )],
+                    place_new: vec![place(entry.character_id, 1)],
+                    moves: Vec::new(),
+                    retire: Vec::new(),
+                    narrative: Vec::new(),
+                    learned: Vec::new(),
+                    reserved_uses: Vec::new(),
+                },
+                Some(&lease),
+            ),
+            Err(PersistError::LeaseLost)
+        ));
+        assert!(matches!(
+            crashed.release_lease(&lease),
+            Err(PersistError::LeaseLost)
+        ));
+        assert!(matches!(
+            crashed.reclaim_outage_lease(&lease),
+            Err(PersistError::LeaseLost)
+        ));
+        assert_eq!(
+            postgres::count_table(settings, "item_instances").unwrap(),
+            items_seeded,
+            "stale holder writes must not mint items after auto-settle"
+        );
+    });
+}
+
+/// ADR-0087 cheap extras: multiple ch2 orphans settle; other-channel orphan
+/// untouched; a recovering-row orphan on ch2 also settles.
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn auto_settle_multiple_recovering_and_other_channel_untouched() {
+    with_db(|dir, settings| {
+        let token = "test-recovery-token";
+        let alice = login("alice");
+        let bob = login("bob");
+        let zed = login("zed");
+
+        let mut ch3 = open(dir, settings);
+        let ChannelClaim::Claimed { .. } = ch3.claim_channel(3, None).unwrap() else {
+            panic!("claim 3");
+        };
+        let c = ch3.create_character(&zed, "OtherCh").unwrap();
+        let _ = granted(ch3.admit(&zed, c.character_id).unwrap());
+        drop(ch3);
+
+        let mut ch2 = open(dir, settings);
+        let ChannelClaim::Claimed { .. } = ch2.claim_channel(2, None).unwrap() else {
+            panic!("claim 2");
+        };
+        let a = ch2.create_character(&alice, "AliceOne").unwrap();
+        let b = ch2.create_character(&bob, "BobTwo").unwrap();
+        let _ = granted(ch2.admit(&alice, a.character_id).unwrap());
+        let _ = granted(ch2.admit(&bob, b.character_id).unwrap());
+        drop(ch2);
+
+        let mut survivor = open(dir, settings);
+        survivor.expire_lease_for_test(&alice).unwrap();
+        survivor.expire_lease_for_test(&bob).unwrap();
+        survivor.expire_lease_for_test(&zed).unwrap();
+        survivor.expire_channel_for_test(2).unwrap();
+        survivor.expire_channel_for_test(3).unwrap();
+        let ChannelClaim::Claimed { .. } = survivor.claim_channel(2, None).unwrap() else {
+            panic!("survivor claim 2");
+        };
+        let unresolved = survivor.list_unresolved_leases().unwrap();
+        assert!(
+            unresolved
+                .iter()
+                .any(|row| row.character_id == c.character_id),
+            "channel-3 orphan must remain untouched: {unresolved:?}"
+        );
+        assert!(
+            !unresolved
+                .iter()
+                .any(|row| row.character_id == a.character_id || row.character_id == b.character_id),
+            "both channel-2 live orphans must be settled: {unresolved:?}"
+        );
+
+        // Recovering-row orphan on channel 2 held by a foreign process.
+        let (_alice_live, _) = granted(survivor.admit(&alice, a.character_id).unwrap());
+        let alice_holder = survivor.server_process_id().unwrap().to_string();
+        drop(survivor);
+        let mut recover = open(dir, settings);
+        recover.set_crash_recovery_token_for_test(token);
+        recover.expire_lease_for_test(&alice).unwrap();
+        let _ = recover
+            .begin_crash_recovery(&crate::CrashRecoveryRequest {
+                login: alice.clone(),
+                character_id: a.character_id,
+                expected_holder_process_id: alice_holder,
+                recovery_token: token.into(),
+            })
+            .unwrap();
+        // Leave the recovering row with recover's process id, then let a
+        // different process claim after expiry (auto-settle skips self).
+        recover.expire_lease_for_test(&alice).unwrap();
+        recover.expire_channel_for_test(2).unwrap();
+        drop(recover);
+        let mut claimer = open(dir, settings);
+        let ChannelClaim::Claimed { .. } = claimer.claim_channel(2, None).unwrap() else {
+            panic!("recover claim");
+        };
+        assert!(
+            !claimer
+                .list_unresolved_leases()
+                .unwrap()
+                .iter()
+                .any(|row| row.character_id == a.character_id),
+            "recovering-row orphan on claimed channel must settle"
+        );
     });
 }
 

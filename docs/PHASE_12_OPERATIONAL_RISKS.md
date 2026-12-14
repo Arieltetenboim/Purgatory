@@ -10,9 +10,9 @@ See [`PHASE_12_FINAL_CLOSEOUT.md`](PHASE_12_FINAL_CLOSEOUT.md).
 |---|---|
 | Cross-process admit after lease expiry resets unstaged cooldowns | Admission-time `continuity=live`; expiry alone → `Unresolved` |
 | Logout-time fence fails when Postgres is down at staging | Marker created at admit; process-local `PendingHandoff` |
-| Ordinary login treated as crash recovery | Operator token + holder fence required (ADR-0075) |
+| Ordinary login treated as crash recovery | Operator token + holder fence required (ADR-0075); claim-scoped auto-settle is ADR-0087 only |
 | Expired recovering lease silently grants play | Ordinary admit still blocked while `recovering` |
-| Startup auto-clears abandoned markers | Forbidden; list/log only |
+| Startup auto-clears abandoned markers | Forbidden; list/log only (claim-scoped ADR-0087 exception after channel generation expiry) |
 
 ## Remaining accepted limitations
 

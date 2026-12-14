@@ -746,13 +746,22 @@ pub(crate) fn list_unresolved_leases(
 
 /// After a successful channel claim, settle expired live/recovering leases that
 /// still name this channel as `holder_channel` and a foreign process id.
-/// Generation-fenced, exactly-once (ADR-0087, PENDING Chief of Staff review).
-/// Returns how many characters were settled.
+/// Generation-fenced, exactly-once (ADR-0087). Matches the operator crash path
+/// by re-staging already-durable ability cooldowns under the recovering
+/// generation before settlement (same preserve-only semantics as
+/// `replace_ability_cooldowns_recovery`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AutoSettledOrphan {
+    pub owner_login: String,
+    pub character_id: CharacterId,
+    pub prior_generation: u64,
+}
+
 pub(crate) fn auto_settle_orphaned_channel_leases(
     tx: &mut Transaction<'_>,
     channel_id: i64,
     recovery_process_id: &str,
-) -> Result<u64, PersistError> {
+) -> Result<Vec<AutoSettledOrphan>, PersistError> {
     validate_holder_process_id(recovery_process_id)?;
     let rows = tx
         .query(
@@ -768,12 +777,14 @@ pub(crate) fn auto_settle_orphaned_channel_leases(
         )
         .map_err(map_sql)?;
     let secs = expiry_secs(CHARACTER_LEASE_EXPIRY)?;
-    let mut settled = 0u64;
+    let mut settled = Vec::new();
     for row in rows {
         let login: String = row.get(0);
         let character_bytes: Vec<u8> = row.get(1);
         let prior_generation: i64 = row.get(2);
         let expected_holder: String = row.get(3);
+        let character_raw = id_from_bytes(&character_bytes)?;
+        let character_id = CharacterId::from_raw(character_raw);
         let next = prior_generation.checked_add(1).ok_or_else(|| {
             PersistError::integrity(db_path(), "character lease generation exhausted")
         })?;
@@ -805,6 +816,11 @@ pub(crate) fn auto_settle_orphaned_channel_leases(
         if updated != 1 {
             continue;
         }
+        // Match operator crash recovery: preserve durable cooldowns under the
+        // recovering generation (delete+insert of the same rows; no invent).
+        let restore = load_restore(tx, character_id)?;
+        let raw = id_bytes(character_raw);
+        replace_ability_cooldowns(tx, &raw, &restore.ability_cooldowns)?;
         // (b) settle exactly once under the recovering generation.
         let finished = tx
             .execute(
@@ -819,7 +835,13 @@ pub(crate) fn auto_settle_orphaned_channel_leases(
             )
             .map_err(map_sql)?;
         if finished == 1 {
-            settled = settled.saturating_add(1);
+            settled.push(AutoSettledOrphan {
+                owner_login: login,
+                character_id,
+                prior_generation: u64::try_from(prior_generation).map_err(|_| {
+                    PersistError::integrity(db_path(), "character lease generation is negative")
+                })?,
+            });
         }
     }
     Ok(settled)

@@ -17,11 +17,13 @@
 # for 60 s, and a restart before that is refused by design).
 #
 # Exit 0 only when the soak exited 0, soak.json shows a real run (at least
-# one channel change, no login failures, no errors, no TransferFailed unless
-# --kill-channel, and at least one accepted equip), the ledger (every live
-# item's id, owner, definition and quantity, plus the live/owned/ground/
-# retired counts and the owned quantity sum) is non-empty and identical
-# before and after, and no lease is left. Anything else exits 1.
+# one channel change, at least one accepted equip), the ledger is non-empty
+# and identical before and after, and no lease is left. Without --kill-channel,
+# login failures, errors, and TransferFailed must be zero. With --kill-channel,
+# Occupied / quic login failures are allowed only inside the kill→claim
+# window plus a grace period; after that window error_events must be empty;
+# auto-settled character_ids from the restarted channel log must equal the
+# holder_channel set dumped at kill. Anything else exits 1.
 #
 # Database: an initialized SCRATCH database (migrations through 0006), named
 # by the same settings as a server: PURGATORY_DATABASE_URL,
@@ -272,8 +274,19 @@ echo ">> soak: $BOTS bots, $DURATION, channels $CHANNEL_LIST"
 rm -f "$RUN_DIR/soak.json"
 "${SOAK[@]}" --duration "$DURATION" --out "$RUN_DIR/soak.json" >"$RUN_DIR/soak.stdout" 2>&1 &
 SOAK_PID=$!
+HOLDERS_AT_KILL=""
 if (( KILL_CHANNEL > 0 )); then
   sleep "$KILL_AT"
+  # Exact holder set for the victim channel at kill (ADR-0087 evidence).
+  HOLDERS_AT_KILL="$RUN_DIR/holders_at_kill.txt"
+  sql -c "SET search_path TO $SCHEMA;
+SELECT ('x'||encode(character_id,'hex'))::bit(64)::bigint AS character_id
+FROM character_leases
+WHERE holder_channel = $KILL_CHANNEL
+  AND continuity IN ('live', 'recovering')
+ORDER BY 1;" >"$HOLDERS_AT_KILL"
+  echo ">> chaos: holders on channel $KILL_CHANNEL at kill:" | tee -a "$RUN_DIR/chaos.txt"
+  tee -a "$RUN_DIR/chaos.txt" <"$HOLDERS_AT_KILL"
   victim="${CHANNEL_PIDS[$KILL_CHANNEL]}"
   kill -9 "$victim" 2>/dev/null || true
   wait "$victim" 2>/dev/null || true
@@ -298,10 +311,14 @@ FAIL=0
 # all, so soak.json decides. The summary exits 1 on any failure; a missing or
 # unreadable soak.json fails the run too.
 LEDGER_ITEMS_BEFORE="$(wc -l <"$RUN_DIR/ledger_before.txt" | tr -d ' ')"
-python3 - "$RUN_DIR/soak.json" "$KILL_CHANNEL" "$LEDGER_ITEMS_BEFORE" <<'PY' || { echo "SOAK RESULT CHECK FAILED"; FAIL=1; }
-import json, sys
+python3 - "$RUN_DIR/soak.json" "$KILL_CHANNEL" "$LEDGER_ITEMS_BEFORE" "$KILL_AT" \
+  "${HOLDERS_AT_KILL}" "$RUN_DIR/channel-${KILL_CHANNEL}.log" <<'PY' || { echo "SOAK RESULT CHECK FAILED"; FAIL=1; }
+import json, re, sys
 
 path, kill_channel, ledger_items = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+kill_at = int(sys.argv[4])
+holders_path = sys.argv[5]
+channel_log = sys.argv[6]
 try:
     s = json.load(open(path))
     t = s["transfer_ms"]
@@ -318,16 +335,89 @@ except (OSError, ValueError, KeyError, TypeError, AttributeError) as err:
 problems = []
 if s["transfers"] == 0:
     problems.append("no channel change completed")
-if s["login_failures"] != 0:
-    problems.append(f"{s['login_failures']} login failures")
-if errors != 0:
-    problems.append(f"errors {s['errors']}")
-if kill_channel == 0 and s["transfer_failed_disconnects"] != 0:
-    problems.append(f"{s['transfer_failed_disconnects']} TransferFailed disconnects")
 if s["equip_accepted"] == 0:
     problems.append("no equip was accepted (the item ledger saw no item traffic)")
 if ledger_items == 0:
     problems.append("the ledger before the soak is empty (no live items)")
+
+# Kill→claim window: kill_at .. kill_at+67 (channel generation expiry), plus
+# grace for bots to finish Occupied/quic recoveries after auto-settle.
+WINDOW_END_MS = (kill_at + 67 + 15) * 1000
+ALLOWED_WINDOW = {"enter_Occupied", "quic_timeout", "quic_failed"}
+events = s.get("error_events") or []
+
+if kill_channel == 0:
+    if s["login_failures"] != 0:
+        problems.append(f"{s['login_failures']} login failures")
+    if errors != 0:
+        problems.append(f"errors {s['errors']}")
+    if s["transfer_failed_disconnects"] != 0:
+        problems.append(f"{s['transfer_failed_disconnects']} TransferFailed disconnects")
+else:
+    outside = [e for e in events if int(e.get("t_ms", 0)) > WINDOW_END_MS]
+    if outside:
+        problems.append(
+            f"{len(outside)} error_events after kill window+grace "
+            f"(end_ms={WINDOW_END_MS}): {outside[:8]!r}"
+        )
+    bad_in = [
+        e for e in events
+        if int(e.get("t_ms", 0)) <= WINDOW_END_MS and e.get("kind") not in ALLOWED_WINDOW
+    ]
+    if bad_in:
+        problems.append(f"non-allowed errors inside kill window: {bad_in[:8]!r}")
+    # Explain aggregate counters (not automatic failures when windowed).
+    failed_transfers = int(s["change_requests"]) - int(s["transfers"])
+    print(
+        f"chaos explain: non-Occupied login errors={s['errors'].get('quic_timeout', 0)} "
+        f"quic_timeout + {s['errors'].get('quic_failed', 0)} quic_failed "
+        f"(dead channel connects during {kill_at}s..{kill_at + 67}s); "
+        f"enter_Occupied={s['errors'].get('enter_Occupied', 0)} "
+        f"(unresolved leases until claim auto-settle); "
+        f"failed_transfers={failed_transfers} "
+        f"(refused={s.get('refused')} ticket_failures={s.get('ticket_failures')} "
+        f"connection_lost={s.get('connection_lost')}) — expected while the "
+        f"killed channel generation is down, not a settlement bug."
+    )
+    # Auto-settled set must equal holders on the killed channel at kill.
+    try:
+        at_kill = {
+            int(line.strip())
+            for line in open(holders_path)
+            if line.strip().lstrip("-").isdigit()
+        }
+    except OSError as err:
+        problems.append(f"holders_at_kill missing: {err!r}")
+        at_kill = set()
+    settled = set()
+    try:
+        log = open(channel_log, encoding="utf-8", errors="replace").read()
+    except OSError as err:
+        problems.append(f"channel log missing: {err!r}")
+        log = ""
+    m = re.search(
+        r"auto-settled orphans=(\d+) channel=(\d+) character_ids=\[([^\]]*)\]",
+        log,
+    )
+    if not m:
+        problems.append(
+            "no ADR-0087 auto-settled character_ids=[...] line in restarted channel log"
+        )
+    else:
+        if int(m.group(2)) != kill_channel:
+            problems.append(f"auto-settle channel {m.group(2)} != kill {kill_channel}")
+        ids = [x for x in m.group(3).split(",") if x.strip()]
+        settled = {int(x) for x in ids}
+        if settled != at_kill:
+            problems.append(
+                f"auto-settled {sorted(settled)} != holders_at_kill {sorted(at_kill)}"
+            )
+        else:
+            print(
+                f"chaos auto-settle OK: {len(settled)} ids {sorted(settled)} "
+                f"match holders_at_kill on channel {kill_channel}"
+            )
+
 for problem in problems:
     print(f"SOAK CHECK: {problem}")
 sys.exit(1 if problems else 0)
