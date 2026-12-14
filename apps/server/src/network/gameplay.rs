@@ -13860,7 +13860,7 @@ mod tests {
     }
 
     #[test]
-    fn respawn_preserves_ability_cooldowns() {
+    fn death_resets_ability_cooldowns_and_respawn_keeps_them_clear() {
         let mut owner = GameplayOwner::new();
         let id = ConnectionId::from_raw(1);
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
@@ -13877,20 +13877,33 @@ mod tests {
                 reason: AbilityCommandReject::OnCooldown,
             }
         );
-        assert!(owner.world_mut().set_health(
-            actor,
-            Health {
-                current: 0.0,
-                max: PLAYER_HEALTH_MAX,
-            },
-        ));
-
-        owner.handle_respawn(id);
-
         assert!(
             !owner
                 .world()
                 .ability_cooldown_ready(actor, basic_strike_id())
+        );
+        // Authoritative lethal damage (bypass post-strike immunity frames).
+        assert!(owner.world_mut().apply_damage_with_immunity(
+            None,
+            actor,
+            PLAYER_HEALTH_MAX,
+            purgatory_simulation::DamageImmunityPolicy::Bypass,
+        ));
+        assert!(owner.world().health_of(actor).unwrap().is_dead());
+        assert!(
+            owner
+                .world()
+                .ability_cooldown_ready(actor, basic_strike_id()),
+            "ADR-0088: death must clear ability cooldowns"
+        );
+
+        owner.handle_respawn(id);
+
+        assert!(
+            owner
+                .world()
+                .ability_cooldown_ready(actor, basic_strike_id()),
+            "respawn must not restore pre-death cooldowns"
         );
     }
 

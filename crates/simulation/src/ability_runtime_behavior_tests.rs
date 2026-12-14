@@ -537,6 +537,30 @@ fn lethal_damage_interrupts_non_dash_ability_action() {
 }
 
 #[test]
+fn lethal_damage_resets_player_ability_cooldowns() {
+    let (mut world, actor) = dash_stage(false);
+    let definition = dash_ability();
+    world
+        .request_ability(
+            AbilityRequest {
+                actor,
+                selected: None,
+                definition: &definition,
+            },
+            ActionGateContext::in_world(),
+        )
+        .unwrap();
+    assert!(!world.ability_cooldown_ready(actor, definition.id));
+
+    assert!(world.apply_damage(actor, 20.0));
+    assert!(world.health_of(actor).unwrap().is_dead());
+    assert!(
+        world.ability_cooldown_ready(actor, definition.id),
+        "ADR-0088: death clears cooldowns; RespawnRecovery still gates use"
+    );
+}
+
+#[test]
 fn actual_damage_interrupts_dash_recovery_after_movement_ends() {
     let (mut world, actor) = dash_stage(false);
     let definition = dash_ability();

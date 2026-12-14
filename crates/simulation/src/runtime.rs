@@ -930,6 +930,11 @@ impl World {
         if health.current <= 0.0 {
             self.interrupt_player_action_runtime(target);
             let _ = self.clear_presentation_oneshot(target);
+            // ADR-0088: authoritative player death resets all ability cooldowns.
+            // RespawnRecovery remains a separate gate; map/channel/logout preserve.
+            if self.get_player(target).is_some() {
+                self.cooldowns.drop_owner(target);
+            }
             self.handle_zero_health(target, source);
         } else if health.current < before
             && let Some(kind) =
@@ -1687,9 +1692,11 @@ impl World {
         self.clear_player_restoration_runtime(id, true);
     }
 
-    /// Respawn restoration: cancel in-flight actions/effects but keep ability cooldowns.
+    /// Respawn restoration: cancel in-flight actions/effects.
     ///
-    /// Ordinary player respawn must not reset ability cooldowns (product default).
+    /// Ability cooldowns are already cleared on authoritative death (ADR-0088).
+    /// This path does not reintroduce cooldowns; it only avoids a second clear
+    /// so map/channel continuity of any post-respawn cooldowns stays intact.
     pub(crate) fn clear_respawn_restoration_runtime(&mut self, id: EntityId) {
         self.clear_player_restoration_runtime(id, false);
     }

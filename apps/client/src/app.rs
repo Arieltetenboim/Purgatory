@@ -2619,6 +2619,9 @@ impl ClientApp {
                 self.actions.clear_held_locomotion();
                 self.actions.clear_ability_hold();
                 self.basic_attack_buffered = false;
+                self.basic_attack_ready_at_tick = 0;
+                self.pending_basic_attack_seq = None;
+                self.prediction.clear_ability_cooldowns_on_death();
             }
             self.actions.discard_locked_edges();
             if let Some((_, player)) = self.world.player_parts_mut() {

@@ -493,6 +493,14 @@ impl LocalPrediction {
         *self = Self::new();
     }
 
+    /// ADR-0088: authoritative death resets predicted ability cooldowns/locks.
+    pub fn clear_ability_cooldowns_on_death(&mut self) {
+        self.pending_dashes.clear();
+        self.dash_cooldown_until_tick = 0;
+        self.dash_activation_lock_until_tick = 0;
+        self.dash_cooldown_request_seq = None;
+    }
+
     /// Hitch: clock jumped more than one tick. Clear pose history, keep pending,
     /// restore replica durable state, replay unacked commands. Caller emits
     /// exactly one new clock command afterwards.
