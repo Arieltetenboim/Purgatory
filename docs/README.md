@@ -67,3 +67,12 @@ If a fact cannot be established from those sources, report it as unknown rather 
 - Do not copy the same mutable status into many files.
 - Put durable architecture in `ARCHITECTURE.md` / `DECISIONS.md`, current sequencing in `ROADMAP.md`, and test evidence in `TEST_GATES.md`.
 - Keep this index and `WIKI.md` small.
+
+## Salvage note (PRs #128 / #129 — not merged)
+
+Still-true practices carried onto the integration line without merging those PRs:
+
+- **Carried from #128 intent:** keep current authority separate from historical phase prose; prefer live `PHASE` / `VERSION` / `PROTOCOL.md` over hardcoded markers in orientation pages; evidence order above; Item Lab closeout remains manual/explicit.
+- **Already present before salvage:** `ARCHITECTURE.md` current-state banner; this index’s evidence order and historical/reference rule; Phase 13 status on `ROADMAP.md` / root `PHASE`.
+- **Dropped from #128:** hardcoded `12.12C` / `0.12.A` / protocol-at-time-of-writing rewrites (they were already stale).
+- **Dropped from #129 entirely:** mass deletion of `docs/` into the GitHub Wiki and compatibility-redirect-only tree. Repository docs remain the durable source of truth; `WIKI.md` stays a compact orientation pointer.
