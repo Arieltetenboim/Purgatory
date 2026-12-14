@@ -3651,17 +3651,22 @@ mod tls_policy_tests {
 
     #[test]
     fn loopback_and_unix_socket_keep_plain_connections_unless_tls_is_required() {
-        for url in [
+        // Shared local / disable cases. Unix-socket URLs are platform-gated below:
+        // on Windows the postgres crate has no Host::Unix, so `host=/path` parses
+        // as Tcp and correctly requires TLS (see windows_path_like_host_requires_tls).
+        let mut urls = vec![
             "postgres://runtime@127.0.0.1:5432/purgatory_test",
             "postgres://runtime@127.0.0.2/purgatory_test",
             "postgres://runtime@localhost/purgatory_test",
             "postgres://runtime@LOCALHOST/purgatory_test?sslmode=prefer",
             "postgres://runtime@[::1]:5432/purgatory_test",
-            "host=/var/run/postgresql dbname=purgatory_test user=runtime",
             "dbname=purgatory_test user=runtime",
             "postgres://runtime@db.example.com/purgatory_test?sslmode=disable",
             "postgres://runtime@10.0.0.5/purgatory_test?sslmode=disable",
-        ] {
+        ];
+        #[cfg(unix)]
+        urls.push("host=/var/run/postgresql dbname=purgatory_test user=runtime");
+        for url in urls {
             assert_eq!(mode(url), None, "{url}");
         }
         assert_eq!(
@@ -3684,5 +3689,16 @@ mod tls_policy_tests {
         ] {
             assert_eq!(mode(url), Some(SslMode::Require), "{url}");
         }
+    }
+
+    /// On Windows there is no `Host::Unix`. A path-looking `host=` value is Tcp
+    /// and must still require TLS under the default/prefer policy.
+    #[cfg(windows)]
+    #[test]
+    fn windows_path_like_host_requires_tls() {
+        assert_eq!(
+            mode("host=/var/run/postgresql dbname=purgatory_test user=runtime"),
+            Some(SslMode::Require)
+        );
     }
 }
