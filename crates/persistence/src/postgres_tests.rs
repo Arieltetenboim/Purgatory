@@ -1798,7 +1798,7 @@ fn crash_child_admits_and_aborts() {
     std::process::abort();
 }
 
-/// ADR-0087 (PENDING CoS): claiming a channel after the prior generation expired
+/// ADR-0087 (accepted): claiming a channel after the prior generation expired
 /// settles that channel's expired live orphans exactly once, fenced by generation.
 #[test]
 #[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
@@ -1872,6 +1872,50 @@ fn channel_claim_auto_settles_expired_orphans_once() {
                 .map(|row| row.generation),
             Some(after.generation),
             "generation must stay prior+2 across the idempotent reclaim"
+        );
+
+        // Foreign expired orphan left after a first settle must not be settled
+        // a second time: plant one under a dead holder, reclaim, then reclaim
+        // again — generation advances once only.
+        let bob = login("bob");
+        let bob_entry = survivor.create_character(&bob, "SecondOrphan").unwrap();
+        let (bob_lease, _) = granted(survivor.admit(&bob, bob_entry.character_id).unwrap());
+        let bob_prior = bob_lease.generation;
+        drop(survivor);
+        let mut planter = open(dir, settings);
+        planter.expire_lease_for_test(&bob).unwrap();
+        planter.expire_channel_for_test(2).unwrap();
+        let ChannelClaim::Claimed { .. } = planter.claim_channel(2, None).unwrap() else {
+            panic!("claim settles bob once");
+        };
+        assert!(
+            planter
+                .list_unresolved_leases()
+                .unwrap()
+                .iter()
+                .all(|row| row.character_id != bob_entry.character_id),
+            "bob must be settled on first reclaim"
+        );
+        let (bob_after, _) = granted(planter.admit(&bob, bob_entry.character_id).unwrap());
+        assert_eq!(bob_after.generation, bob_prior + 2);
+        planter.expire_channel_for_test(2).unwrap();
+        // Keep bob live (no clean release); second claim must not touch bob.
+        let ChannelClaim::Claimed { .. } = planter.claim_channel(2, None).unwrap() else {
+            panic!("second reclaim");
+        };
+        assert!(matches!(
+            planter.admit(&bob, bob_entry.character_id).unwrap(),
+            SessionAdmission::Held
+        ));
+        assert_eq!(
+            planter
+                .list_unresolved_leases()
+                .unwrap()
+                .iter()
+                .find(|row| row.character_id == bob_entry.character_id)
+                .map(|row| row.generation),
+            Some(bob_after.generation),
+            "foreign settled orphan must refuse a second settle (gen unchanged)"
         );
     });
 }

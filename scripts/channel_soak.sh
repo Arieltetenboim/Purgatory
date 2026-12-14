@@ -20,10 +20,12 @@
 # one channel change, at least one accepted equip), the ledger is non-empty
 # and identical before and after, and no lease is left. Without --kill-channel,
 # login failures, errors, and TransferFailed must be zero. With --kill-channel,
-# Occupied / quic login failures are allowed only inside the kill→claim
-# window plus a grace period; after that window error_events must be empty;
-# auto-settled character_ids from the restarted channel log must equal the
-# holder_channel set dumped at kill. Anything else exits 1.
+# Occupied / quic login failures and transfer failures are allowed only inside
+# the allowance window [kill_at, observed_restart + grace]; outside that
+# window error_events and transfer_fail_events must be empty, and
+# transfer_failed_disconnects must be zero outside the window. Auto-settled
+# character_ids from the restarted channel log must equal the holder_channel
+# set dumped at kill. Anything else exits 1.
 #
 # Database: an initialized SCRATCH database (migrations through 0006), named
 # by the same settings as a server: PURGATORY_DATABASE_URL,
@@ -275,6 +277,7 @@ rm -f "$RUN_DIR/soak.json"
 "${SOAK[@]}" --duration "$DURATION" --out "$RUN_DIR/soak.json" >"$RUN_DIR/soak.stdout" 2>&1 &
 SOAK_PID=$!
 HOLDERS_AT_KILL=""
+RESTART_AT_S=""
 if (( KILL_CHANNEL > 0 )); then
   sleep "$KILL_AT"
   # Exact holder set for the victim channel at kill (ADR-0087 evidence).
@@ -291,9 +294,11 @@ ORDER BY 1;" >"$HOLDERS_AT_KILL"
   kill -9 "$victim" 2>/dev/null || true
   wait "$victim" 2>/dev/null || true
   echo ">> chaos: kill -9 channel $KILL_CHANNEL at +${KILL_AT}s" | tee -a "$RUN_DIR/chaos.txt"
+  # Channel generation expiry is 60 s; wait past it before reclaiming.
   sleep 67
   start_channel "$KILL_CHANNEL"
-  echo ">> chaos: restarted channel $KILL_CHANNEL at +$((KILL_AT + 67))s" | tee -a "$RUN_DIR/chaos.txt"
+  RESTART_AT_S=$((KILL_AT + 67))
+  echo ">> chaos: restarted channel $KILL_CHANNEL at +${RESTART_AT_S}s" | tee -a "$RUN_DIR/chaos.txt"
 fi
 SOAK_EXIT=0
 wait "$SOAK_PID" || SOAK_EXIT=$?
@@ -312,13 +317,16 @@ FAIL=0
 # unreadable soak.json fails the run too.
 LEDGER_ITEMS_BEFORE="$(wc -l <"$RUN_DIR/ledger_before.txt" | tr -d ' ')"
 python3 - "$RUN_DIR/soak.json" "$KILL_CHANNEL" "$LEDGER_ITEMS_BEFORE" "$KILL_AT" \
-  "${HOLDERS_AT_KILL}" "$RUN_DIR/channel-${KILL_CHANNEL}.log" <<'PY' || { echo "SOAK RESULT CHECK FAILED"; FAIL=1; }
+  "${HOLDERS_AT_KILL}" "$RUN_DIR/channel-${KILL_CHANNEL}.log" "$RUN_DIR/chaos.txt" \
+  "${RESTART_AT_S}" <<'PY' || { echo "SOAK RESULT CHECK FAILED"; FAIL=1; }
 import json, re, sys
 
 path, kill_channel, ledger_items = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 kill_at = int(sys.argv[4])
 holders_path = sys.argv[5]
 channel_log = sys.argv[6]
+chaos_path = sys.argv[7]
+restart_arg = sys.argv[8]
 try:
     s = json.load(open(path))
     t = s["transfer_ms"]
@@ -340,11 +348,11 @@ if s["equip_accepted"] == 0:
 if ledger_items == 0:
     problems.append("the ledger before the soak is empty (no live items)")
 
-# Kill→claim window: kill_at .. kill_at+67 (channel generation expiry), plus
-# grace for bots to finish Occupied/quic recoveries after auto-settle.
-WINDOW_END_MS = (kill_at + 67 + 15) * 1000
-ALLOWED_WINDOW = {"enter_Occupied", "quic_timeout", "quic_failed"}
+ALLOWED_LOGIN = {"enter_Occupied", "quic_timeout", "quic_failed"}
 events = s.get("error_events") or []
+xfer_events = s.get("transfer_fail_events") or []
+failed_transfers = int(s["change_requests"]) - int(s["transfers"])
+GRACE_S = 15
 
 if kill_channel == 0:
     if s["login_failures"] != 0:
@@ -353,32 +361,117 @@ if kill_channel == 0:
         problems.append(f"errors {s['errors']}")
     if s["transfer_failed_disconnects"] != 0:
         problems.append(f"{s['transfer_failed_disconnects']} TransferFailed disconnects")
+    if failed_transfers != 0:
+        problems.append(f"{failed_transfers} failed transfers")
+    if xfer_events:
+        problems.append(f"transfer_fail_events without kill: {xfer_events[:8]!r}")
 else:
-    outside = [e for e in events if int(e.get("t_ms", 0)) > WINDOW_END_MS]
-    if outside:
+    # Prefer observed restart from chaos.txt; fall back to script-reported arg.
+    restart_s = None
+    try:
+        chaos = open(chaos_path, encoding="utf-8", errors="replace").read()
+    except OSError:
+        chaos = ""
+    m_restart = re.search(
+        rf"restarted channel {kill_channel} at \+(\d+)s", chaos
+    )
+    if m_restart:
+        restart_s = int(m_restart.group(1))
+    elif restart_arg.isdigit():
+        restart_s = int(restart_arg)
+    else:
+        problems.append("could not derive observed restart time from chaos.txt")
+        restart_s = kill_at + 67
+
+    window_start_ms = kill_at * 1000
+    window_end_ms = (restart_s + GRACE_S) * 1000
+    print(
+        f"chaos window: [{window_start_ms}, {window_end_ms}] ms "
+        f"(kill_at={kill_at}s, restart_at={restart_s}s, grace={GRACE_S}s)"
+    )
+
+    def outside(ev):
+        t_ms = int(ev.get("t_ms", 0))
+        return t_ms < window_start_ms or t_ms > window_end_ms
+
+    outside_login = [e for e in events if outside(e)]
+    if outside_login:
         problems.append(
-            f"{len(outside)} error_events after kill window+grace "
-            f"(end_ms={WINDOW_END_MS}): {outside[:8]!r}"
+            f"{len(outside_login)} error_events outside kill→restart+grace "
+            f"window: {outside_login[:8]!r}"
         )
     bad_in = [
         e for e in events
-        if int(e.get("t_ms", 0)) <= WINDOW_END_MS and e.get("kind") not in ALLOWED_WINDOW
+        if not outside(e) and e.get("kind") not in ALLOWED_LOGIN
     ]
     if bad_in:
         problems.append(f"non-allowed errors inside kill window: {bad_in[:8]!r}")
-    # Explain aggregate counters (not automatic failures when windowed).
-    failed_transfers = int(s["change_requests"]) - int(s["transfers"])
-    print(
-        f"chaos explain: non-Occupied login errors={s['errors'].get('quic_timeout', 0)} "
-        f"quic_timeout + {s['errors'].get('quic_failed', 0)} quic_failed "
-        f"(dead channel connects during {kill_at}s..{kill_at + 67}s); "
-        f"enter_Occupied={s['errors'].get('enter_Occupied', 0)} "
-        f"(unresolved leases until claim auto-settle); "
-        f"failed_transfers={failed_transfers} "
-        f"(refused={s.get('refused')} ticket_failures={s.get('ticket_failures')} "
-        f"connection_lost={s.get('connection_lost')}) — expected while the "
-        f"killed channel generation is down, not a settlement bug."
+
+    outside_xfer = [e for e in xfer_events if outside(e)]
+    if outside_xfer:
+        problems.append(
+            f"{len(outside_xfer)} transfer_fail_events outside window: "
+            f"{outside_xfer[:8]!r}"
+        )
+    outside_tfd = [
+        e for e in xfer_events
+        if outside(e) and e.get("kind") == "transfer_failed_disconnect"
+    ]
+    if outside_tfd:
+        problems.append(
+            f"transfer_failed_disconnects outside window: {outside_tfd!r}"
+        )
+    timed_tfd = sum(
+        1 for e in xfer_events if e.get("kind") == "transfer_failed_disconnect"
     )
+    if timed_tfd != int(s.get("transfer_failed_disconnects") or 0):
+        problems.append(
+            f"timed TransferFailed {timed_tfd} != "
+            f"transfer_failed_disconnects {s.get('transfer_failed_disconnects')}"
+        )
+
+    from collections import Counter
+    xfer_kinds = Counter(e.get("kind") for e in xfer_events)
+    refused_n = sum(int(v) for v in (s.get("refused") or {}).values())
+    # Aggregate identity for the historical 78-vs-79 verbal sum:
+    # refused + ticket_failures + connection_lost + no_reply + TransferFailed.
+    # The earlier "78" omitted no_reply (was 1), so 67+6+5=78 vs failed=79.
+    aggregate = (
+        refused_n
+        + int(s.get("ticket_failures") or 0)
+        + int(s.get("connection_lost") or 0)
+        + int(s.get("no_reply") or 0)
+        + int(s.get("transfer_failed_disconnects") or 0)
+    )
+    print(
+        f"chaos explain: quic_timeout={s['errors'].get('quic_timeout', 0)} "
+        f"quic_failed={s['errors'].get('quic_failed', 0)} "
+        f"(dead-channel connects in window); "
+        f"enter_Occupied={s['errors'].get('enter_Occupied', 0)} "
+        f"(unresolved until claim); "
+        f"failed_transfers={failed_transfers}; "
+        f"transfer_fail_events={dict(xfer_kinds)}; "
+        f"aggregate_parts={aggregate} "
+        f"(refused={refused_n}+ticket={s.get('ticket_failures')}"
+        f"+connection_lost={s.get('connection_lost')}"
+        f"+no_reply={s.get('no_reply')}"
+        f"+TransferFailed={s.get('transfer_failed_disconnects')}). "
+        f"78-vs-79 gap: no_reply was omitted from the verbal sum."
+    )
+    if len(xfer_events) != failed_transfers:
+        problems.append(
+            f"transfer_fail_events {len(xfer_events)} != failed_transfers "
+            f"{failed_transfers}"
+        )
+    # Aggregate may exceed failed_transfers when connection_lost happens
+    # outside a ChangeChannel wait; the timed transfer_fail_events are
+    # authoritative. When they match, print whether aggregate also matches.
+    if aggregate != failed_transfers:
+        print(
+            f"chaos note: aggregate_parts {aggregate} != failed_transfers "
+            f"{failed_transfers} (hold-time connection_lost not a failed transfer)"
+        )
+
     # Auto-settled set must equal holders on the killed channel at kill.
     try:
         at_kill = {

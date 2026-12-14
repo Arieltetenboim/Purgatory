@@ -51,7 +51,7 @@ Do not hardcode phase/version/protocol numbers here — they go stale (lesson fr
 - Root [`VERSION`](../VERSION) — human-facing release label ([VERSIONING.md](VERSIONING.md))
 - [`PROTOCOL.md`](PROTOCOL.md#version) — wire `PROTOCOL_VERSION`
 - Persistence: PostgreSQL only (ADR-0073); no partner/MMO-only live DB
-- Continuity / crash recovery: ADR-0075 accepted; channel orphan auto-settle is ADR-0087 (PENDING CoS)
+- Continuity / crash recovery: ADR-0075 accepted; channel orphan auto-settle is ADR-0087 (accepted)
 - 12A–12C PostgreSQL / lifecycle / durable gameplay: accepted; Phase 12 engineering-closed, not production-certified
 - Item Lab V1 + Mob Lab drops + runtime loot: integrated
 - Production UI foundations: inventory, Settings, and Glyphon text are merged
