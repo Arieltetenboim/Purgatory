@@ -500,11 +500,11 @@ fn move_playback_scales_with_horizontal_speed() {
     let state = move_state(pose(0.0, 0.0));
 
     let mut normal = CharacterPresentationSet::new();
-    normal.sync_with_dialogue_motion([(key, state, None, 3.0)], &registry, 0.20);
+    normal.sync_with_dialogue_motion([(key, state, None, 3.0, None)], &registry, 0.20);
     let normal_t = normal.get(key).unwrap().selected_sample_t();
 
     let mut half = CharacterPresentationSet::new();
-    half.sync_with_dialogue_motion([(key, state, None, 1.5)], &registry, 0.20);
+    half.sync_with_dialogue_motion([(key, state, None, 1.5, None)], &registry, 0.20);
     let half_t = half.get(key).unwrap().selected_sample_t();
 
     assert!(
@@ -524,7 +524,7 @@ fn non_move_playback_ignores_horizontal_speed() {
     let state = idle_state();
     let mut set = CharacterPresentationSet::new();
 
-    set.sync_with_dialogue_motion([(key, state, None, 20.0)], &registry, 0.20);
+    set.sync_with_dialogue_motion([(key, state, None, 20.0, None)], &registry, 0.20);
 
     let t = set.get(key).unwrap().selected_sample_t();
     assert!(
@@ -935,6 +935,28 @@ fn a5_attack_selects_oneshot_and_resets_once() {
     let t1 = set.get(key).unwrap().selected_sample_t();
     assert!(t1 > t0, "same Attack must continue, not reset");
     assert!(!set.get(key).unwrap().transitioning() || t1 > 0.0);
+}
+
+#[test]
+fn a5_attack_recast_with_new_until_tick_resets_player() {
+    let registry = ContentRegistry::new();
+    let mut set = CharacterPresentationSet::new();
+    let key = PresentationEntityKey::new(11, 1);
+    let state = attack_state([0.0, 1.0]);
+    set.sync_with_dialogue_motion([(key, state, None, 0.0, Some(18))], &registry, 0.10);
+    for _ in 0..20 {
+        set.sync_with_dialogue_motion([(key, state, None, 0.0, Some(18))], &registry, 0.05);
+    }
+    let held_t = set.get(key).unwrap().selected_sample_t();
+    set.sync_with_dialogue_motion([(key, state, None, 0.0, Some(36))], &registry, 0.05);
+    let entry = set.get(key).unwrap();
+    assert_eq!(entry.playback_activity(), PresentationActivity::Attack);
+    assert!(
+        entry.selected_sample_t() < held_t,
+        "refreshed Attack until_tick must restart clip; held={held_t} got={}",
+        entry.selected_sample_t()
+    );
+    assert!(entry.transitioning());
 }
 
 #[test]

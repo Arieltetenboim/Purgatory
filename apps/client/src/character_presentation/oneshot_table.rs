@@ -62,9 +62,20 @@ impl PresentationOneShotTable {
         key: PresentationEntityKey,
         server_tick: u64,
     ) -> Option<PresentationActivity> {
+        self.active_of(key, server_tick)
+            .map(|(activity, _)| activity)
+    }
+
+    /// Active oneshot activity and authoritative expiry tick, if any.
+    #[must_use]
+    pub fn active_of(
+        &self,
+        key: PresentationEntityKey,
+        server_tick: u64,
+    ) -> Option<(PresentationActivity, u64)> {
         self.by_entity.get(&key).and_then(|active| {
             if server_tick < active.until_tick {
-                Some(active.activity)
+                Some((active.activity, active.until_tick))
             } else {
                 None
             }

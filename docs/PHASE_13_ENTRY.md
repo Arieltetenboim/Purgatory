@@ -67,9 +67,9 @@ Blocking rule: character-systems **design** may proceed in parallel. Only defect
 |---|---|---|---|
 | #154 | Escape closes all / opens Settings; HUD launchers toggle | **Fixed** on `phase13/continue-from-dev` (`apps/client/src/app.rs`); unit tests green | No (UX shell); still needed for 13A native accept |
 | #148 | Dash off map edge into void | **Fixed** in FOOTNOTE `glue_to_support` miss arm: clamp X + retry before fall; regression tests added | **Yes** for movement authority edge correctness; not for design docs |
-| #147 | Dash usable immediately after death/respawn | **Defer pending native confirm** — code already rejects ability while dead (`ActorDead`) and during respawn recovery (`Busy`); FOOTNOTE clears dash when dead and idles input during recovery. Confirm whether a remaining path bypasses these gates | Yes only if a bypass remains; otherwise not blocking design |
-| #146 | Respawn camera/pose snap | **Defer pending native** — presentation oneshot + recovery exist; snap may be camera/interp, not sim authority | No for design; may block polish accept of presentation |
-| #149 | Held Punch frozen / no repeat | **Defer** — client uses `consume_ability_edge()` so basic strike is press-edge only; held auto-fire is not implemented. Needs owner call (edge-only vs held-repeat) before changing input contract | No for attribute/combat formula design; yes before shipping held-melee feel if edge-only is unintended |
+| #147 | Dash flickers/fails after death/respawn | **Fixed** on `phase13/continue-from-dev` — do not predict/present/arm Dash during `RespawnRecovery`; consume press without client cooldown write. Server Busy/ActorDead gates remain | **Yes** (predicted ability gate before server accept) |
+| #146 | Respawn camera/pose snap | **Fixed** — while local `RespawnRecovery` oneshot is active, prediction samples idle but keeps held locomotion keys; first post-recovery tick can send held direction | **Yes** (prediction must honor authoritative locks) |
+| #149 | Held Punch fails to cycle | **Fixed** — track `ability_held`; auto-fire at legal gaps; restart Attack clip when oneshot `until_tick` refreshes | **Yes** (shared basic-attack + Attack oneshot path) |
 
 ## Acceptance and integration
 

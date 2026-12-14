@@ -194,7 +194,7 @@ Officially opened 2026-12-13 under owner instruction. Build a usable normal-play
 | 13D | Authoritative basic attack selection | branch implementation reported; acceptance open |
 | 13E–13G | HUD, Attributes and Skills; HUD Art Kit V1 (13E.2) | branch implementation reported; native visual acceptance open |
 | Corrective pass | F1–F4, UI ownership and presentation fixes | automated branch pass recorded; integration acceptance open |
-| Existing gameplay stabilization | Reproduce and resolve or explicitly defer #146–#149 and other in-scope acceptance defects | open; #154/#148 fixed on `phase13/continue-from-dev`; #146/#147/#149 deferred with triage notes |
+| Existing gameplay stabilization | Reproduce and resolve or explicitly defer #146–#149 and other in-scope acceptance defects | #146–#149/#154 fixed on `phase13/continue-from-dev`; native confirm still open |
 | Character systems (slice IDs pending design) | Attributes, derived values/modifiers, defense/attack formulas, equipment effects, skills/points and minimum authoritative UI/persistence integration | design in progress; implementation pending |
 | Exit | Native verification, character-system behavior proofs, relevant integration checks and owner approval | open |
 

@@ -1576,7 +1576,9 @@ impl ClientApp {
                 PresentationEntityKey::new(entity.entity_id.index, entity.entity_id.generation);
             let held = self.characters.facing_of(key);
             let equipment = equipment_view_from_replica(entity.equipment);
-            let mut oneshot = self.presentation_oneshots.activity_of(key, server_tick);
+            let active_oneshot = self.presentation_oneshots.active_of(key, server_tick);
+            let mut oneshot = active_oneshot.map(|(activity, _)| activity);
+            let mut oneshot_until_tick = active_oneshot.map(|(_, until)| until);
             if Some(entity.entity_id) == local_id
                 && self
                     .world
@@ -1584,8 +1586,11 @@ impl ClientApp {
                     .and_then(|id| self.world.player_dash_of(id))
                     .is_some()
                 && oneshot != Some(PresentationActivity::Hurt)
+                // #147: do not present predicted Dash during respawn recovery.
+                && oneshot != Some(PresentationActivity::RespawnRecovery)
             {
                 oneshot = Some(PresentationActivity::Dash);
+                oneshot_until_tick = None;
             }
             let dead = entity.health.is_some_and(|h| h.current <= 0.0);
             let climb_back = {
@@ -1662,7 +1667,13 @@ impl ClientApp {
                         authored_id,
                     })
                 });
-            items.push((key, state, dialogue_animation, horizontal_speed));
+            items.push((
+                key,
+                state,
+                dialogue_animation,
+                horizontal_speed,
+                oneshot_until_tick,
+            ));
         }
         self.characters
             .sync_with_dialogue_motion(items, &self.registry, frame_dt);
@@ -2566,11 +2577,32 @@ impl ClientApp {
             || (self.lifecycle.screen() == ClientScreen::Game && self.local_authoritative_dead())
     }
 
+    /// Authoritative respawn recovery oneshot is active for the local player.
+    #[must_use]
+    fn local_respawn_recovery_active(&self) -> bool {
+        let Some(local) = self.replica.local_player() else {
+            return false;
+        };
+        let key = PresentationEntityKey::new(local.index, local.generation);
+        self.presentation_oneshots
+            .activity_of(key, self.replica.last_server_tick())
+            == Some(PresentationActivity::RespawnRecovery)
+    }
+
     fn sample_tick_input(&mut self) -> PlayerInput {
         if self.gameplay_input_locked() {
             if self.local_authoritative_dead() {
                 self.actions.clear_held_locomotion();
+                self.actions.clear_ability_hold();
             }
+            self.actions.discard_locked_edges();
+            if let Some((_, player)) = self.world.player_parts_mut() {
+                player.velocity = [0.0, 0.0];
+            }
+            PlayerInput::idle()
+        } else if self.local_respawn_recovery_active() {
+            // Server ignores locomotion for the recovery window. Keep held keys
+            // so the first post-recovery tick can send the held direction (#146).
             self.actions.discard_locked_edges();
             if let Some((_, player)) = self.world.player_parts_mut() {
                 player.velocity = [0.0, 0.0];
@@ -2833,10 +2865,34 @@ impl ClientApp {
 
     fn send_ability_for_tick(&mut self, command: InputCommand) {
         let dash_requested = self.actions.consume_dash_edge();
-        let strike_requested = self.actions.consume_ability_edge();
+        let strike_edge = self.actions.consume_ability_edge();
         if self.network.is_none() {
             return;
         }
+
+        // #147: during respawn recovery, consume Dash presses without predicting
+        // or arming client cooldown (server would Busy-reject anyway).
+        if self.local_respawn_recovery_active() {
+            let _ = self
+                .network
+                .as_ref()
+                .expect("checked")
+                .try_send_input(command);
+            return;
+        }
+
+        let client_tick = self.clock.tick().get();
+        let ability_busy = self.prediction.ability_activation_locked(client_tick)
+            || self
+                .world
+                .player_id()
+                .is_some_and(|actor| self.world.player_dash_of(actor).is_some());
+        // #149: held Basic Strike fires again at each legal gap (no in-flight
+        // request, no Dash/activation lock). Edge still covers the first press.
+        let strike_requested = strike_edge
+            || (self.actions.ability_held()
+                && self.pending_basic_attack_seq.is_none()
+                && !ability_busy);
 
         if !dash_requested && !strike_requested {
             let _ = self
@@ -2858,16 +2914,10 @@ impl ClientApp {
             return;
         }
 
-        let client_tick = self.clock.tick().get();
         // Dash owns the whole local ability window, not only the movement
         // frames. Consume edges, but do not send/predict any Ability while the
         // authored Dash active+recovery window is still live.
-        if self.prediction.ability_activation_locked(client_tick)
-            || self
-                .world
-                .player_id()
-                .is_some_and(|actor| self.world.player_dash_of(actor).is_some())
-        {
+        if ability_busy {
             let _ = self
                 .network
                 .as_ref()

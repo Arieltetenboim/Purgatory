@@ -37,6 +37,8 @@ pub struct ActionState {
     portal_edge: bool,
     portal_held: bool,
     ability_edge: bool,
+    /// Held Basic Strike (ignore OS repeat). Edge still fires on press.
+    ability_held: bool,
     dash_edge: bool,
 }
 
@@ -113,7 +115,12 @@ impl ActionState {
                     return;
                 }
                 if pressed {
-                    self.ability_edge = true;
+                    if !self.ability_held {
+                        self.ability_edge = true;
+                    }
+                    self.ability_held = true;
+                } else {
+                    self.ability_held = false;
                 }
             }
             Action::Dash => {
@@ -168,6 +175,13 @@ impl ActionState {
         self.move_down = false;
     }
 
+    /// Drop Basic Strike hold/edge. Death must not keep a held attack across
+    /// respawn; a new press is required.
+    pub fn clear_ability_hold(&mut self) {
+        self.ability_held = false;
+        self.ability_edge = false;
+    }
+
     /// Drop held gameplay buttons (screen transitions / focus loss).
     pub fn clear(&mut self) {
         self.move_left = false;
@@ -180,6 +194,7 @@ impl ActionState {
         self.portal_edge = false;
         self.portal_held = false;
         self.ability_edge = false;
+        self.ability_held = false;
         self.dash_edge = false;
     }
 
@@ -224,6 +239,12 @@ impl ActionState {
         let edge = self.ability_edge;
         self.ability_edge = false;
         edge
+    }
+
+    /// True while Basic Strike is held. Used for legal-gap auto-fire.
+    #[must_use]
+    pub fn ability_held(&self) -> bool {
+        self.ability_held
     }
 
     /// Edge-triggered grantable Dash. Eligibility and outcome remain authoritative.
@@ -337,10 +358,13 @@ mod tests {
         state.set_action(Action::BasicStrike, true, true);
         assert!(state.consume_ability_edge());
         assert!(!state.consume_ability_edge());
+        assert!(state.ability_held());
         state.set_action(Action::BasicStrike, false, false);
+        assert!(!state.ability_held());
         assert!(!state.consume_ability_edge());
         state.set_action(Action::BasicStrike, true, false);
         assert!(state.consume_ability_edge());
+        assert!(state.ability_held());
     }
 
     #[test]

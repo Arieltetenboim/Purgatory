@@ -109,6 +109,9 @@ pub struct CharacterPresentationEntry {
     hidden_base: u16,
     playback_activity: PresentationActivity,
     dialogue_animation: Option<ActiveDialogueAnimation>,
+    /// Last applied authoritative oneshot expiry. Attack recasts with a new
+    /// until_tick restart the clip even when activity stays Attack.
+    oneshot_until_tick: Option<u64>,
     player: AnimationPlayer,
     selected_sample_t: f32,
     transitioning: bool,
@@ -334,7 +337,7 @@ impl CharacterPresentationSet {
                 } else {
                     0.0
                 };
-                (key, state, dialogue_request, horizontal_speed)
+                (key, state, dialogue_request, horizontal_speed, None)
             }),
             registry,
             frame_dt,
@@ -343,6 +346,7 @@ impl CharacterPresentationSet {
 
     /// Runtime path with presentation-local horizontal speed for locomotion cadence.
     /// The speed only scales the Move clip; it never moves the entity root.
+    /// `oneshot_until_tick` restarts Attack when the server refreshes the oneshot.
     pub fn sync_with_dialogue_motion<'a>(
         &mut self,
         items: impl IntoIterator<
@@ -351,6 +355,7 @@ impl CharacterPresentationSet {
                 CharacterPresentationState,
                 Option<DialogueAnimationRequest<'a>>,
                 f32,
+                Option<u64>,
             ),
         >,
         registry: &ContentRegistry,
@@ -360,7 +365,7 @@ impl CharacterPresentationSet {
         let epoch = self.epoch;
         let def = humanoid_v0();
         let bone_map = self.bone_map;
-        for (key, state, dialogue_request, horizontal_speed) in items {
+        for (key, state, dialogue_request, horizontal_speed, oneshot_until_tick) in items {
             let dialogue_animation = dialogue_request.and_then(|request| {
                 let Some(clip) = self.dialogue_animations.clip(request.authored_id) else {
                     if self
@@ -379,7 +384,14 @@ impl CharacterPresentationSet {
             let mut did_resolve = false;
             match self.entries.get_mut(&key) {
                 Some(entry) => {
-                    present_entry(entry, state, dialogue_animation, horizontal_speed, frame_dt);
+                    present_entry(
+                        entry,
+                        state,
+                        dialogue_animation,
+                        horizontal_speed,
+                        oneshot_until_tick,
+                        frame_dt,
+                    );
                     entry.epoch = epoch;
                     if entry.equipment_key != state.equipment {
                         apply_resolve(entry, bone_map, registry, state.equipment);
@@ -456,6 +468,7 @@ impl CharacterPresentationSet {
                                     authored_id: animation.request.authored_id.to_owned(),
                                 }
                             }),
+                            oneshot_until_tick,
                             player,
                             selected_sample_t,
                             transitioning: false,
@@ -482,6 +495,7 @@ fn present_entry(
     state: CharacterPresentationState,
     dialogue_animation: Option<ResolvedDialogueAnimation<'_>>,
     horizontal_speed: f32,
+    oneshot_until_tick: Option<u64>,
     frame_dt: f32,
 ) {
     let def = humanoid_v0();
@@ -490,7 +504,15 @@ fn present_entry(
         revision: animation.request.revision,
         authored_id: animation.request.authored_id.to_owned(),
     });
-    if next != entry.playback_activity || next_dialogue_animation != entry.dialogue_animation {
+    // Same Attack activity with a refreshed server until_tick is a new swing.
+    let attack_recast = next == PresentationActivity::Attack
+        && entry.playback_activity == PresentationActivity::Attack
+        && oneshot_until_tick.is_some()
+        && oneshot_until_tick != entry.oneshot_until_tick;
+    if next != entry.playback_activity
+        || next_dialogue_animation != entry.dialogue_animation
+        || attack_recast
+    {
         // Interruptible: capture currently presented pose (may be mid-blend).
         entry
             .transition_from
@@ -503,6 +525,7 @@ fn present_entry(
         entry.dialogue_animation = next_dialogue_animation;
         entry.player.reset();
     }
+    entry.oneshot_until_tick = oneshot_until_tick;
 
     let clip = dialogue_animation
         .map(|animation| animation.clip)
