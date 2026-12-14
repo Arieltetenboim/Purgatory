@@ -86,7 +86,7 @@ PowerShell fallback. Requires: Windows, PowerShell (STA), Rust/`cargo` on PATH f
 DEV_HUB_GUI.vbs
 ```
 
-Silent splash bootstrap (`tools/dev/hub_splash.ps1`). Builds if needed, launches `purgatory-dev-hub.exe` independently, waits for a per-launch readiness signal after Hub GUI presentation, then closes the splash without terminating the Hub or its children. Concurrent bootstraps are refused via `logs/dev-tools/hub-bootstrap.lock`. An actively held `logs/dev-tools/hub.lock` is treated as Hub already running (distinct from a stale lock file).
+Silent splash bootstrap (`tools/dev/hub_splash.ps1`). Builds if needed, launches `purgatory-dev-hub.exe` independently, waits for a per-launch readiness signal after Hub GUI presentation, then closes the splash without terminating the Hub or its children. Cancel aborts that attempt: the build or not-yet-ready Hub process is stopped, and the splash stays on Retry instead of opening the Hub. The footer shows root `VERSION`, root `PHASE`, and the git branch. The loading mark is the Activity Sigil (`tools/dev/splash/README.md`). Concurrent bootstraps are refused via `logs/dev-tools/hub-bootstrap.lock`. An actively held `logs/dev-tools/hub.lock` is treated as Hub already running (distinct from a stale lock file).
 
 ```text
 DEV_HUB.BAT

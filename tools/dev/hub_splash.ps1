@@ -1,4 +1,4 @@
-﻿# PURGATORY Developer Hub graphical bootstrap (WinForms splash).
+# PURGATORY Developer Hub graphical bootstrap (WinForms splash).
 # Launched by DEV_HUB_GUI.vbs with a hidden PowerShell host.
 # Builds purgatory-dev-hub without cargo run, then launches the exe independently.
 
@@ -135,6 +135,10 @@ $script:Stage = "Checking workspace"
 $script:Status = "Starting…"
 $script:VersionText = ""
 $script:ProgressPhase = 0.0
+$script:CompileTotal = 0
+$script:CompileFinished = $false
+$script:CompileCompletedNames = New-Object 'System.Collections.Generic.HashSet[string]'
+$script:Cancelled = $false
 $script:Images = @{}
 $script:BaseLayer = $null
 $script:UiReady = $false
@@ -151,7 +155,8 @@ $script:Layout = @{
     W = 720
     H = 480
     Sign = [Drawing.Rectangle]::new(18, 4, 250, 188)
-    LogoText = [Drawing.RectangleF]::new(48, 52, 190, 48)
+    # Hanging-plank face is about y 82..120. The word sits on that band, not above it.
+    LogoText = [Drawing.RectangleF]::new(46, 86, 194, 34)
     Plaque = [Drawing.Rectangle]::new(210, 148, 300, 64)
     Panel = [Drawing.Rectangle]::new(90, 228, 540, 168)
     Stage = [Drawing.RectangleF]::new(210, 250, 390, 28)
@@ -159,14 +164,32 @@ $script:Layout = @{
     # Mapped from loading_panel trough (~x100..1100, y268..292)
     # loading_panel trough ~y276/459 inside panel dest (90,228,540,168)
     Track = [Drawing.Rectangle]::new(140, 329, 440, 12)
+    # Activity Sigil covers the loading_panel circular well (asset center ~162,164 → canvas).
+    SigilCenter = [Drawing.Point]::new(163, 288)
+    SigilDiameter = 74
     Footer = [Drawing.Rectangle]::new(0, 396, 720, 84)
-    Version = [Drawing.RectangleF]::new(28, 442, 380, 22)
+    # Inset past the dark carved edge so the leading glyph is not clipped. Width is capped at Cancel.
+    Version = [Drawing.RectangleF]::new(72, 442, 430, 22)
     Retry = [Drawing.Rectangle]::new(140, 414, 140, 52)
     ViewLog = [Drawing.Rectangle]::new(300, 414, 160, 52)
     Cancel = [Drawing.Rectangle]::new(520, 414, 160, 52)
 }
 
 New-Item -ItemType Directory -Force -Path $script:LogDir | Out-Null
+
+. (Join-Path $PSScriptRoot "splash\splash_logic.ps1")
+
+# Presentation-only Activity Sigil arc (normalized to rendered half-diameter).
+$script:SigilClock = [Diagnostics.Stopwatch]::StartNew()
+$script:SigilAngleOverride = $null
+$script:ActivitySigil = @{
+    ArcRadiusNorm = 0.51
+    ArcStrokeNorm = 0.085
+    IndeterminateSpanDeg = 78.0
+    RevolutionSeconds = 1.8
+    ArcColor = [Drawing.Color]::FromArgb(245, 220, 110)
+    ArcGlowColor = [Drawing.Color]::FromArgb(90, 255, 200, 90)
+}
 
 function Write-SplashLog {
     param([string]$Line)
@@ -210,7 +233,7 @@ function Get-WorkspaceIdentityText {
         $p.WaitForExit(3000) | Out-Null
     } catch { }
     if ([string]::IsNullOrWhiteSpace($branch)) { $branch = "detached" }
-    return "v$version  ·  Phase $phase  ·  $branch"
+    return (Format-WorkspaceIdentityText -Version $version -Phase $phase -Branch $branch)
 }
 
 function Test-HubLockState {
@@ -329,11 +352,14 @@ function Set-Stage {
 
 function Show-ErrorState {
     param([string]$Reason)
+    $owner = $script:AttemptId
     $script:Failed = $true
     $script:ShowRetry = $true
     $script:ShowViewLog = $true
     $script:CancelLabel = "Exit"
     Set-Stage -Stage "Startup failed" -Status $Reason
+    # Set-Stage pumps messages. Retry may have started a newer attempt.
+    if ($script:Closing -or $script:AttemptId -ne $owner) { return }
     Update-SplashCanvas
 }
 
@@ -383,13 +409,14 @@ function Draw-OutlinedString {
         [Drawing.Brush]$Fill,
         [Drawing.RectangleF]$Rect,
         [Drawing.StringFormat]$Format,
-        [Drawing.Color]$OutlineColor
+        [Drawing.Color]$OutlineColor,
+        [single]$PenWidth = 2.2
     )
     $path = New-Object Drawing.Drawing2D.GraphicsPath
     $em = $G.DpiY * $Font.Size / 72.0
     $style = [int]$Font.Style
     $path.AddString($Text, $Font.FontFamily, $style, $em, $Rect, $Format)
-    $pen = New-Object Drawing.Pen $OutlineColor, 2.2
+    $pen = New-Object Drawing.Pen $OutlineColor, $PenWidth
     $pen.LineJoin = [Drawing.Drawing2D.LineJoin]::Round
     $g.DrawPath($pen, $path)
     $g.FillPath($Fill, $path)
@@ -437,6 +464,19 @@ function Get-HitButton {
     return ""
 }
 
+function Test-ThisAttemptLive {
+    param([int]$Attempt)
+    return Test-SplashAttemptLive -Cancelled $script:Cancelled -Closing $script:Closing -Attempt $Attempt -CurrentAttempt $script:AttemptId
+}
+
+function Stop-ThisProcess {
+    param([System.Diagnostics.Process]$Process)
+    if ($null -eq $Process) { return }
+    Stop-OwnedTree -Process $Process
+    if ($script:OwnedCargo -eq $Process) { $script:OwnedCargo = $null }
+    if ($script:OwnedHub -eq $Process) { $script:OwnedHub = $null }
+}
+
 function Invoke-SplashCancelOrExit {
     if ($script:Failed) {
         $script:AllowClose = $true
@@ -445,23 +485,18 @@ function Invoke-SplashCancelOrExit {
         return
     }
     Write-SplashLog "cancel requested for attempt $($script:AttemptId)"
-    $script:Status = "Cancelling…"
-    Update-SplashCanvas
+    # Invalidate the in-flight attempt before any DoEvents so it cannot launch the Hub.
+    $script:Cancelled = $true
+    $script:AttemptId++
+    $reason = "Cancelled."
     if ($null -ne $script:OwnedCargo -and -not $script:OwnedCargo.HasExited) {
-        Stop-OwnedTree -Process $script:OwnedCargo
-        $script:OwnedCargo = $null
-        Show-ErrorState "Build cancelled."
-        return
+        Stop-ThisProcess -Process $script:OwnedCargo
+        $reason = "Build cancelled."
+    } elseif ($null -ne $script:OwnedHub -and -not $script:OwnedHub.HasExited) {
+        Stop-ThisProcess -Process $script:OwnedHub
+        $reason = "Launch cancelled."
     }
-    if ($null -ne $script:OwnedHub -and -not $script:OwnedHub.HasExited) {
-        Stop-OwnedTree -Process $script:OwnedHub
-        $script:OwnedHub = $null
-        Show-ErrorState "Launch cancelled."
-        return
-    }
-    $script:AllowClose = $true
-    $script:Closing = $true
-    $script:Form.Close()
+    Show-ErrorState $reason
 }
 
 function Ensure-SplashBaseLayer {
@@ -535,6 +570,101 @@ function Ensure-SplashBaseLayer {
     $script:BaseLayer = $bmp
 }
 
+function Get-ActivitySigilAngleDeg {
+    if ($null -ne $script:SigilAngleOverride) {
+        return [double]$script:SigilAngleOverride
+    }
+    $rev = [double]$script:ActivitySigil.RevolutionSeconds
+    if ($rev -le 0.05) { $rev = 1.8 }
+    $seconds = [double]$script:SigilClock.Elapsed.TotalSeconds
+    return (($seconds / $rev) * 360.0) % 360.0
+}
+
+function Draw-ActivitySigil {
+    param([Drawing.Graphics]$G)
+    $c = $script:Layout.SigilCenter
+    $d = [int]$script:Layout.SigilDiameter
+    if ($d -lt 16) { return }
+    $cx = [single]$c.X
+    $cy = [single]$c.Y
+    $half = [single]($d / 2.0)
+    $dest = [Drawing.Rectangle]::new(
+        [int][Math]::Round($cx - $half),
+        [int][Math]::Round($cy - $half),
+        $d,
+        $d
+    )
+
+    # Layer 1 — static artwork. Never rotate or slide the asset.
+    $base = $script:Images["activity_sigil_base.png"]
+    if ($base) {
+        $G.DrawImage($base, $dest)
+    } else {
+        $disc = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(72, 48, 24))
+        $G.FillEllipse($disc, $dest)
+        $disc.Dispose()
+        $ring = New-Object Drawing.Pen ([Drawing.Color]::FromArgb(200, 160, 80), 2.0)
+        $G.DrawEllipse($ring, $dest)
+        $ring.Dispose()
+    }
+
+    $arcR = $half * [single]$script:ActivitySigil.ArcRadiusNorm
+    $stroke = [Math]::Max(2.0, [double]($half * [single]$script:ActivitySigil.ArcStrokeNorm))
+    $arcBox = [Drawing.RectangleF]::new($cx - $arcR, $cy - $arcR, $arcR * 2.0, $arcR * 2.0)
+
+    if ($script:Failed) {
+        $warn = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(200, 168, 72, 58))
+        $warnR = $half * 0.34
+        $G.FillEllipse($warn, $cx - $warnR, $cy - $warnR, $warnR * 2.0, $warnR * 2.0)
+        $warn.Dispose()
+        $bangFont = New-Object Drawing.Font "Segoe UI", ([Math]::Max(10.0, $half * 0.42)), ([Drawing.FontStyle]::Bold)
+        $bangFill = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(250, 240, 220))
+        $sf = New-Object Drawing.StringFormat
+        $sf.Alignment = [Drawing.StringAlignment]::Center
+        $sf.LineAlignment = [Drawing.StringAlignment]::Center
+        $bangRect = [Drawing.RectangleF]::new($cx - $half, $cy - $half - 1.0, $half * 2.0, $half * 2.0)
+        Draw-OutlinedString -G $G -Text "!" -Font $bangFont -Fill $bangFill -Rect $bangRect -Format $sf `
+            -OutlineColor ([Drawing.Color]::FromArgb(40, 16, 10)) -PenWidth 2.0
+        $bangFont.Dispose(); $bangFill.Dispose(); $sf.Dispose()
+        return
+    }
+
+    # Layer 2 — indeterminate arc. GDI+ 0° is 3 o'clock; offset so motion starts at 12 o'clock.
+    $spin = [single]((Get-ActivitySigilAngleDeg) - 90.0)
+    $span = [single]$script:ActivitySigil.IndeterminateSpanDeg
+    $glow = New-Object Drawing.Pen $script:ActivitySigil.ArcGlowColor, ([single]($stroke + 2.4))
+    $glow.StartCap = [Drawing.Drawing2D.LineCap]::Round
+    $glow.EndCap = [Drawing.Drawing2D.LineCap]::Round
+    $G.DrawArc($glow, $arcBox, $spin, $span)
+    $glow.Dispose()
+    $penArc = New-Object Drawing.Pen $script:ActivitySigil.ArcColor, ([single]$stroke)
+    $penArc.StartCap = [Drawing.Drawing2D.LineCap]::Round
+    $penArc.EndCap = [Drawing.Drawing2D.LineCap]::Round
+    $G.DrawArc($penArc, $arcBox, $spin, $span)
+    $penArc.Dispose()
+}
+
+function Draw-TrackFill {
+    param([Drawing.Graphics]$G, [Drawing.Rectangle]$Fill)
+    if ($Fill.Width -lt 2 -or $Fill.Height -lt 2) { return }
+    $path = New-Object Drawing.Drawing2D.GraphicsPath
+    $radius = [Math]::Max(1, [Math]::Min([int]($Fill.Height / 2), [int]($Fill.Width / 2)))
+    $d = $radius * 2
+    $arcRight = ($Fill.X + $Fill.Width) - $d
+    $path.AddArc($Fill.X, $Fill.Y, $d, $d, 90, 180)
+    $path.AddArc($arcRight, $Fill.Y, $d, $d, 270, 180)
+    $path.CloseFigure()
+    $fillBrush = New-Object Drawing.Drawing2D.LinearGradientBrush(
+        $Fill,
+        [Drawing.Color]::FromArgb(210, 160, 70),
+        [Drawing.Color]::FromArgb(150, 95, 35),
+        0.0
+    )
+    $G.FillPath($fillBrush, $path)
+    $fillBrush.Dispose()
+    $path.Dispose()
+}
+
 function Update-SplashCanvas {
     if (-not $script:Canvas -or $script:Canvas.IsDisposed) { return }
     try {
@@ -547,6 +677,7 @@ function Update-SplashCanvas {
             $g.SmoothingMode = [Drawing.Drawing2D.SmoothingMode]::HighQuality
             $g.InterpolationMode = [Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
             $g.DrawImage($script:BaseLayer, 0, 0, $w, $h)
+            Draw-ActivitySigil -G $g
 
             $stageFont = New-Object Drawing.Font "Segoe UI", 12.5, ([Drawing.FontStyle]::Bold)
             $statusFont = New-Object Drawing.Font "Segoe UI", 9
@@ -564,35 +695,39 @@ function Update-SplashCanvas {
 
             # Fill only inside the panel's recessed trough — do not redraw an outer track.
             $track = $script:Layout.Track
+            $completed = 0
+            if ($null -ne $script:CompileCompletedNames) { $completed = $script:CompileCompletedNames.Count }
+            $pct = Get-CompilePercent -Completed $completed -Total $script:CompileTotal -Finished $script:CompileFinished
             if (-not $script:Failed) {
-                $pulse = ([Math]::Sin([double]$script:ProgressPhase) + 1.0) * 0.5
-                $fillW = [Math]::Max(48, [int]($track.Width * (0.28 + 0.22 * $pulse)))
-                $travel = [Math]::Max(0, ($track.Width - $fillW))
-                $x = $track.X + [int]($travel * ((([Math]::Sin([double]$script:ProgressPhase * 0.85) + 1.0) * 0.5)))
                 $fillH = [Math]::Max(4, ($track.Height - 4))
                 $fillY = $track.Y + 2
-                $fill = [Drawing.Rectangle]::new([int]$x, [int]$fillY, [int]$fillW, [int]$fillH)
-                $path = New-Object Drawing.Drawing2D.GraphicsPath
-                $radius = [Math]::Max(2, [int]($fill.Height / 2))
-                $d = $radius * 2
-                $arcRight = ($fill.X + $fill.Width) - $d
-                $path.AddArc($fill.X, $fill.Y, $d, $d, 90, 180)
-                $path.AddArc($arcRight, $fill.Y, $d, $d, 270, 180)
-                $path.CloseFigure()
-                $fillBrush = New-Object Drawing.Drawing2D.LinearGradientBrush(
-                    $fill,
-                    [Drawing.Color]::FromArgb(210, 160, 70),
-                    [Drawing.Color]::FromArgb(150, 95, 35),
-                    0.0
-                )
-                $g.FillPath($fillBrush, $path)
-                $fillBrush.Dispose()
-                $path.Dispose()
+                if ($pct -lt 0) {
+                    $pulse = ([Math]::Sin([double]$script:ProgressPhase) + 1.0) * 0.5
+                    $fillW = [Math]::Max(48, [int]($track.Width * (0.28 + 0.22 * $pulse)))
+                    $travel = [Math]::Max(0, ($track.Width - $fillW))
+                    $x = $track.X + [int]($travel * ((([Math]::Sin([double]$script:ProgressPhase * 0.85) + 1.0) * 0.5)))
+                } else {
+                    $fillW = [int][Math]::Floor($track.Width * ($pct / 100.0))
+                    $x = $track.X
+                }
+                if ($fillW -ge 2) {
+                    $fill = [Drawing.Rectangle]::new([int]$x, [int]$fillY, [int]$fillW, [int]$fillH)
+                    Draw-TrackFill -G $g -Fill $fill
+                }
+                if ($pct -ge 0) {
+                    $pctFont = New-Object Drawing.Font "Segoe UI", 8, ([Drawing.FontStyle]::Bold)
+                    $pctBrush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(48, 30, 14))
+                    $pctRect = [Drawing.RectangleF]::new([single]($track.Right - 48), [single]($track.Y - 16), 48, 14)
+                    $sfPct = New-Object Drawing.StringFormat
+                    $sfPct.Alignment = [Drawing.StringAlignment]::Far
+                    $sfPct.LineAlignment = [Drawing.StringAlignment]::Center
+                    $g.DrawString(("{0}%" -f $pct), $pctFont, $pctBrush, $pctRect, $sfPct)
+                    $pctFont.Dispose(); $pctBrush.Dispose(); $sfPct.Dispose()
+                }
             }
 
-            $footFont = New-Object Drawing.Font "Segoe UI", 8.5
             $footBrush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(220, 208, 186))
-            # Keep version clear of footer action buttons (Retry/View Log on failure).
+            # Keep the identity line on the readable wood, left of the action buttons.
             $verRight = if ($script:ShowRetry) { $script:Layout.Retry.X - 10 } else { $script:Layout.Cancel.X - 16 }
             $verRect = [Drawing.RectangleF]::new(
                 [single]$script:Layout.Version.X,
@@ -600,7 +735,19 @@ function Update-SplashCanvas {
                 [single][Math]::Max(80.0, ($verRight - $script:Layout.Version.X)),
                 [single]$script:Layout.Version.Height
             )
-            $verText = Get-EllipsisText -G $g -Text ([string]$script:VersionText) -Font $footFont -MaxWidth $verRect.Width
+            $verFull = [string]$script:VersionText
+            $footSize = [single]8.5
+            $footFont = $null
+            while ($true) {
+                if ($footFont) { $footFont.Dispose() }
+                $footFont = New-Object Drawing.Font "Segoe UI", $footSize
+                if ($g.MeasureString($verFull, $footFont).Width -le $verRect.Width -or $footSize -le 7.0) { break }
+                $footSize = [single]($footSize - 0.5)
+            }
+            $verText = $verFull
+            if ($g.MeasureString($verText, $footFont).Width -gt $verRect.Width) {
+                $verText = Get-EllipsisText -G $g -Text $verFull -Font $footFont -MaxWidth $verRect.Width
+            }
             $g.DrawString($verText, $footFont, $footBrush, $verRect)
             $footFont.Dispose(); $footBrush.Dispose()
 
@@ -654,6 +801,7 @@ foreach ($name in @(
     "title_sign.png",
     "developer_hub_plaque.png",
     "loading_panel.png",
+    "activity_sigil_base.png",
     "footer_strip.png",
     "button_primary_normal.png",
     "button_primary_hover.png",
@@ -809,8 +957,19 @@ function Read-BuildLogProgress {
                 if ($line.StartsWith("{")) {
                     try {
                         $obj = $line | ConvertFrom-Json
-                        if ($obj.reason -eq "compiler-artifact" -and $obj.target -and $obj.target.name -eq "purgatory-dev-hub" -and $obj.executable) {
-                            $ExePath.Value = [string]$obj.executable
+                        if ($obj.reason -eq "compiler-artifact") {
+                            if ($obj.package_id) {
+                                $pkg = Get-CompilerArtifactPackageName -PackageId ([string]$obj.package_id)
+                                if ($pkg -and $null -ne $script:CompileCompletedNames) {
+                                    [void]$script:CompileCompletedNames.Add($pkg)
+                                }
+                            }
+                            if ($obj.target -and $obj.target.name -eq "purgatory-dev-hub" -and $obj.executable) {
+                                $ExePath.Value = [string]$obj.executable
+                            }
+                        }
+                        if ($obj.reason -eq "build-finished") {
+                            $script:CompileFinished = $true
                         }
                         if ($obj.reason -eq "compiler-message" -and $obj.message -and $obj.message.rendered) {
                             $script:Status = ([string]$obj.message.rendered).Split("`n")[0]
@@ -828,10 +987,62 @@ function Read-BuildLogProgress {
     } catch { }
 }
 
+function Get-HubCompilePackageTotal {
+    param([string]$CargoPath)
+    $prev = $ErrorActionPreference
+    Push-Location $script:Root
+    try {
+        $ErrorActionPreference = "Continue"
+        $out = & $CargoPath @(
+            "tree", "-p", "purgatory-dev-hub",
+            "--edges", "normal,build",
+            "--prefix", "none",
+            "--format", "{p}",
+            "--offline"
+        )
+        $code = $LASTEXITCODE
+        if ($code -ne 0) {
+            Write-SplashLog "cargo tree failed exit $code"
+            return 0
+        }
+        $lines = New-Object System.Collections.Generic.List[string]
+        foreach ($item in @($out)) {
+            if ($item -is [System.Management.Automation.ErrorRecord]) { continue }
+            $lines.Add([string]$item)
+        }
+        $names = @(Get-CargoTreePackageNames -Lines $lines.ToArray())
+        Write-SplashLog ("compile package total " + $names.Count)
+        return $names.Count
+    } catch {
+        Write-SplashLog "cargo tree failed: $($_.Exception.Message)"
+        return 0
+    } finally {
+        $ErrorActionPreference = $prev
+        Pop-Location
+    }
+}
+
 function Start-CargoBuild {
     param([string]$CargoPath, [int]$Attempt)
+    $script:CompileFinished = $false
+    if ($null -ne $script:CompileCompletedNames) { $script:CompileCompletedNames.Clear() }
+    $script:CompileTotal = 0
+    if (-not (Test-ThisAttemptLive -Attempt $Attempt)) {
+        return @{ Ok = $false; Cancelled = $true; Exe = $null }
+    }
+    Set-Stage -Stage "Building Developer Hub" -Status "Resolving build graph…"
+    if (-not (Test-ThisAttemptLive -Attempt $Attempt)) {
+        return @{ Ok = $false; Cancelled = $true; Exe = $null }
+    }
+    $script:CompileTotal = Get-HubCompilePackageTotal -CargoPath $CargoPath
+    if (-not (Test-ThisAttemptLive -Attempt $Attempt)) {
+        return @{ Ok = $false; Cancelled = $true; Exe = $null }
+    }
     Set-Stage -Stage "Building Developer Hub" -Status "cargo build -p purgatory-dev-hub"
-    Write-SplashLog "starting cargo build (attempt $Attempt)"
+    if (-not (Test-ThisAttemptLive -Attempt $Attempt)) {
+        return @{ Ok = $false; Cancelled = $true; Exe = $null }
+    }
+    Write-SplashLog "starting cargo build (attempt $Attempt, packages $($script:CompileTotal))"
     $outLog = Join-Path $script:LogDir "hub-bootstrap-build.stdout.log"
     $errLog = Join-Path $script:LogDir "hub-bootstrap-build.stderr.log"
     foreach ($p in @($script:BuildLogPath, $outLog, $errLog)) {
@@ -856,9 +1067,8 @@ function Start-CargoBuild {
     $offsetErr = 0
     $exeFromJson = $null
     while (-not $proc.HasExited) {
-        if ($script:Closing -or $Attempt -ne $script:AttemptId) {
-            Stop-OwnedTree -Process $proc
-            $script:OwnedCargo = $null
+        if (-not (Test-ThisAttemptLive -Attempt $Attempt)) {
+            Stop-ThisProcess -Process $proc
             return @{ Ok = $false; Cancelled = $true; Exe = $null }
         }
         Read-BuildLogProgress -LogPath $outLog -Offset ([ref]$offsetOut) -ExePath ([ref]$exeFromJson)
@@ -886,15 +1096,18 @@ function Start-CargoBuild {
     } catch { }
     Update-SplashCanvas
 
-    if ($Attempt -ne $script:AttemptId) {
+    if (-not (Test-ThisAttemptLive -Attempt $Attempt)) {
+        if (-not $proc.HasExited) { Stop-ThisProcess -Process $proc }
+        elseif ($script:OwnedCargo -eq $proc) { $script:OwnedCargo = $null }
         return @{ Ok = $false; Cancelled = $true; Exe = $null }
     }
 
     $exit = 1
     try { $exit = [int]$proc.ExitCode } catch { $exit = 1 }
-    $script:OwnedCargo = $null
+    if ($script:OwnedCargo -eq $proc) { $script:OwnedCargo = $null }
     Write-SplashLog "cargo exit $exit"
-    if ($exit -ne 0) {
+    $succeeded = Test-SplashBuildSucceeded -Cancelled $script:Cancelled -Closing $script:Closing -Attempt $Attempt -CurrentAttempt $script:AttemptId -ExitCode $exit
+    if (-not $succeeded) {
         return @{ Ok = $false; Cancelled = $false; Exe = $null; ExitCode = $exit }
     }
 
@@ -913,8 +1126,14 @@ function Start-CargoBuild {
 
 function Start-HubAndWait {
     param([string]$ExePath, [int]$Attempt)
+    if (-not (Test-ThisAttemptLive -Attempt $Attempt)) {
+        return @{ Ok = $false; Cancelled = $true }
+    }
     Set-Stage -Stage "Launching Developer Hub" -Status ([IO.Path]::GetFileName($ExePath))
     Remove-SignalFiles
+    if (-not (Test-ThisAttemptLive -Attempt $Attempt)) {
+        return @{ Ok = $false; Cancelled = $true }
+    }
 
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $ExePath
@@ -925,17 +1144,25 @@ function Start-HubAndWait {
     $psi.EnvironmentVariables["PURGATORY_HUB_BOOTSTRAP_READY_FILE"] = $script:ReadyFile
     $psi.EnvironmentVariables["PURGATORY_HUB_BOOTSTRAP_FAIL_FILE"] = $script:FailFile
 
+    if (-not (Test-ThisAttemptLive -Attempt $Attempt)) {
+        return @{ Ok = $false; Cancelled = $true }
+    }
     $hub = New-Object Diagnostics.Process
     $hub.StartInfo = $psi
     if (-not $hub.Start()) { throw "failed to start Developer Hub" }
     $script:OwnedHub = $hub
+    if (-not (Test-ThisAttemptLive -Attempt $Attempt)) {
+        Stop-ThisProcess -Process $hub
+        return @{ Ok = $false; Cancelled = $true }
+    }
 
     Set-Stage -Stage "Initializing workspace" -Status "Waiting for Hub readiness…"
     Write-SplashLog "waiting for ready file $($script:ReadyFile)"
     $deadline = [datetime]::UtcNow.AddMinutes(2)
     $lastPulse = [datetime]::UtcNow
     while ([datetime]::UtcNow -lt $deadline) {
-        if ($script:Closing -or $Attempt -ne $script:AttemptId) {
+        if (-not (Test-ThisAttemptLive -Attempt $Attempt)) {
+            Stop-ThisProcess -Process $hub
             return @{ Ok = $false; Cancelled = $true }
         }
         try { $hub.Refresh() } catch { }
@@ -948,10 +1175,10 @@ function Start-HubAndWait {
             $ready = Read-TokenFile -Path $script:ReadyFile -ExpectedToken $script:Token
             if ($ready) {
                 Write-SplashLog "readiness confirmed for token $($script:Token)"
-                Set-Stage -Stage "Ready" -Status "Developer Hub is ready."
-                # Release ownership: Hub continues independently.
+                # Release ownership before the next paint so Cancel cannot kill a ready Hub.
                 $script:OwnedHub = $null
                 Remove-SignalFiles
+                Set-Stage -Stage "Ready" -Status "Developer Hub is ready."
                 return @{ Ok = $true }
             }
         }
@@ -977,6 +1204,7 @@ function Start-HubAndWait {
 function Start-BootstrapAttempt {
     $script:AttemptId++
     $attempt = $script:AttemptId
+    $script:Cancelled = $false
     $script:Failed = $false
     Hide-ActionButtons
     Remove-SignalFiles
@@ -987,6 +1215,7 @@ function Start-BootstrapAttempt {
 
     try {
         Set-Stage -Stage "Checking workspace" -Status $script:Root
+        if ($script:Closing -or $attempt -ne $script:AttemptId) { return }
 
         if (-not (Test-Path -LiteralPath (Join-Path $script:Root "PHASE")) -or -not (Test-Path -LiteralPath (Join-Path $script:Root "Cargo.toml"))) {
             Show-ErrorState "Not a PURGATORY workspace root."
@@ -1018,10 +1247,10 @@ function Start-BootstrapAttempt {
             return
         }
 
-        if ($attempt -ne $script:AttemptId) { return }
+        if ($script:Closing -or $attempt -ne $script:AttemptId) { return }
 
         $build = Start-CargoBuild -CargoPath $cargo -Attempt $attempt
-        if ($attempt -ne $script:AttemptId) { return }
+        if ($script:Closing -or $attempt -ne $script:AttemptId) { return }
         if ($build.Cancelled) {
             Show-ErrorState "Build cancelled."
             return
@@ -1036,7 +1265,13 @@ function Start-BootstrapAttempt {
         }
 
         $launch = Start-HubAndWait -ExePath $build.Exe -Attempt $attempt
-        if ($attempt -ne $script:AttemptId) { return }
+        if ($launch.Ok) {
+            $script:AllowClose = $true
+            $script:Closing = $true
+            $script:Form.Close()
+            return
+        }
+        if ($script:Closing -or $attempt -ne $script:AttemptId) { return }
         if ($launch.Cancelled) {
             Show-ErrorState "Launch cancelled."
             return
@@ -1055,10 +1290,6 @@ function Start-BootstrapAttempt {
             Show-ErrorState $reason
             return
         }
-
-        $script:AllowClose = $true
-        $script:Closing = $true
-        $script:Form.Close()
     } catch {
         Write-SplashLog "attempt failed: $($_.Exception.Message)"
         Show-ErrorState $_.Exception.Message
