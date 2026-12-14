@@ -2,6 +2,14 @@
 
 Current-status reading rule: this file preserves historical gate entries with the status that was true when they were recorded. For current project sequencing use [`README.md`](README.md), [`ROADMAP.md`](ROADMAP.md), and root `PHASE`. The current gate is whatever `scripts/check.sh` / `scripts/check.ps1` run; early entries (for example Gate 0D) list the smaller gate that existed at that time.
 
+## 2026-12-14 — integration/#159 soak + PostgreSQL evidence (ADR-0087 PENDING CoS)
+
+- Branch head at evidence collection: `6787757` (subsequent docs-only evidence commit may follow). Scratch PostgreSQL **16.16** on the agent host (not `Purgatory_dev`).
+- **Normal 3-channel soak** (`target/channel-soak/normal-6787757`): **PASS**. 18 bots / 180 s / 3 channels. Transfers **454/454**, transfer p50 **20.211** ms p95 **25.757** ms, equips accepted **2472**, errors **0** (equip `InvalidRequest` **0**), ledger **54** live items identical, fixed lease checker **0**.
+- **Forced-restart chaos** (`target/channel-soak/chaos-kill2-6787757`, `--kill-channel 2 --kill-at 30`): settlement evidence **PASS**; soak *script* exits 1 because `login_failures`/`enter_Occupied` during the kill window still fail the Python gate (expected under ADR-0075 until claim). Channel 2 logged `auto-settled orphans=6` (ADR-0087). Transfers **310**/389, recoveries **12**, equip rejects **0**, ledger identical **54**, final continuity all `settled`, fixed checker **0**. CoS focus characters 1/4/15/16 were on channel 2 at pre-kill; character 6 was on channel 1; all five were `settled` with checker 0 after stop. See ADR-0087 evidence mapping in [`DECISIONS.md`](DECISIONS.md).
+- **PostgreSQL fresh** (`purgatory_12a_test`): persistence `postgres_tests` ignored **50/0**, server `postgres_12c` **50/0**, `postgres_startup` **2/0** (`target/evidence/pg-fresh-6787757.log`).
+- **PostgreSQL upgrade-from-DEV**: installed migrations **0001–0006**, then `bootstrap_from_env` applied **0007–0008** on `purgatory_upgrade_from_dev`. Persistence ignored **50/0**; server `postgres_12c` **50/0**; `postgres_startup` **2/0** (`target/evidence/pg-upgrade-*.log`).
+
 ## 2026-12-13 — merge of `fix/review-2026-12-11` into `feat/mmo-overhaul`
 
 - The gate after the merge has 15 steps (`fmt`, `check`, `clippy`, `tests`, `client-shipping` (now `cargo clippy --locked -p purgatory-client --no-default-features --all-targets -- -D warnings`, which replaces the review branch's separate `clippy-shipping` step), `server-shipping`, `server-shipping-tests`, `shipping-markers`, `mob-lab`, `item-lab`, `npc-lab`, `load-analyzer`, `authoring-chart`, `asset-slicer`, `content`). The entry below is the review branch's own run and describes its 11-step gate, its Dev* disconnect, and its 600 s pre-game idle timeout, none of which survived the merge (see "Merge of fix/review-2026-12-11" in [`MMO_OVERHAUL_PROGRESS.md`](MMO_OVERHAUL_PROGRESS.md) for the per-commit outcome and the gate results).

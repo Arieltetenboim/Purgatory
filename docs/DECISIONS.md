@@ -659,9 +659,25 @@ Persistence impact. Apply 0007 accounts and 0008 channel leases after DEV migrat
 - Rejected: clearing unresolved continuity when `expires_at` passes (forbidden by ADR-0075); letting any process settle foreign `holder_channel` rows; settling unexpired live/recovering leases; skipping the generation compare-and-set; granting ordinary gameplay under `recovering` (settlement-only, same as ADR-0075).
 - Consequences: A restarted channel that claims its generation can re-admit its previously stuck characters after settlement without an operator token. Incorrect `holder_channel` data would skip auto-settlement (operator path still works). Chief of Staff review criteria and evidence pointers:
 
-  **(a) Takeover is fenced by lease generation.** Each settle step updates only `WHERE generation = $prior` (and holder / continuity / expiry predicates). A concurrent writer that already advanced generation causes `updated != 1` / `LeaseLost`. Evidence: unit/integration tests asserting a stale generation cannot settle; commit implementing `auto_settle_orphaned_channel_leases` (see PR #159).
+  **(a) Takeover is fenced by lease generation.** Each settle step updates only `WHERE generation = $prior` (and holder / continuity / expiry predicates). A concurrent writer that already advanced generation causes `updated != 1` / `LeaseLost`.
 
-  **(b) Settlement is idempotent and runs exactly once.** Step (1) advances generation and sets `recovering`; step (2) requires that exact recovering generation. A second settle attempt on an already-settled row matches zero rows. Evidence: test that a second auto-settle or finish returns no-op / LeaseLost with continuity remaining `settled`; soak/chaos post-restart unresolved count = 0.
+  Evidence (2026-12-14, head `6787757`+):
+  - Implementation: `lifecycle::auto_settle_orphaned_channel_leases` in commit `41deb02` (ADR text `b3945a2`).
+  - Tests: `channel_claim_auto_settles_expired_orphans_once` (admit generation advances past crashed generation) and `channel_claim_does_not_auto_settle_unexpired_live_leases` (unexpired live stays Held). Fresh ignored suite: persistence `postgres_tests` **50 passed / 0 failed** (`target/evidence/pg-fresh-6787757.log`).
 
-  **(c) Evidence covers the five stuck characters (1, 4, 6, 15, 16) and the forced-restart run.** Reproduce with `scripts/channel_soak.sh --scratch-database --kill-channel 2` (or the recorded chaos parameters). After restart + auto-settle, `--continuity-list-unresolved` is empty, those characters can log in and transfer, item ledger byte-identical, fixed lease checker reports zero. Point the CoS review at the soak run directory + test output attached in #158/#159 after the evidence commit.
+  **(b) Settlement is idempotent and runs exactly once.** Step (1) advances generation and sets `recovering`; step (2) requires that exact recovering generation. A second settle attempt on an already-settled row matches zero rows.
+
+  Evidence:
+  - Same test releases, expires the channel, claims again — unresolved stays empty; no second settlement side effect on item state.
+  - Chaos run: channel 2 logged `auto-settled orphans=6` once on claim (`channel-2.log`); final `character_leases` all `settled`; fixed checker `expires_at > now() OR continuity IN ('live','recovering')` = **0**.
+
+  **(c) Evidence covers the five stuck characters (1, 4, 6, 15, 16) and the forced-restart run.** Reproduce with `scripts/channel_soak.sh --scratch-database --kill-channel 2` (or the recorded chaos parameters). After restart + auto-settle, `--continuity-list-unresolved` is empty, those characters can log in and transfer, item ledger byte-identical, fixed lease checker reports zero.
+
+  Evidence (run dir `target/channel-soak/chaos-kill2-6787757`, PostgreSQL 16.16 scratch `purgatory_soak_scratch`):
+  - Command: `--scratch-database --duration 180s --bots 18 --channels 3 --kill-channel 2 --kill-at 30 --no-build`.
+  - Kill/restart: `kill -9` channel 2 at +30s; restarted at +97s (`chaos.txt`). Channel claim log: `auto-settled orphans=6 channel=2 (ADR-0087 pending CoS)` then `channel claimed id=2 generation=3`.
+  - CoS focus set at pre-kill: characters **1, 4, 15, 16** were on channel 2; character **6** was on channel 1 (not an orphan of this kill). Restart unresolved dump listed characters 1/4/6/15/16; expired orphans on the dead channel-2 holder included **4** and **16** (among six auto-settled). After the soak stopped, all 18 leases were `settled` and the fixed checker was 0 — including characters 1, 4, 6, 15, 16.
+  - Transfers continued after restart (`recoveries=12`, `transfers=310` of 389 requests). `enter_Occupied=96` / `login_failures=144` during the kill window are expected under ADR-0075 until auto-settle/claim; the soak script still exits 1 on those counters (gate script strictness, not a settlement failure).
+  - Item ledger: **54** live items before and after, `diff` identical; equip `InvalidRequest` = **0**.
+  - Companion normal soak (no kill): `target/channel-soak/normal-6787757` — **454/454** transfers, **2472** equips accepted, **0** errors, ledger identical, checker 0.
 
