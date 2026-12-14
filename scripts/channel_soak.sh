@@ -144,7 +144,10 @@ UNION ALL SELECT 'live_ground', count(*) FROM item_instances WHERE state='live' 
 UNION ALL SELECT 'retired', count(*) FROM item_instances WHERE state='retired'
 UNION ALL SELECT 'quantity_sum_owned', coalesce(sum(quantity),0) FROM item_instances WHERE state='live' AND owner_character_id IS NOT NULL
 UNION ALL SELECT 'soak_characters', count(*) FROM characters WHERE starts_with(owner_login, '$PREFIX.');"
-LEASES_SQL="SET search_path TO $SCHEMA; SELECT count(*) FROM character_leases WHERE expires_at > now();"
+# Unexpired rows (live hold or transfer reservation) OR unresolved continuity
+# (expired live/recovering). Zero unexpired alone can coexist with blocked
+# characters under ADR-0075 (#158 crash fence).
+LEASES_SQL="SET search_path TO $SCHEMA; SELECT count(*) FROM character_leases WHERE expires_at > now() OR continuity IN ('live', 'recovering');"
 SOAK_CHARS_SQL="SET search_path TO $SCHEMA; SELECT count(*) FROM characters WHERE starts_with(owner_login, '$PREFIX.');"
 LAST_BOT=$((BOTS - 1))
 PROVISION_SQL="SET search_path TO $SCHEMA;

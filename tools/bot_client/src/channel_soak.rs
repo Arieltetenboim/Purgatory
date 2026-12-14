@@ -97,6 +97,28 @@ impl SoakStats {
     fn error(&mut self, what: &str) {
         *self.errors.entry(what.to_string()).or_default() += 1;
     }
+
+    /// Reject diagnostics: reason, request seq, last accepted seq, item state.
+    /// Aggregated so soak.json stays compact while still distinguishing causes.
+    fn equip_reject_diag(
+        &mut self,
+        reason: &str,
+        seq: u32,
+        last_accepted: Option<u32>,
+        item: ItemState,
+    ) {
+        let last = last_accepted
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "none".into());
+        let item = match item {
+            ItemState::Unknown => "unknown".into(),
+            ItemState::InBag(id) => format!("bag:{}", id.raw()),
+            ItemState::Worn => "worn".into(),
+        };
+        self.error(&format!(
+            "equip_{reason}|seq={seq}|last_accepted={last}|item={item}|site=bot_observe"
+        ));
+    }
 }
 
 pub fn percentile(sorted: &[u64], p: f64) -> u64 {
@@ -165,6 +187,11 @@ struct Live {
     item: ItemState,
     /// Equipment sequence numbers are per connection, from 1, without gaps.
     seq: u32,
+    /// True after a sent Equip/Unequip until Accept or Reject. Overlapping
+    /// toggles hit reserved/not-in-bag `InvalidRequest` on the durable path.
+    equip_inflight: bool,
+    /// Last equipment seq the server Accepted on this connection.
+    last_accepted_seq: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -438,6 +465,8 @@ async fn enter(
         character_id,
         item: ItemState::Unknown,
         seq: 0,
+        equip_inflight: false,
+        last_accepted_seq: None,
     })
 }
 
@@ -462,7 +491,7 @@ async fn hold_and_change(
     loop {
         tokio::select! {
             _ = tokio::time::sleep_until(until) => break,
-            _ = tokio::time::sleep_until(toggle_at), if config.toggle_items => {
+            _ = tokio::time::sleep_until(toggle_at), if config.toggle_items && !live.equip_inflight => {
                 toggle_at = tokio::time::Instant::now() + Duration::from_millis(900 + below(rng, 800));
                 if let Some(request) = toggle(live.item, &mut live.seq) {
                     record(stats, |s| s.equip_sent += 1);
@@ -470,11 +499,12 @@ async fn hold_and_change(
                         record(stats, |s| s.connection_lost += 1);
                         return HoldEnd::Lost;
                     }
+                    live.equip_inflight = true;
                 }
             }
             message = live.control.recv() => match message {
                 Some(message) => {
-                    if let Some(end) = observe(message, &mut live.item, stats) {
+                    if let Some(end) = observe(message, live, stats) {
                         return end;
                     }
                 }
@@ -489,13 +519,16 @@ async fn hold_and_change(
         return HoldEnd::Deadline;
     }
     // Sometimes start a durable command right before the change, so the
-    // server must wait for it.
+    // server must wait for it. Only when no equip is already in flight.
     if config.toggle_items
+        && !live.equip_inflight
         && below(rng, 3) == 0
         && let Some(request) = toggle(live.item, &mut live.seq)
     {
         record(stats, |s| s.equip_sent += 1);
-        let _ = write_client_control(&mut live.send, &request).await;
+        if write_client_control(&mut live.send, &request).await.is_ok() {
+            live.equip_inflight = true;
+        }
     }
     let others: Vec<u32> = config
         .channels
@@ -553,7 +586,7 @@ async fn hold_and_change(
                 return HoldEnd::Refused;
             }
             other => {
-                if let Some(end) = observe(other, &mut live.item, stats) {
+                if let Some(end) = observe(other, live, stats) {
                     return end;
                 }
             }
@@ -579,15 +612,44 @@ fn toggle(item: ItemState, seq: &mut u32) -> Option<ClientControl> {
     Some(request)
 }
 
-/// Track the toggle item and equipment answers; end the hold on a close.
-fn observe(
-    message: ServerControl,
+/// Apply an equipment Accept/Reject to local toggle state (testable without Quinn).
+fn apply_equipment_result(
     item: &mut ItemState,
+    equip_inflight: &mut bool,
+    last_accepted_seq: &mut Option<u32>,
     stats: &Mutex<SoakStats>,
-) -> Option<HoldEnd> {
+    seq: u32,
+    accepted: bool,
+    reason: Option<purgatory_protocol::EquipmentRejectReason>,
+) {
+    if accepted {
+        *item = match *item {
+            ItemState::InBag(_) => ItemState::Worn,
+            // Unequip accepted: wait for Inventory before the next toggle.
+            ItemState::Worn | ItemState::Unknown => ItemState::Unknown,
+        };
+        *equip_inflight = false;
+        *last_accepted_seq = Some(seq);
+        record(stats, |s| s.equip_accepted += 1);
+        return;
+    }
+    let prior_item = *item;
+    let last_accepted = *last_accepted_seq;
+    *equip_inflight = false;
+    let reason = reason
+        .map(|r| format!("{r:?}"))
+        .unwrap_or_else(|| "Unknown".into());
+    record(stats, |s| {
+        s.equip_rejected += 1;
+        s.equip_reject_diag(&reason, seq, last_accepted, prior_item);
+    });
+}
+
+/// Track the toggle item and equipment answers; end the hold on a close.
+fn observe(message: ServerControl, live: &mut Live, stats: &Mutex<SoakStats>) -> Option<HoldEnd> {
     match message {
         ServerControl::Inventory(inventory) => {
-            *item = inventory
+            live.item = inventory
                 .entries
                 .iter()
                 .find(|entry| entry.definition == TOGGLE_ITEM)
@@ -596,17 +658,31 @@ fn observe(
                 });
             None
         }
-        ServerControl::Equipment(purgatory_protocol::ServerEquipment::Accepted { .. }) => {
-            record(stats, |s| s.equip_accepted += 1);
+        ServerControl::Equipment(purgatory_protocol::ServerEquipment::Accepted { seq }) => {
+            apply_equipment_result(
+                &mut live.item,
+                &mut live.equip_inflight,
+                &mut live.last_accepted_seq,
+                stats,
+                seq,
+                true,
+                None,
+            );
             None
         }
         ServerControl::Equipment(purgatory_protocol::ServerEquipment::Rejected {
-            reason, ..
+            seq,
+            reason,
         }) => {
-            record(stats, |s| {
-                s.equip_rejected += 1;
-                s.error(&format!("equip_{reason:?}"));
-            });
+            apply_equipment_result(
+                &mut live.item,
+                &mut live.equip_inflight,
+                &mut live.last_accepted_seq,
+                stats,
+                seq,
+                false,
+                Some(reason),
+            );
             None
         }
         ServerControl::Disconnect(reason) => {
@@ -675,5 +751,60 @@ mod tests {
             toggle(ItemState::Worn, &mut seq),
             Some(ClientControl::Unequip(UnequipRequest { seq: 2, .. }))
         ));
+    }
+
+    #[test]
+    fn accept_flips_bag_to_worn_and_clears_inflight() {
+        let id = ItemInstanceId::from_raw(9);
+        let mut item = ItemState::InBag(id);
+        let mut inflight = true;
+        let mut last = None;
+        let stats = Mutex::new(SoakStats::default());
+        apply_equipment_result(&mut item, &mut inflight, &mut last, &stats, 1, true, None);
+        assert_eq!(item, ItemState::Worn);
+        assert!(!inflight);
+        assert_eq!(last, Some(1));
+        assert_eq!(stats.lock().unwrap().equip_accepted, 1);
+    }
+
+    #[test]
+    fn reject_records_seq_last_accepted_and_item() {
+        let id = ItemInstanceId::from_raw(9);
+        let mut item = ItemState::InBag(id);
+        let mut inflight = true;
+        let mut last = Some(2);
+        let stats = Mutex::new(SoakStats::default());
+        apply_equipment_result(
+            &mut item,
+            &mut inflight,
+            &mut last,
+            &stats,
+            3,
+            false,
+            Some(purgatory_protocol::EquipmentRejectReason::InvalidRequest),
+        );
+        assert!(!inflight);
+        assert_eq!(last, Some(2), "reject does not advance last_accepted");
+        let errors = &stats.lock().unwrap().errors;
+        let key = errors
+            .keys()
+            .find(|k| k.contains("equip_InvalidRequest"))
+            .expect("diag key");
+        assert!(key.contains("seq=3"));
+        assert!(key.contains("last_accepted=2"));
+        assert!(key.contains("bag:9"));
+        assert!(key.contains("site=bot_observe"));
+    }
+
+    #[test]
+    fn toggle_is_skipped_while_unknown_after_unequip_accept() {
+        let mut seq = 2;
+        let mut item = ItemState::Worn;
+        let mut inflight = true;
+        let mut last = Some(1);
+        let stats = Mutex::new(SoakStats::default());
+        apply_equipment_result(&mut item, &mut inflight, &mut last, &stats, 2, true, None);
+        assert_eq!(item, ItemState::Unknown);
+        assert!(toggle(item, &mut seq).is_none());
     }
 }
