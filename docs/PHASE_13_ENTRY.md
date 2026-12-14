@@ -1,21 +1,21 @@
-# Phase 13 — Player Experience Foundation
+# Phase 13 — Player Experience & Character Systems Foundation
 
-**Status: officially active (owner instruction, 2026-12-13); implementation acceptance open.**
+**Status: officially active (owner instruction, 2026-12-13); implementation acceptance open; character-system scope extension approved 2026-12-14.**
 Tracking: [GitHub #145](https://github.com/Arieltetenboim/Purgatory/issues/145).
 
 ## Entry and objective
 
-Phase 12 was [engineering-closed](PHASE_12_FINAL_CLOSEOUT.md) on 2026-12-12, not production-certified. Make the existing gameplay foundations usable through normal production player-facing flows without requiring developer diagnostics. Preserve server authority, continuity and existing ownership boundaries.
+Phase 12 was [engineering-closed](PHASE_12_FINAL_CLOSEOUT.md) on 2026-12-12, not production-certified. Make the existing gameplay foundations usable through normal production player-facing flows without requiring developer diagnostics. Preserve server authority, continuity and existing ownership boundaries. The owner expanded Phase 13 on 2026-12-14 to include the authoritative character-system foundations behind the existing UI. See [`PHASE_13_CHARACTER_SYSTEMS.md`](PHASE_13_CHARACTER_SYSTEMS.md).
 
-This is the canonical Phase 13 scope on DEV. Implementation is on `phase13/player-experience-foundation`. The inspected branch revision is [33fa00a](https://github.com/Arieltetenboim/Purgatory/commit/33fa00a291246ccaabb39318d513e94ee8a591b6) (VERSION 12.1.29); DEV baseline was `8598743c3fe0b5bf6d1e802f957db3f231fe1bd6` (VERSION 12.1.24). [Branch implementation evidence](https://github.com/Arieltetenboim/Purgatory/blob/33fa00a291246ccaabb39318d513e94ee8a591b6/docs/PHASE_13_PLAYER_EXPERIENCE.md) and [recorded test gates](https://github.com/Arieltetenboim/Purgatory/blob/33fa00a291246ccaabb39318d513e94ee8a591b6/docs/TEST_GATES.md) are revision-specific, not acceptance of DEV.
+This is the canonical Phase 13 scope on DEV. The original foundation was implemented on `phase13/player-experience-foundation` and integrated into `DEV` by [#159](https://github.com/Arieltetenboim/Purgatory/pull/159) at `0b9d08f`. Its historical inspected branch revision is [33fa00a](https://github.com/Arieltetenboim/Purgatory/commit/33fa00a291246ccaabb39318d513e94ee8a591b6) (VERSION 12.1.29); DEV baseline was `8598743c3fe0b5bf6d1e802f957db3f231fe1bd6` (VERSION 12.1.24). [Branch implementation evidence](https://github.com/Arieltetenboim/Purgatory/blob/33fa00a291246ccaabb39318d513e94ee8a591b6/docs/PHASE_13_PLAYER_EXPERIENCE.md) and [recorded test gates](https://github.com/Arieltetenboim/Purgatory/blob/33fa00a291246ccaabb39318d513e94ee8a591b6/docs/TEST_GATES.md) are revision-specific, not acceptance of DEV.
 
-Root `PHASE` on `integration/unified-mmo-foundation` is `13` (owner instruction 2026-12-14: Phase 12 closed, Phase 13 active with 13A–13E and F1–F4 done). Opening/integrating the phase is **not** authorization to mark it GREEN: owner visual acceptance remains pending (#145).
+Root `PHASE` on `DEV` is `13` (owner instruction 2026-12-14: Phase 12 closed, Phase 13 active with 13A–13E and F1–F4 done). Opening/integrating the phase is **not** authorization to mark it GREEN: owner visual acceptance remains pending (#145).
 
 ## Scope and observable acceptance
 
 | Slice | Objective | Acceptance evidence required |
 |---|---|---|
-| 13A | Production input and UI window routing | Enter login parity; shortcuts I/O/C/K and Settings entry; Escape closes topmost layer without reopening; normal input/focus behavior |
+| 13A | Production input and UI window routing | Enter login parity; shortcuts I/O/C/K and Settings entry; Escape closes all visible player windows or opens Settings if none were open (#154; owner clarification); normal input/focus behavior |
 | 13B | Transition readiness | Fade reveals a render-ready destination frame; correct epoch/address, local pose and camera; recover on late readiness, diagnose terminal failure |
 | 13C | Production channel selection/change | Server-authoritative admission and change; explicit invalid/Busy rejection, timeout and no spoofed labels; preserve character continuity |
 | 13D | Basic attack | No weapon resolves to Punch; equipped weapon uses its valid mapped attack; invalid mapping rejects; native animation proof |
@@ -25,11 +25,20 @@ Root `PHASE` on `integration/unified-mmo-foundation` is `13` (owner instruction 
 
 The branch report records implementation for 13A–13G and F1–F4, plus UI modularization and HUD integration. The branch TEST_GATES records an automated pass on 2026-12-12. Native visual acceptance remains explicitly open; the recorded pass does not certify the current integration candidate.
 
+## Character-system extension (approved scope; design in progress)
+
+- Reproduce the high-priority gameplay defects (#146–#149); resolve or explicitly defer defects against current DEV. Preserve the original foundation acceptance criteria.
+- Establish the six primary attributes and a reusable authoritative derived-value/modifier path (#11); define the minimum stacking and ownership rules before implementation.
+- Complete the defense and attack formula design before implementing the relevant combat calculations; defense was agreed in discussion but exact expression is not yet recovered, attack remains open.
+- Establish equipment effects/continuous requirements, skill foundations and manual attribute/skill allocation, with minimum live UI and persistence proofs for the actual implemented state.
+- Split implementation into narrow slices after the design and dependency order are agreed. No blanket authorization for a new 13H or a complete progression/economy system.
+- Candidate Phase 14: larger player UI/interaction foundation after these mechanics are available. Existing UI correctness and the minimum UI needed for current gameplay stay in Phase 13.
+
 ## Authority and non-goals
 
 - UI is presentation/input routing; authoritative values are sourced from existing frontend, replica, grant and equipment owners. Do not invent level, profession, MP, stamina, XP, skill ranks or readiness. Fixture previews remain diagnostics-only.
-- Reuse existing world transition, channel, ability and persistence owners. No new database migration or parallel authority.
-- New progression/stat systems, chat, economy, trade, combat formulas, distributed channel topology, production authentication and production capacity are separate scopes. No 13H is authorized here.
+- Reuse existing world transition, channel, ability and persistence owners. No parallel authority; any new durable character state requires an explicitly scoped persistence contract and migration, not a change under this documentation task.
+- Chat, economy, trade, complete progression/content balancing, distributed topology and unrelated infrastructure are outside this extension. Do not invent formulas, rank/point rules or new sub-stage IDs before design approval.
 - Phase 12 native dual-GUI isolation, production operations and capacity certification remain deferred as recorded in its closeout.
 - Historical master execution plan used Phase 13 for a scalability harness. It is historical, not the current phase sequence; retain scale measurement as separately scoped work.
 
@@ -38,6 +47,6 @@ The branch report records implementation for 13A–13G and F1–F4, plus UI modu
 1. Record the native normal-player checks above with diagnostics closed and the actual revision; exercise failure/retry paths as appropriate.
 2. Run relevant regression checks and the repository integration gate on the candidate; retain exact results and limitations.
 3. Resolve or explicitly defer findings with owner approval. Record manual acceptance separately from automated results.
-4. Integration into DEV still requires explicit owner merge of #159. Root `VERSION` **`13.0.0`** is the Phase 13 DEV baseline (not Phase completion); `PHASE` stays `13`. PROD `master` remains at its last stable cut (`12.0.0`) until a later owner promotion. Owner visual acceptance (#145) remains open. No master/PROD promotion is implied.
+4. The original foundation is already integrated via #159; record acceptance of the actual integrated revision and each subsequent character-system slice. Root `VERSION` **`13.0.0`** is the Phase 13 DEV baseline (not Phase completion); `PHASE` stays `13`. PROD `master` remains at its last stable cut (`12.0.0`) until a later owner promotion. Owner visual acceptance (#145) remains open. No master/PROD promotion is implied.
 
-Phase 13 remains active/open until its acceptance is recorded. Do not rewrite earlier dated reports.
+Phase 13 remains active/open until the original foundation and the approved character-system scope have appropriate acceptance evidence and owner approval. Do not rewrite earlier dated reports.
