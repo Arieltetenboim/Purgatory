@@ -13,6 +13,29 @@ use crate::ui::layout::{
 };
 use crate::ui::{gate_pipeline, log_console, tool_launch};
 
+fn gate_profiles() -> &'static [(String, String)] {
+    static PROFILES: std::sync::LazyLock<Vec<(String, String)>> = std::sync::LazyLock::new(|| {
+        let catalog: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../scripts/quality-gates.json"))
+                .expect("quality gate catalog");
+        catalog["profiles"]
+            .as_array()
+            .expect("gate profiles")
+            .iter()
+            .map(|profile| {
+                (
+                    profile["name"].as_str().expect("profile name").to_owned(),
+                    profile["description"]
+                        .as_str()
+                        .expect("profile description")
+                        .to_owned(),
+                )
+            })
+            .collect()
+    });
+    &PROFILES
+}
+
 pub fn show(ui: &mut egui::Ui, snap: &purgatory_dev_runtime::HubSnapshot) -> PageOutcome {
     let mut outcome = PageOutcome::none();
     let mut model = dashboard_model::from_snapshot(snap);
@@ -598,15 +621,14 @@ fn quick_actions(
                 }
             });
             row.cell(|ui| {
-                let response = fill_button(ui, true, btn_ghost("Quality Gate"));
-                if action_response(
-                    response,
-                    "Run Format -> Cargo Check -> Clippy -> Workspace Tests -> Content Validation. Progress appears below; detailed output stays in Logs -> Quality Gate.",
-                )
-                .clicked()
-                {
-                    let _ = tool_launch::launch_quality_gate();
-                }
+                ui.menu_button("Quality Gate", |ui| {
+                    for (name, description) in gate_profiles() {
+                        if ui.button(name).on_hover_text(description).clicked() {
+                            let _ = tool_launch::launch_quality_gate(name);
+                            ui.close();
+                        }
+                    }
+                });
             });
             row.cell(|ui| {
                 let response = fill_button(ui, true, btn_ghost("Hub Logs"));

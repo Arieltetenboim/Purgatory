@@ -114,7 +114,11 @@ try { [PurgatoryHubSplashNative]::SetProcessDpiAwareness(2) | Out-Null } catch {
 $script:DevToolsDir = $PSScriptRoot
 $script:Root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $script:SplashAssetDir = Join-Path $script:DevToolsDir "splash\assets"
-$script:LogoPath = Join-Path $script:Root "Graphic\frontend\LOGO.png"
+$script:LogoGifPath = Join-Path $script:SplashAssetDir "purgatory_brand_logo.gif"
+$script:LogoPath = Join-Path $script:SplashAssetDir "purgatory_brand_logo.png"
+$script:LogoFallbackPath = Join-Path $script:Root "Graphic\frontend\LOGO.png"
+$script:LogoFrames = New-Object System.Collections.Generic.List[Drawing.Bitmap]
+$script:LogoFrameIndex = 0
 $script:LogDir = Join-Path $script:Root "logs\dev-tools"
 $script:HubLockPath = Join-Path $script:LogDir "hub.lock"
 $script:BootstrapLockPath = Join-Path $script:LogDir "hub-bootstrap.lock"
@@ -135,6 +139,8 @@ $script:Stage = "Checking workspace"
 $script:Status = "Starting…"
 $script:VersionText = ""
 $script:ProgressPhase = 0.0
+$script:Progress01 = 0.0
+$script:CargoArtifacts = 0
 $script:Images = @{}
 $script:BaseLayer = $null
 $script:UiReady = $false
@@ -145,25 +151,46 @@ $script:CancelLabel = "Cancel"
 $script:HoverButton = ""
 $script:AllowClose = $false
 $script:DragOffset = $null
+# Activity Sigil animation clock (elapsed-time; not frame-count).
+$script:SigilClock = [Diagnostics.Stopwatch]::StartNew()
+$script:SigilAngleOverride = $null
 
-# Logical layout (720x480). Panel asset 1200x459; track ~y276 inset horizontally.
+# Logical layout (720x480). Panel asset 1200x459 mapped into Panel dest.
+# Track measured from loading_panel trough (~x108..1091, y276..310).
 $script:Layout = @{
     W = 720
     H = 480
     Sign = [Drawing.Rectangle]::new(18, 4, 250, 188)
-    LogoText = [Drawing.RectangleF]::new(48, 52, 190, 48)
+    # Brand slot = center of the main hanging plank face (not above it).
+    # Plank wood band on canvas ≈ y 82..120 within Sign (18,4,250,188).
+    Logo = [Drawing.Rectangle]::new(46, 94, 172, 28)
     Plaque = [Drawing.Rectangle]::new(210, 148, 300, 64)
     Panel = [Drawing.Rectangle]::new(90, 228, 540, 168)
-    Stage = [Drawing.RectangleF]::new(210, 250, 390, 28)
-    Status = [Drawing.RectangleF]::new(210, 282, 390, 36)
-    # Mapped from loading_panel trough (~x100..1100, y268..292)
-    # loading_panel trough ~y276/459 inside panel dest (90,228,540,168)
-    Track = [Drawing.Rectangle]::new(140, 329, 440, 12)
+    Stage = [Drawing.RectangleF]::new(212, 248, 392, 30)
+    Status = [Drawing.RectangleF]::new(212, 280, 392, 34)
+    Track = [Drawing.Rectangle]::new(141, 329, 438, 13)
+    # Activity Sigil: cover the loading_panel circular well (asset center ~162,164 → canvas).
+    # Diameter sized to hide the baked gold ring without clipping diamond points into stage text.
+    SigilCenter = [Drawing.Point]::new(163, 288)
+    SigilDiameter = 74
     Footer = [Drawing.Rectangle]::new(0, 396, 720, 84)
-    Version = [Drawing.RectangleF]::new(28, 442, 380, 22)
-    Retry = [Drawing.Rectangle]::new(140, 414, 140, 52)
-    ViewLog = [Drawing.Rectangle]::new(300, 414, 160, 52)
-    Cancel = [Drawing.Rectangle]::new(520, 414, 160, 52)
+    # Exact center of the dark footer band (720x84 → vertical mid ≈ y438).
+    Version = [Drawing.RectangleF]::new(0, 422, 720, 28)
+    # Actions sit under the identity line, still inside the footer strip.
+    Retry = [Drawing.Rectangle]::new(300, 448, 110, 30)
+    ViewLog = [Drawing.Rectangle]::new(418, 448, 140, 30)
+    Cancel = [Drawing.Rectangle]::new(568, 448, 120, 30)
+}
+
+# Presentation-only Activity Sigil arc parameters (normalized to rendered half-diameter).
+# Derived from activity_sigil_base.png annular channel (~0.42–0.60 of half-size).
+$script:ActivitySigil = @{
+    ArcRadiusNorm = 0.51
+    ArcStrokeNorm = 0.085
+    IndeterminateSpanDeg = 78.0
+    RevolutionSeconds = 1.8
+    ArcColor = [Drawing.Color]::FromArgb(245, 220, 110)
+    ArcGlowColor = [Drawing.Color]::FromArgb(90, 255, 200, 90)
 }
 
 New-Item -ItemType Directory -Force -Path $script:LogDir | Out-Null
@@ -177,6 +204,7 @@ function Write-SplashLog {
 }
 
 function Get-WorkspaceIdentityText {
+    param([switch]$Compact)
     $version = "?"
     $phase = "?"
     $branch = ""
@@ -197,6 +225,9 @@ function Get-WorkspaceIdentityText {
     try {
         $phase = (Get-Content -LiteralPath (Join-Path $script:Root "PHASE") -ErrorAction Stop | Select-Object -First 1).Trim()
     } catch { }
+    if ($Compact) {
+        return "v$version  ·  Phase $phase"
+    }
     try {
         $psi = New-Object System.Diagnostics.ProcessStartInfo
         $psi.FileName = "git"
@@ -210,6 +241,7 @@ function Get-WorkspaceIdentityText {
         $p.WaitForExit(3000) | Out-Null
     } catch { }
     if ([string]::IsNullOrWhiteSpace($branch)) { $branch = "detached" }
+    Write-SplashLog ("workspace identity v$version phase=$phase branch=$branch")
     return "v$version  ·  Phase $phase  ·  $branch"
 }
 
@@ -327,12 +359,41 @@ function Set-Stage {
     [Windows.Forms.Application]::DoEvents()
 }
 
+function Reset-BootstrapProgress {
+    $script:Progress01 = 0.0
+    $script:CargoArtifacts = 0
+    $script:ProgressPhase = 0.0
+    if ($null -ne $script:SigilClock) {
+        $script:SigilClock.Restart()
+    }
+    $script:SigilAngleOverride = $null
+}
+
+function Set-BootstrapProgress {
+    param([double]$Value, [switch]$Force)
+    $v = [Math]::Max(0.0, [Math]::Min(1.0, $Value))
+    if (-not $Force -and ($v + 0.0005) -lt $script:Progress01) { return }
+    if ([Math]::Abs($v - $script:Progress01) -lt 0.002 -and -not $Force) { return }
+    $script:Progress01 = $v
+    if ($script:UiReady) {
+        try { Update-SplashCanvas } catch { }
+    }
+}
+
+function Map-CargoArtifactProgress {
+    # Soft asymptotic fill through the build band (12% → ~70%) so incremental
+    # rebuilds with few artifacts still advance, without fabricating 100%.
+    $n = [double]$script:CargoArtifacts
+    return 0.12 + 0.58 * (1.0 - [Math]::Exp(-$n / 5.0))
+}
+
 function Show-ErrorState {
     param([string]$Reason)
     $script:Failed = $true
     $script:ShowRetry = $true
     $script:ShowViewLog = $true
     $script:CancelLabel = "Exit"
+    $script:VersionText = Get-WorkspaceIdentityText -Compact
     Set-Stage -Stage "Startup failed" -Status $Reason
     Update-SplashCanvas
 }
@@ -341,7 +402,10 @@ function Hide-ActionButtons {
     $script:ShowRetry = $false
     $script:ShowViewLog = $false
     $script:CancelLabel = "Cancel"
-    if ($script:UiReady) { Update-SplashCanvas }
+    if ($script:UiReady) {
+        $script:VersionText = Get-WorkspaceIdentityText
+        Update-SplashCanvas
+    }
 }
 
 function Load-ImageSafe {
@@ -357,6 +421,133 @@ function Load-ImageSafe {
         Write-SplashLog "image load failed ($Name): $($_.Exception.Message)"
         return $null
     }
+}
+
+function Convert-LogoFrameKeyed {
+    param([Drawing.Image]$Src, [Drawing.Rectangle]$Crop)
+    $bmp = New-Object Drawing.Bitmap $Crop.Width, $Crop.Height, ([Drawing.Imaging.PixelFormat]::Format32bppArgb)
+    $g = [Drawing.Graphics]::FromImage($bmp)
+    try {
+        $g.Clear([Drawing.Color]::Transparent)
+        $g.DrawImage(
+            $Src,
+            (New-Object Drawing.Rectangle 0, 0, $Crop.Width, $Crop.Height),
+            $Crop.X, $Crop.Y, $Crop.Width, $Crop.Height,
+            [Drawing.GraphicsUnit]::Pixel
+        )
+    } finally {
+        $g.Dispose()
+    }
+    # Key pure black matte only (keep dark-red letter cores).
+    for ($y = 0; $y -lt $bmp.Height; $y++) {
+        for ($x = 0; $x -lt $bmp.Width; $x++) {
+            $c = $bmp.GetPixel($x, $y)
+            if ($c.R -le 8 -and $c.G -le 8 -and $c.B -le 8) {
+                $bmp.SetPixel($x, $y, [Drawing.Color]::FromArgb(0, 0, 0, 0))
+            }
+        }
+    }
+    return $bmp
+}
+
+function Get-LogoContentCrop {
+    param([Drawing.Image]$Src, [Drawing.Imaging.FrameDimension]$FrameDim, [int]$FrameCount)
+    $minx = 99999; $miny = 99999; $maxx = -1; $maxy = -1
+    $limit = [Math]::Min($FrameCount, 9)
+    for ($i = 0; $i -lt $limit; $i++) {
+        $Src.SelectActiveFrame($FrameDim, $i) | Out-Null
+        $probe = New-Object Drawing.Bitmap $Src
+        try {
+            for ($y = 0; $y -lt $probe.Height; $y += 2) {
+                for ($x = 0; $x -lt $probe.Width; $x += 2) {
+                    $c = $probe.GetPixel($x, $y)
+                    if ($c.R -gt 18 -or $c.G -gt 18 -or $c.B -gt 18) {
+                        if ($x -lt $minx) { $minx = $x }
+                        if ($x -gt $maxx) { $maxx = $x }
+                        if ($y -lt $miny) { $miny = $y }
+                        if ($y -gt $maxy) { $maxy = $y }
+                    }
+                }
+            }
+        } finally {
+            $probe.Dispose()
+        }
+    }
+    if ($maxx -lt $minx) {
+        return [Drawing.Rectangle]::new(0, 0, $Src.Width, $Src.Height)
+    }
+    $pad = 6
+    $minx = [Math]::Max(0, $minx - $pad)
+    $miny = [Math]::Max(0, $miny - $pad)
+    $maxx = [Math]::Min($Src.Width - 1, $maxx + $pad)
+    $maxy = [Math]::Min($Src.Height - 1, $maxy + $pad)
+    return [Drawing.Rectangle]::new($minx, $miny, ($maxx - $minx + 1), ($maxy - $miny + 1))
+}
+
+function Load-LogoAnimation {
+    $script:LogoFrames.Clear()
+    $script:LogoFrameIndex = 0
+    try {
+        if (Test-Path -LiteralPath $script:LogoGifPath) {
+            $src = [Drawing.Image]::FromFile($script:LogoGifPath)
+            try {
+                $fd = [Drawing.Imaging.FrameDimension]::Time
+                $n = 1
+                try { $n = [Math]::Max(1, $src.GetFrameCount($fd)) } catch { $n = 1 }
+                $crop = Get-LogoContentCrop -Src $src -FrameDim $fd -FrameCount $n
+                for ($i = 0; $i -lt $n; $i++) {
+                    try { $src.SelectActiveFrame($fd, $i) | Out-Null } catch { }
+                    $frame = Convert-LogoFrameKeyed -Src $src -Crop $crop
+                    $script:LogoFrames.Add($frame)
+                }
+                Write-SplashLog ("loaded animated logo frames=$($script:LogoFrames.Count) crop=$($crop.Width)x$($crop.Height) from $($script:LogoGifPath)")
+                return
+            } finally {
+                $src.Dispose()
+            }
+        }
+
+        $path = $null
+        if (Test-Path -LiteralPath $script:LogoPath) {
+            $path = $script:LogoPath
+        } elseif (Test-Path -LiteralPath $script:LogoFallbackPath) {
+            $path = $script:LogoFallbackPath
+            Write-SplashLog "using fallback logo $path"
+        }
+        if (-not $path) {
+            Write-SplashLog "missing logo gif/png"
+            return
+        }
+        $src = [Drawing.Image]::FromFile($path)
+        try {
+            $crop = [Drawing.Rectangle]::new(0, 0, $src.Width, $src.Height)
+            $frame = Convert-LogoFrameKeyed -Src $src -Crop $crop
+            $script:LogoFrames.Add($frame)
+            Write-SplashLog ("loaded static logo " + $path)
+        } finally {
+            $src.Dispose()
+        }
+    } catch {
+        Write-SplashLog "logo load failed: $($_.Exception.Message)"
+    }
+}
+
+function Draw-BrandLogo {
+    param([Drawing.Graphics]$G)
+    if ($script:LogoFrames.Count -le 0) { return }
+    $idx = [Math]::Abs([int]$script:LogoFrameIndex) % $script:LogoFrames.Count
+    $logo = $script:LogoFrames[$idx]
+    if (-not $logo) { return }
+    $dest = $script:Layout.Logo
+    # Fit inside the plank face; never upscale past the board bounds.
+    $scale = [Math]::Min([double]$dest.Width / $logo.Width, [double]$dest.Height / $logo.Height)
+    $dw = [Math]::Max(1, [int][Math]::Round($logo.Width * $scale))
+    $dh = [Math]::Max(1, [int][Math]::Round($logo.Height * $scale))
+    $dx = $dest.X + [int](($dest.Width - $dw) / 2)
+    $dy = $dest.Y + [int](($dest.Height - $dh) / 2)
+    $G.InterpolationMode = [Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+    $G.PixelOffsetMode = [Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+    $G.DrawImage($logo, $dx, $dy, $dw, $dh)
 }
 
 function Get-EllipsisText {
@@ -383,18 +574,156 @@ function Draw-OutlinedString {
         [Drawing.Brush]$Fill,
         [Drawing.RectangleF]$Rect,
         [Drawing.StringFormat]$Format,
-        [Drawing.Color]$OutlineColor
+        [Drawing.Color]$OutlineColor,
+        [single]$PenWidth = 2.2
     )
     $path = New-Object Drawing.Drawing2D.GraphicsPath
     $em = $G.DpiY * $Font.Size / 72.0
     $style = [int]$Font.Style
     $path.AddString($Text, $Font.FontFamily, $style, $em, $Rect, $Format)
-    $pen = New-Object Drawing.Pen $OutlineColor, 2.2
+    $pen = New-Object Drawing.Pen $OutlineColor, $PenWidth
     $pen.LineJoin = [Drawing.Drawing2D.LineJoin]::Round
-    $g.DrawPath($pen, $path)
-    $g.FillPath($Fill, $path)
+    $G.DrawPath($pen, $path)
+    $G.FillPath($Fill, $path)
     $pen.Dispose()
     $path.Dispose()
+}
+
+function Get-ActivitySigilAngleDeg {
+    if ($null -ne $script:SigilAngleOverride) {
+        return [double]$script:SigilAngleOverride
+    }
+    $rev = [double]$script:ActivitySigil.RevolutionSeconds
+    if ($rev -le 0.05) { $rev = 1.8 }
+    $seconds = [double]$script:SigilClock.Elapsed.TotalSeconds
+    return (($seconds / $rev) * 360.0) % 360.0
+}
+
+function Draw-ActivitySigil {
+    param([Drawing.Graphics]$G)
+    $c = $script:Layout.SigilCenter
+    $d = [int]$script:Layout.SigilDiameter
+    if ($d -lt 16) { return }
+    $cx = [single]$c.X
+    $cy = [single]$c.Y
+    $half = [single]($d / 2.0)
+    $dest = [Drawing.Rectangle]::new(
+        [int][Math]::Round($cx - $half),
+        [int][Math]::Round($cy - $half),
+        $d,
+        $d
+    )
+
+    # Layer 1 — static canonical artwork (pixel-stable; never rotated/scaled dynamically).
+    $base = $script:Images["activity_sigil_base.png"]
+    if ($base) {
+        $G.DrawImage($base, $dest)
+    } else {
+        # Fallback disc if the asset is missing — still keeps layout readable.
+        $disc = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(72, 48, 24))
+        $G.FillEllipse($disc, $dest)
+        $disc.Dispose()
+        $ring = New-Object Drawing.Pen ([Drawing.Color]::FromArgb(200, 160, 80), 2.0)
+        $G.DrawEllipse($ring, $dest)
+        $ring.Dispose()
+    }
+
+    $arcR = $half * [single]$script:ActivitySigil.ArcRadiusNorm
+    $stroke = [Math]::Max(2.0, [double]($half * [single]$script:ActivitySigil.ArcStrokeNorm))
+    $arcBox = [Drawing.RectangleF]::new($cx - $arcR, $cy - $arcR, $arcR * 2.0, $arcR * 2.0)
+
+    if ($script:Failed) {
+        # Error: stop activity arc; mark with shape+glyph (not color alone).
+        $warn = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(200, 168, 72, 58))
+        $warnR = $half * 0.34
+        $G.FillEllipse($warn, $cx - $warnR, $cy - $warnR, $warnR * 2.0, $warnR * 2.0)
+        $warn.Dispose()
+        $bangFont = New-Object Drawing.Font "Segoe UI", ([Math]::Max(10.0, $half * 0.42)), ([Drawing.FontStyle]::Bold)
+        $bangFill = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(250, 240, 220))
+        $sf = New-Object Drawing.StringFormat
+        $sf.Alignment = [Drawing.StringAlignment]::Center
+        $sf.LineAlignment = [Drawing.StringAlignment]::Center
+        $bangRect = [Drawing.RectangleF]::new($cx - $half, $cy - $half - 1.0, $half * 2.0, $half * 2.0)
+        Draw-OutlinedString -G $G -Text "!" -Font $bangFont -Fill $bangFill -Rect $bangRect -Format $sf `
+            -OutlineColor ([Drawing.Color]::FromArgb(40, 16, 10)) -PenWidth 2.0
+        $bangFont.Dispose(); $bangFill.Dispose(); $sf.Dispose()
+        return
+    }
+
+    # Layer 2 — procedural activity overlay (launcher uses Indeterminate).
+    # GDI+ DrawArc: 0° = 3 o'clock, clockwise positive. Offset so motion reads from top.
+    $spin = [single]((Get-ActivitySigilAngleDeg) - 90.0)
+    $span = [single]$script:ActivitySigil.IndeterminateSpanDeg
+    $glow = New-Object Drawing.Pen $script:ActivitySigil.ArcGlowColor, ([single]($stroke + 2.4))
+    $glow.StartCap = [Drawing.Drawing2D.LineCap]::Round
+    $glow.EndCap = [Drawing.Drawing2D.LineCap]::Round
+    $G.DrawArc($glow, $arcBox, $spin, $span)
+    $glow.Dispose()
+    $penArc = New-Object Drawing.Pen $script:ActivitySigil.ArcColor, ([single]$stroke)
+    $penArc.StartCap = [Drawing.Drawing2D.LineCap]::Round
+    $penArc.EndCap = [Drawing.Drawing2D.LineCap]::Round
+    $G.DrawArc($penArc, $arcBox, $spin, $span)
+    $penArc.Dispose()
+}
+
+function Draw-ProgressFill {
+    param([Drawing.Graphics]$G)
+    if ($script:Failed) { return }
+    $track = $script:Layout.Track
+    $insetX = 2
+    $insetY = 1
+    $inner = [Drawing.Rectangle]::new(
+        $track.X + $insetX,
+        $track.Y + $insetY,
+        [Math]::Max(8, $track.Width - ($insetX * 2)),
+        [Math]::Max(5, $track.Height - ($insetY * 2))
+    )
+    $pct = [Math]::Max(0.0, [Math]::Min(1.0, [double]$script:Progress01))
+    $fillW = [int][Math]::Floor($inner.Width * $pct)
+    if ($fillW -lt 1) { return }
+    $fill = [Drawing.Rectangle]::new([int]$inner.X, [int]$inner.Y, [int]$fillW, [int]$inner.Height)
+    $path = New-Object Drawing.Drawing2D.GraphicsPath
+    $radius = [Math]::Max(2, [int]($fill.Height / 2))
+    $d = $radius * 2
+    if ($fill.Width -le $d) {
+        $tiny = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(230, 175, 70))
+        $G.FillEllipse($tiny, $fill.X, $fill.Y, $fill.Width, $fill.Height)
+        $tiny.Dispose()
+        $path.Dispose()
+    } else {
+        $arcRight = ($fill.X + $fill.Width) - $d
+        $path.AddArc($fill.X, $fill.Y, $d, $d, 90, 180)
+        $path.AddArc($arcRight, $fill.Y, $d, $d, 270, 180)
+        $path.CloseFigure()
+        $fillBrush = New-Object Drawing.Drawing2D.LinearGradientBrush(
+            $fill,
+            [Drawing.Color]::FromArgb(235, 185, 80),
+            [Drawing.Color]::FromArgb(165, 105, 35),
+            0.0
+        )
+        $G.FillPath($fillBrush, $path)
+        $fillBrush.Dispose()
+        $hi = New-Object Drawing.Pen ([Drawing.Color]::FromArgb(140, 255, 230, 170), 1.2)
+        $G.DrawLine($hi, $fill.X + $radius, $fill.Y + 1, ($fill.X + $fill.Width) - $radius, $fill.Y + 1)
+        $hi.Dispose()
+        $path.Dispose()
+    }
+
+    $pctLabel = ("{0}%" -f [int][Math]::Round($pct * 100.0))
+    $pctFont = New-Object Drawing.Font "Segoe UI", 8, ([Drawing.FontStyle]::Bold)
+    $pctBrush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(250, 240, 220))
+    $sf = New-Object Drawing.StringFormat
+    $sf.Alignment = [Drawing.StringAlignment]::Center
+    $sf.LineAlignment = [Drawing.StringAlignment]::Center
+    $labelRect = [Drawing.RectangleF]::new(
+        [single]$track.X,
+        [single]($track.Y - 1),
+        [single]$track.Width,
+        [single]($track.Height + 2)
+    )
+    Draw-OutlinedString -G $G -Text $pctLabel -Font $pctFont -Fill $pctBrush -Rect $labelRect -Format $sf `
+        -OutlineColor ([Drawing.Color]::FromArgb(40, 22, 10)) -PenWidth 1.4
+    $pctFont.Dispose(); $pctBrush.Dispose(); $sf.Dispose()
 }
 
 function Draw-ArtButton {
@@ -411,21 +740,32 @@ function Draw-ArtButton {
         $img = $script:Images[$HoverKey]
     }
     if ($img) {
-        $g.DrawImage($img, $Rect)
+        $G.DrawImage($img, $Rect)
     } else {
         $brush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(48, 42, 34))
-        $g.FillRectangle($brush, $Rect)
+        $G.FillRectangle($brush, $Rect)
         $brush.Dispose()
         $pen = New-Object Drawing.Pen ([Drawing.Color]::FromArgb(120, 96, 60), 1)
-        $g.DrawRectangle($pen, $Rect)
+        $G.DrawRectangle($pen, $Rect)
         $pen.Dispose()
     }
-    $font = New-Object Drawing.Font "Segoe UI", 10, ([Drawing.FontStyle]::Bold)
-    $brush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(245, 236, 214))
+    # Inset label into usable button face (clear of decorative metal rim).
+    $labelRect = [Drawing.RectangleF]::new(
+        [single]($Rect.X + 8),
+        [single]($Rect.Y + 6),
+        [single]($Rect.Width - 16),
+        [single]($Rect.Height - 12)
+    )
+    $fontSize = if ($Label.Length -gt 12) { 10.0 } else { 11.0 }
+    $font = New-Object Drawing.Font "Segoe UI", $fontSize, ([Drawing.FontStyle]::Bold)
+    $brush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(250, 240, 220))
     $sf = New-Object Drawing.StringFormat
     $sf.Alignment = [Drawing.StringAlignment]::Center
     $sf.LineAlignment = [Drawing.StringAlignment]::Center
-    Draw-OutlinedString -G $g -Text $Label -Font $font -Fill $brush -Rect ([Drawing.RectangleF]$Rect) -Format $sf -OutlineColor ([Drawing.Color]::FromArgb(40, 20, 12))
+    $sf.Trimming = [Drawing.StringTrimming]::EllipsisCharacter
+    $sf.FormatFlags = [Drawing.StringFormatFlags]::NoWrap
+    Draw-OutlinedString -G $G -Text $Label -Font $font -Fill $brush -Rect $labelRect -Format $sf `
+        -OutlineColor ([Drawing.Color]::FromArgb(40, 20, 12)) -PenWidth 2.0
     $font.Dispose(); $brush.Dispose(); $sf.Dispose()
 }
 
@@ -492,30 +832,24 @@ function Ensure-SplashBaseLayer {
 
         $sign = $script:Images["title_sign.png"]
         if ($sign) { $g.DrawImage($sign, $script:Layout.Sign) }
-
-        # Dynamic brand text on the blank wooden sign (LOGO.png has an opaque black matte).
-        $brandFont = New-Object Drawing.Font "Segoe UI", 18, ([Drawing.FontStyle]::Bold)
-        $brandBrush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(236, 214, 170))
-        $sfBrand = New-Object Drawing.StringFormat
-        $sfBrand.Alignment = [Drawing.StringAlignment]::Center
-        $sfBrand.LineAlignment = [Drawing.StringAlignment]::Center
-        Draw-OutlinedString -G $g -Text "PURGATORY" -Font $brandFont -Fill $brandBrush -Rect $script:Layout.LogoText -Format $sfBrand -OutlineColor ([Drawing.Color]::FromArgb(35, 22, 12))
-        $brandFont.Dispose(); $brandBrush.Dispose(); $sfBrand.Dispose()
+        # Brand logo is drawn each frame in Update-SplashCanvas (animated GIF).
 
         $plaque = $script:Images["developer_hub_plaque.png"]
         if ($plaque) { $g.DrawImage($plaque, $script:Layout.Plaque) }
-        $plaqueFont = New-Object Drawing.Font "Segoe UI", 15, ([Drawing.FontStyle]::Bold)
-        $plaqueBrush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(245, 228, 186))
+        $plaqueFont = New-Object Drawing.Font "Segoe UI", 17, ([Drawing.FontStyle]::Bold)
+        $plaqueBrush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(250, 240, 210))
         $sf = New-Object Drawing.StringFormat
         $sf.Alignment = [Drawing.StringAlignment]::Center
         $sf.LineAlignment = [Drawing.StringAlignment]::Center
+        # Optically center in wood span to the right of the gear medallion.
         $plaqueTextRect = [Drawing.RectangleF]::new(
-            [single]($script:Layout.Plaque.X + 36),
-            [single]$script:Layout.Plaque.Y,
-            [single]($script:Layout.Plaque.Width - 48),
-            [single]$script:Layout.Plaque.Height
+            [single]($script:Layout.Plaque.X + 56),
+            [single]($script:Layout.Plaque.Y + 2),
+            [single]($script:Layout.Plaque.Width - 72),
+            [single]($script:Layout.Plaque.Height - 4)
         )
-        Draw-OutlinedString -G $g -Text "Developer Hub" -Font $plaqueFont -Fill $plaqueBrush -Rect $plaqueTextRect -Format $sf -OutlineColor ([Drawing.Color]::FromArgb(28, 16, 8))
+        Draw-OutlinedString -G $g -Text "Developer Hub" -Font $plaqueFont -Fill $plaqueBrush -Rect $plaqueTextRect -Format $sf `
+            -OutlineColor ([Drawing.Color]::FromArgb(28, 16, 8)) -PenWidth 2.6
         $plaqueFont.Dispose(); $plaqueBrush.Dispose(); $sf.Dispose()
 
         $panel = $script:Images["loading_panel.png"]
@@ -546,12 +880,38 @@ function Update-SplashCanvas {
         try {
             $g.SmoothingMode = [Drawing.Drawing2D.SmoothingMode]::HighQuality
             $g.InterpolationMode = [Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+            $g.PixelOffsetMode = [Drawing.Drawing2D.PixelOffsetMode]::HighQuality
             $g.DrawImage($script:BaseLayer, 0, 0, $w, $h)
 
-            $stageFont = New-Object Drawing.Font "Segoe UI", 12.5, ([Drawing.FontStyle]::Bold)
-            $statusFont = New-Object Drawing.Font "Segoe UI", 9
-            $stageBrush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(48, 30, 14))
-            $statusBrush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(86, 58, 30))
+            if ($script:LogoFrames.Count -gt 0) {
+                Draw-BrandLogo -G $g
+            } else {
+                $brandFont = New-Object Drawing.Font "Segoe UI", 20.5, ([Drawing.FontStyle]::Bold)
+                $brandBrush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(249, 238, 216))
+                $sfBrand = New-Object Drawing.StringFormat
+                $sfBrand.Alignment = [Drawing.StringAlignment]::Center
+                $sfBrand.LineAlignment = [Drawing.StringAlignment]::Center
+                $fallback = [Drawing.RectangleF]::new(
+                    [single]$script:Layout.Logo.X,
+                    [single]$script:Layout.Logo.Y,
+                    [single]$script:Layout.Logo.Width,
+                    [single]$script:Layout.Logo.Height
+                )
+                Draw-OutlinedString -G $g -Text "PURGATORY" -Font $brandFont -Fill $brandBrush -Rect $fallback -Format $sfBrand `
+                    -OutlineColor ([Drawing.Color]::FromArgb(35, 22, 12)) -PenWidth 2.8
+                $brandFont.Dispose(); $brandBrush.Dispose(); $sfBrand.Dispose()
+            }
+
+            Draw-ActivitySigil -G $g
+
+            $stageFont = New-Object Drawing.Font "Segoe UI", 14, ([Drawing.FontStyle]::Bold)
+            $statusFont = New-Object Drawing.Font "Segoe UI", 11
+            if ($script:Failed) {
+                $stageBrush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(120, 42, 32))
+            } else {
+                $stageBrush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(32, 20, 10))
+            }
+            $statusBrush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(55, 35, 16))
             $sfLeft = New-Object Drawing.StringFormat
             $sfLeft.Alignment = [Drawing.StringAlignment]::Near
             $sfLeft.LineAlignment = [Drawing.StringAlignment]::Near
@@ -562,47 +922,7 @@ function Update-SplashCanvas {
             $g.DrawString($statusText, $statusFont, $statusBrush, $script:Layout.Status, $sfLeft)
             $stageFont.Dispose(); $statusFont.Dispose(); $stageBrush.Dispose(); $statusBrush.Dispose(); $sfLeft.Dispose()
 
-            # Fill only inside the panel's recessed trough — do not redraw an outer track.
-            $track = $script:Layout.Track
-            if (-not $script:Failed) {
-                $pulse = ([Math]::Sin([double]$script:ProgressPhase) + 1.0) * 0.5
-                $fillW = [Math]::Max(48, [int]($track.Width * (0.28 + 0.22 * $pulse)))
-                $travel = [Math]::Max(0, ($track.Width - $fillW))
-                $x = $track.X + [int]($travel * ((([Math]::Sin([double]$script:ProgressPhase * 0.85) + 1.0) * 0.5)))
-                $fillH = [Math]::Max(4, ($track.Height - 4))
-                $fillY = $track.Y + 2
-                $fill = [Drawing.Rectangle]::new([int]$x, [int]$fillY, [int]$fillW, [int]$fillH)
-                $path = New-Object Drawing.Drawing2D.GraphicsPath
-                $radius = [Math]::Max(2, [int]($fill.Height / 2))
-                $d = $radius * 2
-                $arcRight = ($fill.X + $fill.Width) - $d
-                $path.AddArc($fill.X, $fill.Y, $d, $d, 90, 180)
-                $path.AddArc($arcRight, $fill.Y, $d, $d, 270, 180)
-                $path.CloseFigure()
-                $fillBrush = New-Object Drawing.Drawing2D.LinearGradientBrush(
-                    $fill,
-                    [Drawing.Color]::FromArgb(210, 160, 70),
-                    [Drawing.Color]::FromArgb(150, 95, 35),
-                    0.0
-                )
-                $g.FillPath($fillBrush, $path)
-                $fillBrush.Dispose()
-                $path.Dispose()
-            }
-
-            $footFont = New-Object Drawing.Font "Segoe UI", 8.5
-            $footBrush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(220, 208, 186))
-            # Keep version clear of footer action buttons (Retry/View Log on failure).
-            $verRight = if ($script:ShowRetry) { $script:Layout.Retry.X - 10 } else { $script:Layout.Cancel.X - 16 }
-            $verRect = [Drawing.RectangleF]::new(
-                [single]$script:Layout.Version.X,
-                [single]$script:Layout.Version.Y,
-                [single][Math]::Max(80.0, ($verRight - $script:Layout.Version.X)),
-                [single]$script:Layout.Version.Height
-            )
-            $verText = Get-EllipsisText -G $g -Text ([string]$script:VersionText) -Font $footFont -MaxWidth $verRect.Width
-            $g.DrawString($verText, $footFont, $footBrush, $verRect)
-            $footFont.Dispose(); $footBrush.Dispose()
+            Draw-ProgressFill -G $g
 
             if ($script:ShowRetry) {
                 Draw-ArtButton -G $g -Rect $script:Layout.Retry -NormalKey "button_primary_normal.png" -HoverKey "button_primary_hover.png" -Id "retry" -Label "Retry"
@@ -611,6 +931,27 @@ function Update-SplashCanvas {
                 Draw-ArtButton -G $g -Rect $script:Layout.ViewLog -NormalKey "button_primary_normal.png" -HoverKey "button_primary_hover.png" -Id "viewlog" -Label "View Build Log"
             }
             Draw-ArtButton -G $g -Rect $script:Layout.Cancel -NormalKey "button_cancel_normal.png" -HoverKey "button_cancel_hover.png" -Id "cancel" -Label $script:CancelLabel
+
+            # Version/Phase dead-center on the footer art — glyphs only, fully transparent background.
+            $footFont = New-Object Drawing.Font "Segoe UI", 11, ([Drawing.FontStyle]::Bold)
+            $footBrush = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(255, 248, 232))
+            $verRect = $script:Layout.Version
+            $verSource = [string]$script:VersionText
+            $maxW = $verRect.Width - 80
+            if ($g.MeasureString($verSource, $footFont).Width -gt $maxW) {
+                $verSource = Get-WorkspaceIdentityText -Compact
+            }
+            $verText = Get-EllipsisText -G $g -Text $verSource -Font $footFont -MaxWidth ([single]$maxW)
+            $sfFoot = New-Object Drawing.StringFormat
+            $sfFoot.Alignment = [Drawing.StringAlignment]::Center
+            $sfFoot.LineAlignment = [Drawing.StringAlignment]::Center
+            $sfFoot.FormatFlags = [Drawing.StringFormatFlags]::NoWrap
+            $g.TextRenderingHint = [Drawing.Text.TextRenderingHint]::AntiAliasGridFit
+            $g.CompositingMode = [Drawing.Drawing2D.CompositingMode]::SourceOver
+            # Path outline only — never FillRectangle behind the identity line.
+            Draw-OutlinedString -G $g -Text $verText -Font $footFont -Fill $footBrush -Rect $verRect -Format $sfFoot `
+                -OutlineColor ([Drawing.Color]::FromArgb(40, 18, 10)) -PenWidth 1.5
+            $footFont.Dispose(); $footBrush.Dispose(); $sfFoot.Dispose()
         } finally {
             $g.Dispose()
         }
@@ -654,6 +995,7 @@ foreach ($name in @(
     "title_sign.png",
     "developer_hub_plaque.png",
     "loading_panel.png",
+    "activity_sigil_base.png",
     "footer_strip.png",
     "button_primary_normal.png",
     "button_primary_hover.png",
@@ -667,6 +1009,7 @@ foreach ($name in @(
         Write-SplashLog ("missing asset " + $name)
     }
 }
+Load-LogoAnimation
 
 $script:Canvas = New-Object Windows.Forms.PictureBox
 $script:Canvas.Dock = [Windows.Forms.DockStyle]::Fill
@@ -739,14 +1082,15 @@ $script:Form.Add_KeyDown({
 })
 
 $script:Timer = New-Object Windows.Forms.Timer
-$script:Timer.Interval = 200
+$script:Timer.Interval = 110
 $script:Timer.Add_Tick({
     if ($script:Closing) { return }
     try {
-        if (-not $script:Failed) {
-            $script:ProgressPhase += 0.25
-            Update-SplashCanvas
+        if ($script:LogoFrames.Count -gt 0) {
+            $script:LogoFrameIndex++
         }
+        # Always repaint: brand GIF + Activity Sigil elapsed-time arc (arc freezes when Failed).
+        Update-SplashCanvas
     } catch {
         Write-SplashLog "timer tick failed: $($_.Exception.Message)"
     }
@@ -782,12 +1126,37 @@ $script:Form.Add_Shown({
     $preview = $env:PURGATORY_SPLASH_PREVIEW
     $dump = $env:PURGATORY_SPLASH_CANVAS_DUMP
     if ($preview -eq "loading") {
+        Set-BootstrapProgress 0.47 -Force
+        if ($script:LogoFrames.Count -gt 0) {
+            # Prefer a bright mid-animation frame for verification dumps.
+            $script:LogoFrameIndex = [Math]::Min(3, ($script:LogoFrames.Count - 1))
+        }
         Set-Stage -Stage "Building Developer Hub" -Status "cargo build -p purgatory-dev-hub"
-        Update-SplashCanvas
-        Export-SplashCanvasDump -Path $dump
+        if ($dump) {
+            $dumpDir = Split-Path -Parent $dump
+            $dumpBase = [IO.Path]::GetFileNameWithoutExtension($dump)
+            $dumpExt = [IO.Path]::GetExtension($dump)
+            if (-not $dumpExt) { $dumpExt = ".png" }
+            foreach ($ang in @(0, 120, 240)) {
+                $script:SigilAngleOverride = [double]$ang
+                Update-SplashCanvas
+                $anglePath = Join-Path $dumpDir ($dumpBase + "_sigil_" + $ang + $dumpExt)
+                Export-SplashCanvasDump -Path $anglePath
+            }
+            $script:SigilAngleOverride = 40.0
+            Update-SplashCanvas
+            Export-SplashCanvasDump -Path $dump
+            $script:SigilAngleOverride = $null
+        } else {
+            Update-SplashCanvas
+        }
         return
     }
     if ($preview -eq "error") {
+        Set-BootstrapProgress 0.0 -Force
+        if ($script:LogoFrames.Count -gt 0) {
+            $script:LogoFrameIndex = [Math]::Min(3, ($script:LogoFrames.Count - 1))
+        }
         Show-ErrorState "Build failed (preview). Open the build log for details."
         Export-SplashCanvasDump -Path $dump
         return
@@ -804,13 +1173,21 @@ function Read-BuildLogProgress {
             if ($Offset.Value -gt $fs.Length) { $Offset.Value = 0 }
             $fs.Seek($Offset.Value, [IO.SeekOrigin]::Begin) | Out-Null
             $sr = New-Object IO.StreamReader($fs, [Text.UTF8Encoding]::new($false), $true, 4096, $true)
+            $advanced = $false
             while ($null -ne ($line = $sr.ReadLine())) {
                 if ([string]::IsNullOrWhiteSpace($line)) { continue }
                 if ($line.StartsWith("{")) {
                     try {
                         $obj = $line | ConvertFrom-Json
-                        if ($obj.reason -eq "compiler-artifact" -and $obj.target -and $obj.target.name -eq "purgatory-dev-hub" -and $obj.executable) {
-                            $ExePath.Value = [string]$obj.executable
+                        if ($obj.reason -eq "compiler-artifact") {
+                            $script:CargoArtifacts++
+                            $advanced = $true
+                            if ($obj.target -and $obj.target.name -eq "purgatory-dev-hub" -and $obj.executable) {
+                                $ExePath.Value = [string]$obj.executable
+                            }
+                        }
+                        if ($obj.reason -eq "build-finished") {
+                            Set-BootstrapProgress 0.72
                         }
                         if ($obj.reason -eq "compiler-message" -and $obj.message -and $obj.message.rendered) {
                             $script:Status = ([string]$obj.message.rendered).Split("`n")[0]
@@ -822,6 +1199,9 @@ function Read-BuildLogProgress {
             }
             $Offset.Value = $fs.Position
             $sr.Dispose()
+            if ($advanced) {
+                Set-BootstrapProgress (Map-CargoArtifactProgress)
+            }
         } finally {
             $fs.Dispose()
         }
@@ -830,6 +1210,7 @@ function Read-BuildLogProgress {
 
 function Start-CargoBuild {
     param([string]$CargoPath, [int]$Attempt)
+    Set-BootstrapProgress 0.12
     Set-Stage -Stage "Building Developer Hub" -Status "cargo build -p purgatory-dev-hub"
     Write-SplashLog "starting cargo build (attempt $Attempt)"
     $outLog = Join-Path $script:LogDir "hub-bootstrap-build.stdout.log"
@@ -897,6 +1278,7 @@ function Start-CargoBuild {
     if ($exit -ne 0) {
         return @{ Ok = $false; Cancelled = $false; Exe = $null; ExitCode = $exit }
     }
+    Set-BootstrapProgress 0.75
 
     $exe = $exeFromJson
     if ([string]::IsNullOrWhiteSpace($exe) -or -not (Test-Path -LiteralPath $exe)) {
@@ -913,6 +1295,7 @@ function Start-CargoBuild {
 
 function Start-HubAndWait {
     param([string]$ExePath, [int]$Attempt)
+    Set-BootstrapProgress 0.82
     Set-Stage -Stage "Launching Developer Hub" -Status ([IO.Path]::GetFileName($ExePath))
     Remove-SignalFiles
 
@@ -930,10 +1313,12 @@ function Start-HubAndWait {
     if (-not $hub.Start()) { throw "failed to start Developer Hub" }
     $script:OwnedHub = $hub
 
+    Set-BootstrapProgress 0.88
     Set-Stage -Stage "Initializing workspace" -Status "Waiting for Hub readiness…"
     Write-SplashLog "waiting for ready file $($script:ReadyFile)"
     $deadline = [datetime]::UtcNow.AddMinutes(2)
     $lastPulse = [datetime]::UtcNow
+    $waitStart = [datetime]::UtcNow
     while ([datetime]::UtcNow -lt $deadline) {
         if ($script:Closing -or $Attempt -ne $script:AttemptId) {
             return @{ Ok = $false; Cancelled = $true }
@@ -944,10 +1329,13 @@ function Start-HubAndWait {
             try { $code = [int]$hub.ExitCode } catch { }
             return @{ Ok = $false; Cancelled = $false; PrematureExit = $true; ExitCode = $code }
         }
+        $waitFrac = [Math]::Min(1.0, (([datetime]::UtcNow - $waitStart).TotalSeconds / 20.0))
+        Set-BootstrapProgress (0.88 + 0.08 * $waitFrac)
         if (Test-Path -LiteralPath $script:ReadyFile) {
             $ready = Read-TokenFile -Path $script:ReadyFile -ExpectedToken $script:Token
             if ($ready) {
                 Write-SplashLog "readiness confirmed for token $($script:Token)"
+                Set-BootstrapProgress 1.0
                 Set-Stage -Stage "Ready" -Status "Developer Hub is ready."
                 # Release ownership: Hub continues independently.
                 $script:OwnedHub = $null
@@ -980,12 +1368,14 @@ function Start-BootstrapAttempt {
     $script:Failed = $false
     Hide-ActionButtons
     Remove-SignalFiles
+    Reset-BootstrapProgress
     # New attempt token so stale ready/fail files cannot succeed a retry.
     $script:Token = [guid]::NewGuid().ToString("N")
     $script:ReadyFile = Join-Path $script:LogDir ("hub-ready-" + $script:Token + ".tmp")
     $script:FailFile = Join-Path $script:LogDir ("hub-fail-" + $script:Token + ".tmp")
 
     try {
+        Set-BootstrapProgress 0.05
         Set-Stage -Stage "Checking workspace" -Status $script:Root
 
         if (-not (Test-Path -LiteralPath (Join-Path $script:Root "PHASE")) -or -not (Test-Path -LiteralPath (Join-Path $script:Root "Cargo.toml"))) {

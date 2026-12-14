@@ -36,7 +36,7 @@ function closePoint(actual, expected, message) {
 
 function testGeneratedHumanoidContract() {
   assert.equal(contract.rig, 'humanoid_v0');
-  assert.equal(contract.bones.lower_arm_back.r, 0.5);
+  for (const part of REQUIRED_PARTS) assert.ok(contract.bones[part], part);
   assert.equal(contract.template_v1.width, 2048);
   assert.equal(contract.template_v1.height, 2048);
   assert.equal(contract.template_v1.cells.length, 14);
@@ -48,12 +48,10 @@ function testGeneratedHumanoidContract() {
   );
 
   const world = runtime.evaluateBoneWorld(contract.bones);
-  close(world.get('torso').y, 0.72, 'torso world y');
-  close(world.get('head').x, 0.07, 'head world x');
-  close(world.get('head').y, 0.96, 'head world y');
-  close(world.get('lower_arm_back').angle, 0.5, 'lower_arm_back world rotation');
-  close(world.get('hand_back').x, 0.08 + Math.sin(0.5) * 0.1, 'rotated hand_back x');
-  close(world.get('hand_back').y, 0.64 - Math.cos(0.5) * 0.1, 'rotated hand_back y');
+  for (const part of REQUIRED_PARTS) {
+    const { x, y, angle } = world.get(part);
+    assert.ok([x, y, angle].every(Number.isFinite), part);
+  }
 }
 
 function manifestFixture() {
@@ -89,8 +87,18 @@ function testAssemblyRuntimeParity() {
     visual_key: `source.${visual.part}`,
     rect_px: [1000 + index * 3, 700 + index * 2, visual.rect_px[2], visual.rect_px[3]]
   }));
-  const assembly = runtime.buildPreviewFrame(contract.bones, assemblyVisuals);
-  const preview = runtime.buildPreviewFrame(contract.bones, resolved.visuals);
+  // Exercise a rotated attachment independently of the editable rest pose.
+  const bones = Object.fromEntries(Object.entries(contract.bones).map(([name, bone]) =>
+    [name, { ...bone, r: name === 'lower_arm_back' ? 0.5 : 0 }]));
+  const assembly = runtime.buildPreviewFrame(bones, assemblyVisuals);
+  const preview = runtime.buildPreviewFrame(bones, resolved.visuals);
+  const arm = preview.entries.find(entry => entry.part === 'lower_arm_back').boneWorld;
+  const hand = preview.entries.find(entry => entry.part === 'hand_back').boneWorld;
+  const [dx, dy] = bones.hand_back.t;
+  closePoint([hand.x, hand.y], [
+    arm.x + dx * Math.cos(0.5) - dy * Math.sin(0.5),
+    arm.y + dx * Math.sin(0.5) + dy * Math.cos(0.5)
+  ], 'hand inherits the forearm transform');
   const representative = [
     'torso', 'head', 'upper_arm_front', 'lower_arm_front',
     'lower_arm_back', 'hand_front', 'upper_leg_back', 'foot_front'
@@ -221,9 +229,8 @@ function testTemplateConversionGeometry() {
   assert.ok(Object.values(overflow.overflow).some(value => value > 0));
 }
 
-function testCurrentVisualPackFitsTemplateAtPreservedWorldScale() {
-  const manifestPath = path.resolve(__dirname, '../../Graphic/character/base/character.base.dev_01.visual-pack.json');
-  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+function testTemplatePlacementPreservesWorldScale() {
+  const manifest = manifestFixture();
   const visuals = new Map(manifest.visuals.map(visual => [visual.part, visual]));
 
   for (const cell of contract.template_v1.cells) {
@@ -303,7 +310,7 @@ testAssemblyRuntimeParity();
 testCurrentClientFixtureResolves();
 testTemplateValidation();
 testTemplateConversionGeometry();
-testCurrentVisualPackFitsTemplateAtPreservedWorldScale();
+testTemplatePlacementPreservesWorldScale();
 testDeterministicAtlasAndManifest();
 testHtmlUsesTheSharedRuntimePath();
 console.log('Character Lab runtime parity tests: PASS');

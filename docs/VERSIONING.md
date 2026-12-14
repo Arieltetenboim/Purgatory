@@ -13,6 +13,45 @@ Do not develop on `master`. Do not treat `DEVELOPMENT` as a live line; that old 
 
 Temporary feature, fix, and salvage branches are deleted after their useful work is on `DEV` or explicitly rejected.
 
+## DEV integration gate
+
+This policy governs every feature, fix, improvement, or documentation branch targeting `DEV`. Cursor enforces the agent workflow through `.cursor/rules/60-versioning-and-branches.mdc`; GitHub PRs and CI provide the integration evidence.
+
+### 1. Start and implement
+
+- Inspect branch, commit, working tree and relevant local changes. Preserve unrelated work.
+- Fetch current remote `DEV` and create a dedicated task branch from its tip. Do not implement directly on `DEV` or `master`.
+- Define one bounded objective, acceptance criteria and affected contracts; use the existing owner and add meaningful regression tests where behavior changes.
+- Run the smallest relevant checks first; expand proportionally as specified in [QUALITY.md](QUALITY.md) and [TEST_GATES.md](TEST_GATES.md).
+
+### 2. Prepare the integration candidate
+
+- Fetch remote `DEV` again and integrate its current state into the task branch (use a non-destructive merge by default for shared branches).
+- Resolve conflicts deliberately, review the full task diff against current `DEV`, exclude unrelated changes and revalidate affected behavior.
+- Record the tested head and base commit SHAs. If either changes, re-evaluate the diff and repeat affected validation; required CI must cover the final integration candidate.
+- Before merge, run the canonical repository quality gate (`./scripts/check.ps1` or `./scripts/check.sh`) and require successful CI for both existing Quality Gate jobs: `PURGATORY quality gate` and `PostgreSQL 12A, 12B, and 12C tests`. Do not weaken or bypass checks to get a pass.
+- Add applicable content validation, cross-system, protocol/persistence compatibility, migration, runtime/manual, visual and performance checks according to affected contracts. UI, animation, rendering and Lab changes require visual verification where the visible result changes. Automated GREEN alone does not establish those outcomes.
+
+### 3. Document, review and authorize
+
+- Commit and push the task branch; create or update a PR targeting `DEV` using [the PR template](../.github/pull_request_template.md).
+- Record objective, root cause/reason, resulting behavior, affected owners/contracts, acceptance criteria, actual test evidence, known limitations, and compatibility/migration implications. Include Persistence Impact when required by the existing persistence/authoring contract.
+- Update canonical documentation only when the change alters its owned facts or contracts; record durable architectural decisions in the existing ADR system. Routine task history belongs in Git and the PR, not duplicated reports.
+- GREEN means all required acceptance criteria and verification passed. NOT GREEN means a requirement failed or is unmet. BLOCKED means required evidence cannot be obtained. A required skipped/unrun check is not a pass.
+- READY FOR MERGE means GREEN, synchronized with current remote `DEV`, reviewed and documented, with no unresolved blocking findings. Explicit owner authorization is still required before merging the reviewed candidate. Material changes invalidate prior approval until reviewed and authorized again.
+- Use the PR merge path only; never bypass branch protection, unresolved blocking findings or required CI. Recheck base/head and CI immediately before merge.
+
+### 4. After authorized merge
+
+- Fetch remote `DEV`; verify the PR merge, resulting commit and intended changes. Check post-merge CI and applicable smoke tests. Report pending or failed checks without claiming GREEN.
+- Update linked Issues according to verified completion. Delete the task branch only after confirming no useful unintegrated changes remain.
+- Report branch/commit, PR and merge status, root cause/reason, changed behavior/files, checks passed/failed/skipped/blocked, documentation and remaining risks.
+- Promotion from `DEV` to `master` is a separate stable-cut decision requiring explicit owner approval and release validation.
+
+### GitHub enforcement
+
+Repository administrators should require PRs, successful required checks for both jobs above, up-to-date branches, resolved review conversations, and block force pushes and deletion on `DEV`. Do not require an additional human reviewer unless the owner has arranged one. Do not bypass these protections. If configuration is missing or inaccessible, disclose the gap and enforce the same pre-merge process manually until technical enforcement is active.
+
 ## Human-facing version
 
 Root `VERSION` is the single human-facing game version for client and server builds in this workspace.

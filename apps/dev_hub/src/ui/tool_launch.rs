@@ -168,14 +168,20 @@ pub(crate) fn launch_character_lab() -> Result<(), String> {
     }
 }
 
-pub(crate) fn launch_quality_gate() -> Result<(), String> {
+pub(crate) fn launch_quality_gate(profile: &str) -> Result<(), String> {
     let root = workspace_root()?;
     let log_path = root.join("logs").join("dev-tools").join("quality-gate.log");
 
     #[cfg(windows)]
     let launched = {
         let script = root.join("scripts").join("check.ps1");
-        launch_hidden_powershell(&root, &script, &[], "quality-gate.log", LogMode::Truncate)
+        launch_hidden_powershell(
+            &root,
+            &script,
+            &[profile],
+            "quality-gate.log",
+            LogMode::Truncate,
+        )
     };
     #[cfg(not(windows))]
     let launched = {
@@ -184,7 +190,7 @@ pub(crate) fn launch_quality_gate() -> Result<(), String> {
             launch_detached_unix(
                 &root,
                 "bash",
-                &[&script.to_string_lossy()],
+                &[&script.to_string_lossy(), profile],
                 "quality-gate.log",
                 LogMode::Truncate,
             )

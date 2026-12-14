@@ -13,6 +13,7 @@ use purgatory_animation_lab::headwear_proof;
 use purgatory_animation_lab::master_v1_preview::{
     MasterV1Textures, art_rig_joints, deform_for_preview, paint_master_v1,
 };
+use purgatory_animation_lab::practice_sword_proof;
 use purgatory_animation_lab::preview::{
     VIEW_X0, VIEW_X1, VIEW_Y0, VIEW_Y1, angle_about, mirror_x, pick_bone, pick_bone_at_joints,
 };
@@ -42,6 +43,11 @@ struct PreviewOverlays {
     show_art_rig: bool,
     show_headwear_proof: bool,
     headwear_texture: Option<TextureHandle>,
+    /// Preview-only Practice Sword paper-doll (does not dirty the document).
+    show_practice_sword: bool,
+    sword_texture: Option<TextureHandle>,
+    sword_size_px: Option<[u32; 2]>,
+    sword_load_error: Option<String>,
     master_v1_textures: Option<MasterV1Textures>,
 }
 
@@ -129,6 +135,10 @@ impl AnimationLabApp {
                 show_art_rig: true,
                 show_headwear_proof: false,
                 headwear_texture: None,
+                show_practice_sword: false,
+                sword_texture: None,
+                sword_size_px: None,
+                sword_load_error: None,
                 master_v1_textures: None,
             },
             viewport: ViewportEditState {
@@ -1746,6 +1756,8 @@ fn preview_panel(
             );
         ui.checkbox(&mut overlays.show_headwear_proof, "Headwear proof")
             .on_hover_text(headwear_proof::VISUAL_KEY);
+        ui.checkbox(&mut overlays.show_practice_sword, "Show Sword")
+            .on_hover_text(practice_sword_proof::VISUAL_KEY);
         ui.checkbox(&mut overlays.show_guides, "Guides");
         ui.separator();
         ui.checkbox(&mut session.joint_snap.enabled, "Joint Snap")
@@ -1844,6 +1856,14 @@ fn preview_panel(
     if overlays.show_headwear_proof {
         ensure_headwear_texture(ui.ctx(), &mut overlays.headwear_texture);
     }
+    if overlays.show_practice_sword {
+        ensure_sword_texture(
+            ui.ctx(),
+            &mut overlays.sword_texture,
+            &mut overlays.sword_size_px,
+            &mut overlays.sword_load_error,
+        );
+    }
     let cam = viewport
         .nav
         .compose(rect.left(), rect.top(), rect.width(), rect.height());
@@ -1934,6 +1954,26 @@ fn preview_panel(
             to_screen,
             overlays.headwear_texture.as_ref(),
         );
+    }
+    // Weapon overlay after body/headwear, before skeleton diagnostics.
+    if overlays.show_practice_sword {
+        if let Some(err) = overlays.sword_load_error.as_ref() {
+            painter.text(
+                Pos2::new(rect.left() + 8.0, rect.top() + 8.0),
+                egui::Align2::LEFT_TOP,
+                format!("Show Sword: {err}"),
+                egui::FontId::proportional(13.0),
+                Color32::from_rgb(210, 80, 80),
+            );
+        } else {
+            draw_sword_sprite(
+                &painter,
+                &pose.world,
+                to_screen,
+                overlays.sword_texture.as_ref(),
+                overlays.sword_size_px,
+            );
+        }
     }
     let body_on = overlays.show_master_v1 || overlays.show_debug_placeholders;
     if overlays.show_engine_rig {
@@ -2428,6 +2468,35 @@ fn ensure_headwear_texture(ctx: &egui::Context, slot: &mut Option<TextureHandle>
     *slot = Some(ctx.load_texture(headwear_proof::VISUAL_KEY, color, TextureOptions::NEAREST));
 }
 
+fn ensure_sword_texture(
+    ctx: &egui::Context,
+    slot: &mut Option<TextureHandle>,
+    size_px: &mut Option<[u32; 2]>,
+    load_error: &mut Option<String>,
+) {
+    if slot.is_some() || load_error.is_some() {
+        return;
+    }
+    match practice_sword_proof::load_rgba() {
+        Ok(img) => {
+            *size_px = Some([img.width(), img.height()]);
+            let size = [img.width() as usize, img.height() as usize];
+            let color = ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+            *slot = Some(ctx.load_texture(
+                practice_sword_proof::VISUAL_KEY,
+                color,
+                TextureOptions::LINEAR,
+            ));
+            *load_error = None;
+        }
+        Err(err) => {
+            *slot = None;
+            *size_px = None;
+            *load_error = Some(err);
+        }
+    }
+}
+
 fn draw_headwear_sprite(
     painter: &egui::Painter,
     world: &WorldPose,
@@ -2438,6 +2507,41 @@ fn draw_headwear_sprite(
         return;
     };
     let Some(corners) = headwear_proof::sprite_world_corners(world) else {
+        return;
+    };
+    let mut mesh = egui::Mesh::with_texture(texture.id());
+    let uvs = [
+        Pos2::new(0.0, 0.0),
+        Pos2::new(1.0, 0.0),
+        Pos2::new(1.0, 1.0),
+        Pos2::new(0.0, 1.0),
+    ];
+    for (i, world_xy) in corners.iter().enumerate() {
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: to_screen(*world_xy),
+            uv: uvs[i],
+            color: Color32::WHITE,
+        });
+    }
+    mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+fn draw_sword_sprite(
+    painter: &egui::Painter,
+    world: &WorldPose,
+    to_screen: impl Fn([f32; 2]) -> Pos2,
+    texture: Option<&TextureHandle>,
+    size_px: Option<[u32; 2]>,
+) {
+    let Some(texture) = texture else {
+        return;
+    };
+    let Some([w, h]) = size_px else {
+        return;
+    };
+    let Some(corners) = practice_sword_proof::sprite_world_corners(world, w as f32, h as f32)
+    else {
         return;
     };
     let mut mesh = egui::Mesh::with_texture(texture.id());
