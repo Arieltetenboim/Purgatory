@@ -10,9 +10,9 @@ This README is intentionally small. It is the project entry point, not the proje
 
 ## Current
 
-- **Version:** `13.0.0` (root [`VERSION`](VERSION); Phase 13 baseline on the integration line — not Phase 13 completion; see [`docs/VERSIONING.md`](docs/VERSIONING.md))
+- **Version:** `13.0.0` (root [`VERSION`](VERSION); Phase 13 baseline on `DEV` — not Phase 13 completion; see [`docs/VERSIONING.md`](docs/VERSIONING.md))
 - **Branches:** `DEV` = newest development; `master` = PROD stable cut at `12.0.0` until a later owner-authorized promotion (see [`VERSIONING.md`](docs/VERSIONING.md))
-- **Phase:** Phase 13 — Player Experience Foundation **Active** on `integration/unified-mmo-foundation` ([scope and acceptance](docs/PHASE_13_ENTRY.md), [#145](https://github.com/Arieltetenboim/Purgatory/issues/145)). Root `PHASE` is `13`. Stages 13A–13E and corrective F1–F4 are implemented; **owner visual acceptance remains pending**. Phase 12 is engineering-closed, not production-certified.
+- **Phase:** Phase 13 — Player Experience & Character Systems Foundation **Active** on `DEV` ([scope and acceptance](docs/PHASE_13_ENTRY.md), [#145](https://github.com/Arieltetenboim/Purgatory/issues/145)). PR #159 integrated the existing 13A–13G foundation and corrective F1–F4; native acceptance remains open. Character attributes, modifiers, combat formulas and skills are the next design/implementation scope ([design record](docs/PHASE_13_CHARACTER_SYSTEMS.md)). Phase 14 UI foundation is a candidate follow-up, not active.
 - **FORGE M:** M4 implementation is merged; GitHub Issue #75 remains open for the recorded manual two-Monster visual smoke and final M4/M5 closeout evidence
 - **FORGE N:** NPC authoring/runtime N10a-N10f complete and merged
 - **Character Lab:** Hub launch, Humanoid v0 contract export, Template V1 (2048×2048) import/validation/conversion, and the current visual-pack/atlas path are present

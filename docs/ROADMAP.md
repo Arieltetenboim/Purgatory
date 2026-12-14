@@ -8,9 +8,9 @@ The root [`PHASE`](../PHASE) file is the exact gameplay-phase marker. Parallel t
 
 - **ERA II — Combat & First Playable Loop**
 - **Phase 12 — Character Continuity: formally closed for engineering development**
-- **Phase 13 — Player Experience Foundation: in progress on the integration branch; owner visual acceptance pending** ([entry](PHASE_13_ENTRY.md), [#145](https://github.com/Arieltetenboim/Purgatory/issues/145))
-- **Root `PHASE`: `13`** (Phase 13 Active on `integration/unified-mmo-foundation`; 13A–13E and F1–F4 implemented; acceptance still open; Phase 12 not production-certified)
-- **Version:** `13.0.0` Phase 13 baseline on `integration/unified-mmo-foundation` (root [`VERSION`](../VERSION); not Phase 13 completion). PROD `master` remains `12.0.0` until a later owner cut. See [`PHASE_13_PLAYER_EXPERIENCE.md`](PHASE_13_PLAYER_EXPERIENCE.md) and [`VERSIONING.md`](VERSIONING.md).
+- **Phase 13 — Player Experience & Character Systems Foundation: active on DEV; integrated foundation acceptance and character-system design/implementation open** ([entry](PHASE_13_ENTRY.md), [#145](https://github.com/Arieltetenboim/Purgatory/issues/145))
+- **Root `PHASE`: `13`** (13A–13G and F1–F4 integrated via #159; acceptance still open; character systems not yet implemented as this phase's extension)
+- **Version:** `13.0.0` Phase 13 baseline on `DEV` (root [`VERSION`](../VERSION); not Phase 13 completion). PROD `master` remains `12.0.0` until a later owner cut. See [`PHASE_13_PLAYER_EXPERIENCE.md`](PHASE_13_PLAYER_EXPERIENCE.md) and [`VERSIONING.md`](VERSIONING.md).
 - **FORGE M:** M4 implementation merged; #75 remains open for manual two-Monster visual/runtime acceptance evidence before final M4/M5 closeout
 - **Character Lab:** current Hub-launched Template V1 / visual-pack authoring path is integrated
 - **Character presentation:** smooth arm + full-body V1 owner-art path on `DEV`; Animation Lab editor **`0.4.3`** (independent of root `VERSION`)
@@ -182,9 +182,9 @@ synchronized until the retained outcomes and current inventory and ability
 baselines are delivered. A further outcome while that slot is occupied stops
 the session instead of discarding a retained outcome.
 
-## 13 — Player Experience Foundation — active; acceptance pending
+## 13 — Player Experience & Character Systems Foundation — active; acceptance pending
 
-Officially opened 2026-12-13 under owner instruction. Build a usable normal-player experience on the accepted Phase 12 engineering foundation without moving gameplay authority into the UI. Scope, non-goals and acceptance: [`PHASE_13_ENTRY.md`](PHASE_13_ENTRY.md). Tracking: [#145](https://github.com/Arieltetenboim/Purgatory/issues/145).
+Officially opened 2026-12-13 under owner instruction. Build a usable normal-player foundation on the accepted Phase 12 engineering foundation. The 2026-12-14 owner-approved scope extension adds authoritative attributes, modifiers, combat formulas, equipment effects and skills; detailed design is in [`PHASE_13_CHARACTER_SYSTEMS.md`](PHASE_13_CHARACTER_SYSTEMS.md). Scope, non-goals and acceptance: [`PHASE_13_ENTRY.md`](PHASE_13_ENTRY.md). Tracking: [#145](https://github.com/Arieltetenboim/Purgatory/issues/145).
 
 | Slice | Scope | Status |
 |---|---|---|
@@ -194,9 +194,15 @@ Officially opened 2026-12-13 under owner instruction. Build a usable normal-play
 | 13D | Authoritative basic attack selection | branch implementation reported; acceptance open |
 | 13E–13G | HUD, Attributes and Skills; HUD Art Kit V1 (13E.2) | branch implementation reported; native visual acceptance open |
 | Corrective pass | F1–F4, UI ownership and presentation fixes | automated branch pass recorded; integration acceptance open |
-| Exit | Native verification, relevant integration checks and owner approval | open |
+| Existing gameplay stabilization | Reproduce and resolve or explicitly defer #146–#149 and other in-scope acceptance defects | open; #154/#148 fixed on `phase13/continue-from-dev`; #146/#147/#149 deferred with triage notes |
+| Character systems (slice IDs pending design) | Attributes, derived values/modifiers, defense/attack formulas, equipment effects, skills/points and minimum authoritative UI/persistence integration | design in progress; implementation pending |
+| Exit | Native verification, character-system behavior proofs, relevant integration checks and owner approval | open |
 
-Implementation is carried on `integration/unified-mmo-foundation` (from `phase13/player-experience-foundation` plus MMO ownership work); [branch evidence](PHASE_13_PLAYER_EXPERIENCE.md). Root `PHASE` is `13` on that integration line (owner instruction 2026-12-14). **Owner visual acceptance remains pending** before treating Phase 13 as GREEN. No 13H is authorized by this entry. Historical master execution plan Phase 13 (Scalability Harness) is not the active Phase 13 definition; future scale work remains separately scoped.
+The original 13A–13G and F1–F4 foundation was merged into `DEV` by [#159](https://github.com/Arieltetenboim/Purgatory/pull/159) at `0b9d08f`. [Branch evidence](PHASE_13_PLAYER_EXPERIENCE.md) is historical implementation evidence, not current acceptance. **Owner visual acceptance remains pending**. New slice IDs and implementation order must follow the approved character-system design; no automatic 13H or phase promotion. The historical master execution plan used Phase 13 for a scalability harness; that numbering is superseded.
+
+## 14 — Player UI / Interaction Foundation — candidate, not active
+
+Owner suggested moving the larger UI work here once Phase 13 establishes authoritative character values and skills. Preserve 13A–13G as the existing foundation, fix in-scope defects now, and include the minimal UI needed to prove each Phase 13 system. A possible Phase 14 would build on that foundation: consistent window/interaction contracts, functional HUD and character/skill/equipment interfaces, information presentation and input/focus behavior. This is a proposed sequence, not authorization, final scope, or visual-finishing milestone. Chat and other UI surfaces requiring unbuilt gameplay systems remain separately scoped. No Phase 14 implementation or version promotion is authorized.
 
 ---
 
