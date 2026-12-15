@@ -197,6 +197,7 @@ Officially opened 2026-12-13 under owner instruction. Build a usable normal-play
 | Existing gameplay stabilization | Reproduce and resolve or explicitly defer #146–#149 and other in-scope acceptance defects | #146–#149/#154 fixed on `phase13/continue-from-dev`; native confirm still open |
 | Character systems (slice IDs pending design) | Attributes, derived values/modifiers, defense/attack formulas, equipment effects, skills/points and minimum authoritative UI/persistence integration | design in progress; implementation pending |
 | Exit | Native verification, character-system behavior proofs, relevant integration checks and owner approval | open |
+| 13.2 world entry (proposed) | Lobby separated from the gameplay channel (ADR-0089). L0–L2 and shared character presentation are the authorized pass. L3–L7 are not started. Human-facing `13.2.0` waits for owner acceptance of the full migration. Design: [`PHASE_13_2_WORLD_ENTRY.md`](PHASE_13_2_WORLD_ENTRY.md). | design accepted; `VERSION` stays `13.1.0` |
 
 The original 13A–13G and F1–F4 foundation was merged into `DEV` by [#159](https://github.com/Arieltetenboim/Purgatory/pull/159) at `0b9d08f`. [Branch evidence](PHASE_13_PLAYER_EXPERIENCE.md) is historical implementation evidence, not current acceptance. **Owner visual acceptance remains pending**. New slice IDs and implementation order must follow the approved character-system design; no automatic 13H or phase promotion. The historical master execution plan used Phase 13 for a scalability harness; that numbering is superseded.
 

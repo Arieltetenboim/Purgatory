@@ -75,6 +75,10 @@ Blocking rule: character-systems **design** may proceed in parallel. Only defect
 | #146 | Respawn camera/pose snap | **Fixed** — while local `RespawnRecovery` oneshot is active, prediction samples idle but keeps held locomotion keys; first post-recovery tick can send held direction | **Yes** (prediction must honor authoritative locks) |
 | #149 | Held Punch fails to cycle | **Fixed** — track `ability_held`; auto-fire at legal gaps; restart Attack clip when oneshot `until_tick` refreshes | **Yes** (shared basic-attack + Attack oneshot path) |
 
+## World entry (13.2 design)
+
+ADR-0089 and [`PHASE_13_2_WORLD_ENTRY.md`](PHASE_13_2_WORLD_ENTRY.md) separate the pre-gameplay Lobby from the gameplay channel connection. This does not close Phase 13, bump `VERSION`, or authorize roster migration, admission tickets, or removal of the channel-hosted frontend.
+
 ## Acceptance and integration
 
 1. Record the native normal-player checks above with diagnostics closed and the actual revision; exercise failure/retry paths as appropriate.
