@@ -1889,6 +1889,12 @@ fn log_name_of(key: WorldServiceKey) -> &'static str {
 
 fn append_service_run_separator(log_dir: &Path, log_name: &str, key: WorldServiceKey) {
     let path = log_dir.join(format!("{log_name}.log"));
+    // Only stamp when historical content already exists so a fresh launch does
+    // not invent a non-empty log that would skew shutdown tail offsets.
+    let existing = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    if existing == 0 {
+        return;
+    }
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
