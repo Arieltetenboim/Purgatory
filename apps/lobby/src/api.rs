@@ -8,13 +8,19 @@
 
 use std::sync::Arc;
 
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::StatusCode;
-use axum::routing::get;
+use axum::http::Uri;
+use axum::routing::{get, post};
 use axum::{Json, Router};
+use purgatory_auth_token::VerifyingKeys;
 use purgatory_world_link::{ChannelList, DirectorClient};
+use serde::Deserialize;
 use serde::Serialize;
 use serde_json::{Value, json};
+
+use crate::config::LobbyEndpoints;
+use crate::sessions::{DirectoryBody, OpenError, SessionError, SessionTable, directory_body};
 
 /// Lobby HTTP contract. Independent of `PROTOCOL_VERSION`.
 pub const LOBBY_API_VERSION: u32 = 1;
@@ -42,42 +48,114 @@ pub enum DirectorySource {
     Snapshot(DirectoryHealth),
     /// Public `GET /v1/channels`. No service token.
     Http(DirectorClient),
+    /// Mutable registry for the frontend-session tests.
+    #[cfg(test)]
+    Scripted(Arc<ScriptedDirectory>),
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub struct ScriptedDirectory {
+    pub list: std::sync::Mutex<Option<ChannelList>>,
+    pub reads: std::sync::atomic::AtomicU32,
 }
 
 #[derive(Clone)]
 pub struct LobbyState {
     session_cap: u32,
-    sessions: Arc<std::sync::atomic::AtomicU32>,
+    endpoints: LobbyEndpoints,
     directory: DirectorySource,
+    sessions: Arc<std::sync::Mutex<SessionTable>>,
+    auth_keys: Option<VerifyingKeys>,
 }
 
 impl LobbyState {
+    #[cfg(test)]
     pub fn new(session_cap: u32, directory: DirectorySource) -> Self {
+        Self::assemble(
+            session_cap,
+            directory,
+            LobbyEndpoints {
+                bind: "127.0.0.1:7770".parse().expect("loopback bind"),
+                public_endpoint: "127.0.0.1:7770".into(),
+                director_url: None,
+                tls_name: "127.0.0.1".into(),
+            },
+            None,
+        )
+    }
+
+    pub fn assemble(
+        session_cap: u32,
+        directory: DirectorySource,
+        endpoints: LobbyEndpoints,
+        auth_keys: Option<VerifyingKeys>,
+    ) -> Self {
         Self {
             session_cap,
-            sessions: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            endpoints,
             directory,
+            sessions: Arc::new(std::sync::Mutex::new(SessionTable::new(session_cap))),
+            auth_keys,
         }
     }
 
-    pub fn with_director(session_cap: u32, url: &str) -> Result<Self, String> {
-        Ok(Self::new(
-            session_cap,
-            DirectorySource::Http(DirectorClient::new(url, None)?),
+    pub fn from_config(config: &crate::config::LobbyConfig) -> Result<Self, String> {
+        let directory = match &config.endpoints.director_url {
+            Some(url) => DirectorySource::Http(DirectorClient::new(url, None)?),
+            None => DirectorySource::Unavailable,
+        };
+        let auth_keys = match (&config.auth_public_keys, &config.deployment_id) {
+            (Some(list), Some(audience)) => {
+                Some(VerifyingKeys::parse_list(list, audience).map_err(|err| err.to_string())?)
+            }
+            _ => None,
+        };
+        Ok(Self::assemble(
+            config.session_cap,
+            directory,
+            config.endpoints.clone(),
+            auth_keys,
         ))
     }
 
     #[must_use]
     pub fn session_count(&self) -> u32 {
-        self.sessions.load(std::sync::atomic::Ordering::Relaxed)
+        self.sessions
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .len()
+    }
+
+    async fn listed_channels(&self) -> Option<ChannelList> {
+        match &self.directory {
+            DirectorySource::Unavailable => None,
+            #[cfg(test)]
+            DirectorySource::Snapshot(DirectoryHealth::Unavailable) => None,
+            #[cfg(test)]
+            DirectorySource::Snapshot(DirectoryHealth::Empty) => Some(ChannelList::default()),
+            #[cfg(test)]
+            DirectorySource::Snapshot(DirectoryHealth::Ok) => Some(ChannelList::default()),
+            #[cfg(test)]
+            DirectorySource::Scripted(scripted) => {
+                scripted
+                    .reads
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                scripted
+                    .list
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .clone()
+            }
+            DirectorySource::Http(client) => client.channels().await.ok(),
+        }
     }
 
     async fn directory_health(&self) -> DirectoryHealth {
         match &self.directory {
-            DirectorySource::Unavailable => DirectoryHealth::Unavailable,
             #[cfg(test)]
             DirectorySource::Snapshot(health) => *health,
-            DirectorySource::Http(client) => classify_list(client.channels().await.ok()),
+            _ => classify_list(self.listed_channels().await),
         }
     }
 }
@@ -95,6 +173,11 @@ pub fn router(state: LobbyState) -> Router {
         .route("/health", get(health))
         .route("/ready", get(ready))
         .route("/v1/status", get(status))
+        .route("/v1/sessions", post(open_session))
+        .route("/v1/sessions/{id}", axum::routing::delete(close_session))
+        .route("/v1/sessions/{id}/directory", get(session_directory))
+        .route("/v1/sessions/{id}/intent", post(set_intent))
+        .route("/v1/sessions/{id}/reconnect", post(reconnect_session))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state)
 }
@@ -115,7 +198,167 @@ async fn status(State(state): State<LobbyState>) -> Json<Value> {
         "sessions": state.session_count(),
         "session_cap": state.session_cap,
         "directory": directory,
+        "bind": state.endpoints.bind.to_string(),
+        "public_endpoint": state.endpoints.public_endpoint,
+        "director_url": state.endpoints.director_url,
+        "tls_name": state.endpoints.tls_name,
     }))
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum OpenRequest {
+    Dev { login: String },
+    Account { token: String },
+}
+
+#[derive(Deserialize)]
+struct IntentRequest {
+    generation: u64,
+    channel: u32,
+}
+
+fn dev_login_enabled() -> bool {
+    cfg!(feature = "dev-login")
+}
+
+async fn open_session(
+    State(state): State<LobbyState>,
+    Json(body): Json<OpenRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let mut table = state.sessions.lock().unwrap_or_else(|err| err.into_inner());
+    let opened = match body {
+        OpenRequest::Dev { login } => table.open_dev(&login, dev_login_enabled()),
+        OpenRequest::Account { token } => table.open_account(&token, state.auth_keys.as_ref()),
+    };
+    match opened {
+        Ok(session) => Ok(Json(json!({
+            "lobby_api": LOBBY_API_VERSION,
+            "session_id": session.id,
+            "generation": session.generation,
+            "login": session.login,
+            "kind": session.kind,
+            "account_id": session.account_id,
+        }))),
+        Err(OpenError::Cap) => Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "session_cap",
+        )),
+        Err(OpenError::DevDisabled) => Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "development_login_disabled",
+        )),
+        Err(OpenError::BadLogin) => Err(ApiError::new(StatusCode::BAD_REQUEST, "bad_login")),
+        Err(OpenError::AuthUnavailable) => Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "auth_unavailable",
+        )),
+        Err(OpenError::Rejected(err)) => Err(ApiError::new(StatusCode::UNAUTHORIZED, err.as_str())),
+    }
+}
+
+async fn session_directory(
+    State(state): State<LobbyState>,
+    Path(id): Path<String>,
+    uri: Uri,
+) -> Result<Json<DirectoryBody>, ApiError> {
+    let generation = required_generation(uri.query())?;
+    let generation = {
+        let table = state.sessions.lock().unwrap_or_else(|err| err.into_inner());
+        let session = table.require(&id, generation).map_err(session_error)?;
+        session.generation
+    };
+    // Fetch outside the session lock. A stale generation after the fetch is refused
+    // and does not write the session.
+    let listed = state.listed_channels().await;
+    let table = state.sessions.lock().unwrap_or_else(|err| err.into_inner());
+    table.require(&id, generation).map_err(session_error)?;
+    Ok(Json(directory_body(generation, listed)))
+}
+
+async fn set_intent(
+    State(state): State<LobbyState>,
+    Path(id): Path<String>,
+    Json(body): Json<IntentRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let mut table = state.sessions.lock().unwrap_or_else(|err| err.into_inner());
+    let session = table
+        .set_intent(&id, body.generation, body.channel)
+        .map_err(session_error)?;
+    Ok(Json(json!({
+        "session_id": session.id,
+        "generation": session.generation,
+        "intent_channel": session.intent_channel,
+    })))
+}
+
+async fn reconnect_session(
+    State(state): State<LobbyState>,
+    Path(id): Path<String>,
+    uri: Uri,
+) -> Result<Json<Value>, ApiError> {
+    let generation = required_generation(uri.query())?;
+    let mut table = state.sessions.lock().unwrap_or_else(|err| err.into_inner());
+    let session = table.reconnect(&id, generation).map_err(session_error)?;
+    Ok(Json(json!({
+        "session_id": session.id,
+        "generation": session.generation,
+        "login": session.login,
+    })))
+}
+
+async fn close_session(
+    State(state): State<LobbyState>,
+    Path(id): Path<String>,
+    uri: Uri,
+) -> Result<StatusCode, ApiError> {
+    let generation = required_generation(uri.query())?;
+    let mut table = state.sessions.lock().unwrap_or_else(|err| err.into_inner());
+    table.close(&id, generation).map_err(session_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn required_generation(query: Option<&str>) -> Result<u64, ApiError> {
+    let Some(raw) = query else {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "bad_generation"));
+    };
+    for pair in raw.split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        if key == "generation" {
+            return value
+                .parse()
+                .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "bad_generation"));
+        }
+    }
+    Err(ApiError::new(StatusCode::BAD_REQUEST, "bad_generation"))
+}
+
+fn session_error(err: SessionError) -> ApiError {
+    match err {
+        SessionError::Missing => ApiError::new(StatusCode::NOT_FOUND, "unknown_session"),
+        SessionError::Stale => ApiError::new(StatusCode::CONFLICT, "stale_session"),
+        SessionError::BadChannel => ApiError::new(StatusCode::BAD_REQUEST, "bad_channel"),
+    }
+}
+
+struct ApiError {
+    status: StatusCode,
+    error: &'static str,
+}
+
+impl ApiError {
+    fn new(status: StatusCode, error: &'static str) -> Self {
+        Self { status, error }
+    }
+}
+
+impl axum::response::IntoResponse for ApiError {
+    fn into_response(self) -> axum::response::Response {
+        let body = Json(json!({ "error": self.error }));
+        (self.status, body).into_response()
+    }
 }
 
 #[cfg(test)]
@@ -185,5 +428,263 @@ mod tests {
         assert_eq!(json["directory"], "ok");
         assert_eq!(json["sessions"], 0);
         assert_eq!(json["ready"], true);
+    }
+
+    async fn send(
+        app: &Router,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let request = axum::http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header("content-type", "application/json");
+        let request = if let Some(body) = body {
+            request.body(Body::from(serde_json::to_vec(&body).unwrap()))
+        } else {
+            request.body(Body::empty())
+        }
+        .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let json = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+        };
+        (status, json)
+    }
+
+    #[tokio::test]
+    async fn browsing_uses_no_gameplay_slot_and_rejects_stale_sessions() {
+        use purgatory_world_link::{ChannelState, ChannelStatus};
+        use std::sync::atomic::Ordering;
+
+        let scripted = Arc::new(ScriptedDirectory::default());
+        {
+            let mut list = scripted.list.lock().unwrap();
+            *list = Some(ChannelList {
+                channels: vec![
+                    ChannelStatus {
+                        id: 1,
+                        name: "Channel 1".into(),
+                        address: "203.0.113.1:5001".into(),
+                        server_name: "channel-1.example".into(),
+                        players: 1,
+                        capacity: 1,
+                        status: ChannelState::Full,
+                    },
+                    ChannelStatus {
+                        id: 7,
+                        name: "Channel 7".into(),
+                        address: "203.0.113.7:5011".into(),
+                        server_name: "channel-7.example".into(),
+                        players: 1,
+                        capacity: 1,
+                        status: ChannelState::Full,
+                    },
+                ],
+            });
+        }
+        let state = LobbyState::new(4, DirectorySource::Scripted(Arc::clone(&scripted)));
+        let app = router(state.clone());
+        let (status, first) = send(
+            &app,
+            "POST",
+            "/v1/sessions",
+            Some(json!({"kind":"dev","login":"dev.one"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        let (status, second) = send(
+            &app,
+            "POST",
+            "/v1/sessions",
+            Some(json!({"kind":"dev","login":"dev.two"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{second}");
+        assert_ne!(first["session_id"], second["session_id"]);
+        assert_eq!(state.session_count(), 2);
+        let id = first["session_id"].as_str().unwrap();
+        let generation = first["generation"].as_u64().unwrap();
+        let (status, directory) = send(
+            &app,
+            "GET",
+            &format!("/v1/sessions/{id}/directory?generation={generation}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{directory}");
+        assert_eq!(directory["directory"], "ok");
+        assert_eq!(directory["channels"][0]["address"], "203.0.113.1:5001");
+        assert_eq!(directory["channels"][0]["server_name"], "channel-1.example");
+        assert_eq!(directory["channels"][0]["status"], "full");
+        assert_eq!(directory["channels"][1]["id"], 7);
+        let (status, intent) = send(
+            &app,
+            "POST",
+            &format!("/v1/sessions/{id}/intent"),
+            Some(json!({"generation": generation, "channel": 1})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{intent}");
+        assert_eq!(intent["intent_channel"], 1);
+        let players = scripted.list.lock().unwrap().as_ref().unwrap().channels[0].players;
+        assert_eq!(players, 1, "browsing must not change channel population");
+        for _ in 0..20 {
+            let (status, _) = send(
+                &app,
+                "GET",
+                &format!("/v1/sessions/{id}/directory?generation={generation}"),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        assert_eq!(state.session_count(), 2);
+        assert!(scripted.reads.load(Ordering::Relaxed) >= 20);
+
+        {
+            let mut list = scripted.list.lock().unwrap();
+            list.as_mut().unwrap().channels[0].status = ChannelState::Down;
+        }
+        let (status, directory) = send(
+            &app,
+            "GET",
+            &format!("/v1/sessions/{id}/directory?generation={generation}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{directory}");
+        assert_eq!(directory["channels"][0]["status"], "down");
+        assert_eq!(
+            state.session_count(),
+            2,
+            "a channel restart does not drop the lobby"
+        );
+
+        let (status, reconnected) = send(
+            &app,
+            "POST",
+            &format!("/v1/sessions/{id}/reconnect?generation={generation}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{reconnected}");
+        assert_eq!(reconnected["generation"], generation + 1);
+        let (status, stale) = send(
+            &app,
+            "POST",
+            &format!("/v1/sessions/{id}/intent"),
+            Some(json!({"generation": generation, "channel": 7})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{stale}");
+        assert_eq!(stale["error"], "stale_session");
+        let (status, directory) = send(
+            &app,
+            "GET",
+            &format!("/v1/sessions/{id}/directory?generation={}", generation + 1),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{directory}");
+        assert_eq!(directory["generation"], generation + 1);
+
+        {
+            let mut list = scripted.list.lock().unwrap();
+            *list = None;
+        }
+        let (status, directory) = send(
+            &app,
+            "GET",
+            &format!("/v1/sessions/{id}/directory?generation={}", generation + 1),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{directory}");
+        assert_eq!(directory["directory"], "unavailable");
+        assert!(directory["channels"].as_array().unwrap().is_empty());
+        assert_eq!(state.session_count(), 2);
+
+        let (status, _) = send(
+            &app,
+            "DELETE",
+            &format!("/v1/sessions/{id}?generation={}", generation + 1),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(state.session_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_account_token_can_open_two_sessions_and_the_cap_holds() {
+        use purgatory_auth_token::{SessionClaims, SigningKey, unix_now};
+
+        let signing =
+            SigningKey::from_pkcs8_pem("dev", &SigningKey::generate_pkcs8_pem().unwrap()).unwrap();
+        let claims = SessionClaims::new(
+            7,
+            "acct.one",
+            &purgatory_auth_token::random_id_hex().unwrap(),
+            "local",
+            unix_now(),
+        )
+        .unwrap();
+        let token = signing.sign_session(&claims).unwrap();
+        let keys = VerifyingKeys::parse_list(&signing.public_entry(), "local").unwrap();
+        let state = LobbyState::assemble(
+            2,
+            DirectorySource::Unavailable,
+            crate::config::LobbyEndpoints {
+                bind: "127.0.0.1:7770".parse().unwrap(),
+                public_endpoint: "127.0.0.1:7770".into(),
+                director_url: None,
+                tls_name: "127.0.0.1".into(),
+            },
+            Some(keys),
+        );
+        let app = router(state.clone());
+        let (status, first) = send(
+            &app,
+            "POST",
+            "/v1/sessions",
+            Some(json!({"kind":"account","token": token})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        assert_eq!(first["kind"], "account");
+        assert_eq!(first["account_id"], 7);
+        let (status, second) = send(
+            &app,
+            "POST",
+            "/v1/sessions",
+            Some(json!({"kind":"account","token": token})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{second}");
+        assert_ne!(first["session_id"], second["session_id"]);
+        let (status, capped) = send(
+            &app,
+            "POST",
+            "/v1/sessions",
+            Some(json!({"kind":"dev","login":"dev.third"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{capped}");
+        assert_eq!(capped["error"], "session_cap");
+        let (status, rejected) = send(
+            &app,
+            "POST",
+            "/v1/sessions",
+            Some(json!({"kind":"account","token":"not-a-token"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{rejected}");
+        assert_eq!(state.session_count(), 2);
     }
 }

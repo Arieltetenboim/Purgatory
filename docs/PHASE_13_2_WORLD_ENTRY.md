@@ -118,9 +118,26 @@ Gameplay population is the channel heartbeat `players` count. Lobby sessions are
 
 **Multi-Channel.** Hub supervises Director, Lobby, each channel, and Auth as separate processes. Lobby logs are `lobby.log`. Lobby may stay up while every channel is full or restarting.
 
+## Deployment endpoints
+
+Phase 13 runs on one development machine. Loopback-only listen is the current **development deployment policy**, not a property of a frontend session, a channel id, or a character. Phase 15 may place the Lobby, the Director, and channel processes on different machines and accept external players. That phase is not started here. Services stay on loopback until then.
+
+Four addresses stay distinct and come from the environment. Changing them does not require a source edit or a rebuilt binary:
+
+| Role | Lobby variable | What it is |
+|---|---|---|
+| Bind / listen | `PURGATORY_LOBBY_BIND` | Where this process accepts connections. Development policy: loopback only. Default `127.0.0.1:7770`. |
+| Public client endpoint | `PURGATORY_LOBBY_PUBLIC_ADDR` | What a client is told to dial. Development policy: loopback only. Default: the bind address. |
+| Internal service endpoint | `PURGATORY_DIRECTOR_URL` | Lobby to Director. The current service link is loopback HTTP (ADR-0082). Unset means the directory is unavailable, not empty. |
+| TLS server name | `PURGATORY_LOBBY_TLS_NAME` | Name a future client verifies. No TLS listener is opened in this pass. Default: the host of the public endpoint. |
+
+The Developer Hub's `127.0.0.1` port map is the development profile it passes in the child environment. Channel rows keep the `address` and `server_name` the channel registered with the Director. The Lobby does not rewrite those to its own bind address, and it does not put its bind address into session ids.
+
 ## Lobby wire
 
 `LOBBY_API_VERSION = 1` is an HTTP/JSON contract on the Lobby process. It is not `PROTOCOL_VERSION`. Gameplay Hello, Welcome, replication, and transfer messages stay at protocol 39 until a gameplay change requires otherwise. Clients speak to the Lobby only on the pre-gameplay path. They do not receive the Director service token. The Lobby reads `GET /v1/channels`, which is already public on the Director (ADR-0082).
+
+L2 routes on that contract: `POST /v1/sessions` (development login or an existing session token), `GET /v1/sessions/{id}/directory`, `POST /v1/sessions/{id}/intent`, `POST /v1/sessions/{id}/reconnect`, and `DELETE /v1/sessions/{id}`. A directory row copies the channel `address` and `server_name`. Intent stores a channel id and does not reserve a slot or mint a ticket. A mismatched generation returns `stale_session` and leaves the current session unchanged. Verifying an account token does not consume its `jti`; channel admission still owns that.
 
 ## Migration order
 

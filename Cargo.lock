@@ -3123,6 +3123,8 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "http-body-util",
+ "purgatory-auth-token",
+ "purgatory-common",
  "purgatory-world-link",
  "serde",
  "serde_json",

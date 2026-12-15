@@ -5,8 +5,9 @@
 
 mod api;
 mod config;
+mod sessions;
 
-use crate::api::{DirectorySource, LobbyState};
+use crate::api::LobbyState;
 use crate::config::LobbyConfig;
 
 fn main() {
@@ -16,7 +17,9 @@ fn main() {
             println!(
                 "purgatory-lobby\n\
                  Serves the Lobby API. Environment: PURGATORY_LOBBY_BIND,\n\
-                 PURGATORY_LOBBY_SESSION_CAP, PURGATORY_DIRECTOR_URL, PURGATORY_SHUTDOWN_FILE."
+                 PURGATORY_LOBBY_PUBLIC_ADDR, PURGATORY_LOBBY_TLS_NAME,\n\
+                 PURGATORY_LOBBY_SESSION_CAP, PURGATORY_DIRECTOR_URL,\n\
+                 PURGATORY_AUTH_PUBLIC_KEYS, PURGATORY_DEPLOYMENT_ID, PURGATORY_SHUTDOWN_FILE."
             );
             Ok(())
         }
@@ -37,24 +40,23 @@ fn run() -> Result<(), String> {
         )
         .try_init();
     let config = LobbyConfig::from_env()?;
-    let state = match &config.director_url {
-        Some(url) => LobbyState::with_director(config.session_cap, url)?,
-        None => LobbyState::new(config.session_cap, DirectorySource::Unavailable),
-    };
+    let state = LobbyState::from_config(&config)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .map_err(|err| err.to_string())?;
     let result = runtime.block_on(async move {
-        let listener = tokio::net::TcpListener::bind(config.bind)
+        let listener = tokio::net::TcpListener::bind(config.endpoints.bind)
             .await
-            .map_err(|err| format!("bind {}: {err}", config.bind))?;
+            .map_err(|err| format!("bind {}: {err}", config.endpoints.bind))?;
         tracing::info!(
             target: "purgatory_lobby",
-            bind = %config.bind,
+            bind = %config.endpoints.bind,
+            public = %config.endpoints.public_endpoint,
+            tls_name = %config.endpoints.tls_name,
             session_cap = config.session_cap,
-            director = config.director_url.is_some(),
+            director = config.endpoints.director_url.is_some(),
             "lobby listening"
         );
         axum::serve(listener, api::router(state))

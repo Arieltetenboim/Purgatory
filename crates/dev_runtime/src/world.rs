@@ -1313,10 +1313,10 @@ impl WorldRuntime {
             return Err("lobby executable is missing after the build".into());
         }
         let mut env = self.common_env(ctx);
-        env.push((
-            "PURGATORY_LOBBY_BIND".into(),
-            format!("{LISTEN_HOST}:{LOBBY_PORT}"),
-        ));
+        let lobby_bind = format!("{LISTEN_HOST}:{LOBBY_PORT}");
+        env.push(("PURGATORY_LOBBY_BIND".into(), lobby_bind.clone()));
+        env.push(("PURGATORY_LOBBY_PUBLIC_ADDR".into(), lobby_bind));
+        env.push(("PURGATORY_LOBBY_TLS_NAME".into(), LISTEN_HOST.into()));
         env.push((
             "PURGATORY_DIRECTOR_URL".into(),
             format!("http://{LISTEN_HOST}:{DIRECTOR_PORT}"),

@@ -11,7 +11,13 @@ description = "Pre-gameplay Lobby: frontend sessions and the channel directory (
 name = "purgatory-lobby"
 path = "src/main.rs"
 
+[features]
+default = ["dev-login"]
+dev-login = []
+
 [dependencies]
+purgatory-auth-token = { path = "../../crates/auth_token" }
+purgatory-common = { path = "../../crates/common" }
 purgatory-world-link = { path = "../../crates/world_link" }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 serde = { workspace = true }
