@@ -353,6 +353,8 @@ struct ClientApp {
     equipment_window: EquipmentWindow,
     settings_window: SettingsWindow,
     pending_channel_change: Option<(u32, Instant)>,
+    /// Defer `reset_session_world` until membership FadeOut is fully black.
+    pending_membership_world_reset: bool,
     pending_basic_attack_seq: Option<u32>,
     /// Client-local Basic Strike cadence gate (ticks). Prevents control-rate
     /// floods that silently drop AbilityActivate and permanently Gap the seq.
@@ -793,6 +795,7 @@ impl ClientApp {
             equipment_window: EquipmentWindow::default(),
             settings_window: SettingsWindow::default(),
             pending_channel_change: None,
+            pending_membership_world_reset: false,
             pending_transition_failure: false,
             pending_basic_attack_seq: None,
             basic_attack_ready_at_tick: 0,
@@ -1252,10 +1255,26 @@ impl ClientApp {
                     }
                     NetworkEvent::ChannelTransferStarted { channel, .. } => {
                         self.pending_channel_change = None;
-                        // The old channel's world is gone; open windows stay.
-                        self.reset_session_world();
-                        // Any open dialog (a drop confirmation, a picker)
-                        // belongs to the old channel.
+                        // Fade Out from the coherent source scene before the
+                        // destination presentation replaces it. World reset is
+                        // deferred until the overlay is fully black.
+                        if let Some(from) = self.last_observer {
+                            let to = (from.0, channel, from.2);
+                            let pose = self.presented_local_pose();
+                            if self.map_fade.begin_transition(
+                                crate::map_fade::TransitionKind::Membership,
+                                from,
+                                to,
+                                pose,
+                            ) {
+                                println!(
+                                    "6D_CHANNEL transfer_fade_start from={from:?} to={to:?} pose={pose:?}"
+                                );
+                            }
+                            self.pending_membership_world_reset = true;
+                        } else {
+                            self.reset_session_world();
+                        }
                         self.pending_drop = None;
                         if self.message_dialog.is_active() {
                             self.message_dialog.close();
@@ -1266,10 +1285,20 @@ impl ClientApp {
                     }
                     NetworkEvent::ChannelChanged { channel, .. } => {
                         self.close_channel_transfer_dialog();
+                        if self.pending_membership_world_reset && self.map_fade.is_fully_black() {
+                            self.pending_membership_world_reset = false;
+                            self.reset_session_world();
+                        }
                         println!("PURGATORY channel changed to {channel}");
                     }
                     NetworkEvent::ChannelChangeRejected { reason, .. } => {
                         self.pending_channel_change = None;
+                        self.pending_membership_world_reset = false;
+                        if !self.map_fade.is_idle()
+                            && self.map_fade.kind() == crate::map_fade::TransitionKind::Membership
+                        {
+                            self.map_fade = MapFade::default();
+                        }
                         let _ = self
                             .message_dialog
                             .open(crate::channel_ui::refused_dialog(reason));
@@ -1317,6 +1346,7 @@ impl ClientApp {
         self.pending_transition_failure = false;
         if self.lifecycle.screen() != ClientScreen::Game {
             self.pending_channel_change = None;
+            self.pending_membership_world_reset = false;
             self.map_fade = MapFade::default();
             self.close_all_normal_windows();
             self.reset_session_world();
@@ -4069,6 +4099,10 @@ impl ClientApp {
             eprintln!("{err}");
             self.fatal = Some(err);
             return;
+        }
+        if self.pending_membership_world_reset && self.map_fade.is_fully_black() {
+            self.pending_membership_world_reset = false;
+            self.reset_session_world();
         }
         self.release_frozen_presentation_if_committed();
         if simulation_should_advance(self.lifecycle.screen()) {

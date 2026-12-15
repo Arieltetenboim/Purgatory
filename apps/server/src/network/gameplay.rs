@@ -10,13 +10,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use purgatory_common::{
-    ChannelId, CharacterId, ContentId, InstanceId, MAP1, MAP1_AUTHORED, MAP2, MAP2_AUTHORED,
-    RestoreIntent, WorldAddress,
+    ChannelId, CharacterId, ContentId, DEFAULT_RESTORE_POINT, InstanceId, MAP1, MAP1_AUTHORED,
+    MAP2, MAP2_AUTHORED, RestoreIntent, WorldAddress,
 };
 use purgatory_content::{
-    ContentRegistry, EquipmentAuthError, LoadMode, authorize_equip, default_content_root,
-    entity_spawn_request, load_registry, map_plan, monster_spawn_request, resolve_restore,
-    runtime_placement, spawn_point_position, world_address_for_map,
+    ContentRegistry, EquipmentAuthError, LoadMode, RestorePolicy, authorize_equip,
+    default_content_root, entity_spawn_request, load_registry, map_plan, monster_spawn_request,
+    resolve_restore, runtime_placement, spawn_point_position, world_address_for_map,
 };
 use purgatory_persistence::{PersistentCharacter, PersistentCharacterSnapshot};
 use purgatory_protocol::{
@@ -2795,6 +2795,19 @@ impl GameplayOwner {
             return Err(EnterError::AuthorityLost);
         }
         self.sync_live_health(connection_id);
+        let safe_restore = {
+            let Some(binding) = self.bindings.get(&connection_id) else {
+                return Err(EnterError::Occupied);
+            };
+            let actor = binding.entity;
+            let Some(address) = self.world.address_of(actor) else {
+                return Err(EnterError::Occupied);
+            };
+            let Some(map) = self.registry.map_by_map_id(address.map) else {
+                return Err(EnterError::Occupied);
+            };
+            authored_safe_point_intent(&self.registry, &map.authored_id)
+        };
         let Some(binding) = self.bindings.get_mut(&connection_id) else {
             return Err(EnterError::Occupied);
         };
@@ -2804,6 +2817,9 @@ impl GameplayOwner {
         let Some(authority) = binding.authority.clone() else {
             return Err(EnterError::Occupied);
         };
+        // Channel transfer restores at the destination map Safe Point (owner
+        // decision). Do not carry exact source X/Y across membership.
+        binding.restore = safe_restore;
         let cooldowns = super::cooldown_continuity::capture_ability_cooldowns(
             &self.world,
             binding.entity,
@@ -3415,6 +3431,22 @@ fn logout_snapshot(
         health_revision: binding.health_revision,
         ability_cooldowns,
     })
+}
+
+/// Channel-transfer restore target: the map's authored Safe Point (or default).
+fn authored_safe_point_intent(registry: &ContentRegistry, map_authored: &str) -> RestoreIntent {
+    let point_id = registry
+        .map(map_authored)
+        .and_then(|map| match &map.restore {
+            Some(RestorePolicy::SafePoint { point_id }) => Some(point_id.as_str()),
+            _ => None,
+        })
+        .unwrap_or(DEFAULT_RESTORE_POINT);
+    RestoreIntent {
+        map_authored: map_authored.to_string(),
+        point_id: point_id.to_string(),
+        checkpoint_id: None,
+    }
 }
 
 fn durable_equipment_slot(slot: purgatory_persistence::DurableEquipmentSlot) -> EquipmentSlot {
@@ -5662,7 +5694,11 @@ impl GameplayOwner {
             );
             return;
         }
-        let Some(map_def) = self.registry.map_by_map_id(dest.map) else {
+        let Some(map_authored) = self
+            .registry
+            .map_by_map_id(dest.map)
+            .map(|map| map.authored_id.clone())
+        else {
             self.reject_channel_change(
                 connection_id,
                 channel,
@@ -5672,7 +5708,7 @@ impl GameplayOwner {
             );
             return;
         };
-        let Ok(plan) = map_plan(&self.registry, &map_def.authored_id, dest) else {
+        let Ok(plan) = map_plan(&self.registry, &map_authored, dest) else {
             self.reject_channel_change(
                 connection_id,
                 channel,
@@ -5723,7 +5759,29 @@ impl GameplayOwner {
                 session.id.get()
             );
         }
-        if let Some(pos) = pose {
+        let placed_pose = if source == ChannelChangeSource::Production {
+            // Owner decision: production channel change restores to the map
+            // Safe Point. Dev membership probes may keep the current pose.
+            match self.place_actor_at_safe_point(actor, dest) {
+                Some(safe_pose) => {
+                    if let Some(binding) = self.bindings.get_mut(&connection_id) {
+                        binding.restore =
+                            authored_safe_point_intent(&self.registry, &map_authored);
+                    }
+                    Some(safe_pose)
+                }
+                None => {
+                    self.reject_channel_change(
+                        connection_id,
+                        channel,
+                        purgatory_protocol::ChangeChannelRejection::Unavailable,
+                        source,
+                        "safe_point",
+                    );
+                    return;
+                }
+            }
+        } else if let Some(pos) = pose {
             let floor_id = self
                 .world
                 .iter_platforms()
@@ -5740,7 +5798,10 @@ impl GameplayOwner {
             {
                 player.grounded_on = Some(floor_id);
             }
-        }
+            Some(pos)
+        } else {
+            None
+        };
         if let Some(binding) = self.bindings.get_mut(&connection_id) {
             self.interest_fanout.clear_observer(binding.entity);
             binding.interest.bump_epoch();
@@ -5767,9 +5828,47 @@ impl GameplayOwner {
             .unwrap_or(0);
         println!(
             "6D_CHANNEL transition actor={actor} from={current} to={dest} source={source:?} epoch={epoch_before}->{epoch} known_cleared={known_before} pose=({:.3},{:.3})",
-            pose.map(|p| p[0]).unwrap_or(f32::NAN),
-            pose.map(|p| p[1]).unwrap_or(f32::NAN)
+            placed_pose.map(|p| p[0]).unwrap_or(f32::NAN),
+            placed_pose.map(|p| p[1]).unwrap_or(f32::NAN)
         );
+    }
+
+    /// Place an already-addressed actor on the map's authored Safe Point.
+    fn place_actor_at_safe_point(
+        &mut self,
+        actor: EntityId,
+        dest: WorldAddress,
+    ) -> Option<[f32; 2]> {
+        let map = self.registry.map_by_map_id(dest.map)?;
+        let intent = authored_safe_point_intent(&self.registry, &map.authored_id);
+        let logical = resolve_restore(&self.registry, &intent);
+        let spawn_position =
+            spawn_point_position(&self.registry, &logical.map_authored, &logical.point_id)?;
+        let floor = self
+            .world
+            .iter_platforms()
+            .filter(|view| self.world.address_of(view.id) == Some(dest))
+            .filter_map(|view| {
+                let surface_y = view
+                    .platform
+                    .surface_y_at(view.transform, spawn_position[0])?;
+                let center_y = surface_y + PLAYER_HALF_EXTENTS[1];
+                Some(((center_y - spawn_position[1]).abs(), view, surface_y))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))?;
+        let (_, view, surface_y) = floor;
+        let (transform, state) =
+            PlayerState::standing_on_at(view.id, surface_y, spawn_position[0]);
+        let placed = transform.position;
+        let previous = {
+            let (t, player) = self.world.player_parts_mut_for(actor)?;
+            let previous = t.position;
+            *t = transform;
+            *player = state;
+            previous
+        };
+        self.world.refresh_spatial(actor, previous);
+        Some(placed)
     }
 
     fn handle_change_channel(&mut self, connection_id: ConnectionId, channel: u32) {
@@ -7693,6 +7792,38 @@ mod tests {
     }
 
     #[test]
+    fn transfer_freeze_forces_safe_point_restore_not_source_xy() {
+        let mut owner = GameplayOwner::new();
+        let mut character = PersistentCharacter::new_default(CharacterId::from_raw(17));
+        character.restore = RestoreIntent {
+            map_authored: MAP1_AUTHORED.into(),
+            point_id: "default".into(),
+            checkpoint_id: Some("would_be_checkpoint".into()),
+        };
+        let connection = ConnectionId::from_raw(17);
+        owner
+            .enter(connection, character.clone(), None, None)
+            .unwrap();
+        owner.set_authority(connection, test_lease(character.character_id, 1));
+        assert!(owner.set_player_x(connection, -8.0));
+        let (_, snapshot) = owner.freeze_for_transfer(connection).unwrap();
+        assert_eq!(snapshot.restore.map_authored, MAP1_AUTHORED);
+        assert_eq!(snapshot.restore.point_id, "default");
+        assert_eq!(
+            snapshot.restore.checkpoint_id, None,
+            "channel transfer must use Safe Point, not a checkpoint carry"
+        );
+        assert_eq!(
+            owner.bindings[&connection].restore.checkpoint_id,
+            None,
+            "binding restore follows the transfer Safe Point intent"
+        );
+        owner
+            .complete_transfer_stop(connection, false, None)
+            .unwrap();
+    }
+
+    #[test]
     fn transfer_freeze_saves_then_leaves_without_a_second_save_or_thaws() {
         // Phase 3 (ADR-0081): a channel change freezes the character, the
         // caller saves and asks the Director, then the character either
@@ -9163,7 +9294,7 @@ mod tests {
     }
 
     #[test]
-    fn production_change_channel_isolates_then_rejoins_and_preserves_pose() {
+    fn production_change_channel_isolates_then_rejoins_at_safe_point() {
         let mut owner = GameplayOwner::new();
         let a = ConnectionId::from_raw(1);
         let b = ConnectionId::from_raw(2);
@@ -9184,8 +9315,9 @@ mod tests {
 
         let entity_a = owner.entity_of(a).unwrap();
         let entity_b = owner.entity_of(b).unwrap();
-        let pose_b = owner.world().transform_of(entity_b).unwrap().position;
+        let pose_before = owner.world().transform_of(entity_b).unwrap().position;
         let health_b = owner.world().health_of(entity_b).unwrap().current;
+        let safe = authored_default(&owner, MAP1_AUTHORED);
         owner.apply_input(InputUpdate::ChangeChannel {
             connection_id: b,
             channel: 1,
@@ -9194,9 +9326,14 @@ mod tests {
             owner.world().address_of(entity_b).unwrap().channel,
             ChannelId::from_raw(1)
         );
-        assert_eq!(
-            owner.world().transform_of(entity_b).unwrap().position,
-            pose_b
+        let pose_after = owner.world().transform_of(entity_b).unwrap().position;
+        assert!(
+            (pose_after[0] - safe[0]).abs() < 0.05 && (pose_after[1] - safe[1]).abs() < 0.05,
+            "production channel change must restore Safe Point, got {pose_after:?} expected {safe:?}"
+        );
+        assert!(
+            (pose_before[0] - pose_after[0]).abs() > 0.05,
+            "must not keep the displaced source pose across production channel change"
         );
         assert_eq!(owner.world().health_of(entity_b).unwrap().current, health_b);
 
