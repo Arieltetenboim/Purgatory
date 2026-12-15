@@ -40,7 +40,7 @@ pub use process::{
     CheckStatus, ListenerDiag, ProcessLifetime, ProcessOrigin, ServerLaunchOptions, ServerState,
 };
 pub use purgatory_common::{CapacityLiveSnapshot, SaturationClass, TickOwnerId};
-pub use session::{HubSession, HubSnapshot, LiveHubSession};
+pub use session::{HubClientView, HubSession, HubSnapshot, LiveHubSession};
 pub use settings::{BuildProfile, LogLevel};
 pub use validation::{
     RunSummaryBrief, StatusReasonView, ValidationDuration, ValidationLastResult,

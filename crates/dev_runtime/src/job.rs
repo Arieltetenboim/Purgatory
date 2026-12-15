@@ -103,6 +103,10 @@ pub enum HubCommand {
     RequestClients {
         count: u32,
     },
+    /// Stop one Hub-tracked local client by PID.
+    StopClient {
+        pid: u32,
+    },
     StopClients,
     QualityGate,
     LaunchAnimationLab,

@@ -339,7 +339,23 @@ fn clients_panel(
     dashboard_card(ui, "C", "Clients", 148.0, |ui| {
         project_row(ui, "Running", &snap.client_count.to_string(), true);
         project_row(ui, "Queued", &snap.pending_clients.to_string(), true);
-        ui.add_space(32.0);
+        if snap.world_topology == purgatory_dev_runtime::WorldTopology::Multi {
+            let ready = snap
+                .world_services
+                .iter()
+                .filter(|svc| {
+                    matches!(svc.key, purgatory_dev_runtime::WorldServiceKey::Channel(_))
+                        && svc.state == purgatory_dev_runtime::ServerState::Ready
+                })
+                .count();
+            project_row(
+                ui,
+                "Channels",
+                &format!("{ready} / {}", snap.world_channels),
+                true,
+            );
+        }
+        ui.add_space(12.0);
         table_row(ui, 8.0, &[1.0, 1.0], |row| {
             row.cell(|ui| {
                 let response =
@@ -358,7 +374,7 @@ fn clients_panel(
                 let response = fill_button(ui, true, btn_ghost("Open Clients"));
                 if action_response(
                     response,
-                    "Open client controls, running/queued counts, and the client log.",
+                    "Open Active Clients, launch controls, and the client log.",
                 )
                 .clicked()
                 {
@@ -366,6 +382,13 @@ fn clients_panel(
                 }
             });
         });
+        ui.add_space(4.0);
+        if fill_button(ui, true, btn_ghost("Open Server"))
+            .on_hover_text("Open Server Configuration and Channel Management.")
+            .clicked()
+        {
+            outcome.navigate = Some(HubPage::RuntimeServer);
+        }
     });
 }
 

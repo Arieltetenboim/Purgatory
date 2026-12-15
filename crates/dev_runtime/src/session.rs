@@ -116,7 +116,15 @@ pub(crate) struct BuildSlot {
     pub reason: BuildReason,
 }
 
-#[derive(Clone, Debug)]
+/// One Hub-tracked local game client process.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HubClientView {
+    pub index: u32,
+    pub pid: u32,
+    pub origin: ProcessOrigin,
+    pub exe_path: String,
+}
+
 pub struct HubSnapshot {
     pub identity: String,
     pub server_state: ServerState,
@@ -165,6 +173,8 @@ pub struct HubSnapshot {
     pub pending_clients: u32,
     pub can_request_clients: bool,
     pub can_stop_clients: bool,
+    /// Independently tracked local client processes (not gameplay sessions).
+    pub clients: Vec<HubClientView>,
     pub client_log_lines: Vec<String>,
     pub log_level: LogLevel,
     /// True while a Hub-launched Phase 7.8 gate process is still alive.
@@ -405,6 +415,7 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             HubCommand::OpenLoadLogs => self.request_open_load_logs(),
             HubCommand::OpenLastReport => self.request_open_last_report(),
             HubCommand::RequestClients { count } => self.request_clients(count, now),
+            HubCommand::StopClient { pid } => self.request_stop_client(pid),
             HubCommand::StopClients => self.request_stop_clients(),
             HubCommand::QualityGate => self.request_quality_gate(),
             HubCommand::LaunchAnimationLab => self.request_launch_animation_lab(now),
@@ -628,6 +639,17 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
                     .backend
                     .discover_workspace(CLIENT_STEM, &self.paths.target_prefix())
                     .is_empty(),
+            clients: self
+                .clients
+                .iter()
+                .enumerate()
+                .map(|(index, tracked)| HubClientView {
+                    index: u32::try_from(index + 1).unwrap_or(u32::MAX),
+                    pid: tracked.pid,
+                    origin: tracked.origin,
+                    exe_path: tracked.exe_path.display().to_string(),
+                })
+                .collect(),
             client_log_lines,
             log_level: self.log_level,
             phase78_gate_active: self.phase78_gate_pid.is_some(),
@@ -1627,6 +1649,37 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
                 false
             }
         }
+    }
+
+    fn request_stop_client(&mut self, pid: u32) -> CommandOutcome {
+        let Some(index) = self.clients.iter().position(|c| c.pid == pid) else {
+            self.log_hub(&format!("Client pid {pid} is not tracked by this Hub"));
+            return CommandOutcome::Ignored;
+        };
+        let tracked = self.clients.remove(index);
+        if !self.backend.is_alive(tracked.pid) {
+            self.log_hub(&format!("Client {pid} was already gone"));
+            self.last_client_live = self.clients.len();
+            return CommandOutcome::Accepted;
+        }
+        let Some(live) = self.backend.process_identity(tracked.pid) else {
+            self.log_hub(&format!(
+                "Refusing to stop client pid {pid}: process identity could not be verified"
+            ));
+            self.clients.insert(index, tracked);
+            return CommandOutcome::Ignored;
+        };
+        if !exe_paths_match(&live.exe_path, &tracked.exe_path) {
+            self.log_hub(&format!(
+                "Refusing to stop client pid {pid}: live executable does not match the tracked client"
+            ));
+            self.clients.insert(index, tracked);
+            return CommandOutcome::Ignored;
+        }
+        self.backend.kill_tree(tracked.pid);
+        self.last_client_live = self.clients.len();
+        self.log_hub(&format!("Stopped client pid {pid}"));
+        CommandOutcome::Accepted
     }
 
     fn request_stop_clients(&mut self) -> CommandOutcome {
