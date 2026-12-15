@@ -56,8 +56,15 @@ struct DevHubApp {
 
 impl DevHubApp {
     fn new(ctx: &egui::Context) -> Self {
+        let session = LiveHubSession::open();
+        if let Ok(session) = &session {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
+                "PURGATORY Developer Hub — {}",
+                session.identity().display()
+            )));
+        }
         Self {
-            session: LiveHubSession::open(),
+            session,
             page: HubPage::Dashboard,
             validation_spec: ValidationSpec::smoke(),
             load_spec: LoadSpec::default(),

@@ -31,26 +31,15 @@ impl CodeIdentity {
 }
 
 fn workspace_version(root: &Path) -> String {
-    let Ok(toml) = std::fs::read_to_string(root.join("Cargo.toml")) else {
-        return "0.0.0".to_string();
-    };
-    let Some(idx) = toml.find("[workspace.package]") else {
-        return "0.0.0".to_string();
-    };
-    let rest = &toml[idx..];
-    for line in rest.lines().skip(1) {
-        if line.starts_with('[') {
-            break;
-        }
-        let t = line.trim();
-        if let Some(v) = t.strip_prefix("version") {
-            let v = v.trim().trim_start_matches('=').trim().trim_matches('"');
-            if !v.is_empty() {
-                return v.to_string();
-            }
+    // Prefer the human-facing project VERSION. Cargo package SemVer (often 0.1.0)
+    // is not the Hub/product label (docs/VERSIONING.md).
+    if let Ok(raw) = std::fs::read_to_string(root.join("VERSION")) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
         }
     }
-    "0.0.0".to_string()
+    purgatory_common::version().to_string()
 }
 
 fn phase_token(root: &Path) -> String {

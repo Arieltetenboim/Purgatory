@@ -108,12 +108,24 @@ pub struct HubSession<B: ProcessBackend, H: HealthSource> {
     /// Regenerated on every server start; `None` until the first start.
     dev_admin_token: Option<purgatory_common::DevAdminToken>,
     world: WorldRuntime,
+    /// Last StartServer/StartWorld cargo included the load package; skip mtime-only probe rebuild.
+    probe_co_built_with_server: bool,
+    /// Intentional Stop/Kill All identities ignored by recovery until they disappear.
+    suppressed_recovery: Vec<SuppressedRecovery>,
 }
 
 pub(crate) struct BuildSlot {
     pub pid: u32,
     pub job_id: JobId,
     pub reason: BuildReason,
+    /// Packages requested for this cargo invocation (for joint-build freshness).
+    pub packages: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+struct SuppressedRecovery {
+    pid: u32,
+    start_time_secs: u64,
 }
 
 /// One Hub-tracked local game client process.
@@ -347,6 +359,8 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             database_reset_admin_password: None,
             database_admin_secret: None,
             world,
+            probe_co_built_with_server: false,
+            suppressed_recovery: Vec::new(),
         };
         if let Some(err) = session.database_config_error.clone() {
             session.log_hub(&err);
@@ -496,12 +510,26 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
         } else {
             CheckStatus::Fail
         };
-        let mut build_line = format!("Build:  {}", self.paths.profile.as_str());
+        let freshness = if self.probe_co_built_with_server {
+            "probe freshness verified with last server build"
+        } else if self.build.is_some() {
+            "build in progress"
+        } else {
+            "probe freshness not jointly verified"
+        };
+        let mut build_line = format!(
+            "Build:  {} · project v{} · {}",
+            self.paths.profile.as_str(),
+            self.identity.version,
+            freshness
+        );
         if let Some(b) = &self.build {
             build_line = format!(
-                "Build:  {}  ({})",
+                "Build:  {}  ({}) · project v{} · {}",
                 self.paths.profile.as_str(),
-                b.reason.as_str()
+                b.reason.as_str(),
+                self.identity.version,
+                freshness
             );
         }
         self.prune_clients();
@@ -843,7 +871,9 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
                 {
                     self.set_state(ServerState::Stopping, None);
                     if let Some(t) = &self.tracked {
-                        self.backend.kill_tree(t.pid);
+                        let pid = t.pid;
+                        self.remember_intentional_stop(pid);
+                        self.backend.kill_tree(pid);
                     }
                     return CommandOutcome::Accepted;
                 }
@@ -861,13 +891,16 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
         if self.server_alive() {
             self.set_state(ServerState::Stopping, None);
             if let Some(t) = &self.tracked {
-                self.backend.kill_tree(t.pid);
+                let pid = t.pid;
+                self.remember_intentional_stop(pid);
+                self.backend.kill_tree(pid);
             }
             return CommandOutcome::Accepted;
         }
         let discovered = self.workspace_game_servers();
         let killed = discovered.len();
         for d in discovered {
+            self.remember_intentional_stop(d.pid);
             self.backend.kill_tree(d.pid);
         }
         if killed == 0 && !was_building {
@@ -1507,9 +1540,11 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             return CommandOutcome::Accepted;
         }
         if self.client_exe_locked_or_running() {
-            self.log_hub(
-                "WARNING: client already running; cannot rebuild (exe locked). Stop clients first to pick up a new build. Launching existing exe.",
-            );
+            let exe = self.paths.client_exe();
+            self.log_hub(&format!(
+                "WARNING: client already running; cannot rebuild (exe locked at {}). Stop clients first to pick up a new build. Launching existing exe — not verified as the current workspace commit.",
+                exe.display()
+            ));
             self.drain_client_queue_inner(now, true);
             return CommandOutcome::Accepted;
         }
@@ -2034,10 +2069,12 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
         let servers = self.workspace_game_servers();
         let server_n = servers.len();
         for d in servers {
+            self.remember_intentional_stop(d.pid);
             self.backend.kill_tree(d.pid);
         }
         self.dev_admin_token = None;
         if let Some(t) = self.tracked.take() {
+            self.remember_intentional_stop(t.pid);
             self.backend.kill_tree(t.pid);
         }
         let mut client_n = 0usize;
@@ -2665,6 +2702,7 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
                     pid,
                     job_id,
                     reason,
+                    packages: packages.iter().map(|p| (*p).to_string()).collect(),
                 });
                 self.log_hub(&format!(
                     "Building {} ({}) reason={}",
@@ -2718,6 +2756,12 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
         if !probe.is_file() {
             return true;
         }
+        // Joint StartServer/StartWorld already built load with the server. Cargo may
+        // write the server exe after the probe in the same invocation; that mtime
+        // ordering alone must not force a second probe-only rebuild.
+        if self.probe_co_built_with_server {
+            return false;
+        }
         let Ok(probe_mtime) = std::fs::metadata(&probe).and_then(|m| m.modified()) else {
             return false;
         };
@@ -2730,7 +2774,8 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
 
     fn ensure_probe_binary(&mut self, now: Instant) -> bool {
         let probe = self.load_exe_for_probe();
-        let needs = !probe.is_file() || self.probe_binary_stale_vs_server();
+        let missing = !probe.is_file();
+        let needs = missing || self.probe_binary_stale_vs_server();
         if !needs {
             return true;
         }
@@ -2744,6 +2789,9 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
         let id = self.job_id().unwrap_or_else(|| self.alloc_job());
         if !self.validation_is_active() && !self.load_is_active() {
             self.set_running(id, JobOp::Build);
+        }
+        if missing {
+            self.probe_co_built_with_server = false;
         }
         if self.probe_binary_stale_vs_server() && probe.is_file() {
             self.log_hub(&format!(
@@ -2908,6 +2956,7 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
         let pid = build.pid;
         let job_id = build.job_id;
         let reason = build.reason;
+        let packages = build.packages.clone();
         let Some(code) = self.backend.try_wait(pid) else {
             return;
         };
@@ -2979,6 +3028,15 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             return;
         }
         self.log_hub("Build OK");
+        let included_load = packages.iter().any(|p| p == LOAD_PACKAGE);
+        let included_server = packages.iter().any(|p| p == SERVER_PACKAGE);
+        if included_load && included_server {
+            self.probe_co_built_with_server = true;
+        } else if reason == BuildReason::ProbePrep && included_load {
+            self.probe_co_built_with_server = true;
+        } else if included_server && !included_load {
+            self.probe_co_built_with_server = false;
+        }
         match reason {
             BuildReason::StartServer => self.start_server_process(now),
             BuildReason::ProbePrep => {}
@@ -3246,11 +3304,56 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
         self.recovery_scan(now);
     }
 
+    fn remember_intentional_stop(&mut self, pid: u32) {
+        let start_time_secs = self
+            .backend
+            .process_identity(pid)
+            .map(|id| id.start_time_secs)
+            .unwrap_or(0);
+        self.suppressed_recovery
+            .retain(|entry| entry.pid != pid);
+        self.suppressed_recovery.push(SuppressedRecovery {
+            pid,
+            start_time_secs,
+        });
+    }
+
+    fn prune_suppressed_recovery(&mut self) {
+        let live: Vec<(u32, u64)> = self
+            .suppressed_recovery
+            .iter()
+            .filter_map(|entry| {
+                let identity = self.backend.process_identity(entry.pid)?;
+                if entry.start_time_secs != 0
+                    && identity.start_time_secs != 0
+                    && entry.start_time_secs != identity.start_time_secs
+                {
+                    return None;
+                }
+                Some((entry.pid, entry.start_time_secs))
+            })
+            .collect();
+        self.suppressed_recovery = live
+            .into_iter()
+            .map(|(pid, start_time_secs)| SuppressedRecovery {
+                pid,
+                start_time_secs,
+            })
+            .collect();
+    }
+
+    fn is_suppressed_recovery(&mut self, pid: u32) -> bool {
+        self.prune_suppressed_recovery();
+        self.suppressed_recovery.iter().any(|entry| entry.pid == pid)
+    }
+
     fn startup_recovery(&mut self, now: Instant) {
         if self.phase78_gate_owns_ladder() || self.world.prefers_multi() {
             return;
         }
+        self.prune_suppressed_recovery();
         let mut servers = self.workspace_game_servers();
+        servers.retain(|server| !self.is_suppressed_recovery(server.pid));
         if servers.len() > 1 {
             let keep = servers.remove(0);
             for extra in servers {
@@ -3258,6 +3361,7 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
                     "Stopping extra workspace server pid {}",
                     extra.pid
                 ));
+                self.remember_intentional_stop(extra.pid);
                 self.backend.kill_tree(extra.pid);
             }
             servers = vec![keep];
@@ -3283,7 +3387,12 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
         if self.server_alive() {
             return;
         }
-        let servers = self.workspace_game_servers();
+        self.prune_suppressed_recovery();
+        let servers: Vec<_> = self
+            .workspace_game_servers()
+            .into_iter()
+            .filter(|server| !self.is_suppressed_recovery(server.pid))
+            .collect();
         if servers.len() == 1 {
             self.adopt_server(servers[0].clone(), now);
         }
@@ -3685,6 +3794,7 @@ PURGATORY_DATABASE_ADMIN_USER=postgres
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("target").join("debug")).unwrap();
         fs::write(dir.join("PHASE"), "6G\n").unwrap();
+        fs::write(dir.join("VERSION"), "13.1.0\n").unwrap();
         fs::write(
             dir.join("Cargo.toml"),
             "[workspace.package]\nversion = \"0.1.0\"\n",
@@ -5654,6 +5764,105 @@ PURGATORY_DATABASE_ADMIN_USER=postgres
                 .is_some_and(|b| b.reason == BuildReason::ProbePrep),
             "expected ProbePrep for stale load"
         );
+    }
+
+    #[test]
+    fn joint_server_load_build_skips_mtime_only_probe_rebuild() {
+        let paths = test_root("joint-probe-fresh");
+        let server = paths.server_exe();
+        let load = paths.load_exe();
+        let old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let new = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(200);
+        let _ = filetime_set(&load, old);
+        let _ = filetime_set(&server, new);
+
+        let mut backend = FakeProcessBackend::new();
+        backend.hold_cargo = true;
+        let now = Instant::now();
+        let mut session = HubSession::new(
+            paths,
+            backend,
+            FakeHealthSource::none(),
+            Some(PathBuf::from("cargo")),
+            now,
+        )
+        .unwrap();
+        session.command(HubCommand::Start, now);
+        session.backend.hold_cargo = false;
+        session.backend.cargo_exit = 0;
+        if let Some(pid) = session.build.as_ref().map(|b| b.pid)
+            && let Some(p) = session.backend.alive.get_mut(&pid)
+        {
+            p.pending_exit = Some(0);
+        }
+        session.run_lifecycle(now + LIFECYCLE_FAST);
+        assert!(session.probe_co_built_with_server);
+        assert!(
+            session
+                .build
+                .as_ref()
+                .map(|b| b.reason)
+                != Some(BuildReason::ProbePrep),
+            "joint build must not rebuild probe only for mtime ordering"
+        );
+        assert!(!session.probe_binary_stale_vs_server());
+    }
+
+    #[test]
+    fn intentional_stop_suppresses_immediate_recovery_adopt() {
+        let mut backend = FakeProcessBackend::new();
+        backend.alive.insert(
+            44,
+            crate::backend::FakeProc {
+                kind: crate::backend::FakeKind::Server,
+                pending_exit: None,
+                identity: Some(crate::backend::ProcessIdentity {
+                    exe_path: PathBuf::from("target/debug/purgatory-server.exe"),
+                    start_time_secs: 9,
+                }),
+            },
+        );
+        backend.discovered = vec![DiscoveredProcess {
+            pid: 44,
+            exe_path: PathBuf::from("target/debug/purgatory-server.exe"),
+            args: Vec::new(),
+        }];
+        let (mut session, now) = harness("stop-suppress", backend, FakeHealthSource::none());
+        assert_eq!(session.state, ServerState::Starting);
+        session.command(HubCommand::Stop, now);
+        // Still discoverable after kill (Windows exit lag). Recovery must not re-adopt.
+        session.backend.discovered = vec![DiscoveredProcess {
+            pid: 44,
+            exe_path: PathBuf::from("target/debug/purgatory-server.exe"),
+            args: Vec::new(),
+        }];
+        session.backend.alive.insert(
+            44,
+            crate::backend::FakeProc {
+                kind: crate::backend::FakeKind::Server,
+                pending_exit: None,
+                identity: Some(crate::backend::ProcessIdentity {
+                    exe_path: PathBuf::from("target/debug/purgatory-server.exe"),
+                    start_time_secs: 9,
+                }),
+            },
+        );
+        session.state = ServerState::Stopped;
+        session.tracked = None;
+        session.recovery_scan(now + RECOVERY_INTERVAL + Duration::from_millis(1));
+        assert!(session.tracked.is_none(), "suppressed identity must not adopt");
+        session.backend.alive.remove(&44);
+        session.backend.discovered.clear();
+        session.prune_suppressed_recovery();
+        assert!(session.suppressed_recovery.is_empty());
+    }
+
+    #[test]
+    fn hub_identity_uses_project_version_not_cargo_package() {
+        let paths = test_root("identity-version");
+        let identity = CodeIdentity::load(&paths);
+        assert_eq!(identity.version, "13.1.0");
+        assert!(!identity.display().contains("0.1.0"));
     }
 
     fn filetime_set(path: &std::path::Path, t: std::time::SystemTime) -> std::io::Result<()> {
