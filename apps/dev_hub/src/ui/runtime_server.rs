@@ -99,7 +99,7 @@ fn world_overview(ui: &mut egui::Ui, snap: &HubSnapshot) -> Option<HubCommand> {
     let capacity_total = snap.world_capacity.saturating_mul(snap.world_channels);
 
     let _ = hub_card(ui, "▣", "World Overview", |ui| {
-        table_row(ui, 10.0, &[1.35, 0.55], |row| {
+        table_row(ui, 10.0, &[1.15, 0.85], |row| {
             row.cell(|ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
@@ -157,20 +157,26 @@ fn world_actions(ui: &mut egui::Ui, snap: &HubSnapshot, cmd: &mut Option<HubComm
             }
         }
         ServerState::Ready | ServerState::Degraded => {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                if fill_button(ui, snap.can_restart, btn_ghost("Restart World"))
-                    .on_hover_text("Stop the world gracefully, then start it again.")
-                    .clicked()
-                {
-                    *cmd = Some(HubCommand::Restart);
-                }
-                if fill_button(ui, snap.can_stop, btn_destructive("Stop World"))
-                    .on_hover_text("Graceful world shutdown. Ready channels are not force-killed.")
-                    .clicked()
-                {
-                    *cmd = Some(HubCommand::Stop);
-                }
+            // Bound each action to its own column so Stop World cannot clip.
+            table_row(ui, 6.0, &[1.0, 1.0], |row| {
+                row.cell(|ui| {
+                    if fill_button(ui, snap.can_restart, btn_ghost("Restart World"))
+                        .on_hover_text("Stop the world gracefully, then start it again.")
+                        .clicked()
+                    {
+                        *cmd = Some(HubCommand::Restart);
+                    }
+                });
+                row.cell(|ui| {
+                    if fill_button(ui, snap.can_stop, btn_destructive("Stop World"))
+                        .on_hover_text(
+                            "Graceful world shutdown. Ready channels are not force-killed.",
+                        )
+                        .clicked()
+                    {
+                        *cmd = Some(HubCommand::Stop);
+                    }
+                });
             });
         }
         _ => {
@@ -476,68 +482,93 @@ fn service_table(
     cmd: &mut Option<HubCommand>,
     show_population: bool,
 ) {
-    let widths = if show_population {
-        [1.15, 0.7, 0.55, 0.7, 0.85, 0.85]
+    let weights: &[f32] = if show_population {
+        &[1.2, 0.75, 0.95, 0.7, 0.85, 0.9]
     } else {
-        [1.15, 0.7, 0.55, 0.55, 0.01, 0.85]
+        &[1.2, 0.75, 0.95, 0.55, 0.9]
     };
     egui::ScrollArea::vertical()
         .id_salt(id)
         .max_height(if show_population { 280.0 } else { 140.0 })
         .show(ui, |ui| {
-            egui::Grid::new(id)
-                .num_columns(if show_population { 6 } else { 5 })
-                .spacing([10.0, 8.0])
-                .min_col_width(56.0)
-                .show(ui, |ui| {
-                    header_cell(ui, "Service");
-                    header_cell(ui, "Status");
-                    header_cell(ui, "Endpoint");
-                    if show_population {
-                        header_cell(ui, "Population");
-                        header_cell(ui, "Utilization");
-                    } else {
-                        header_cell(ui, "PID");
-                    }
-                    header_cell(ui, "Actions");
-                    ui.end_row();
-
-                    for svc in services {
-                        ui.label(
-                            egui::RichText::new(&svc.label)
-                                .strong()
-                                .extra_letter_spacing(0.2),
+            ui.set_width(ui.available_width());
+            table_row(ui, 8.0, weights, |row| {
+                row.cell(|ui| header_cell(ui, "Service"));
+                row.cell(|ui| header_cell(ui, "Status"));
+                row.cell(|ui| header_cell(ui, "Endpoint"));
+                if show_population {
+                    row.cell(|ui| header_cell(ui, "Population"));
+                    row.cell(|ui| header_cell(ui, "Utilization"));
+                } else {
+                    row.cell(|ui| header_cell(ui, "PID"));
+                }
+                row.cell(|ui| header_cell(ui, "Actions"));
+            });
+            ui.add_space(4.0);
+            for svc in services {
+                table_row(ui, 8.0, weights, |row| {
+                    row.cell(|ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&svc.label)
+                                    .strong()
+                                    .extra_letter_spacing(0.2),
+                            )
+                            .truncate(),
                         );
+                    });
+                    row.cell(|ui| {
                         status_badge(ui, svc.state.as_str(), theme::state_color(svc.state));
-                        ui.label(egui::RichText::new(&svc.endpoint).monospace());
-                        if show_population {
-                            match svc.population {
-                                Some((players, capacity)) => {
-                                    ui.label(format!("{players} / {capacity}"));
-                                    utilization_bar(ui, players, capacity);
-                                }
-                                None => {
-                                    ui.label("—");
-                                    ui.label(egui::RichText::new("unknown").color(theme::muted()));
-                                }
+                    });
+                    row.cell(|ui| {
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(&svc.endpoint).monospace())
+                                .truncate(),
+                        );
+                    });
+                    if show_population {
+                        match svc.population {
+                            Some((players, capacity)) => {
+                                row.cell(|ui| {
+                                    ui.add(
+                                        egui::Label::new(format!("{players} / {capacity}"))
+                                            .truncate(),
+                                    );
+                                });
+                                row.cell(|ui| utilization_bar(ui, players, capacity));
                             }
-                        } else {
+                            None => {
+                                row.cell(|ui| {
+                                    ui.label("—");
+                                });
+                                row.cell(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("unknown").color(theme::muted()),
+                                    );
+                                });
+                            }
+                        }
+                    } else {
+                        row.cell(|ui| {
                             ui.label(
                                 svc.pid
                                     .map(|pid| pid.to_string())
                                     .unwrap_or_else(|| "—".into()),
                             );
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        });
+                    }
+                    row.cell(|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
                             if svc.can_restart && ui.small_button("Restart").clicked() {
                                 *cmd = Some(HubCommand::RestartWorldService { key: svc.key });
                             }
                             if !svc.detail.is_empty() && ui.small_button("Clear").clicked() {
-                                *cmd =
-                                    Some(HubCommand::ClearWorldServiceDiagnostic { key: svc.key });
+                                *cmd = Some(HubCommand::ClearWorldServiceDiagnostic {
+                                    key: svc.key,
+                                });
                             }
                             if let Some(pid) = svc.pid {
-                                let _ = widths;
                                 ui.label(
                                     egui::RichText::new(format!("pid {pid}"))
                                         .small()
@@ -545,24 +576,23 @@ fn service_table(
                                 );
                             }
                         });
-                        ui.end_row();
-                        if !svc.detail.is_empty() {
-                            ui.colored_label(
-                                theme::muted(),
-                                egui::RichText::new(&svc.detail).small(),
-                            );
-                            for _ in 0..(if show_population { 5 } else { 4 }) {
-                                ui.label("");
-                            }
-                            ui.end_row();
-                        }
-                    }
+                    });
                 });
+                if !svc.detail.is_empty() {
+                    ui.colored_label(
+                        theme::muted(),
+                        egui::RichText::new(&svc.detail).small(),
+                    );
+                    ui.add_space(2.0);
+                }
+            }
         });
 }
 
 fn header_cell(ui: &mut egui::Ui, title: &str) {
-    ui.label(egui::RichText::new(title).strong().color(theme::muted()));
+    ui.add(
+        egui::Label::new(egui::RichText::new(title).strong().color(theme::muted())).truncate(),
+    );
 }
 
 fn utilization_bar(ui: &mut egui::Ui, players: u32, capacity: u32) {
@@ -575,10 +605,12 @@ fn utilization_bar(ui: &mut egui::Ui, players: u32, capacity: u32) {
         theme::destructive()
     } else if fraction >= 0.8 {
         theme::warning()
+    } else if fraction >= 0.5 {
+        theme::warning()
     } else {
         theme::success()
     };
-    let desired = egui::vec2(ui.available_width().clamp(48.0, 120.0), 10.0);
+    let desired = egui::vec2(ui.available_width().max(24.0), 10.0);
     let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
     ui.painter()
         .rect_filled(rect, 2.0, theme::panel().gamma_multiply(0.85));

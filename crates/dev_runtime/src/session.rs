@@ -670,9 +670,8 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             clients: self
                 .clients
                 .iter()
-                .enumerate()
-                .map(|(index, tracked)| HubClientView {
-                    index: u32::try_from(index + 1).unwrap_or(u32::MAX),
+                .map(|tracked| HubClientView {
+                    index: tracked.slot,
                     pid: tracked.pid,
                     origin: tracked.origin,
                     exe_path: tracked.exe_path.display().to_string(),
@@ -1674,6 +1673,7 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
                     pid,
                     origin: ProcessOrigin::Spawned,
                     exe_path: exe.clone(),
+                    slot: n,
                 });
                 self.last_client_live = self.clients.len();
                 self.log_hub(&format!("Opening client {n} EXE={}", exe.display()));
@@ -1749,12 +1749,14 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
                 continue;
             }
             self.client_serial = self.client_serial.saturating_add(1);
+            let slot = self.client_serial;
             self.clients.push(TrackedProcess {
                 pid: d.pid,
                 origin: ProcessOrigin::Adopted,
                 exe_path: d.exe_path.clone(),
+                slot,
             });
-            self.log_hub(&format!("Adopted client pid {}", d.pid));
+            self.log_hub(&format!("Adopted client {slot} pid {}", d.pid));
         }
         self.last_client_live = self.clients.len();
     }
@@ -2852,6 +2854,7 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
                     pid,
                     origin: ProcessOrigin::Spawned,
                     exe_path: exe.clone(),
+                    slot: 0,
                 });
                 self.seen_alive = true;
                 self.connection = CheckStatus::Unknown;
@@ -3405,6 +3408,7 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             pid: found.pid,
             origin: ProcessOrigin::Adopted,
             exe_path: found.exe_path.clone(),
+            slot: 0,
         });
         // Do not set seen_alive here. A scan hit can vanish or be a reused PID
         // before the first lifecycle tick; that is Stopped, not unexpected exit.

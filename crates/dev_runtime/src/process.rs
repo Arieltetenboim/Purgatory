@@ -37,6 +37,8 @@ pub struct TrackedProcess {
     pub pid: u32,
     pub origin: ProcessOrigin,
     pub exe_path: PathBuf,
+    /// Stable Hub client label (`Client N`). Zero when unused (server/tracked).
+    pub slot: u32,
 }
 
 impl ProcessOrigin {

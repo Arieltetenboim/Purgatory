@@ -3,7 +3,7 @@ use purgatory_dev_runtime::{HubCommand, HubSnapshot, ServerState, WorldTopology}
 
 use crate::theme;
 use crate::ui::layout::{
-    self, btn_destructive, btn_ghost, btn_primary, fill_button, hub_card, metric_flow, status_badge,
+    self, btn_destructive, btn_ghost, btn_primary, hub_card, metric_flow, status_badge, table_row,
 };
 use crate::ui::log_console;
 
@@ -86,28 +86,29 @@ fn clients_overview(ui: &mut egui::Ui, snap: &HubSnapshot) -> Option<HubCommand>
 fn launch_controls(ui: &mut egui::Ui, snap: &HubSnapshot) -> Option<HubCommand> {
     let mut cmd = None;
     let _ = hub_card(ui, "▶", "Launch Controls", |ui| {
+        // Compact fixed-width actions — do not let fill_button stretch full row.
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            if fill_button(ui, snap.can_request_clients, btn_primary("+1"))
+            if compact_action(ui, snap.can_request_clients, btn_primary("+1"), 56.0)
                 .on_hover_text("Queue one native game client (F6).")
                 .clicked()
             {
                 cmd = Some(HubCommand::RequestClients { count: 1 });
             }
-            if fill_button(ui, snap.can_request_clients, btn_ghost("+2"))
+            if compact_action(ui, snap.can_request_clients, btn_ghost("+2"), 56.0)
                 .on_hover_text("Queue two staggered clients.")
                 .clicked()
             {
                 cmd = Some(HubCommand::RequestClients { count: 2 });
             }
-            if fill_button(ui, snap.can_request_clients, btn_ghost("+3"))
+            if compact_action(ui, snap.can_request_clients, btn_ghost("+3"), 56.0)
                 .on_hover_text("Queue three staggered clients.")
                 .clicked()
             {
                 cmd = Some(HubCommand::RequestClients { count: 3 });
             }
             ui.separator();
-            if fill_button(ui, snap.can_stop_clients, btn_destructive("Stop All"))
+            if compact_action(ui, snap.can_stop_clients, btn_destructive("Stop All"), 96.0)
                 .on_hover_text("Stop all tracked clients and clear the launch queue.")
                 .clicked()
             {
@@ -123,6 +124,19 @@ fn launch_controls(ui: &mut egui::Ui, snap: &HubSnapshot) -> Option<HubCommand> 
     cmd
 }
 
+fn compact_action(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    button: egui::Button<'_>,
+    width: f32,
+) -> egui::Response {
+    let height = theme::BTN_MIN_H.max(30.0);
+    ui.add_enabled(
+        enabled,
+        button.min_size(egui::vec2(width, height)),
+    )
+}
+
 fn active_clients(ui: &mut egui::Ui, snap: &HubSnapshot) -> Option<HubCommand> {
     let mut cmd = None;
     let _ = hub_card(ui, "☰", "Active Clients", |ui| {
@@ -130,51 +144,84 @@ fn active_clients(ui: &mut egui::Ui, snap: &HubSnapshot) -> Option<HubCommand> {
             ui.colored_label(theme::muted(), "No tracked local client processes.");
             return;
         }
+        let weights = &[1.0, 0.55, 0.7, 0.7, 0.7];
         egui::ScrollArea::vertical()
             .id_salt("active_clients")
             .max_height(260.0)
             .show(ui, |ui| {
-                egui::Grid::new("active_clients_grid")
-                    .num_columns(5)
-                    .spacing([10.0, 8.0])
-                    .show(ui, |ui| {
-                        for title in ["Client", "PID", "Process", "Origin", "Actions"] {
-                            ui.label(egui::RichText::new(title).strong().color(theme::muted()));
-                        }
-                        ui.end_row();
-                        for client in &snap.clients {
-                            ui.label(
-                                egui::RichText::new(format!("Client {}", client.index)).strong(),
+                ui.set_width(ui.available_width());
+                table_row(ui, 8.0, weights, |row| {
+                    row.cell(|ui| header(ui, "Client"));
+                    row.cell(|ui| header(ui, "PID"));
+                    row.cell(|ui| header(ui, "State"));
+                    row.cell(|ui| header(ui, "Origin"));
+                    row.cell(|ui| header(ui, "Actions"));
+                });
+                ui.add_space(4.0);
+                for client in &snap.clients {
+                    table_row(ui, 8.0, weights, |row| {
+                        row.cell(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(format!("Client {}", client.index)).strong(),
+                                )
+                                .truncate(),
                             );
-                            ui.label(egui::RichText::new(client.pid.to_string()).monospace());
+                        });
+                        row.cell(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(client.pid.to_string()).monospace(),
+                                )
+                                .truncate(),
+                            );
+                        });
+                        row.cell(|ui| {
                             status_badge(ui, "Running", theme::success());
-                            ui.label(client.origin.as_str());
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui
-                                        .small_button("Stop")
-                                        .on_hover_text("Stop only this tracked client.")
-                                        .clicked()
-                                    {
-                                        cmd = Some(HubCommand::StopClient { pid: client.pid });
-                                    }
-                                },
-                            );
-                            ui.end_row();
-                            ui.label(
-                                egui::RichText::new(&client.exe_path)
-                                    .small()
-                                    .color(theme::muted()),
-                            );
-                            ui.label("");
-                            ui.label("");
-                            ui.label("");
-                            ui.label("");
-                            ui.end_row();
-                        }
+                        });
+                        row.cell(|ui| {
+                            ui.add(egui::Label::new(client.origin.as_str()).truncate());
+                        });
+                        row.cell(|ui| {
+                            if ui
+                                .small_button("Stop")
+                                .on_hover_text("Stop only this tracked client.")
+                                .clicked()
+                            {
+                                cmd = Some(HubCommand::StopClient { pid: client.pid });
+                            }
+                        });
                     });
+                    table_row(ui, 8.0, &[1.0], |row| {
+                        row.cell(|ui| {
+                            ellipsized_path(ui, &client.exe_path);
+                        });
+                    });
+                    ui.add_space(4.0);
+                }
             });
     });
     cmd
+}
+
+fn header(ui: &mut egui::Ui, title: &str) {
+    ui.add(
+        egui::Label::new(egui::RichText::new(title).strong().color(theme::muted())).truncate(),
+    );
+}
+
+fn ellipsized_path(ui: &mut egui::Ui, path: &str) {
+    let response = ui
+        .add(
+            egui::Label::new(egui::RichText::new(path).small().color(theme::muted()).monospace())
+                .truncate()
+                .sense(egui::Sense::click()),
+        )
+        .on_hover_text(path);
+    if response.clicked() {
+        ui.ctx().copy_text(path.to_string());
+    }
+    if response.secondary_clicked() {
+        ui.ctx().copy_text(path.to_string());
+    }
 }
