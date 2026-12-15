@@ -1365,6 +1365,25 @@
     }
 
     #[test]
+    fn red_bandana_item_icon_loads_from_graphic_items_png() {
+        let registry = inventory_registry();
+        let item_icons = placeholder_item_icons(&registry);
+        let bandana = purgatory_common::ITEM_DEBUG_BANDANA_RED;
+        let sword = purgatory_common::ITEM_PRACTICE_SWORD;
+        let bandana_icon = item_icons.resolve(bandana);
+        let sword_icon = item_icons.resolve(sword);
+        assert_ne!(
+            bandana_icon.texture, item_icons.fallback.texture,
+            "red bandana must resolve Graphic/items/item.red_bandana.png, not the placeholder"
+        );
+        assert_eq!(bandana_icon.dimensions_px, [32, 32]);
+        assert_ne!(
+            bandana_icon.texture, sword_icon.texture,
+            "bandana and practice sword must use distinct icon textures"
+        );
+    }
+
+    #[test]
     fn currency_display_formats_runtime_gold_and_silver_values() {
         let texts = UiCurrencyDisplay {
             gold: 12,
