@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::backend::{ProcessBackend, ProcessIdentity, SpawnSpec};
 use crate::config::{
-    AUTH_PACKAGE, DIRECTOR_PACKAGE, LISTEN_HOST, LISTEN_PORT, LOAD_PACKAGE, READY_TIMEOUT,
-    SERVER_PACKAGE,
+    AUTH_PACKAGE, DIRECTOR_PACKAGE, LISTEN_HOST, LISTEN_PORT, LOAD_PACKAGE, LOBBY_PACKAGE,
+    READY_TIMEOUT, SERVER_PACKAGE,
 };
 use crate::health::poll_metrics_at;
 use crate::log_buffer::IncomingLog;
@@ -24,6 +24,8 @@ use crate::process::{ProcessLifetime, ServerState};
 pub const DIRECTOR_PORT: u16 = 7790;
 /// Account service listen port (`apps/auth` `DEFAULT_BIND`).
 pub const AUTH_PORT: u16 = 7780;
+/// Lobby listen port (`apps/lobby` `DEFAULT_BIND`).
+pub const LOBBY_PORT: u16 = 7770;
 const CHANNEL_STRIDE: u16 = 10;
 const MIN_CHANNELS: u32 = 2;
 const MAX_CHANNELS: u32 = 9;
@@ -88,6 +90,7 @@ impl WorldLaunchConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorldServiceKey {
     Director,
+    Lobby,
     Channel(u32),
     Auth,
 }
@@ -97,6 +100,7 @@ impl WorldServiceKey {
     pub fn label(self) -> String {
         match self {
             Self::Director => "World Director".to_string(),
+            Self::Lobby => "Lobby".to_string(),
             Self::Channel(id) => format!("Channel {id}"),
             Self::Auth => "Auth".to_string(),
         }
@@ -110,9 +114,12 @@ pub struct WorldServiceView {
     pub state: ServerState,
     pub endpoint: String,
     pub population: Option<(u32, u32)>,
+    /// Frontend sessions. Never a gameplay population.
+    pub session_count: Option<u32>,
     pub pid: Option<u32>,
     pub detail: String,
     pub can_restart: bool,
+    pub can_stop: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -129,6 +136,7 @@ pub(crate) struct WorldLaunchContext {
     pub log_dir: PathBuf,
     pub server_exe: PathBuf,
     pub director_exe: PathBuf,
+    pub lobby_exe: PathBuf,
     pub auth_exe: PathBuf,
     pub env: Vec<(String, String)>,
     pub auth_configured: bool,
@@ -155,6 +163,7 @@ enum BootStep {
     Secrets,
     Director,
     WaitDirector { since: Instant },
+    Lobby,
     Channels,
     Auth,
     Done,
@@ -169,6 +178,7 @@ struct Svc {
     identity: Option<ProcessIdentity>,
     state: ServerState,
     population: Option<(u32, u32)>,
+    session_count: Option<u32>,
     detail: String,
     became_ready: bool,
     shutdown_requested: bool,
@@ -194,6 +204,7 @@ pub struct WorldRuntime {
     restart_after_stop: bool,
     pending_start: bool,
     restart_channel: Option<u32>,
+    restart_lobby: bool,
     launch_aborted: bool,
     skip_port_check: bool,
     pub(crate) suppress_auth: bool,
@@ -203,6 +214,8 @@ pub struct WorldRuntime {
     next_list_at: Option<Instant>,
     next_metrics_at: Option<Instant>,
     metrics_channels: Vec<u32>,
+    lobby_ready: bool,
+    lobby_sessions: Option<u32>,
     config_warning: Option<String>,
     /// Bumped on start/stop/abandon/channel restart so stale probes are ignored.
     status_generation: u64,
@@ -217,6 +230,8 @@ struct StatusSnapshot {
     at: Instant,
     list: Option<Result<Vec<ListedChannel>, String>>,
     metrics_channels: Vec<u32>,
+    lobby_ready: bool,
+    lobby_sessions: Option<u32>,
 }
 
 impl Default for WorldRuntime {
@@ -264,6 +279,7 @@ impl WorldRuntime {
             restart_after_stop: false,
             pending_start: false,
             restart_channel: None,
+            restart_lobby: false,
             launch_aborted: false,
             skip_port_check: false,
             suppress_auth: false,
@@ -273,6 +289,8 @@ impl WorldRuntime {
             next_list_at: None,
             next_metrics_at: None,
             metrics_channels: Vec::new(),
+            lobby_ready: false,
+            lobby_sessions: None,
             config_warning: warning,
             status_generation: 0,
             status_slot: None,
@@ -313,10 +331,14 @@ impl WorldRuntime {
             at,
             list: Some(list),
             metrics_channels: metrics,
+            lobby_ready: false,
+            lobby_sessions: None,
         })));
         // Keep the stop flag clear so ensure_status_worker treats this slot as live
         // and does not replace the intentionally stale snapshot under test.
-        self.status_stop = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        self.status_stop = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+            false,
+        )));
     }
 
     #[must_use]
@@ -363,7 +385,12 @@ impl WorldRuntime {
     }
 
     pub(crate) fn packages(&self, ctx: &WorldLaunchContext) -> Vec<&'static str> {
-        let mut packages = vec![SERVER_PACKAGE, DIRECTOR_PACKAGE, LOAD_PACKAGE];
+        let mut packages = vec![
+            SERVER_PACKAGE,
+            DIRECTOR_PACKAGE,
+            LOBBY_PACKAGE,
+            LOAD_PACKAGE,
+        ];
         if self.wants_auth(ctx) {
             packages.push(AUTH_PACKAGE);
         }
@@ -417,6 +444,7 @@ impl WorldRuntime {
 
     pub(crate) fn begin_stop(&mut self, now: Instant, restart: bool) {
         self.restart_channel = None;
+        self.restart_lobby = false;
         self.infra_stop_armed = false;
         if restart {
             self.restart_after_stop = true;
@@ -468,6 +496,45 @@ impl WorldRuntime {
         Ok(())
     }
 
+    pub(crate) fn request_lobby_restart(&mut self) -> Result<(), String> {
+        self.request_lobby_cycle(true)
+    }
+
+    pub(crate) fn request_lobby_stop(&mut self) -> Result<(), String> {
+        self.request_lobby_cycle(false)
+    }
+
+    fn request_lobby_cycle(&mut self, restart: bool) -> Result<(), String> {
+        if !matches!(self.phase, Phase::Up) {
+            return Err("Change the Lobby only while the world is up".into());
+        }
+        let Some(index) = self
+            .services
+            .iter()
+            .position(|svc| svc.key == WorldServiceKey::Lobby)
+        else {
+            return Err("Lobby is not part of this world".into());
+        };
+        if self.services[index].shutdown_requested && !self.services[index].seen_exit {
+            return Err("Lobby is already stopping".into());
+        }
+        self.bump_status_generation();
+        self.restart_lobby = restart;
+        let svc = &mut self.services[index];
+        if svc.pid.is_some() && !svc.seen_exit {
+            svc.shutdown_requested = true;
+            svc.stop_file_written = false;
+            svc.stop_write_logged = false;
+            svc.next_stop_retry = None;
+            svc.state = ServerState::Stopping;
+            svc.session_count = None;
+        } else if restart {
+            self.restart_lobby = false;
+            return Err("Lobby is not running".into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn clear_detail(&mut self, key: WorldServiceKey) {
         if let Some(svc) = self.services.iter_mut().find(|svc| svc.key == key) {
             svc.detail.clear();
@@ -487,6 +554,7 @@ impl WorldRuntime {
         self.restart_after_stop = false;
         self.pending_start = false;
         self.restart_channel = None;
+        self.restart_lobby = false;
         self.launch_aborted = false;
         self.build_finished = false;
         self.infra_stop_armed = false;
@@ -539,15 +607,24 @@ impl WorldRuntime {
                 state: svc.state,
                 endpoint: svc.port.to_string(),
                 population: svc.population,
+                session_count: svc.session_count,
                 pid: svc.pid,
                 detail: svc.detail.clone(),
                 can_restart: can_restart_world
-                    && matches!(svc.key, WorldServiceKey::Channel(_))
+                    && matches!(
+                        svc.key,
+                        WorldServiceKey::Channel(_) | WorldServiceKey::Lobby
+                    )
                     && !svc.shutdown_requested
                     && matches!(
                         svc.state,
                         ServerState::Ready | ServerState::Degraded | ServerState::Failed
                     ),
+                can_stop: can_restart_world
+                    && matches!(svc.key, WorldServiceKey::Lobby)
+                    && svc.pid.is_some()
+                    && !svc.seen_exit
+                    && !svc.shutdown_requested,
             })
             .collect()
     }
@@ -693,7 +770,7 @@ impl WorldRuntime {
                 BootStep::WaitDirector { since } => {
                     self.refresh_directory(now);
                     if self.cached_list.as_ref().is_some_and(|list| list.is_ok()) {
-                        self.boot = Some(BootStep::Channels);
+                        self.boot = Some(BootStep::Lobby);
                         continue;
                     }
                     if now.saturating_duration_since(since) > Duration::from_secs(15) {
@@ -703,6 +780,20 @@ impl WorldRuntime {
                         );
                     }
                     return;
+                }
+                BootStep::Lobby => {
+                    if let Err(err) = self.spawn_lobby(backend, incoming, ctx) {
+                        self.log(format!("Lobby did not start: {err}"));
+                        if let Some(svc) = self
+                            .services
+                            .iter_mut()
+                            .find(|svc| svc.key == WorldServiceKey::Lobby)
+                        {
+                            svc.state = ServerState::Failed;
+                            svc.detail = err;
+                        }
+                    }
+                    self.boot = Some(BootStep::Channels);
                 }
                 BootStep::Channels => {
                     if let Err(err) = self.spawn_channels(backend, incoming, ctx) {
@@ -857,6 +948,32 @@ impl WorldRuntime {
                 }
             }
         }
+        if self.restart_lobby {
+            let failed = self
+                .services
+                .iter()
+                .any(|svc| svc.key == WorldServiceKey::Lobby && svc.state == ServerState::Failed);
+            let gone = self.services.iter().any(|svc| {
+                svc.key == WorldServiceKey::Lobby && (svc.seen_exit || svc.pid.is_none())
+            });
+            if failed {
+                self.restart_lobby = false;
+                self.log("Lobby did not shut down cleanly");
+            } else if gone {
+                self.restart_lobby = false;
+                if let Err(err) = self.spawn_lobby(backend, incoming, ctx) {
+                    self.log(err.clone());
+                    if let Some(svc) = self
+                        .services
+                        .iter_mut()
+                        .find(|svc| svc.key == WorldServiceKey::Lobby)
+                    {
+                        svc.state = ServerState::Failed;
+                        svc.detail = err;
+                    }
+                }
+            }
+        }
         let required_failed = self
             .services
             .iter()
@@ -898,8 +1015,10 @@ impl WorldRuntime {
             if !self.infra_stop_armed {
                 self.infra_stop_armed = true;
                 for svc in &mut self.services {
-                    if matches!(svc.key, WorldServiceKey::Director | WorldServiceKey::Auth)
-                        && svc.pid.is_some()
+                    if matches!(
+                        svc.key,
+                        WorldServiceKey::Director | WorldServiceKey::Auth | WorldServiceKey::Lobby
+                    ) && svc.pid.is_some()
                         && !svc.seen_exit
                     {
                         svc.shutdown_requested = true;
@@ -966,6 +1085,7 @@ impl WorldRuntime {
         self.services.clear();
         self.boot = None;
         self.restart_channel = None;
+        self.restart_lobby = false;
         self.infra_stop_armed = false;
         if ok {
             let restart = self.restart_after_stop;
@@ -1025,6 +1145,9 @@ impl WorldRuntime {
         }
         if self.wants_auth(ctx) && !tcp_port_free(AUTH_PORT) {
             busy.push(AUTH_PORT);
+        }
+        if !tcp_port_free(LOBBY_PORT) {
+            busy.push(LOBBY_PORT);
         }
         for index in 1..=self.config.channels {
             let game = channel_game_port(index);
@@ -1180,6 +1303,43 @@ impl WorldRuntime {
         self.spawn_into(WorldServiceKey::Auth, spec, backend, incoming, ctx)
     }
 
+    fn spawn_lobby<B: ProcessBackend>(
+        &mut self,
+        backend: &mut B,
+        incoming: &IncomingLog,
+        ctx: &WorldLaunchContext,
+    ) -> Result<(), String> {
+        if !ctx.lobby_exe.is_file() {
+            return Err("lobby executable is missing after the build".into());
+        }
+        let mut env = self.common_env(ctx);
+        env.push((
+            "PURGATORY_LOBBY_BIND".into(),
+            format!("{LISTEN_HOST}:{LOBBY_PORT}"),
+        ));
+        env.push((
+            "PURGATORY_DIRECTOR_URL".into(),
+            format!("http://{LISTEN_HOST}:{DIRECTOR_PORT}"),
+        ));
+        env.push((
+            "PURGATORY_SHUTDOWN_FILE".into(),
+            slash(&shutdown_file(ctx, "lobby")),
+        ));
+        // The public channel list needs no Director service token.
+        env.retain(|(key, _)| key != "PURGATORY_DIRECTOR_SERVICE_TOKEN");
+        let spec = SpawnSpec {
+            program: ctx.lobby_exe.clone(),
+            args: Vec::new(),
+            cwd: ctx.root.clone(),
+            env,
+            env_remove: sensitive_env_remove(),
+            log_name: "lobby",
+            ui_pump: false,
+            lifetime: ProcessLifetime::Detached,
+        };
+        self.spawn_into(WorldServiceKey::Lobby, spec, backend, incoming, ctx)
+    }
+
     fn spawn_into<B: ProcessBackend>(
         &mut self,
         key: WorldServiceKey,
@@ -1211,6 +1371,7 @@ impl WorldRuntime {
             svc.became_ready = false;
             svc.registered = false;
             svc.population = None;
+            svc.session_count = None;
             svc.detail.clear();
             svc.log_offset = 0;
         }
@@ -1340,7 +1501,12 @@ impl WorldRuntime {
     fn arm_requested_stops(&mut self, ctx: &WorldLaunchContext, now: Instant, channels_only: bool) {
         let mut notes = Vec::new();
         for svc in &mut self.services {
-            if channels_only && !matches!(svc.key, WorldServiceKey::Channel(_)) {
+            if channels_only
+                && !matches!(
+                    svc.key,
+                    WorldServiceKey::Channel(_) | WorldServiceKey::Lobby
+                )
+            {
                 continue;
             }
             if !svc.shutdown_requested || svc.stop_file_written || svc.seen_exit {
@@ -1494,9 +1660,13 @@ impl WorldRuntime {
             let age = now.saturating_duration_since(snap.at);
             if age > LIST_INTERVAL * 3 {
                 self.metrics_channels.clear();
+                self.lobby_ready = false;
+                self.lobby_sessions = None;
                 return;
             }
             self.metrics_channels = snap.metrics_channels.clone();
+            self.lobby_ready = snap.lobby_ready;
+            self.lobby_sessions = snap.lobby_sessions;
             self.next_metrics_at = Some(snap.at + LIST_INTERVAL);
             return;
         }
@@ -1587,6 +1757,19 @@ impl WorldRuntime {
                         svc.state = ServerState::Verifying;
                     }
                 }
+                WorldServiceKey::Lobby => {
+                    svc.population = None;
+                    let open = scripted_metrics || self.lobby_ready;
+                    if svc.pid.is_some() && open {
+                        svc.became_ready = true;
+                        svc.state = ServerState::Ready;
+                        svc.session_count = self.lobby_sessions.or(Some(0));
+                        svc.detail.clear();
+                    } else if svc.pid.is_some() {
+                        svc.session_count = None;
+                        svc.state = ServerState::Verifying;
+                    }
+                }
             }
         }
     }
@@ -1671,6 +1854,8 @@ impl WorldRuntime {
             at: Instant::now(),
             list: None,
             metrics_channels: Vec::new(),
+            lobby_ready: false,
+            lobby_sessions: None,
         }));
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.status_slot = Some(std::sync::Arc::clone(&slot));
@@ -1686,6 +1871,7 @@ impl WorldRuntime {
                             metrics.push(*id);
                         }
                     }
+                    let (lobby_ready, lobby_sessions) = fetch_lobby_status(LOBBY_PORT);
                     if let Ok(mut snap) = slot.lock() {
                         if snap.generation != generation {
                             break;
@@ -1693,6 +1879,8 @@ impl WorldRuntime {
                         snap.at = Instant::now();
                         snap.list = list;
                         snap.metrics_channels = metrics;
+                        snap.lobby_ready = lobby_ready;
+                        snap.lobby_sessions = lobby_sessions;
                     } else {
                         break;
                     }
@@ -1787,7 +1975,8 @@ fn stem_matches_role(row: &ManifestRow, exe: &Path) -> bool {
     let stem = stem.to_ascii_lowercase();
     match row.role.as_str() {
         "director" => stem.contains("world-director") || stem.contains("world_director"),
-        "auth" => stem.contains("auth"),
+        "lobby" => stem.contains("lobby"),
+        "auth" => stem.contains("auth") && !stem.contains("lobby"),
         "channel" => stem.contains("server"),
         _ => false,
     }
@@ -1820,9 +2009,11 @@ fn planned_views(config: &WorldLaunchConfig) -> Vec<WorldServiceView> {
             state: ServerState::Stopped,
             endpoint: svc.port.to_string(),
             population: None,
+            session_count: None,
             pid: None,
             detail: String::new(),
             can_restart: false,
+            can_stop: false,
         })
         .collect()
 }
@@ -1836,6 +2027,7 @@ fn planned_services(config: &WorldLaunchConfig, auth: bool) -> Vec<Svc> {
             true,
         ));
     }
+    services.push(Svc::planned(WorldServiceKey::Lobby, LOBBY_PORT, false));
     if auth {
         services.push(Svc::planned(WorldServiceKey::Auth, AUTH_PORT, false));
     }
@@ -1857,6 +2049,7 @@ impl Svc {
             identity: None,
             state: ServerState::Stopped,
             population: None,
+            session_count: None,
             detail: String::new(),
             became_ready: false,
             shutdown_requested: false,
@@ -1883,6 +2076,7 @@ pub fn channel_metrics_port(index: u32) -> u16 {
 fn log_name_of(key: WorldServiceKey) -> &'static str {
     match key {
         WorldServiceKey::Director => "director",
+        WorldServiceKey::Lobby => "lobby",
         WorldServiceKey::Auth => "auth",
         WorldServiceKey::Channel(index) => channel_log_name(index),
     }
@@ -2070,6 +2264,51 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+fn fetch_lobby_status(port: u16) -> (bool, Option<u32>) {
+    use std::io::{Read, Write};
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let mut stream = match TcpStream::connect_timeout(&addr, Duration::from_millis(200)) {
+        Ok(stream) => stream,
+        Err(_) => return (false, None),
+    };
+    stream
+        .set_read_timeout(Some(Duration::from_millis(250)))
+        .ok();
+    stream
+        .set_write_timeout(Some(Duration::from_millis(250)))
+        .ok();
+    let req = format!(
+        "GET /v1/status HTTP/1.1\r\nHost: {LISTEN_HOST}:{port}\r\nConnection: close\r\nAccept: application/json\r\n\r\n"
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return (false, None);
+    }
+    let mut buf = Vec::new();
+    if stream.take(16_384).read_to_end(&mut buf).is_err() {
+        return (false, None);
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let Some(body) = text
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body)
+        .or_else(|| text.split_once("\n\n").map(|(_, body)| body))
+    else {
+        return (true, None);
+    };
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(body.trim()) else {
+        return (true, None);
+    };
+    let sessions = json
+        .get("sessions")
+        .and_then(|value| value.as_u64())
+        .map(|value| value as u32);
+    let ready = json
+        .get("ready")
+        .and_then(|value| value.as_bool())
+        .unwrap_or(true);
+    (ready, sessions)
+}
+
 fn fetch_director_channels(port: u16) -> Result<Vec<ListedChannel>, String> {
     use std::io::{Read, Write};
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
@@ -2165,6 +2404,7 @@ impl ManifestRow {
     ) -> Self {
         let (role, channel) = match key {
             WorldServiceKey::Director => ("director", None),
+            WorldServiceKey::Lobby => ("lobby", None),
             WorldServiceKey::Auth => ("auth", None),
             WorldServiceKey::Channel(id) => ("channel", Some(id)),
         };
@@ -2181,6 +2421,7 @@ impl ManifestRow {
     fn key(&self) -> Option<WorldServiceKey> {
         match self.role.as_str() {
             "director" => Some(WorldServiceKey::Director),
+            "lobby" => Some(WorldServiceKey::Lobby),
             "auth" => Some(WorldServiceKey::Auth),
             "channel" => self.channel.map(WorldServiceKey::Channel),
             _ => None,
@@ -2209,6 +2450,33 @@ mod tests {
         assert_eq!(channel_metrics_port(2), 5012);
         assert_eq!(channel_game_port(3), 5021);
         assert_eq!(DIRECTOR_PORT, 7790);
+        assert_eq!(LOBBY_PORT, 7770);
+    }
+
+    #[test]
+    fn lobby_is_planned_apart_from_gameplay_population() {
+        let world = WorldRuntime::from_config(
+            WorldLaunchConfig {
+                topology: WorldTopology::Multi,
+                channels: 2,
+                capacity: 1,
+            },
+            None,
+        );
+        let views = world.views();
+        let lobby = views
+            .iter()
+            .find(|view| view.key == WorldServiceKey::Lobby)
+            .expect("lobby");
+        assert_eq!(lobby.endpoint, LOBBY_PORT.to_string());
+        assert_eq!(lobby.session_count, None);
+        assert_eq!(lobby.population, None);
+        let channel = views
+            .iter()
+            .find(|view| view.key == WorldServiceKey::Channel(1))
+            .expect("channel 1");
+        assert_eq!(channel.population, None);
+        assert_ne!(lobby.endpoint, channel.endpoint);
     }
 
     #[test]
@@ -2430,12 +2698,13 @@ mod tests {
             log_dir: dir.clone(),
             server_exe: server_exe.clone(),
             director_exe: director_exe.clone(),
+            lobby_exe: target.join("purgatory-lobby.exe"),
             auth_exe: target.join("purgatory-auth.exe"),
             env: Vec::new(),
             auth_configured: false,
         };
         world.reattach(&mut backend, &ctx);
-        assert_eq!(world.services.len(), 4);
+        assert_eq!(world.services.len(), 5);
         assert_eq!(world.services[0].pid, Some(11));
         assert_eq!(world.services[1].pid, Some(21));
         assert!(world.services[2].pid.is_none());
@@ -2445,6 +2714,8 @@ mod tests {
                 || world.services[2].detail.contains("does not match")
         );
         assert_eq!(world.services[3].pid, Some(31));
+        assert_eq!(world.services[4].key, WorldServiceKey::Lobby);
+        assert!(world.services[4].pid.is_none());
         assert!(!backend.kill_log.contains(&99));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2486,6 +2757,7 @@ mod tests {
             log_dir: dir.clone(),
             server_exe: PathBuf::from("target/debug/purgatory-server.exe"),
             director_exe: PathBuf::from("target/debug/purgatory-world-director.exe"),
+            lobby_exe: PathBuf::from("target/debug/purgatory-lobby.exe"),
             auth_exe: PathBuf::from("target/debug/purgatory-auth.exe"),
             env: Vec::new(),
             auth_configured: false,
@@ -2524,6 +2796,7 @@ mod tests {
             log_dir: missing.join("does-not-exist"),
             server_exe: PathBuf::from("server"),
             director_exe: PathBuf::from("director"),
+            lobby_exe: PathBuf::from("lobby"),
             auth_exe: PathBuf::from("auth"),
             env: Vec::new(),
             auth_configured: false,

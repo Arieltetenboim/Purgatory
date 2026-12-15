@@ -72,6 +72,10 @@ impl WorkspacePaths {
         self.profile_dir().join(exe_name(crate::config::AUTH_STEM))
     }
 
+    pub fn lobby_exe(&self) -> PathBuf {
+        self.profile_dir().join(exe_name(crate::config::LOBBY_STEM))
+    }
+
     pub fn client_exe(&self) -> PathBuf {
         self.profile_dir().join(exe_name(CLIENT_STEM))
     }

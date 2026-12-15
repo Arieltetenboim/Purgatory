@@ -36,6 +36,10 @@ pub fn show(
             cmd = Some(command);
         }
         ui.add_space(theme::CARD_GAP);
+        if let Some(command) = lobby_service(ui, snap) {
+            cmd = Some(command);
+        }
+        ui.add_space(theme::CARD_GAP);
         if let Some(command) = channel_management(ui, snap) {
             cmd = Some(command);
         }
@@ -49,6 +53,11 @@ pub fn show(
         if let Some(command) = server_configuration(ui, snap) {
             cmd = Some(command);
         }
+        ui.add_space(theme::CARD_GAP);
+        ui.colored_label(
+            theme::muted(),
+            "Single Server keeps the channel-hosted frontend. The Lobby uses the same frontend contract and is supervised with Multi-Channel World.",
+        );
         ui.add_space(theme::CARD_GAP);
         if let Some(command) = single_server_card(ui, snap) {
             cmd = Some(command);
@@ -483,6 +492,52 @@ fn infrastructure_services(ui: &mut egui::Ui, snap: &HubSnapshot) -> Option<HubC
     cmd
 }
 
+fn lobby_service(ui: &mut egui::Ui, snap: &HubSnapshot) -> Option<HubCommand> {
+    let lobby = snap
+        .world_services
+        .iter()
+        .find(|svc| svc.key == WorldServiceKey::Lobby)?;
+    let mut cmd = None;
+    let sessions = lobby
+        .session_count
+        .map(|count| count.to_string())
+        .unwrap_or_else(|| "—".into());
+    let _ = hub_card(ui, "⌂", "Lobby", |ui| {
+        ui.colored_label(
+            theme::muted(),
+            "Pre-gameplay sessions. This count is not channel population.",
+        );
+        ui.add_space(4.0);
+        metric_flow(
+            ui,
+            &[
+                ("Status", lobby.state.as_str(), false),
+                ("Endpoint", lobby.endpoint.as_str(), true),
+                ("Sessions", sessions.as_str(), false),
+                ("Health", lobby.state.as_str(), false),
+            ],
+        );
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if lobby.can_restart && ui.small_button("Restart").clicked() {
+                cmd = Some(HubCommand::RestartWorldService { key: lobby.key });
+            }
+            if lobby.can_stop && ui.small_button("Stop").clicked() {
+                cmd = Some(HubCommand::StopWorldService { key: lobby.key });
+            }
+        });
+        if !lobby.detail.is_empty() {
+            ui.colored_label(theme::muted(), egui::RichText::new(&lobby.detail).small());
+        }
+        ui.colored_label(
+            theme::muted(),
+            egui::RichText::new("Log: lobby.log").small(),
+        );
+    });
+    cmd
+}
+
 fn channel_management(ui: &mut egui::Ui, snap: &HubSnapshot) -> Option<HubCommand> {
     let mut cmd = None;
     let channels: Vec<_> = snap
@@ -568,9 +623,7 @@ fn service_table(
                                     ui.label("—");
                                 });
                                 row.cell(|ui| {
-                                    ui.label(
-                                        egui::RichText::new("unknown").color(theme::muted()),
-                                    );
+                                    ui.label(egui::RichText::new("unknown").color(theme::muted()));
                                 });
                             }
                         }
@@ -590,9 +643,8 @@ fn service_table(
                                 *cmd = Some(HubCommand::RestartWorldService { key: svc.key });
                             }
                             if !svc.detail.is_empty() && ui.small_button("Clear").clicked() {
-                                *cmd = Some(HubCommand::ClearWorldServiceDiagnostic {
-                                    key: svc.key,
-                                });
+                                *cmd =
+                                    Some(HubCommand::ClearWorldServiceDiagnostic { key: svc.key });
                             }
                             if let Some(pid) = svc.pid {
                                 ui.label(
@@ -605,10 +657,7 @@ fn service_table(
                     });
                 });
                 if !svc.detail.is_empty() {
-                    ui.colored_label(
-                        theme::muted(),
-                        egui::RichText::new(&svc.detail).small(),
-                    );
+                    ui.colored_label(theme::muted(), egui::RichText::new(&svc.detail).small());
                     ui.add_space(2.0);
                 }
             }
@@ -616,9 +665,7 @@ fn service_table(
 }
 
 fn header_cell(ui: &mut egui::Ui, title: &str) {
-    ui.add(
-        egui::Label::new(egui::RichText::new(title).strong().color(theme::muted())).truncate(),
-    );
+    ui.add(egui::Label::new(egui::RichText::new(title).strong().color(theme::muted())).truncate());
 }
 
 fn utilization_bar(ui: &mut egui::Ui, players: u32, capacity: u32) {
@@ -629,8 +676,6 @@ fn utilization_bar(ui: &mut egui::Ui, players: u32, capacity: u32) {
     };
     let color = if fraction >= 1.0 {
         theme::destructive()
-    } else if fraction >= 0.8 {
-        theme::warning()
     } else if fraction >= 0.5 {
         theme::warning()
     } else {

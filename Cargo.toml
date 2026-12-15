@@ -6,6 +6,7 @@ members = [
     "apps/dev_hub",
     "apps/auth",
     "apps/world_director",
+    "apps/lobby",
     "crates/common",
     "crates/dev_runtime",
     "crates/simulation",

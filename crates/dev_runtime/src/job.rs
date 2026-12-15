@@ -162,6 +162,10 @@ pub enum HubCommand {
     RestartWorldService {
         key: crate::world::WorldServiceKey,
     },
+    /// Stop the Lobby without stopping gameplay channels.
+    StopWorldService {
+        key: crate::world::WorldServiceKey,
+    },
     /// Clear one service's Hub diagnostic line. Does not delete the log file.
     ClearWorldServiceDiagnostic {
         key: crate::world::WorldServiceKey,

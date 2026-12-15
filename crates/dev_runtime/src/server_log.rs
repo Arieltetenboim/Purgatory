@@ -18,6 +18,7 @@ pub enum ServerLogSource {
     /// Single-server `server.log`.
     Server,
     Director,
+    Lobby,
     Auth,
     Channel(u32),
 }
@@ -29,6 +30,7 @@ impl ServerLogSource {
             Self::All => "All Services".to_string(),
             Self::Server => "Server".to_string(),
             Self::Director => "Director".to_string(),
+            Self::Lobby => "Lobby".to_string(),
             Self::Auth => "Auth".to_string(),
             Self::Channel(id) => format!("Channel {id}"),
         }
@@ -40,6 +42,7 @@ impl ServerLogSource {
             Self::All => "[All]".to_string(),
             Self::Server => "[Server]".to_string(),
             Self::Director => "[Director]".to_string(),
+            Self::Lobby => "[Lobby]".to_string(),
             Self::Auth => "[Auth]".to_string(),
             Self::Channel(id) => format!("[CH {id}]"),
         }
@@ -51,6 +54,7 @@ impl ServerLogSource {
             Self::All => None,
             Self::Server => Some("server.log"),
             Self::Director => Some("director.log"),
+            Self::Lobby => Some("lobby.log"),
             Self::Auth => Some("auth.log"),
             Self::Channel(id) => Some(channel_log_file(id)),
         }
@@ -60,6 +64,7 @@ impl ServerLogSource {
     fn from_service_key(key: WorldServiceKey) -> Self {
         match key {
             WorldServiceKey::Director => Self::Director,
+            WorldServiceKey::Lobby => Self::Lobby,
             WorldServiceKey::Auth => Self::Auth,
             WorldServiceKey::Channel(id) => Self::Channel(id),
         }
@@ -112,15 +117,14 @@ impl ServerLogConsole {
 
     /// Rebuild multi-channel tails from the live topology without resetting
     /// offsets for sources that already exist.
-    pub fn sync_topology(
-        &mut self,
-        topology: WorldTopology,
-        services: &[WorldServiceKey],
-    ) {
+    pub fn sync_topology(&mut self, topology: WorldTopology, services: &[WorldServiceKey]) {
         match topology {
             WorldTopology::Single => {
                 self.multi.clear();
-                if !matches!(self.selected, ServerLogSource::Server | ServerLogSource::All) {
+                if !matches!(
+                    self.selected,
+                    ServerLogSource::Server | ServerLogSource::All
+                ) {
                     self.selected = ServerLogSource::Server;
                 }
                 if self.selected == ServerLogSource::All {
@@ -204,8 +208,9 @@ impl ServerLogConsole {
                 let mut rest: Vec<_> = self.multi.keys().copied().collect();
                 rest.sort_by_key(|source| match *source {
                     ServerLogSource::Director => (0, 0),
-                    ServerLogSource::Auth => (1, 0),
-                    ServerLogSource::Channel(id) => (2, id),
+                    ServerLogSource::Lobby => (1, 0),
+                    ServerLogSource::Auth => (2, 0),
+                    ServerLogSource::Channel(id) => (3, id),
                     _ => (9, 0),
                 });
                 sources.extend(rest);
@@ -258,10 +263,7 @@ impl ServerLogConsole {
         }
         historical.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
         current.sort_by(|a, b| match (a.0, b.0) {
-            (Some(left), Some(right)) => left
-                .cmp(&right)
-                .then(a.1.cmp(&b.1))
-                .then(a.2.cmp(&b.2)),
+            (Some(left), Some(right)) => left.cmp(&right).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)),
             (None, None) => a.1.cmp(&b.1).then(a.2.cmp(&b.2)),
             (Some(_), None) => std::cmp::Ordering::Less,
             (None, Some(_)) => std::cmp::Ordering::Greater,
@@ -284,10 +286,7 @@ fn split_run_lines(lines: &[String]) -> (Vec<String>, Vec<String>) {
         .iter()
         .rposition(|line| line.contains("PURGATORY RUN unix="));
     match separator {
-        Some(index) => (
-            lines[..=index].to_vec(),
-            lines[index + 1..].to_vec(),
-        ),
+        Some(index) => (lines[..=index].to_vec(), lines[index + 1..].to_vec()),
         None => (Vec::new(), lines.to_vec()),
     }
 }
@@ -314,10 +313,8 @@ mod tests {
     use std::io::Write;
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "purgatory-server-log-{tag}-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("purgatory-server-log-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -331,7 +328,11 @@ mod tests {
         console.sync_topology(WorldTopology::Single, &[]);
         console.poll();
         let lines = console.view_lines(WorldTopology::Single);
-        assert!(lines.iter().any(|l| l.contains("ready") && l.contains("server |")));
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("ready") && l.contains("server |"))
+        );
     }
 
     #[test]
@@ -352,9 +353,21 @@ mod tests {
         console.set_selected(ServerLogSource::All);
         console.poll();
         let lines = console.view_lines(WorldTopology::Multi);
-        assert!(lines.iter().any(|l| l.contains("[Director]") && l.contains("director up")));
-        assert!(lines.iter().any(|l| l.contains("[CH 1]") && l.contains("ch1 up")));
-        assert!(lines.iter().any(|l| l.contains("[CH 2]") && l.contains("ch2 up")));
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("[Director]") && l.contains("director up"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("[CH 1]") && l.contains("ch1 up"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("[CH 2]") && l.contains("ch2 up"))
+        );
     }
 
     #[test]
@@ -489,7 +502,10 @@ old channel
             .expect("current section");
         assert!(historical < current);
         assert!(
-            !lines[historical].as_bytes().get(2).is_some_and(|b| *b == b':'),
+            !lines[historical]
+                .as_bytes()
+                .get(2)
+                .is_some_and(|b| *b == b':'),
             "historical line must not gain a poll-time clock: {}",
             lines[historical]
         );

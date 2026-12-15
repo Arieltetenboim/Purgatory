@@ -19,12 +19,12 @@ use crate::load::{
 use crate::log_buffer::{ActivityLog, IncomingLog, append_file_line, ensure_log_dir, stamp_line};
 use crate::log_tail::FileTail;
 use crate::metrics_series::{METRICS_SERIES_CAP, MetricsSeries, read_metrics_series};
-use crate::server_log::{ServerLogConsole, ServerLogSource};
 use crate::paths::{WorkspacePaths, find_in_path};
 use crate::process::{
     BuildReason, CheckStatus, ListenerDiag, ProcessLifetime, ProcessOrigin, ServerLaunchOptions,
     ServerState, TrackedProcess,
 };
+use crate::server_log::{ServerLogConsole, ServerLogSource};
 use crate::settings::{BuildProfile, LogLevel};
 use crate::validation::{
     ValidationJob, ValidationLastResult, ValidationLiveStatus, ValidationPaths, ValidationSpec,
@@ -478,6 +478,7 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
                 capacity,
             } => self.set_world_launch(topology, channels, capacity),
             HubCommand::RestartWorldService { key } => self.restart_world_service(key),
+            HubCommand::StopWorldService { key } => self.stop_world_service(key),
             HubCommand::ClearWorldServiceDiagnostic { key } => {
                 self.world.clear_detail(key);
                 for line in self.world.take_logs() {
@@ -3086,9 +3087,8 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
         self.log_hub("Build OK");
         let included_load = packages.iter().any(|p| p == LOAD_PACKAGE);
         let included_server = packages.iter().any(|p| p == SERVER_PACKAGE);
-        if included_load && included_server {
-            self.probe_co_built_with_server = true;
-        } else if reason == BuildReason::ProbePrep && included_load {
+        if (included_load && included_server) || (reason == BuildReason::ProbePrep && included_load)
+        {
             self.probe_co_built_with_server = true;
         } else if included_server && !included_load {
             self.probe_co_built_with_server = false;
@@ -3366,8 +3366,7 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             .process_identity(pid)
             .map(|id| id.start_time_secs)
             .unwrap_or(0);
-        self.suppressed_recovery
-            .retain(|entry| entry.pid != pid);
+        self.suppressed_recovery.retain(|entry| entry.pid != pid);
         self.suppressed_recovery.push(SuppressedRecovery {
             pid,
             start_time_secs,
@@ -3400,7 +3399,9 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
 
     fn is_suppressed_recovery(&mut self, pid: u32) -> bool {
         self.prune_suppressed_recovery();
-        self.suppressed_recovery.iter().any(|entry| entry.pid == pid)
+        self.suppressed_recovery
+            .iter()
+            .any(|entry| entry.pid == pid)
     }
 
     fn startup_recovery(&mut self, now: Instant) {
@@ -3588,6 +3589,7 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             log_dir: self.paths.dev_log_dir(),
             server_exe: self.paths.server_exe(),
             director_exe: self.paths.director_exe(),
+            lobby_exe: self.paths.lobby_exe(),
             auth_exe: self.paths.auth_exe(),
             env,
             auth_configured,
@@ -3695,13 +3697,42 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
     }
 
     fn restart_world_service(&mut self, key: WorldServiceKey) -> CommandOutcome {
+        if key == WorldServiceKey::Lobby {
+            return match self.world.request_lobby_restart() {
+                Ok(()) => {
+                    self.log_hub("Restarting Lobby");
+                    CommandOutcome::Accepted
+                }
+                Err(err) => {
+                    self.log_hub(&err);
+                    CommandOutcome::Ignored
+                }
+            };
+        }
         let WorldServiceKey::Channel(id) = key else {
-            self.log_hub("Only a channel process can be restarted on its own");
+            self.log_hub("Only a channel or the Lobby can be restarted on its own");
             return CommandOutcome::Ignored;
         };
         match self.world.request_channel_restart(id) {
             Ok(()) => {
                 self.log_hub(&format!("Restarting Channel {id}"));
+                CommandOutcome::Accepted
+            }
+            Err(err) => {
+                self.log_hub(&err);
+                CommandOutcome::Ignored
+            }
+        }
+    }
+
+    fn stop_world_service(&mut self, key: WorldServiceKey) -> CommandOutcome {
+        if key != WorldServiceKey::Lobby {
+            self.log_hub("Only the Lobby can be stopped without stopping the world");
+            return CommandOutcome::Ignored;
+        }
+        match self.world.request_lobby_stop() {
+            Ok(()) => {
+                self.log_hub("Stopping Lobby");
                 CommandOutcome::Accepted
             }
             Err(err) => {
@@ -4113,6 +4144,7 @@ PURGATORY_DATABASE_ADMIN_USER=postgres
             if let Some(pid) = svc.pid {
                 let name = match svc.key {
                     WorldServiceKey::Director => "director",
+                    WorldServiceKey::Lobby => "lobby",
                     WorldServiceKey::Channel(id) => match id {
                         1 => "channel-1",
                         2 => "channel-2",
@@ -5959,11 +5991,7 @@ PURGATORY_DATABASE_ADMIN_USER=postgres
         session.run_lifecycle(now + LIFECYCLE_FAST);
         assert!(session.probe_co_built_with_server);
         assert!(
-            session
-                .build
-                .as_ref()
-                .map(|b| b.reason)
-                != Some(BuildReason::ProbePrep),
+            session.build.as_ref().map(|b| b.reason) != Some(BuildReason::ProbePrep),
             "joint build must not rebuild probe only for mtime ordering"
         );
         assert!(!session.probe_binary_stale_vs_server());
@@ -6011,7 +6039,10 @@ PURGATORY_DATABASE_ADMIN_USER=postgres
         session.state = ServerState::Stopped;
         session.tracked = None;
         session.recovery_scan(now + RECOVERY_INTERVAL + Duration::from_millis(1));
-        assert!(session.tracked.is_none(), "suppressed identity must not adopt");
+        assert!(
+            session.tracked.is_none(),
+            "suppressed identity must not adopt"
+        );
         session.backend.alive.remove(&44);
         session.backend.discovered.clear();
         session.prune_suppressed_recovery();
