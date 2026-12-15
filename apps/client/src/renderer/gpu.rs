@@ -573,7 +573,12 @@ impl BatchWriter {
         let base = self.vertices.len();
         self.vertices.extend_from_slice(&quad_vertices(*quad));
         push_quad_indices(&mut self.indices, base);
-        push_run(&mut self.runs, quad.sprite_texture_id(), &mut self.cursor, 6);
+        push_run(
+            &mut self.runs,
+            quad.sprite_texture_id(),
+            &mut self.cursor,
+            6,
+        );
         self.mesh_vertices += 4;
         self.quads += 1;
     }
@@ -1749,8 +1754,7 @@ impl Renderer {
         let started = Instant::now();
         let packed = pack_groups(world_quads, mesh_groups);
         let vertex_bytes = bytemuck::cast_slice(&packed.vertices);
-        let vertex_cap =
-            FRAME_VERTEX_CAPACITY.saturating_mul(std::mem::size_of::<Vertex>());
+        let vertex_cap = FRAME_VERTEX_CAPACITY.saturating_mul(std::mem::size_of::<Vertex>());
         let index_cap = FRAME_INDEX_CAPACITY.saturating_mul(std::mem::size_of::<u16>());
         if !grow_buffer(
             &self.device,
@@ -1809,7 +1813,11 @@ impl Renderer {
             self.mesh_overflow_skips = self
                 .mesh_overflow_skips
                 .saturating_add(u64::from(packed.slices_skipped));
-            let signature = (packed.groups_requested, packed.groups_skipped, packed.batches);
+            let signature = (
+                packed.groups_requested,
+                packed.groups_skipped,
+                packed.batches,
+            );
             if signature != self.last_skip_log {
                 tracing::warn!(
                     requested = packed.groups_requested,
@@ -3108,5 +3116,76 @@ mod tests {
         assert!(!world_format_supports_4x_msaa(
             wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4
         ));
+    }
+
+    #[test]
+    fn production_master_v1_populations_submit_without_skips() {
+        use purgatory_character_presentation::Facing as BodyFacing;
+        use purgatory_character_presentation::master_v1::deform;
+        use purgatory_skeleton::{LocalPose, ROOT, WorldPose, evaluate, humanoid_v0};
+
+        let def = humanoid_v0();
+        let mut local = LocalPose::from_bind(def);
+        local.get_mut(ROOT).unwrap().translation = [0.0, 1.0];
+        let mut world = WorldPose::new(def);
+        evaluate(def, &local, &mut world).unwrap();
+        let sword = tiny_triangle(0, 9);
+        let sizes = [1usize, 10, 11, 25, 50, 100, 200];
+        for count in sizes {
+            let deform_started = Instant::now();
+            let mut characters = Vec::with_capacity(count);
+            for index in 0..count {
+                let facing = if index % 2 == 0 {
+                    BodyFacing::Right
+                } else {
+                    BodyFacing::Left
+                };
+                let drawn = deform(&world, 1.15, facing).expect("master v1 deform");
+                let mut group: Vec<MeshSplice> = drawn
+                    .layers
+                    .iter()
+                    .map(|layer| MeshSplice {
+                        before_quad: 0,
+                        texture: SpriteTextureId::from_raw(2),
+                        vertices: layer
+                            .vertices
+                            .iter()
+                            .map(|vertex| MeshVertex {
+                                position: vertex.position,
+                                color: [1.0, 1.0, 1.0, 1.0],
+                                uv: vertex.uv,
+                            })
+                            .collect(),
+                        indices: layer.indices.clone(),
+                    })
+                    .collect();
+                if index % 2 == 0 {
+                    group.push(sword.clone());
+                }
+                characters.push(group);
+            }
+            let deform_us = elapsed_us(deform_started);
+            let groups: Vec<&[MeshSplice]> = characters.iter().map(Vec::as_slice).collect();
+            let pack_started = Instant::now();
+            let packed = pack_groups(&[], &groups);
+            let pack_us = elapsed_us(pack_started);
+            println!(
+                "BENCH kind=production_master_v1 characters={count} drawn={} skipped={} batches={} vertices={} indices={} draw_calls={} deform_us={deform_us} pack_us={pack_us} gpu=not_submitted",
+                packed.groups_drawn,
+                packed.groups_skipped,
+                packed.batches,
+                packed.vertices.len(),
+                packed.indices.len(),
+                packed.runs.len()
+            );
+            assert_eq!(packed.groups_requested, count as u32);
+            assert_eq!(packed.groups_drawn, count as u32);
+            assert_eq!(packed.groups_skipped, 0);
+            assert_eq!(packed.slices_skipped, 0);
+            assert!(packed.batches >= 1);
+            if count > MESH_BATCH_BODIES {
+                assert!(packed.batches >= 2);
+            }
+        }
     }
 }
