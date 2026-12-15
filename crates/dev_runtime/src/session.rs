@@ -4122,6 +4122,7 @@ PURGATORY_DATABASE_ADMIN_USER=postgres
             crate::backend::FakeProc {
                 kind: crate::backend::FakeKind::Server,
                 pending_exit: None,
+                identity: None,
             },
         );
         backend.discovered = vec![DiscoveredProcess {
@@ -5382,6 +5383,7 @@ PURGATORY_DATABASE_ADMIN_USER=postgres
             crate::backend::FakeProc {
                 kind: crate::backend::FakeKind::Server,
                 pending_exit: None,
+                identity: None,
             },
         );
         let now = now + RECOVERY_INTERVAL + Duration::from_millis(1);
@@ -5419,6 +5421,7 @@ PURGATORY_DATABASE_ADMIN_USER=postgres
             crate::backend::FakeProc {
                 kind: crate::backend::FakeKind::Server,
                 pending_exit: None,
+                identity: None,
             },
         );
         backend.discovered = vec![DiscoveredProcess {
@@ -5521,6 +5524,7 @@ PURGATORY_DATABASE_ADMIN_USER=postgres
             crate::backend::FakeProc {
                 kind: crate::backend::FakeKind::Server,
                 pending_exit: None,
+                identity: None,
             },
         );
         backend.discovered = vec![DiscoveredProcess {
@@ -5571,6 +5575,7 @@ PURGATORY_DATABASE_ADMIN_USER=postgres
             crate::backend::FakeProc {
                 kind: crate::backend::FakeKind::Server,
                 pending_exit: None,
+                identity: None,
             },
         );
         backend.discovered = vec![DiscoveredProcess {
@@ -5722,6 +5727,7 @@ PURGATORY_DATABASE_ADMIN_USER=postgres
             crate::backend::FakeProc {
                 kind: crate::backend::FakeKind::Server,
                 pending_exit: None,
+                identity: None,
             },
         );
         let (mut session, now) = harness("db-reopen", backend, FakeHealthSource::none());

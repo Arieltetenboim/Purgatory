@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::backend::{ProcessBackend, SpawnSpec};
+use crate::backend::{ProcessBackend, ProcessIdentity, SpawnSpec};
 use crate::config::{
     AUTH_PACKAGE, DIRECTOR_PACKAGE, LISTEN_HOST, LISTEN_PORT, LOAD_PACKAGE, READY_TIMEOUT,
     SERVER_PACKAGE,
@@ -32,6 +32,7 @@ const MAX_CAPACITY: u32 = 512;
 const STOP_WAIT: Duration = Duration::from_secs(12);
 const ABORT_WAIT: Duration = Duration::from_secs(3);
 const LIST_INTERVAL: Duration = Duration::from_secs(1);
+const STOP_RETRY: Duration = Duration::from_millis(500);
 const CONFIG_FILE: &str = "world-launch.json";
 const MANIFEST_FILE: &str = "world-services.json";
 
@@ -165,12 +166,15 @@ struct Svc {
     metrics_port: Option<u16>,
     required: bool,
     pid: Option<u32>,
+    identity: Option<ProcessIdentity>,
     state: ServerState,
     population: Option<(u32, u32)>,
     detail: String,
     became_ready: bool,
     shutdown_requested: bool,
     stop_file_written: bool,
+    stop_write_logged: bool,
+    next_stop_retry: Option<Instant>,
     seen_exit: bool,
     registered: bool,
     log_offset: u64,
@@ -200,6 +204,19 @@ pub struct WorldRuntime {
     next_metrics_at: Option<Instant>,
     metrics_channels: Vec<u32>,
     config_warning: Option<String>,
+    /// Bumped on start/stop/abandon/channel restart so stale probes are ignored.
+    status_generation: u64,
+    status_slot: Option<std::sync::Arc<std::sync::Mutex<StatusSnapshot>>>,
+    status_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    infra_stop_armed: bool,
+}
+
+#[derive(Clone, Debug)]
+struct StatusSnapshot {
+    generation: u64,
+    at: Instant,
+    list: Option<Result<Vec<ListedChannel>, String>>,
+    metrics_channels: Vec<u32>,
 }
 
 impl Default for WorldRuntime {
@@ -257,6 +274,10 @@ impl WorldRuntime {
             next_metrics_at: None,
             metrics_channels: Vec::new(),
             config_warning: warning,
+            status_generation: 0,
+            status_slot: None,
+            status_stop: None,
+            infra_stop_armed: false,
         }
     }
 
@@ -355,12 +376,15 @@ impl WorldRuntime {
     }
 
     pub(crate) fn mark_building(&mut self) {
+        self.stop_status_worker();
+        self.bump_status_generation();
         self.phase = Phase::Building;
         self.failure = None;
         self.launch_aborted = false;
         self.pending_start = false;
         self.services.clear();
         self.boot = None;
+        self.infra_stop_armed = false;
     }
 
     pub(crate) fn fail_build(&mut self, reason: String) {
@@ -371,6 +395,7 @@ impl WorldRuntime {
 
     pub(crate) fn begin_stop(&mut self, now: Instant, restart: bool) {
         self.restart_channel = None;
+        self.infra_stop_armed = false;
         if restart {
             self.restart_after_stop = true;
         }
@@ -382,6 +407,12 @@ impl WorldRuntime {
             self.phase = Phase::Idle;
             return;
         }
+        self.bump_status_generation();
+        for svc in &mut self.services {
+            if svc.pid.is_some() && !svc.seen_exit {
+                svc.shutdown_requested = true;
+            }
+        }
         self.phase = Phase::Stopping {
             deadline: now + STOP_WAIT,
             force_unready: false,
@@ -392,19 +423,24 @@ impl WorldRuntime {
         if !matches!(self.phase, Phase::Up) {
             return Err("Restart a channel only while the world is up".into());
         }
-        let Some(svc) = self
+        let Some(index) = self
             .services
-            .iter_mut()
-            .find(|svc| svc.key == WorldServiceKey::Channel(id))
+            .iter()
+            .position(|svc| svc.key == WorldServiceKey::Channel(id))
         else {
             return Err(format!("Channel {id} is not part of this world"));
         };
-        if svc.shutdown_requested && !svc.seen_exit {
+        if self.services[index].shutdown_requested && !self.services[index].seen_exit {
             return Err(format!("Channel {id} is already stopping"));
         }
+        self.bump_status_generation();
         self.restart_channel = Some(id);
+        let svc = &mut self.services[index];
         if svc.pid.is_some() && !svc.seen_exit {
             svc.shutdown_requested = true;
+            svc.stop_file_written = false;
+            svc.stop_write_logged = false;
+            svc.next_stop_retry = None;
             svc.state = ServerState::Stopping;
         }
         Ok(())
@@ -420,6 +456,8 @@ impl WorldRuntime {
     }
 
     pub(crate) fn abandon(&mut self) {
+        self.stop_status_worker();
+        self.bump_status_generation();
         self.phase = Phase::Idle;
         self.boot = None;
         self.services.clear();
@@ -429,6 +467,7 @@ impl WorldRuntime {
         self.restart_channel = None;
         self.launch_aborted = false;
         self.build_finished = false;
+        self.infra_stop_armed = false;
         self.token = None;
         self.public_keys = None;
     }
@@ -506,23 +545,67 @@ impl WorldRuntime {
         let Ok(manifest) = serde_json::from_str::<Manifest>(&text) else {
             return;
         };
-        let mut services = Vec::new();
-        for row in manifest.services {
-            if !backend.is_alive(row.pid) {
-                continue;
-            }
+        let want_auth =
+            self.wants_auth(ctx) || manifest.services.iter().any(|row| row.role == "auth");
+        let mut services = planned_services(&self.config, want_auth);
+        let mut any_owned = false;
+        let mut diagnostics = Vec::new();
+        for row in &manifest.services {
             let Some(key) = row.key() else {
+                diagnostics.push(format!(
+                    "Ignored manifest entry with unknown role '{}'",
+                    row.role
+                ));
                 continue;
             };
-            services.push(Svc::attached(key, row.port, row.pid));
+            let Some(slot) = services.iter_mut().find(|svc| svc.key == key) else {
+                diagnostics.push(format!(
+                    "{} is in the manifest but not in the configured world; left alone",
+                    key.label()
+                ));
+                continue;
+            };
+            match claim_manifest_row(backend, ctx, row) {
+                Ok(Some(identity)) => {
+                    slot.pid = Some(row.pid);
+                    slot.port = row.port;
+                    slot.identity = Some(identity);
+                    slot.state = ServerState::Verifying;
+                    any_owned = true;
+                }
+                Ok(None) => {
+                    slot.state = ServerState::Failed;
+                    slot.detail = "process is not running".into();
+                }
+                Err(reason) => {
+                    slot.state = ServerState::Failed;
+                    slot.detail = reason.clone();
+                    diagnostics.push(format!("{}: {reason}", key.label()));
+                }
+            }
         }
-        if services.is_empty() {
+        for svc in &mut services {
+            if svc.pid.is_none()
+                && svc.required
+                && svc.detail.is_empty()
+                && matches!(svc.state, ServerState::Stopped)
+            {
+                svc.state = ServerState::Failed;
+                svc.detail = "missing from the managed world".into();
+            }
+        }
+        if !any_owned && diagnostics.is_empty() {
             return;
         }
         self.services = services;
         self.phase = Phase::Verify {
             since: Instant::now(),
         };
+        self.bump_status_generation();
+        self.ensure_status_worker();
+        for line in diagnostics {
+            self.log(line);
+        }
         self.log("Reattached managed world processes. A live process is not Ready.");
         let _ = self.ensure_material(backend, ctx, false);
     }
@@ -644,10 +727,12 @@ impl WorldRuntime {
             Phase::Verify { since } => since,
             _ => return,
         };
+        self.ensure_status_worker();
         self.mark_if_gone(backend, ctx);
         self.refresh_directory(now);
         self.refresh_metrics(now);
         self.apply_status();
+        // Missing required slots stay Failed; a live Ready subset becomes Degraded Up.
         if self
             .services
             .iter()
@@ -659,6 +744,27 @@ impl WorldRuntime {
             self.log("Multi-channel world is Ready.");
             return;
         }
+        let any_ready = self
+            .services
+            .iter()
+            .any(|svc| svc.required && svc.state == ServerState::Ready);
+        let all_required_terminal = self.services.iter().filter(|svc| svc.required).all(|svc| {
+            matches!(
+                svc.state,
+                ServerState::Ready | ServerState::Failed | ServerState::Stopped
+            )
+        });
+        if any_ready && all_required_terminal {
+            for svc in &mut self.services {
+                if svc.required && svc.state != ServerState::Ready && svc.detail.is_empty() {
+                    svc.state = ServerState::Failed;
+                    svc.detail = "missing from the managed world".into();
+                }
+            }
+            self.phase = Phase::Up;
+            self.failure = Some("Part of the world is not ready".into());
+            return;
+        }
         if now.saturating_duration_since(since) < READY_TIMEOUT {
             return;
         }
@@ -667,6 +773,11 @@ impl WorldRuntime {
                 svc.state = ServerState::Failed;
                 if svc.detail.is_empty() {
                     svc.detail = "not ready before the timeout".to_string();
+                }
+            } else if svc.required && svc.pid.is_none() && svc.state != ServerState::Ready {
+                svc.state = ServerState::Failed;
+                if svc.detail.is_empty() {
+                    svc.detail = "missing from the managed world".into();
                 }
             }
         }
@@ -694,7 +805,7 @@ impl WorldRuntime {
         incoming: &IncomingLog,
         ctx: &WorldLaunchContext,
     ) {
-        self.arm_requested_stops(ctx);
+        self.arm_requested_stops(ctx, now, true);
         self.mark_if_gone(backend, ctx);
         self.refresh_directory(now);
         self.refresh_metrics(now);
@@ -750,22 +861,47 @@ impl WorldRuntime {
             } => (deadline, force_unready),
             _ => return,
         };
-        self.arm_requested_stops(ctx);
         for svc in &mut self.services {
-            if svc.pid.is_some() && !svc.seen_exit {
+            if matches!(svc.key, WorldServiceKey::Channel(_)) && svc.pid.is_some() && !svc.seen_exit
+            {
                 svc.shutdown_requested = true;
             }
         }
-        self.arm_requested_stops(ctx);
+        self.arm_requested_stops(ctx, now, true);
+        self.mark_if_gone(backend, ctx);
+        let channels_pending = self.services.iter().any(|svc| {
+            matches!(svc.key, WorldServiceKey::Channel(_)) && svc.pid.is_some() && !svc.seen_exit
+        });
+        if !channels_pending || now >= deadline {
+            if !self.infra_stop_armed {
+                self.infra_stop_armed = true;
+                for svc in &mut self.services {
+                    if matches!(svc.key, WorldServiceKey::Director | WorldServiceKey::Auth)
+                        && svc.pid.is_some()
+                        && !svc.seen_exit
+                    {
+                        svc.shutdown_requested = true;
+                    }
+                }
+            }
+            self.arm_requested_stops(ctx, now, false);
+        }
         self.mark_if_gone(backend, ctx);
         if force && now >= deadline {
-            let doomed: Vec<u32> = self
+            let doomed: Vec<(WorldServiceKey, u32, Option<ProcessIdentity>)> = self
                 .services
                 .iter()
                 .filter(|svc| svc.pid.is_some() && !svc.seen_exit && !svc.became_ready)
-                .filter_map(|svc| svc.pid)
+                .filter_map(|svc| Some((svc.key, svc.pid?, svc.identity.clone())))
                 .collect();
-            for pid in doomed {
+            for (key, pid, expected) in doomed {
+                if !self.owned_process(backend, ctx, pid, expected.as_ref()) {
+                    self.log(format!(
+                        "Refusing to force-stop {}: pid {pid} is not a verified owned process",
+                        key.label()
+                    ));
+                    continue;
+                }
                 self.log(format!(
                     "Stopping pid {pid}, which never became ready, so it is not left running"
                 ));
@@ -787,15 +923,20 @@ impl WorldRuntime {
             return;
         }
         if now >= deadline && !force {
-            self.failure =
-                Some("The world did not finish shutting down. Processes are still running.".into());
+            self.failure = Some(
+                "The world did not finish shutting down. Processes are still running; settlement is incomplete."
+                    .into(),
+            );
             self.phase = Phase::Failed;
             self.restart_after_stop = false;
             self.pending_start = false;
+            self.stop_status_worker();
         }
     }
 
     fn finish_stop(&mut self, ctx: &WorldLaunchContext, ok: bool) {
+        self.stop_status_worker();
+        self.bump_status_generation();
         for svc in &self.services {
             let _ = std::fs::remove_file(shutdown_file(ctx, svc.log_name));
         }
@@ -803,6 +944,7 @@ impl WorldRuntime {
         self.services.clear();
         self.boot = None;
         self.restart_channel = None;
+        self.infra_stop_armed = false;
         if ok {
             let restart = self.restart_after_stop;
             self.restart_after_stop = false;
@@ -1027,13 +1169,21 @@ impl WorldRuntime {
         if let Some(svc) = self.services.iter().find(|svc| svc.key == key) {
             let _ = std::fs::remove_file(shutdown_file(ctx, svc.log_name));
         }
+        let program = spec.program.clone();
         let pid = backend.spawn(spec, incoming, &ctx.log_dir)?;
+        let identity = backend.process_identity(pid).or(Some(ProcessIdentity {
+            exe_path: program,
+            start_time_secs: 0,
+        }));
         if let Some(svc) = self.services.iter_mut().find(|svc| svc.key == key) {
             svc.pid = Some(pid);
+            svc.identity = identity;
             svc.state = ServerState::Starting;
             svc.seen_exit = false;
             svc.shutdown_requested = false;
             svc.stop_file_written = false;
+            svc.stop_write_logged = false;
+            svc.next_stop_retry = None;
             svc.became_ready = false;
             svc.registered = false;
             svc.population = None;
@@ -1142,7 +1292,13 @@ impl WorldRuntime {
         self.failure = Some(reason);
         self.launch_aborted = true;
         self.boot = None;
+        self.infra_stop_armed = false;
         if self.has_live() {
+            for svc in &mut self.services {
+                if svc.pid.is_some() && !svc.seen_exit {
+                    svc.shutdown_requested = true;
+                }
+            }
             self.phase = Phase::Stopping {
                 deadline: now + ABORT_WAIT,
                 force_unready: true,
@@ -1152,18 +1308,44 @@ impl WorldRuntime {
         }
     }
 
-    fn arm_requested_stops(&mut self, ctx: &WorldLaunchContext) {
+    fn arm_requested_stops(&mut self, ctx: &WorldLaunchContext, now: Instant, channels_only: bool) {
+        let mut notes = Vec::new();
         for svc in &mut self.services {
+            if channels_only && !matches!(svc.key, WorldServiceKey::Channel(_)) {
+                continue;
+            }
             if !svc.shutdown_requested || svc.stop_file_written || svc.seen_exit {
                 continue;
             }
+            if svc.next_stop_retry.is_some_and(|at| now < at) {
+                continue;
+            }
             svc.log_offset = file_len(&ctx.log_dir.join(format!("{}.log", svc.log_name)));
-            let _ = std::fs::write(shutdown_file(ctx, svc.log_name), b"shutdown");
-            svc.stop_file_written = true;
-            if svc.state != ServerState::Failed {
-                svc.state = ServerState::Stopping;
+            match std::fs::write(shutdown_file(ctx, svc.log_name), b"shutdown") {
+                Ok(()) => {
+                    svc.stop_file_written = true;
+                    svc.next_stop_retry = None;
+                    if svc.state != ServerState::Failed {
+                        svc.state = ServerState::Stopping;
+                    }
+                }
+                Err(err) => {
+                    svc.next_stop_retry = Some(now + STOP_RETRY);
+                    if !svc.stop_write_logged {
+                        svc.stop_write_logged = true;
+                        svc.detail = format!("could not write shutdown request: {err}");
+                        notes.push(format!(
+                            "{}: could not write shutdown request ({err})",
+                            svc.key.label()
+                        ));
+                    }
+                    if svc.state != ServerState::Failed {
+                        svc.state = ServerState::Stopping;
+                    }
+                }
             }
         }
+        self.logs.extend(notes);
     }
 
     fn mark_if_gone<B: ProcessBackend>(&mut self, backend: &mut B, ctx: &WorldLaunchContext) {
@@ -1226,6 +1408,24 @@ impl WorldRuntime {
             self.cached_list = Some(list.clone());
             return;
         }
+        self.ensure_status_worker();
+        if let Some(slot) = &self.status_slot
+            && let Ok(snap) = slot.lock()
+            && snap.generation == self.status_generation
+        {
+            if let Some(list) = &snap.list {
+                self.cached_list = Some(list.clone());
+                self.next_list_at = Some(snap.at + LIST_INTERVAL);
+                return;
+            }
+            if self
+                .next_list_at
+                .is_some_and(|at| now.saturating_duration_since(at) > LIST_INTERVAL * 3)
+            {
+                self.cached_list = Some(Err("Director status is stale".into()));
+            }
+            return;
+        }
         if self.next_list_at.is_some_and(|at| now < at) && self.cached_list.is_some() {
             return;
         }
@@ -1248,19 +1448,25 @@ impl WorldRuntime {
             };
             return;
         }
+        self.ensure_status_worker();
+        if let Some(slot) = &self.status_slot
+            && let Ok(snap) = slot.lock()
+            && snap.generation == self.status_generation
+        {
+            self.metrics_channels = snap.metrics_channels.clone();
+            self.next_metrics_at = Some(snap.at + LIST_INTERVAL);
+            return;
+        }
         if self.next_metrics_at.is_some_and(|at| now < at) {
             return;
         }
-        self.next_metrics_at = Some(now + LIST_INTERVAL);
-        let mut ready = Vec::new();
-        for svc in &self.services {
-            if let (WorldServiceKey::Channel(id), Some(port)) = (svc.key, svc.metrics_port)
-                && poll_metrics_at(port).is_some()
-            {
-                ready.push(id);
-            }
+        if self
+            .next_metrics_at
+            .is_some_and(|at| now.saturating_duration_since(at) > LIST_INTERVAL * 3)
+        {
+            self.metrics_channels.clear();
         }
-        self.metrics_channels = ready;
+        self.next_metrics_at = Some(now + LIST_INTERVAL);
     }
 
     fn apply_status(&mut self) {
@@ -1360,7 +1566,12 @@ impl WorldRuntime {
                 if svc.seen_exit {
                     return None;
                 }
-                Some(ManifestRow::from_service(svc.key, pid, svc.port))
+                Some(ManifestRow::from_service(
+                    svc.key,
+                    pid,
+                    svc.port,
+                    svc.identity.as_ref(),
+                ))
             })
             .collect();
         let path = ctx.log_dir.join(MANIFEST_FILE);
@@ -1375,6 +1586,167 @@ impl WorldRuntime {
 
     fn log(&mut self, msg: impl Into<String>) {
         self.logs.push(msg.into());
+    }
+
+    fn bump_status_generation(&mut self) {
+        self.status_generation = self.status_generation.wrapping_add(1);
+        if let Some(stop) = &self.status_stop {
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    fn stop_status_worker(&mut self) {
+        if let Some(stop) = self.status_stop.take() {
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.status_slot = None;
+    }
+
+    fn ensure_status_worker(&mut self) {
+        if self.scripted_list.is_some() || self.scripted_metrics.is_some() {
+            return;
+        }
+        if self
+            .status_stop
+            .as_ref()
+            .is_some_and(|stop| !stop.load(std::sync::atomic::Ordering::SeqCst))
+            && self.status_slot.is_some()
+        {
+            return;
+        }
+        let generation = self.status_generation;
+        let ports: Vec<(u32, u16)> = self
+            .services
+            .iter()
+            .filter_map(|svc| match (svc.key, svc.metrics_port) {
+                (WorldServiceKey::Channel(id), Some(port)) => Some((id, port)),
+                _ => None,
+            })
+            .collect();
+        let slot = std::sync::Arc::new(std::sync::Mutex::new(StatusSnapshot {
+            generation,
+            at: Instant::now(),
+            list: None,
+            metrics_channels: Vec::new(),
+        }));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.status_slot = Some(std::sync::Arc::clone(&slot));
+        self.status_stop = Some(std::sync::Arc::clone(&stop));
+        std::thread::Builder::new()
+            .name("hub-world-status".into())
+            .spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    let list = Some(fetch_director_channels(DIRECTOR_PORT));
+                    let mut metrics = Vec::new();
+                    for (id, port) in &ports {
+                        if poll_metrics_at(*port).is_some() {
+                            metrics.push(*id);
+                        }
+                    }
+                    if let Ok(mut snap) = slot.lock() {
+                        if snap.generation != generation {
+                            break;
+                        }
+                        snap.at = Instant::now();
+                        snap.list = list;
+                        snap.metrics_channels = metrics;
+                    } else {
+                        break;
+                    }
+                    std::thread::sleep(LIST_INTERVAL);
+                }
+            })
+            .ok();
+    }
+
+    fn owned_process<B: ProcessBackend>(
+        &mut self,
+        backend: &mut B,
+        ctx: &WorldLaunchContext,
+        pid: u32,
+        expected: Option<&ProcessIdentity>,
+    ) -> bool {
+        let Some(expected) = expected else {
+            return false;
+        };
+        let Some(live) = backend.process_identity(pid) else {
+            return false;
+        };
+        identities_match(ctx, expected, &live)
+    }
+}
+
+fn claim_manifest_row<B: ProcessBackend>(
+    backend: &mut B,
+    ctx: &WorldLaunchContext,
+    row: &ManifestRow,
+) -> Result<Option<ProcessIdentity>, String> {
+    let Some(expected) = row.expected_identity() else {
+        return Err(
+            "manifest lacks process identity; the process was not adopted or stopped".into(),
+        );
+    };
+    if !backend.is_alive(row.pid) {
+        return Ok(None);
+    }
+    let Some(live) = backend.process_identity(row.pid) else {
+        return Err("process identity could not be read".into());
+    };
+    if !identities_match(ctx, &expected, &live) {
+        return Err("live process does not match the managed world identity; left alone".into());
+    }
+    if !exe_under_target(ctx, &live.exe_path) {
+        return Err("process executable is outside this worktree target; left alone".into());
+    }
+    if !stem_matches_role(row, &live.exe_path) {
+        return Err("process executable does not match the service role; left alone".into());
+    }
+    Ok(Some(live))
+}
+
+fn identities_match(
+    ctx: &WorldLaunchContext,
+    expected: &ProcessIdentity,
+    live: &ProcessIdentity,
+) -> bool {
+    if expected.start_time_secs != 0
+        && live.start_time_secs != 0
+        && expected.start_time_secs != live.start_time_secs
+    {
+        return false;
+    }
+    exe_paths_equivalent(&expected.exe_path, &live.exe_path)
+        || (exe_under_target(ctx, &live.exe_path)
+            && expected
+                .exe_path
+                .file_name()
+                .is_some_and(|name| live.exe_path.file_name() == Some(name)))
+}
+
+fn exe_paths_equivalent(a: &Path, b: &Path) -> bool {
+    a == b || a.canonicalize().ok().as_deref() == b.canonicalize().ok().as_deref()
+}
+
+fn exe_under_target(ctx: &WorldLaunchContext, exe: &Path) -> bool {
+    let target = ctx.root.join("target");
+    exe.starts_with(&target)
+        || exe
+            .canonicalize()
+            .ok()
+            .zip(target.canonicalize().ok())
+            .is_some_and(|(exe, target)| exe.starts_with(target))
+}
+
+fn stem_matches_role(row: &ManifestRow, exe: &Path) -> bool {
+    let Some(stem) = exe.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let stem = stem.to_ascii_lowercase();
+    match row.role.as_str() {
+        "director" => stem.contains("world-director") || stem.contains("world_director"),
+        "auth" => stem.contains("auth"),
+        "channel" => stem.contains("server"),
+        _ => false,
     }
 }
 
@@ -1439,23 +1811,19 @@ impl Svc {
             port,
             required,
             pid: None,
+            identity: None,
             state: ServerState::Stopped,
             population: None,
             detail: String::new(),
             became_ready: false,
             shutdown_requested: false,
             stop_file_written: false,
+            stop_write_logged: false,
+            next_stop_retry: None,
             seen_exit: false,
             registered: false,
             log_offset: 0,
         }
-    }
-
-    fn attached(key: WorldServiceKey, port: u16, pid: u32) -> Self {
-        let mut svc = Self::planned(key, port, !matches!(key, WorldServiceKey::Auth));
-        svc.pid = Some(pid);
-        svc.state = ServerState::Verifying;
-        svc
     }
 }
 
@@ -1712,10 +2080,19 @@ struct ManifestRow {
     channel: Option<u32>,
     pid: u32,
     port: u16,
+    #[serde(default)]
+    exe: Option<String>,
+    #[serde(default)]
+    start_time_secs: Option<u64>,
 }
 
 impl ManifestRow {
-    fn from_service(key: WorldServiceKey, pid: u32, port: u16) -> Self {
+    fn from_service(
+        key: WorldServiceKey,
+        pid: u32,
+        port: u16,
+        identity: Option<&ProcessIdentity>,
+    ) -> Self {
         let (role, channel) = match key {
             WorldServiceKey::Director => ("director", None),
             WorldServiceKey::Auth => ("auth", None),
@@ -1726,6 +2103,8 @@ impl ManifestRow {
             channel,
             pid,
             port,
+            exe: identity.map(|id| id.exe_path.display().to_string()),
+            start_time_secs: identity.map(|id| id.start_time_secs),
         }
     }
 
@@ -1736,6 +2115,15 @@ impl ManifestRow {
             "channel" => self.channel.map(WorldServiceKey::Channel),
             _ => None,
         }
+    }
+
+    fn expected_identity(&self) -> Option<ProcessIdentity> {
+        let exe = self.exe.as_ref()?;
+        let start = self.start_time_secs?;
+        Some(ProcessIdentity {
+            exe_path: PathBuf::from(exe),
+            start_time_secs: start,
+        })
     }
 }
 
@@ -1811,6 +2199,226 @@ mod tests {
             .into_iter()
             .find(|view| view.key == WorldServiceKey::Channel(1));
         assert_eq!(view.unwrap().population, None);
+    }
+
+    #[test]
+    fn reattach_keeps_missing_middle_channel_and_rejects_stale_identity() {
+        let dir = std::env::temp_dir().join(format!(
+            "purgatory-world-reattach-{}-{}",
+            std::process::id(),
+            "partial"
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut world = WorldRuntime::from_config(
+            WorldLaunchConfig {
+                topology: WorldTopology::Multi,
+                channels: 3,
+                capacity: 200,
+            },
+            None,
+        );
+        world.suppress_auth = true;
+        let target = dir.join("target").join("debug");
+        std::fs::create_dir_all(&target).unwrap();
+        let director_exe = target.join("purgatory-world-director.exe");
+        let server_exe = target.join("purgatory-server.exe");
+        std::fs::write(&director_exe, b"x").unwrap();
+        std::fs::write(&server_exe, b"x").unwrap();
+        let mut backend = crate::backend::FakeProcessBackend::new();
+        backend.alive.insert(
+            11,
+            crate::backend::FakeProc {
+                kind: crate::backend::FakeKind::Other,
+                pending_exit: None,
+                identity: Some(ProcessIdentity {
+                    exe_path: director_exe.clone(),
+                    start_time_secs: 100,
+                }),
+            },
+        );
+        backend.alive.insert(
+            21,
+            crate::backend::FakeProc {
+                kind: crate::backend::FakeKind::Server,
+                pending_exit: None,
+                identity: Some(ProcessIdentity {
+                    exe_path: server_exe.clone(),
+                    start_time_secs: 200,
+                }),
+            },
+        );
+        backend.alive.insert(
+            31,
+            crate::backend::FakeProc {
+                kind: crate::backend::FakeKind::Server,
+                pending_exit: None,
+                identity: Some(ProcessIdentity {
+                    exe_path: server_exe.clone(),
+                    start_time_secs: 300,
+                }),
+            },
+        );
+        // Stale PID reused by an unrelated process: identity mismatch.
+        backend.alive.insert(
+            99,
+            crate::backend::FakeProc {
+                kind: crate::backend::FakeKind::Other,
+                pending_exit: None,
+                identity: Some(ProcessIdentity {
+                    exe_path: PathBuf::from("C:/Windows/System32/notepad.exe"),
+                    start_time_secs: 1,
+                }),
+            },
+        );
+        let manifest = Manifest {
+            services: vec![
+                ManifestRow {
+                    role: "director".into(),
+                    channel: None,
+                    pid: 11,
+                    port: DIRECTOR_PORT,
+                    exe: Some(director_exe.display().to_string()),
+                    start_time_secs: Some(100),
+                },
+                ManifestRow {
+                    role: "channel".into(),
+                    channel: Some(1),
+                    pid: 21,
+                    port: channel_game_port(1),
+                    exe: Some(server_exe.display().to_string()),
+                    start_time_secs: Some(200),
+                },
+                // Channel 2 missing from manifest on purpose.
+                ManifestRow {
+                    role: "channel".into(),
+                    channel: Some(3),
+                    pid: 31,
+                    port: channel_game_port(3),
+                    exe: Some(server_exe.display().to_string()),
+                    start_time_secs: Some(300),
+                },
+                ManifestRow {
+                    role: "channel".into(),
+                    channel: Some(2),
+                    pid: 99,
+                    port: channel_game_port(2),
+                    exe: Some(server_exe.display().to_string()),
+                    start_time_secs: Some(999),
+                },
+            ],
+        };
+        std::fs::write(
+            dir.join(MANIFEST_FILE),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        let ctx = WorldLaunchContext {
+            root: dir.clone(),
+            log_dir: dir.clone(),
+            server_exe: server_exe.clone(),
+            director_exe: director_exe.clone(),
+            auth_exe: target.join("purgatory-auth.exe"),
+            env: Vec::new(),
+            auth_configured: false,
+        };
+        world.reattach(&mut backend, &ctx);
+        assert_eq!(world.services.len(), 4);
+        assert_eq!(world.services[0].pid, Some(11));
+        assert_eq!(world.services[1].pid, Some(21));
+        assert!(world.services[2].pid.is_none());
+        assert_eq!(world.services[2].state, ServerState::Failed);
+        assert!(
+            world.services[2].detail.contains("left alone")
+                || world.services[2].detail.contains("does not match")
+        );
+        assert_eq!(world.services[3].pid, Some(31));
+        assert!(!backend.kill_log.contains(&99));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_manifest_without_identity_is_not_adopted_or_killed() {
+        let dir = std::env::temp_dir().join(format!(
+            "purgatory-world-legacy-{}-{}",
+            std::process::id(),
+            "manifest"
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut world = WorldRuntime::from_config(
+            WorldLaunchConfig {
+                topology: WorldTopology::Multi,
+                channels: 2,
+                capacity: 200,
+            },
+            None,
+        );
+        world.suppress_auth = true;
+        let mut backend = crate::backend::FakeProcessBackend::new();
+        backend.alive.insert(
+            44,
+            crate::backend::FakeProc {
+                kind: crate::backend::FakeKind::Server,
+                pending_exit: None,
+                identity: Some(ProcessIdentity {
+                    exe_path: PathBuf::from("target/debug/purgatory-server.exe"),
+                    start_time_secs: 7,
+                }),
+            },
+        );
+        let manifest = r#"{"services":[{"role":"channel","channel":1,"pid":44,"port":5001}]}"#;
+        std::fs::write(dir.join(MANIFEST_FILE), manifest).unwrap();
+        let ctx = WorldLaunchContext {
+            root: dir.clone(),
+            log_dir: dir.clone(),
+            server_exe: PathBuf::from("target/debug/purgatory-server.exe"),
+            director_exe: PathBuf::from("target/debug/purgatory-world-director.exe"),
+            auth_exe: PathBuf::from("target/debug/purgatory-auth.exe"),
+            env: Vec::new(),
+            auth_configured: false,
+        };
+        world.reattach(&mut backend, &ctx);
+        assert!(world.services.iter().all(|svc| svc.pid.is_none()));
+        assert!(backend.kill_log.is_empty());
+        assert!(world.services.iter().any(|svc| {
+            svc.key == WorldServiceKey::Channel(1)
+                && svc.state == ServerState::Failed
+                && svc.detail.contains("lacks process identity")
+        }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shutdown_write_failure_does_not_claim_delivery() {
+        let mut world = WorldRuntime::from_config(
+            WorldLaunchConfig {
+                topology: WorldTopology::Multi,
+                channels: 2,
+                capacity: 200,
+            },
+            None,
+        );
+        world.services = planned_services(world.config(), false);
+        world.services[1].pid = Some(10);
+        world.services[1].shutdown_requested = true;
+        let missing = std::env::temp_dir().join(format!(
+            "purgatory-missing-log-dir-{}-nope",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&missing);
+        let ctx = WorldLaunchContext {
+            root: missing.clone(),
+            log_dir: missing.join("does-not-exist"),
+            server_exe: PathBuf::from("server"),
+            director_exe: PathBuf::from("director"),
+            auth_exe: PathBuf::from("auth"),
+            env: Vec::new(),
+            auth_configured: false,
+        };
+        world.arm_requested_stops(&ctx, Instant::now(), true);
+        assert!(!world.services[1].stop_file_written);
+        assert!(world.services[1].detail.contains("could not write"));
     }
 
     #[test]
