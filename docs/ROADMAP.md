@@ -204,11 +204,15 @@ The original 13A–13G and F1–F4 foundation was merged into `DEV` by [#159](ht
 
 Improve Runtime / Server and Runtime / Clients together for daily local multiplayer testing. Show the configured world, actual service readiness and per-channel population. Keep client launches, queued requests, running local processes and their logs easy to distinguish. The Dashboard should summarize the same state. Local process counts and admitted player counts have different meanings. This work stays in Phase 13 alongside the existing gameplay acceptance work.
 
-## 14 — Player UI, text interaction and in-game HUD upgrade — planned scope
+## 14 — In-game HUD, player UI, text interaction and Developer Hub upgrade — planned scope
 
-The owner explicitly includes a dedicated upgrade of the in-game heads-up display (HUD) alongside the player interface and text systems. Build on the Phase 13 HUD and windows. Review visual hierarchy, readability at supported scales, screen space reserved for the player, live resource feedback and animations, shortcuts and interaction with open windows. Preserve the distinction between live values and preview data.
+**In-game heads-up display (HUD) and player UI.** Build on the Phase 13 HUD and windows. Review visual hierarchy, readability at supported scales, screen space reserved for the player, live resource feedback and animations, shortcuts and interaction with open windows. Preserve the distinction between live values and preview data.
 
-Cover consistent window behavior, character, skills and equipment interfaces, focus and input handling. For NPC dialogue, establish readable layout and pagination (#152) before the typewriter effect and instant completion (#153). Keep Phase 13 responsible for current gameplay defects and the minimum interface needed to use its systems. Chat remains separately scoped. Phase 14 implementation still requires approval.
+Cover consistent window behavior, character, skills and equipment interfaces, focus and input handling. For NPC dialogue, establish readable layout and pagination (#152) before the typewriter effect and instant completion (#153). Keep Phase 13 responsible for current gameplay defects and the minimum interface needed to use its systems. Chat remains separately scoped.
+
+**Developer Hub.** Expand the interface upgrade across the Developer Hub. Build on the focused Phase 13.1 Server, Clients and Dashboard improvements. Review navigation, layout consistency, readability and status feedback across the remaining pages, and refine the runtime pages using feedback from daily use.
+
+Phase 14 implementation still requires approval.
 
 ## 15 — Multiplayer across external networks and cloud hosting — candidate
 
