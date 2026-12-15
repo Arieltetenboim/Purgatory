@@ -3245,25 +3245,23 @@ mod tests {
             if matches!(mode, UniAfterWelcome::FrontendListChannels) {
                 // Wait for pre-admission ListChannels; ignore dropped gameplay.
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-                loop {
-                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                    if remaining.is_zero() {
-                        panic!("timed out waiting for ListChannels before Welcome");
-                    }
-                    let mut prefix = [0; 4];
-                    match tokio::time::timeout(remaining, recv.read_exact(&mut prefix)).await {
-                        Ok(Ok(())) => {}
-                        _ => panic!("ListChannels frame missing"),
-                    }
-                    let mut bytes = vec![0; peek_frame_len(&prefix).unwrap() as usize];
-                    recv.read_exact(&mut bytes).await.unwrap();
-                    match purgatory_protocol::decode_client_control(&bytes).unwrap() {
-                        ClientControl::ListChannels(_) => break,
-                        other => {
-                            // Pre-admission gameplay must be client-dropped; if it
-                            // arrives here the C8A guard regressed.
-                            panic!("unexpected pre-admission control: {other:?}");
-                        }
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    panic!("timed out waiting for ListChannels before Welcome");
+                }
+                let mut prefix = [0; 4];
+                match tokio::time::timeout(remaining, recv.read_exact(&mut prefix)).await {
+                    Ok(Ok(())) => {}
+                    _ => panic!("ListChannels frame missing"),
+                }
+                let mut bytes = vec![0; peek_frame_len(&prefix).unwrap() as usize];
+                recv.read_exact(&mut bytes).await.unwrap();
+                match purgatory_protocol::decode_client_control(&bytes).unwrap() {
+                    ClientControl::ListChannels(_) => {}
+                    other => {
+                        // Pre-admission gameplay must be client-dropped; if it
+                        // arrives here the C8A guard regressed.
+                        panic!("unexpected pre-admission control: {other:?}");
                     }
                 }
                 let directory =

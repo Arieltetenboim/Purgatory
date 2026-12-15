@@ -480,7 +480,8 @@ impl CaptureApp {
         let camera = Camera::from_physical_pixels_with_height(WIDTH, HEIGHT, 2.0, [0.0, 1.22])
             .ok_or("camera")?;
         renderer.set_camera(camera);
-        let status = renderer.render(quads.as_slice(), &meshes, &[], 1.0, |_| Vec::new());
+        let mesh_group: &[crate::renderer::MeshSplice] = &meshes;
+        let status = renderer.render(quads.as_slice(), &[mesh_group], &[], 1.0, |_| Vec::new());
         if !matches!(status, FrameStatus::Drawn | FrameStatus::NeedsReconfigure) {
             return Err(format!("{} render status {status:?}", shot.name));
         }
@@ -579,7 +580,10 @@ impl CaptureApp {
             meshes.push(mesh);
         }
         meshes.extend(draw.extra_meshes);
-        let status = renderer.render(draw.quads.as_slice(), &meshes, &[], 1.0, |_| Vec::new());
+        let mesh_group: &[crate::renderer::MeshSplice] = &meshes;
+        let status = renderer.render(draw.quads.as_slice(), &[mesh_group], &[], 1.0, |_| {
+            Vec::new()
+        });
         if !matches!(status, FrameStatus::Drawn | FrameStatus::NeedsReconfigure) {
             return Err(format!("{} render status {status:?}", shot.name));
         }

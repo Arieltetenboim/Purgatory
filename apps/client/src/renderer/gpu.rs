@@ -98,16 +98,16 @@ const VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 4] = [
 const DUMMY_UVS: [[f32; 2]; 4] = [[0.0, 0.0]; 4];
 /// Hard cap on world quads uploaded this frame. Excess is truncated.
 pub const MAX_QUADS: usize = 192;
-/// Prototype mesh budget shared by every deformable slice in the frame.
-/// The authored smooth arm is 17×97 (1649 vertices, 9216 indices). The
-/// presentation grid is smaller. Characters are admitted as groups: a
-/// character is drawn only when every slice in its group fits. A group that
-/// does not fit is skipped whole. This budget is not raised to make a
-/// benchmark fit. Indices are `u16`, so quad vertices plus mesh vertices
-/// must stay within that address space.
-pub const MAX_MESH_VERTICES: usize = 2048;
-/// Triangle-list indices for the prototype mesh, not quad indices.
-pub const MAX_MESH_INDICES: usize = 12288;
+/// Gameplay mesh budget for Development Master V1.
+///
+/// One body is 1608 vertices and 5580 indices. Ten bodies fit with the world
+/// quad budget inside the `u16` index space. Each character is one group and
+/// is skipped whole when the remainder cannot hold it. The cap is this
+/// production admission limit. It is not a benchmark target, and a run that
+/// skips groups is not a full-character render.
+pub const MAX_MESH_VERTICES: usize = 10 * 1608;
+/// Triangle-list indices for those bodies, not quad indices.
+pub const MAX_MESH_INDICES: usize = 10 * 5580;
 pub(crate) const WORLD_VERTEX_CAPACITY: usize = MAX_QUADS * 4 + MAX_MESH_VERTICES;
 pub(crate) const WORLD_INDEX_CAPACITY: usize = MAX_QUADS * 6 + MAX_MESH_INDICES;
 
@@ -1321,7 +1321,7 @@ impl Renderer {
     pub fn render(
         &mut self,
         world_quads: &[DrawQuad],
-        meshes: &[MeshSplice],
+        mesh_groups: &[&[MeshSplice]],
         ui_compositions: &[super::ui::UiComposition<'_>],
         pixels_per_unit: f32,
         overlay: impl FnOnce(OverlayPass<'_>) -> Vec<wgpu::CommandBuffer>,
@@ -1329,7 +1329,7 @@ impl Renderer {
         if !is_usable_surface(self.config.width, self.config.height) {
             return FrameStatus::Skipped;
         }
-        self.upload_quads(world_quads, meshes);
+        self.upload_quads(world_quads, mesh_groups);
 
         let surface_texture = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(texture) => texture,
@@ -1581,9 +1581,9 @@ impl Renderer {
             .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&uniform));
     }
 
-    fn upload_quads(&mut self, world_quads: &[DrawQuad], meshes: &[MeshSplice]) {
+    fn upload_quads(&mut self, world_quads: &[DrawQuad], mesh_groups: &[&[MeshSplice]]) {
         let started = Instant::now();
-        let packed = pack_groups(world_quads, &[meshes]);
+        let packed = pack_groups(world_quads, mesh_groups);
         let vertex_bytes = bytemuck::cast_slice(&packed.vertices);
         let vertex_capacity = self.vertex_buffer.size() as usize;
         let index_capacity = self.index_buffer.size() as usize;
@@ -2541,6 +2541,33 @@ mod tests {
         assert_eq!(limited.slices_skipped, 2);
         assert!(limited.mesh_skipped);
         assert!(MAX_QUADS * 4 + MAX_MESH_VERTICES <= usize::from(u16::MAX));
+        assert!(MAX_QUADS * 6 + MAX_MESH_INDICES <= usize::from(u16::MAX));
+    }
+
+    #[test]
+    fn ten_master_v1_bodies_fit_and_the_eleventh_is_skipped_whole() {
+        let body = MeshSplice {
+            before_quad: 0,
+            texture: SpriteTextureId::from_raw(2),
+            vertices: vec![
+                MeshVertex {
+                    position: [0.0, 0.0],
+                    color: [1.0; 4],
+                    uv: [0.0, 0.0],
+                };
+                1608
+            ],
+            indices: vec![0; 5580],
+        };
+        let mut characters = Vec::new();
+        for _ in 0..11 {
+            characters.push(vec![body.clone()]);
+        }
+        let groups: Vec<&[MeshSplice]> = characters.iter().map(Vec::as_slice).collect();
+        let packed = pack_groups(&[], &groups);
+        assert_eq!(packed.groups_requested, 11);
+        assert_eq!(packed.groups_drawn, 10);
+        assert_eq!(packed.slices_skipped, 1);
     }
 
     #[test]

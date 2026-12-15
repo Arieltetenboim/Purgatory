@@ -173,6 +173,30 @@ pub(crate) struct CharacterDraw {
     pub metrics: ArmSkinMetrics,
 }
 
+/// Append one character as its own mesh group. An empty mesh does not consume a group.
+pub(crate) fn submit_character_draw(
+    quads: &mut Vec<DrawQuad>,
+    groups: &mut Vec<Vec<MeshSplice>>,
+    draw: CharacterDraw,
+) -> bool {
+    let quad_base = quads.len();
+    let mut group = Vec::new();
+    if let Some(mut mesh) = draw.mesh {
+        mesh.before_quad = mesh.before_quad.saturating_add(quad_base);
+        group.push(mesh);
+    }
+    for mut mesh in draw.extra_meshes {
+        mesh.before_quad = mesh.before_quad.saturating_add(quad_base);
+        group.push(mesh);
+    }
+    let submitted = !group.is_empty();
+    if submitted {
+        groups.push(group);
+    }
+    quads.extend(draw.quads);
+    submitted
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn presentation_debug_quads_with_assets(
     bone_map: BoneTargetMap,
@@ -200,6 +224,34 @@ pub fn presentation_debug_quads_with_assets(
         },
     )
     .quads
+}
+
+/// Official body for every gameplay character, humanoid NPC, and frontend preview.
+///
+/// Development Master V1 does not paint equipment. The entry keeps its own
+/// `EquipmentView`; this draw does not copy another character's equipment.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn presentation_production_draw(
+    bone_map: BoneTargetMap,
+    entry: &CharacterPresentationEntry,
+    assets: &AssetRuntime,
+    visual_pack: &CharacterVisualPack,
+    preview_scale: f32,
+    draw_body: bool,
+    view: PresentationView,
+    headwear_cell: u8,
+) -> CharacterDraw {
+    presentation_draw_with_assets(
+        bone_map,
+        entry,
+        assets,
+        visual_pack,
+        preview_scale,
+        draw_body,
+        view,
+        headwear_cell,
+        ArmPrototypeParams::default(),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

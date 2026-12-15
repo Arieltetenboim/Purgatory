@@ -34,6 +34,7 @@ enum ChannelRowKind {
 }
 
 impl ChannelRowKind {
+    #[cfg(test)]
     fn label(self) -> &'static str {
         match self {
             Self::Available => "Available",

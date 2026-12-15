@@ -9,7 +9,10 @@ use bytemuck::{Pod, Zeroable};
 use super::gpu::SpriteTextureId;
 
 const MAX_UI_RECTS: usize = 64;
-const MAX_UI_TEXTURED_RECTS: usize = 128;
+/// Character select can show three Development Master V1 previews. One body
+/// is 1860 triangles, each submitted as one textured quad. 6144 leaves room
+/// for those previews and the existing chrome sprites.
+const MAX_UI_TEXTURED_RECTS: usize = 6144;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct UiBudgetUsage {

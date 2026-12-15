@@ -27,12 +27,14 @@ use winit::window::{Window, WindowId};
 use crate::camera_follow::{CameraCommit, CameraFollow};
 #[cfg(feature = "dev-diagnostics")]
 use crate::character_presentation::presentation_draw_with_assets_calib;
+#[cfg(not(feature = "dev-diagnostics"))]
+use crate::character_presentation::presentation_production_draw;
 use crate::character_presentation::{
     CharacterPresentationSet, DialogueAnimationRequest, Facing, LocalMotion, PresentationActivity,
     PresentationEntityKey, PresentationOneShotTable, PresentationView, RemoteMotion,
     SocialNpcMotion, apply_climb_back_overlay, apply_local_dialogue_facing,
     equipment_view_from_replica, from_local_with_presentation, from_remote_with_presentation,
-    from_social_npc, immunity_flash_visible, presentation_debug_quads_with_assets,
+    from_social_npc, immunity_flash_visible, submit_character_draw,
 };
 use crate::choice_bubble::layout_choice_bubble_in_column;
 #[cfg(feature = "dev-diagnostics")]
@@ -1047,8 +1049,13 @@ impl ClientApp {
             }
             NormalWindowKind::Channel => {
                 let live = self.channel_window_live_data();
-                self.channel_window
-                    .apply_pointer_button(&live, state, cursor, viewport, pixels_per_unit)
+                self.channel_window.apply_pointer_button(
+                    &live,
+                    state,
+                    cursor,
+                    viewport,
+                    pixels_per_unit,
+                )
             }
         }
     }
@@ -1250,8 +1257,7 @@ impl ClientApp {
                             && directory.current_channel != 0
                             && purgatory_protocol::channel_id_valid(directory.current_channel)
                         {
-                            self.frontend_runtime.account_channel =
-                                Some(directory.current_channel);
+                            self.frontend_runtime.account_channel = Some(directory.current_channel);
                         }
                         self.frontend_runtime.finish_channel_discovery();
                         self.channel_list_inflight = false;
@@ -1516,9 +1522,7 @@ impl ClientApp {
                 .map_fade
                 .begin_transition(TransitionKind::Membership, from, to, pose)
             {
-                println!(
-                    "6D_CHANNEL transfer_fade_start from={from:?} to={to:?} pose={pose:?}"
-                );
+                println!("6D_CHANNEL transfer_fade_start from={from:?} to={to:?} pose={pose:?}");
                 self.pending_membership_world_reset = true;
             }
         } else {
@@ -2789,7 +2793,11 @@ impl ClientApp {
         if action == FrontendAction::ContinueFromLogin
             && self.frontend_runtime.session != FrontendSession::Ready
         {
-            if self.frontend_ui.account_discover_request(&self.dev_login).is_some() {
+            if self
+                .frontend_ui
+                .account_discover_request(&self.dev_login)
+                .is_some()
+            {
                 self.request_account_discover();
             } else if purgatory_common::DevLogin::parse(&self.dev_login).is_ok() {
                 self.request_connect();
@@ -2808,12 +2816,12 @@ impl ClientApp {
         self.frontend_runtime.act(action, &mut self.frontend_scene);
         if let FrontendAction::SelectChannel(channel) = action {
             let selected_now = self.frontend_runtime.selected_channel() == Some(channel);
-            if selected_now && selected_before != Some(channel) {
-                if self.frontend_runtime.account_channel != Some(channel)
-                    || self.frontend_runtime.session != FrontendSession::Ready
-                {
-                    self.request_connect_selected_channel(channel);
-                }
+            if selected_now
+                && selected_before != Some(channel)
+                && (self.frontend_runtime.account_channel != Some(channel)
+                    || self.frontend_runtime.session != FrontendSession::Ready)
+            {
+                self.request_connect_selected_channel(channel);
             }
         }
         if action == FrontendAction::RetryChannels
@@ -4350,8 +4358,7 @@ impl ClientApp {
         };
 
         let mut quads = Vec::new();
-        #[cfg_attr(not(feature = "dev-diagnostics"), allow(unused_mut))]
-        let mut mesh_splices: Vec<crate::renderer::MeshSplice> = Vec::new();
+        let mut mesh_groups: Vec<Vec<crate::renderer::MeshSplice>> = Vec::new();
         let mut canonical_map_visuals = false;
         if !on_connection {
             self.interp.sample(Instant::now());
@@ -4555,6 +4562,7 @@ impl ClientApp {
                     }
                 };
                 let bone_map = self.characters.bone_map();
+                let mut local_group = None;
                 for (key, entry) in self.characters.iter_draw_order() {
                     let replicated = self.replica.iter().find(|entity| {
                         entity.entity_id.index == key.index
@@ -4577,10 +4585,8 @@ impl ClientApp {
                         .replica
                         .local_player()
                         .is_some_and(|id| id.index == key.index && id.generation == key.generation);
-                    #[cfg(not(feature = "dev-diagnostics"))]
-                    let _ = is_local;
                     #[cfg(feature = "dev-diagnostics")]
-                    {
+                    let draw = {
                         let params = if is_local {
                             self.debug
                                 .as_ref()
@@ -4626,61 +4632,56 @@ impl ClientApp {
                         } else {
                             crate::character_presentation::ArmPrototypeParams::default()
                         };
-                        if is_local && !params.is_passthrough() {
-                            let calib_snap = self
-                                .debug
-                                .as_ref()
-                                .map(|d| d.ui.attachment_calib.snapshot());
-                            let calib_ref = calib_snap.as_ref().filter(|s| s.enabled);
-                            let draw = presentation_draw_with_assets_calib(
-                                bone_map,
-                                entry,
-                                &self.asset_runtime,
-                                &self.character_visual_pack,
-                                preview_scale,
-                                true,
-                                view,
-                                headwear_cell,
-                                params,
-                                calib_ref,
-                            );
-                            let quad_base = quads.len();
-                            if let Some(mut mesh) = draw.mesh {
-                                mesh.before_quad += quad_base;
-                                mesh_splices.push(mesh);
-                            }
-                            for mut mesh in draw.extra_meshes {
-                                mesh.before_quad += quad_base;
-                                mesh_splices.push(mesh);
-                            }
-                            if let Some(debug) = self.debug.as_mut() {
-                                debug.ui.prototype_skin_us = draw.skin_us;
-                                debug.ui.prototype_correct_us = draw.correct_us;
-                                debug.ui.prototype_shade_us = draw.shade_us;
-                                debug.ui.prototype_elbow_retention = draw.metrics.elbow_width_ratio;
-                                debug.ui.prototype_outer_ratio = draw.metrics.outer_offset_ratio;
-                                debug.ui.prototype_inner_ratio = draw.metrics.inner_offset_ratio;
-                                debug.ui.prototype_wrist_error = draw.metrics.wrist_error;
-                                debug.ui.prototype_new_inversions = draw.metrics.new_inversions;
-                                debug.ui.prototype_prepare_us = draw.prepare_us;
-                                debug.ui.prototype_quads = draw.quads.len() as u32;
-                                debug.ui.prototype_mesh_vertices = draw.mesh_vertices;
-                                debug.ui.prototype_mesh_indices = draw.mesh_indices;
-                                debug.ui.prototype_mesh_skipped = draw.mesh_skipped;
-                                debug.ui.prototype_rigid_regions = draw.rigid_regions;
-                                debug.ui.prototype_smooth_regions = draw.smooth_regions;
-                                debug.ui.prototype_weighted_regions = draw.weighted_regions;
-                                debug.ui.prototype_draw_runs = draw.draw_runs_upper_bound;
-                                debug.ui.prototype_wireframe_skipped = draw.wireframe_skipped;
-                                debug.ui.prototype_wireframe_sampled = draw.wireframe_sampled;
-                                debug.ui.prototype_wireframe_shown = draw.wireframe_shown;
-                                debug.ui.prototype_wireframe_total = draw.wireframe_total;
-                            }
-                            quads.extend(draw.quads);
-                            continue;
+                        let calib_snap = is_local
+                            .then(|| {
+                                self.debug
+                                    .as_ref()
+                                    .map(|d| d.ui.attachment_calib.snapshot())
+                            })
+                            .flatten();
+                        let calib_ref = calib_snap.as_ref().filter(|s| s.enabled);
+                        let draw = presentation_draw_with_assets_calib(
+                            bone_map,
+                            entry,
+                            &self.asset_runtime,
+                            &self.character_visual_pack,
+                            preview_scale,
+                            true,
+                            view,
+                            headwear_cell,
+                            params,
+                            calib_ref,
+                        );
+                        if is_local
+                            && !params.is_passthrough()
+                            && let Some(debug) = self.debug.as_mut()
+                        {
+                            debug.ui.prototype_skin_us = draw.skin_us;
+                            debug.ui.prototype_correct_us = draw.correct_us;
+                            debug.ui.prototype_shade_us = draw.shade_us;
+                            debug.ui.prototype_elbow_retention = draw.metrics.elbow_width_ratio;
+                            debug.ui.prototype_outer_ratio = draw.metrics.outer_offset_ratio;
+                            debug.ui.prototype_inner_ratio = draw.metrics.inner_offset_ratio;
+                            debug.ui.prototype_wrist_error = draw.metrics.wrist_error;
+                            debug.ui.prototype_new_inversions = draw.metrics.new_inversions;
+                            debug.ui.prototype_prepare_us = draw.prepare_us;
+                            debug.ui.prototype_quads = draw.quads.len() as u32;
+                            debug.ui.prototype_mesh_vertices = draw.mesh_vertices;
+                            debug.ui.prototype_mesh_indices = draw.mesh_indices;
+                            debug.ui.prototype_mesh_skipped = draw.mesh_skipped;
+                            debug.ui.prototype_rigid_regions = draw.rigid_regions;
+                            debug.ui.prototype_smooth_regions = draw.smooth_regions;
+                            debug.ui.prototype_weighted_regions = draw.weighted_regions;
+                            debug.ui.prototype_draw_runs = draw.draw_runs_upper_bound;
+                            debug.ui.prototype_wireframe_skipped = draw.wireframe_skipped;
+                            debug.ui.prototype_wireframe_sampled = draw.wireframe_sampled;
+                            debug.ui.prototype_wireframe_shown = draw.wireframe_shown;
+                            debug.ui.prototype_wireframe_total = draw.wireframe_total;
                         }
-                    }
-                    quads.extend(presentation_debug_quads_with_assets(
+                        draw
+                    };
+                    #[cfg(not(feature = "dev-diagnostics"))]
+                    let draw = presentation_production_draw(
                         bone_map,
                         entry,
                         &self.asset_runtime,
@@ -4689,7 +4690,18 @@ impl ClientApp {
                         true,
                         view,
                         headwear_cell,
-                    ));
+                    );
+                    let group_index = mesh_groups.len();
+                    if submit_character_draw(&mut quads, &mut mesh_groups, draw) && is_local {
+                        local_group = Some(group_index);
+                    }
+                }
+                if let Some(index) = local_group
+                    && index != 0
+                    && index < mesh_groups.len()
+                {
+                    let group = mesh_groups.remove(index);
+                    mesh_groups.insert(0, group);
                 }
             }
             let replica_interactable_quads = visible_interactable_quads(
@@ -5228,8 +5240,7 @@ impl ClientApp {
                 }
                 NormalWindowKind::Channel => {
                     if let Some(frame) = channel_frame.as_ref() {
-                        let mut skins =
-                            UiComposition::new(&[], &frame.rects, &frame.texts);
+                        let mut skins = UiComposition::new(&[], &frame.rects, &frame.texts);
                         skins.textured_quads = &frame.skin_quads;
                         ui_compositions.push(skins);
                     }
@@ -5304,9 +5315,11 @@ impl ClientApp {
                 }
                 renderer.set_rf_ab_proof(show_ab.then_some(self.rf_ab_elapsed));
                 let overlay = self.debug.as_mut();
+                let mesh_group_slices: Vec<&[crate::renderer::MeshSplice]> =
+                    mesh_groups.iter().map(Vec::as_slice).collect();
                 renderer.render(
                     &quads,
-                    &mesh_splices,
+                    &mesh_group_slices,
                     &ui_compositions,
                     effective_pixels_per_point(
                         window.scale_factor() as f32,
@@ -5325,9 +5338,11 @@ impl ClientApp {
             #[cfg(not(feature = "dev-diagnostics"))]
             {
                 let _ = (&window, on_connection);
+                let mesh_group_slices: Vec<&[crate::renderer::MeshSplice]> =
+                    mesh_groups.iter().map(Vec::as_slice).collect();
                 renderer.render(
                     &quads,
-                    &mesh_splices,
+                    &mesh_group_slices,
                     &ui_compositions,
                     effective_pixels_per_point(
                         window.scale_factor() as f32,
@@ -7289,11 +7304,9 @@ impl ApplicationHandler for ClientApp {
                             || self
                                 .skills_window
                                 .pointer_moved(cursor, viewport, pixels_per_unit)
-                            || self.channel_window.pointer_moved(
-                                cursor,
-                                viewport,
-                                pixels_per_unit,
-                            ))
+                            || self
+                                .channel_window
+                                .pointer_moved(cursor, viewport, pixels_per_unit))
                     {
                         window.request_redraw();
                     }
@@ -8995,9 +9008,7 @@ mod tests {
         ));
         assert!(matches!(
             wiped.apply_frame(destination.clone()),
-            crate::replica::FrameDecision::Applied {
-                epoch_reset: false
-            }
+            crate::replica::FrameDecision::Applied { epoch_reset: false }
         ));
         wiped.clear();
         assert!(
@@ -9008,16 +9019,12 @@ mod tests {
         let mut kept = crate::replica::ReplicatedWorld::new();
         let _ = kept.apply_frame(source);
         kept.clear();
-        let kept_frames = super::retain_destination_membership_frames(
-            2,
-            vec![destination, late_source],
-        );
+        let kept_frames =
+            super::retain_destination_membership_frames(2, vec![destination, late_source]);
         assert_eq!(kept_frames.len(), 1);
         assert!(matches!(
             kept.apply_frame(kept_frames.into_iter().next().expect("dest frame")),
-            crate::replica::FrameDecision::Applied {
-                epoch_reset: false
-            }
+            crate::replica::FrameDecision::Applied { epoch_reset: false }
         ));
         assert_eq!(kept.observer_address().1, 2);
         assert_eq!(

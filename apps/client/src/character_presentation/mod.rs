@@ -45,9 +45,11 @@ pub(crate) use attachment_calib::{AttachmentCalibSession, RigidAttachId};
 pub(crate) use collection::{
     CharacterPresentationSet, DialogueAnimationRequest, PresentationEntityKey,
 };
+#[cfg(test)]
 pub(crate) use debug_visual::presentation_debug_quads_with_assets;
 #[cfg(feature = "dev-diagnostics")]
 pub(crate) use debug_visual::presentation_draw_with_assets_calib;
+pub(crate) use debug_visual::{presentation_production_draw, submit_character_draw};
 // Used by the dev overlay and the smooth_capture test.
 #[cfg(any(test, feature = "dev-diagnostics"))]
 pub(crate) use full_body::FullBodyAppearance;

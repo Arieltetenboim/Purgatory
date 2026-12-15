@@ -5,7 +5,7 @@ use purgatory_content::ContentRegistry;
 use super::state::{CharacterPresentationState, EquipmentView};
 use super::{
     CharacterPresentationSet, Facing, PresentationActivity, PresentationEntityKey,
-    PresentationView, presentation_debug_quads_with_assets,
+    PresentationView, presentation_production_draw,
 };
 use crate::{
     asset_runtime::AssetRuntime, character_assets::CharacterVisualPack, renderer::DrawQuad,
@@ -43,7 +43,7 @@ impl FrontendCharacterPreview {
         self.presentation
             .get(PREVIEW)
             .map_or_else(Vec::new, |entry| {
-                presentation_debug_quads_with_assets(
+                let draw = presentation_production_draw(
                     self.presentation.bone_map(),
                     entry,
                     assets,
@@ -52,9 +52,44 @@ impl FrontendCharacterPreview {
                     true,
                     PresentationView::Side,
                     0,
-                )
+                );
+                mesh_triangles_as_quads(draw)
             })
     }
+}
+
+fn mesh_triangles_as_quads(draw: super::debug_visual::CharacterDraw) -> Vec<DrawQuad> {
+    let mut meshes = Vec::new();
+    if let Some(mesh) = draw.mesh {
+        meshes.push(mesh);
+    }
+    meshes.extend(draw.extra_meshes);
+    let mut quads = draw.quads;
+    for mesh in meshes {
+        for triangle in mesh.indices.as_chunks::<3>().0 {
+            let corners = [triangle[0], triangle[1], triangle[2], triangle[2]];
+            let points = corners.map(|index| {
+                mesh.vertices
+                    .get(usize::from(index))
+                    .map(|vertex| vertex.position)
+                    .unwrap_or([0.0, 0.0])
+            });
+            let uvs = corners.map(|index| {
+                mesh.vertices
+                    .get(usize::from(index))
+                    .map(|vertex| vertex.uv)
+                    .unwrap_or([0.0, 0.0])
+            });
+            quads.push(DrawQuad::textured_sprite(
+                mesh.texture,
+                [0.0, 0.0],
+                points,
+                uvs,
+                0.0,
+            ));
+        }
+    }
+    quads
 }
 
 #[cfg(test)]

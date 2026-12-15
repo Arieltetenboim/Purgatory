@@ -157,7 +157,10 @@ impl FrontendUi {
             return None;
         }
         if self.password.is_empty() {
-            return Some(crate::network::LoginRequest::Dev { name: username.to_string(), preferred_channel: None });
+            return Some(crate::network::LoginRequest::Dev {
+                name: username.to_string(),
+                preferred_channel: None,
+            });
         }
         Some(crate::network::LoginRequest::Account {
             username: username.to_string(),
@@ -175,11 +178,7 @@ impl FrontendUi {
         if self.password.is_empty() || !self.login_form().can_continue(username) {
             return None;
         }
-        Some((
-            username.to_string(),
-            self.password.clone(),
-            self.register,
-        ))
+        Some((username.to_string(), self.password.clone(), self.register))
     }
 
     /// Connect request for a chosen authoritative channel (DEV or Account).
@@ -1009,8 +1008,8 @@ fn login_channel_card_layout(runtime: &FrontendRuntime) -> Vec<(u32, [f32; 4])> 
     let columns = ids.len().clamp(1, 3);
     let gap_x = 14.0_f32;
     let gap_y = 10.0_f32;
-    let width = ((900.0 - gap_x * (columns.saturating_sub(1) as f32)) / columns as f32)
-        .clamp(140.0, 280.0);
+    let width =
+        ((900.0 - gap_x * (columns.saturating_sub(1) as f32)) / columns as f32).clamp(140.0, 280.0);
     let height = LOGIN_CHANNEL_CARD_HEIGHT;
     let rows = ids.len().div_ceil(columns);
     let total_w = columns as f32 * width + (columns.saturating_sub(1) as f32) * gap_x;
@@ -1071,12 +1070,8 @@ fn paint_login_channel_cards(
         } else {
             Some(row.capacity)
         };
-        let status = crate::channel_occupancy::busy_label(
-            row.status,
-            row.players,
-            row.capacity,
-            current,
-        );
+        let status =
+            crate::channel_occupancy::busy_label(row.status, row.players, row.capacity, current);
         let pop = crate::channel_occupancy::population_label(players, capacity);
         let text_color = if selectable {
             [0.04, 0.03, 0.02, 1.0]
@@ -1136,7 +1131,10 @@ fn login_channel_actions(runtime: &FrontendRuntime) -> Vec<([f32; 4], Control)> 
     let cards = login_channel_card_layout(runtime);
     if cards.is_empty() {
         if !runtime.discovering_channels {
-            controls.push(action([540.0, 360.0, 200.0, 48.0], FrontendAction::RetryChannels));
+            controls.push(action(
+                [540.0, 360.0, 200.0, 48.0],
+                FrontendAction::RetryChannels,
+            ));
         }
         return controls;
     }
@@ -1193,7 +1191,7 @@ fn controls_for(
             let mut controls = login_channel_actions(runtime);
             controls.push(action(BACK, FrontendAction::Back));
             controls
-        },
+        }
         Some(FrontendStage::CharacterSelect) => match runtime.character_area.mode {
             CharacterAreaMode::Creating { slot } => {
                 let mut controls = vec![
@@ -1855,6 +1853,7 @@ mod tests {
     fn frontend_occupied_empty_and_creation_idle_previews() {
         let (mut runtime, _) = at(FrontendStage::CharacterSelect);
         let mut assets = crate::asset_runtime::AssetRuntime::new();
+        crate::character_presentation::register_full_body_assets(&mut assets).unwrap();
         let pack = crate::character_assets::embedded_character_visual_pack(&mut assets).unwrap();
         let registry = purgatory_content::ContentRegistry::new();
         let mut preview = crate::character_presentation::FrontendCharacterPreview::new();
@@ -1862,9 +1861,14 @@ mod tests {
         // Occupied slots share the ordinary Idle request, regardless of selection.
         assert!(has_character_preview(&runtime));
         preview.advance(has_character_preview(&runtime), &registry, 0.125);
+        let body = preview.quads(&assets, &pack);
+        assert!(
+            body.len() > 14,
+            "character select uses the production mesh, not the 14-quad legacy body"
+        );
         let mut frame = FrontendFrame::default();
-        frame.add_previews(&runtime, viewport, &preview.quads(&assets, &pack));
-        assert_eq!(frame.preview_quads.len(), 28);
+        frame.add_previews(&runtime, viewport, &body);
+        assert_eq!(frame.preview_quads.len(), body.len() * 2);
         runtime.character_area.slots.fill(CharacterSlotState::Empty);
         assert!(!has_character_preview(&runtime));
         preview.advance(has_character_preview(&runtime), &registry, 0.125);
@@ -1883,12 +1887,13 @@ mod tests {
         );
         let mut frame = FrontendFrame::default();
         frame.add_previews(&runtime, viewport, &second);
-        assert_eq!(frame.preview_quads.len(), 14);
+        assert_eq!(frame.preview_quads.len(), second.len());
     }
 
     #[test]
     fn frontend_frames_and_hits_fit_resized_constrained_viewports() {
         let mut assets = crate::asset_runtime::AssetRuntime::new();
+        crate::character_presentation::register_full_body_assets(&mut assets).unwrap();
         let logo = assets
             .register_image("test.logo", image::RgbaImage::new(4, 1))
             .unwrap();
@@ -1896,7 +1901,7 @@ mod tests {
         let mut presentation = crate::character_presentation::FrontendCharacterPreview::new();
         presentation.advance(true, &purgatory_content::ContentRegistry::new(), 0.1);
         let preview = presentation.quads(&assets, &pack);
-        assert_eq!(preview.len(), 14);
+        assert!(preview.len() > 14);
         assert!(preview.iter().all(|quad| quad.is_textured()));
         let slice = |id: u32| crate::ui_v2::UiV2NineSlice {
             texture: SpriteTextureId::from_raw(id),
@@ -1956,7 +1961,10 @@ mod tests {
                         );
                         frame.add_previews(&runtime, viewport, &preview);
                         if stage == FrontendStage::CharacterSelect {
-                            assert_eq!(frame.preview_quads.len(), if creating { 42 } else { 28 });
+                            assert_eq!(
+                                frame.preview_quads.len(),
+                                preview.len() * if creating { 3 } else { 2 }
+                            );
                             assert!(
                                 frame
                                     .preview_quads
@@ -2147,7 +2155,10 @@ mod tests {
         let mut ui = FrontendUi::default();
         assert_eq!(
             ui.take_login_request("dev.local"),
-            Some(crate::network::LoginRequest::Dev { name: "dev.local".into(), preferred_channel: None })
+            Some(crate::network::LoginRequest::Dev {
+                name: "dev.local".into(),
+                preferred_channel: None
+            })
         );
         assert!(ui.take_login_request("Bad Name").is_none());
     }
@@ -2165,7 +2176,10 @@ mod tests {
         );
 
         runtime.discovering_channels = false;
-        assert_eq!(channel_select_subtitle(&runtime), "Channel list unavailable.");
+        assert_eq!(
+            channel_select_subtitle(&runtime),
+            "Channel list unavailable."
+        );
         assert!(
             login_channel_actions(&runtime)
                 .iter()
@@ -2177,7 +2191,10 @@ mod tests {
             current_channel: 0,
             channels: vec![],
         });
-        assert_eq!(channel_select_subtitle(&runtime), "Channel list unavailable.");
+        assert_eq!(
+            channel_select_subtitle(&runtime),
+            "Channel list unavailable."
+        );
 
         runtime.login_directory = Some(purgatory_protocol::ChannelDirectory {
             availability: purgatory_protocol::ChannelDirectoryAvailability::Ok,
@@ -2259,8 +2276,14 @@ mod tests {
                     (bounds[3] - LOGIN_CHANNEL_CARD_HEIGHT).abs() < 0.01,
                     "count={count} {bounds:?}"
                 );
-                assert!(bounds[0] >= 0.0 && bounds[0] + bounds[2] <= 1280.0, "{bounds:?}");
-                assert!(bounds[1] >= 0.0 && bounds[1] + bounds[3] <= 720.0, "{bounds:?}");
+                assert!(
+                    bounds[0] >= 0.0 && bounds[0] + bounds[2] <= 1280.0,
+                    "{bounds:?}"
+                );
+                assert!(
+                    bounds[1] >= 0.0 && bounds[1] + bounds[3] <= 720.0,
+                    "{bounds:?}"
+                );
                 assert!(bounds[1] + bounds[3] <= 620.0, "crowds Back: {bounds:?}");
             }
             // Vertical gap stays compact between stacked rows.
@@ -2281,8 +2304,14 @@ mod tests {
         let cards = login_channel_card_layout(&runtime);
         assert_eq!(cards.len(), 9);
         for (_, bounds) in &cards {
-            assert!(bounds[0] >= 0.0 && bounds[0] + bounds[2] <= 1280.0, "{bounds:?}");
-            assert!(bounds[1] >= 0.0 && bounds[1] + bounds[3] <= 720.0, "{bounds:?}");
+            assert!(
+                bounds[0] >= 0.0 && bounds[0] + bounds[2] <= 1280.0,
+                "{bounds:?}"
+            );
+            assert!(
+                bounds[1] >= 0.0 && bounds[1] + bounds[3] <= 720.0,
+                "{bounds:?}"
+            );
         }
         assert_eq!(login_channel_actions(&runtime).len(), 9);
         // Mid-line stays above the occupancy bar inside the compact card.
@@ -2291,10 +2320,12 @@ mod tests {
         let mut frame = FrontendFrame::default();
         let layout = Layout(crate::renderer::constrained_pixel_viewport(1280, 720).unwrap());
         paint_login_channel_cards(&mut frame, &layout, &runtime, 1.0);
-        assert!(frame
-            .texts
-            .iter()
-            .any(|text| text.content.0.starts_with("SELECTED")));
+        assert!(
+            frame
+                .texts
+                .iter()
+                .any(|text| text.content.0.starts_with("SELECTED"))
+        );
         let (_, first) = cards[0];
         let bar_top = first[1] + first[3] - 18.0;
         let mid_y = first[1] + 46.0;
