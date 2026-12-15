@@ -4,6 +4,7 @@
 //! They are not rewritten to the Lobby bind address.
 
 use std::collections::HashMap;
+use std::time::Instant;
 
 use purgatory_auth_token::{TokenError, VerifyingKeys, random_id_hex, unix_now};
 use purgatory_common::DevLogin;
@@ -13,6 +14,12 @@ use serde::Serialize;
 use crate::api::DirectoryHealth;
 
 const MAX_CHANNEL_ID: u32 = 99;
+/// Idle frontend sessions expire. Directory polling is not activity.
+pub const IDLE_TIMEOUT_MS: u64 = 15 * 60 * 1000;
+/// A session cannot outlive this even when the player keeps sending intents.
+pub const ABSOLUTE_TIMEOUT_MS: u64 = 12 * 60 * 60 * 1000;
+/// One shared sweep. Not one timer per session.
+pub const CLEANUP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -29,11 +36,18 @@ pub struct FrontendSession {
     pub kind: SessionKind,
     pub account_id: u64,
     pub intent_channel: Option<u32>,
+    created_ms: u64,
+    active_ms: u64,
+    /// Account token `exp` in unix seconds. `None` for DEV sessions.
+    auth_exp_unix: Option<u64>,
 }
 
 pub struct SessionTable {
     cap: u32,
     sessions: HashMap<String, FrontendSession>,
+    epoch: Instant,
+    /// Test clock. Production uses [`Self::epoch`].
+    clock_ms: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -57,7 +71,41 @@ impl SessionTable {
         Self {
             cap,
             sessions: HashMap::new(),
+            epoch: Instant::now(),
+            clock_ms: None,
         }
+    }
+
+    #[cfg(test)]
+    pub fn set_clock_ms(&mut self, ms: u64) {
+        self.clock_ms = Some(ms);
+    }
+
+    fn monotonic_ms(&self) -> u64 {
+        if let Some(ms) = self.clock_ms {
+            return ms;
+        }
+        u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Drop idle, absolute, and authentication-expired sessions.
+    ///
+    /// Runs under the table lock. It re-reads each session, so a generation
+    /// bumped by a request that already holds this lock cannot be removed
+    /// from a stale snapshot.
+    pub fn expire(&mut self, now_unix: u64) {
+        let now_ms = self.monotonic_ms();
+        self.sessions.retain(|_, session| {
+            let idle = now_ms.saturating_sub(session.active_ms) < IDLE_TIMEOUT_MS;
+            let absolute = now_ms.saturating_sub(session.created_ms) < ABSOLUTE_TIMEOUT_MS;
+            let auth_ok = session.auth_exp_unix.is_none_or(|exp| now_unix <= exp);
+            idle && absolute && auth_ok
+        });
+    }
+
+    /// Drop every in-memory session. Process shutdown drops the table as well.
+    pub fn shutdown(&mut self) {
+        self.sessions.clear();
     }
 
     pub fn len(&self) -> u32 {
@@ -69,7 +117,7 @@ impl SessionTable {
             return Err(OpenError::DevDisabled);
         }
         let login = DevLogin::parse(login).map_err(|_| OpenError::BadLogin)?;
-        self.insert(login.as_str(), SessionKind::Dev, 0)
+        self.insert(login.as_str(), SessionKind::Dev, 0, None)
     }
 
     pub fn open_account(
@@ -84,7 +132,13 @@ impl SessionTable {
             .verify_session(token.as_bytes(), unix_now())
             .map_err(OpenError::Rejected)?;
         // Verification does not consume `jti`. Admission is a later channel step.
-        self.insert(&claims.login, SessionKind::Account, claims.sub)
+        // `exp` is stored so later requests cannot outlive the credential.
+        self.insert(
+            &claims.login,
+            SessionKind::Account,
+            claims.sub,
+            Some(claims.exp),
+        )
     }
 
     fn insert(
@@ -92,11 +146,14 @@ impl SessionTable {
         login: &str,
         kind: SessionKind,
         account_id: u64,
+        auth_exp_unix: Option<u64>,
     ) -> Result<FrontendSession, OpenError> {
+        self.expire(unix_now());
         if self.sessions.len() as u32 >= self.cap {
             return Err(OpenError::Cap);
         }
         let id = random_id_hex().map_err(|_| OpenError::Cap)?;
+        let now = self.monotonic_ms();
         let session = FrontendSession {
             id: id.clone(),
             generation: 1,
@@ -104,6 +161,9 @@ impl SessionTable {
             kind,
             account_id,
             intent_channel: None,
+            created_ms: now,
+            active_ms: now,
+            auth_exp_unix,
         };
         self.sessions.insert(id, session.clone());
         Ok(session)
@@ -127,11 +187,14 @@ impl SessionTable {
         id: &str,
         generation: u64,
     ) -> Result<FrontendSession, SessionError> {
+        self.expire(unix_now());
+        let now = self.monotonic_ms();
         let session = self.sessions.get_mut(id).ok_or(SessionError::Missing)?;
         if session.generation != generation {
             return Err(SessionError::Stale);
         }
         session.generation = session.generation.saturating_add(1);
+        session.active_ms = now;
         Ok(session.clone())
     }
 
@@ -144,15 +207,19 @@ impl SessionTable {
         if !(1..=MAX_CHANNEL_ID).contains(&channel) {
             return Err(SessionError::BadChannel);
         }
+        self.expire(unix_now());
+        let now = self.monotonic_ms();
         let session = self.sessions.get_mut(id).ok_or(SessionError::Missing)?;
         if session.generation != generation {
             return Err(SessionError::Stale);
         }
         session.intent_channel = Some(channel);
+        session.active_ms = now;
         Ok(session.clone())
     }
 
     pub fn close(&mut self, id: &str, generation: u64) -> Result<(), SessionError> {
+        self.expire(unix_now());
         match self.sessions.get(id) {
             None => Err(SessionError::Missing),
             Some(session) if session.generation != generation => Err(SessionError::Stale),
@@ -283,5 +350,130 @@ mod tests {
             directory_body(1, None).directory,
             DirectoryHealth::Unavailable
         );
+    }
+
+    fn dev_table(cap: u32) -> SessionTable {
+        let mut table = SessionTable::new(cap);
+        table.set_clock_ms(0);
+        table
+    }
+
+    #[test]
+    fn explicit_close_releases_capacity() {
+        let mut table = dev_table(1);
+        let session = table.open_dev("dev.local", true).unwrap();
+        assert!(table.open_dev("dev.other", true).is_err());
+        table.close(&session.id, session.generation).unwrap();
+        assert_eq!(table.len(), 0);
+        assert!(table.open_dev("dev.other", true).is_ok());
+    }
+
+    #[test]
+    fn idle_expiry_releases_capacity_and_blocks_reconnect() {
+        let mut table = dev_table(1);
+        let session = table.open_dev("dev.local", true).unwrap();
+        table.set_clock_ms(IDLE_TIMEOUT_MS - 1);
+        table.expire(0);
+        assert_eq!(table.len(), 1);
+        table.set_clock_ms(IDLE_TIMEOUT_MS);
+        table.expire(0);
+        assert_eq!(table.len(), 0);
+        assert!(matches!(
+            table.reconnect(&session.id, session.generation),
+            Err(SessionError::Missing)
+        ));
+        assert!(table.open_dev("dev.other", true).is_ok());
+    }
+
+    #[test]
+    fn directory_polling_does_not_extend_idle() {
+        let mut table = dev_table(1);
+        let session = table.open_dev("dev.local", true).unwrap();
+        table.set_clock_ms(IDLE_TIMEOUT_MS - 1);
+        table.expire(0);
+        assert!(table.require(&session.id, session.generation).is_ok());
+        table.set_clock_ms(IDLE_TIMEOUT_MS);
+        table.expire(0);
+        assert!(matches!(
+            table.require(&session.id, session.generation),
+            Err(SessionError::Missing)
+        ));
+    }
+
+    #[test]
+    fn intent_refreshes_idle_but_not_the_absolute_limit() {
+        let mut table = dev_table(1);
+        let session = table.open_dev("dev.local", true).unwrap();
+        table.set_clock_ms(IDLE_TIMEOUT_MS - 1);
+        table.set_intent(&session.id, session.generation, 1).unwrap();
+        table.set_clock_ms(IDLE_TIMEOUT_MS + IDLE_TIMEOUT_MS - 2);
+        table.expire(0);
+        assert_eq!(table.len(), 1);
+        table.set_clock_ms(ABSOLUTE_TIMEOUT_MS);
+        table.expire(0);
+        assert_eq!(table.len(), 0);
+    }
+
+    #[test]
+    fn expired_credentials_invalidate_the_session() {
+        let mut table = dev_table(1);
+        let session = table.open_dev("dev.local", true).unwrap();
+        table
+            .sessions
+            .get_mut(&session.id)
+            .unwrap()
+            .auth_exp_unix = Some(50);
+        table.expire(50);
+        assert_eq!(table.len(), 1);
+        table.expire(51);
+        assert_eq!(table.len(), 0);
+        assert!(table.reconnect(&session.id, 1).is_err());
+    }
+
+    #[test]
+    fn stale_generation_cannot_close_a_newer_session() {
+        let mut table = dev_table(1);
+        let session = table.open_dev("dev.local", true).unwrap();
+        let bumped = table.reconnect(&session.id, session.generation).unwrap();
+        table.set_clock_ms(1_000);
+        assert!(matches!(
+            table.close(&session.id, session.generation),
+            Err(SessionError::Stale)
+        ));
+        assert_eq!(table.get(&session.id).unwrap().generation, bumped.generation);
+    }
+
+    #[test]
+    fn reconnect_then_cleanup_keeps_the_newer_generation() {
+        let mut table = dev_table(1);
+        let session = table.open_dev("dev.local", true).unwrap();
+        table.set_clock_ms(IDLE_TIMEOUT_MS - 1);
+        let bumped = table.reconnect(&session.id, session.generation).unwrap();
+        table.expire(0);
+        assert_eq!(table.get(&session.id).unwrap().generation, bumped.generation);
+        assert!(matches!(
+            table.close(&session.id, session.generation),
+            Err(SessionError::Stale)
+        ));
+    }
+
+    #[test]
+    fn abandoned_sessions_free_a_full_table() {
+        let mut table = dev_table(1);
+        let abandoned = table.open_dev("dev.local", true).unwrap();
+        table.set_clock_ms(IDLE_TIMEOUT_MS);
+        let opened = table.open_dev("dev.other", true).unwrap();
+        assert_ne!(opened.id, abandoned.id);
+        assert!(table.get(&abandoned.id).is_none());
+        assert_eq!(table.len(), 1);
+    }
+
+    #[test]
+    fn shutdown_clears_in_memory_sessions() {
+        let mut table = dev_table(2);
+        table.open_dev("dev.local", true).unwrap();
+        table.open_dev("dev.other", true).unwrap();
+        table.shutdown();
+        assert_eq!(table.len(), 0);
     }
 }

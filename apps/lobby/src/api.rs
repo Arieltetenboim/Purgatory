@@ -100,6 +100,26 @@ impl LobbyState {
         }
     }
 
+    /// Drop in-memory frontend sessions after the listener stops.
+    pub fn shutdown_sessions(&self) {
+        let mut table = self.sessions.lock().unwrap_or_else(|err| err.into_inner());
+        table.shutdown();
+    }
+
+    /// One process-wide sweep. Does not start a task per session.
+    pub fn spawn_session_cleanup(&self) {
+        let sessions = Arc::clone(&self.sessions);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(crate::sessions::CLEANUP_INTERVAL);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                let mut table = sessions.lock().unwrap_or_else(|err| err.into_inner());
+                table.expire(purgatory_auth_token::unix_now());
+            }
+        });
+    }
+
     pub fn from_config(config: &crate::config::LobbyConfig) -> Result<Self, String> {
         let directory = match &config.endpoints.director_url {
             Some(url) => DirectorySource::Http(DirectorClient::new(url, None)?),
@@ -264,14 +284,17 @@ async fn session_directory(
 ) -> Result<Json<DirectoryBody>, ApiError> {
     let generation = required_generation(uri.query())?;
     let generation = {
-        let table = state.sessions.lock().unwrap_or_else(|err| err.into_inner());
+        let mut table = state.sessions.lock().unwrap_or_else(|err| err.into_inner());
+        // Directory reads are not meaningful activity.
+        table.expire(purgatory_auth_token::unix_now());
         let session = table.require(&id, generation).map_err(session_error)?;
         session.generation
     };
     // Fetch outside the session lock. A stale generation after the fetch is refused
     // and does not write the session.
     let listed = state.listed_channels().await;
-    let table = state.sessions.lock().unwrap_or_else(|err| err.into_inner());
+    let mut table = state.sessions.lock().unwrap_or_else(|err| err.into_inner());
+    table.expire(purgatory_auth_token::unix_now());
     table.require(&id, generation).map_err(session_error)?;
     Ok(Json(directory_body(generation, listed)))
 }

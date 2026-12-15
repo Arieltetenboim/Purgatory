@@ -59,10 +59,13 @@ fn run() -> Result<(), String> {
             director = config.endpoints.director_url.is_some(),
             "lobby listening"
         );
+        let shutdown_state = state.clone();
+        state.spawn_session_cleanup();
         axum::serve(listener, api::router(state))
             .with_graceful_shutdown(purgatory_world_link::ctrl_c_or_shutdown_file())
             .await
             .map_err(|err| err.to_string())?;
+        shutdown_state.shutdown_sessions();
         tracing::info!(target: "purgatory_lobby", "lobby stopped");
         Ok(())
     });
