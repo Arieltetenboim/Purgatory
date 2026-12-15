@@ -987,6 +987,8 @@ const LOGIN_CHANNEL_CARD_BORDER: [f32; 4] = [0.83, 0.73, 0.51, 1.0];
 const LOGIN_CHANNEL_CARD_UP: [f32; 4] = [0.55, 0.46, 0.31, 1.0];
 const LOGIN_CHANNEL_CARD_DISABLED: [f32; 4] = [0.34, 0.34, 0.36, 1.0];
 const LOGIN_CHANNEL_CARD_CURRENT: [f32; 4] = [0.28, 0.38, 0.55, 1.0];
+/// Compact login channel card height (logical units at 1280×720).
+const LOGIN_CHANNEL_CARD_HEIGHT: f32 = 82.0;
 
 /// Card bounds for every directory row (including Full / Down), sorted by id.
 fn login_channel_card_layout(runtime: &FrontendRuntime) -> Vec<(u32, [f32; 4])> {
@@ -1002,22 +1004,27 @@ fn login_channel_card_layout(runtime: &FrontendRuntime) -> Vec<(u32, [f32; 4])> 
     if ids.is_empty() {
         return Vec::new();
     }
-    // Responsive grid: up to three columns so nine channels stay on-screen at 1280×720.
+    // Compact responsive grid: up to three columns so nine channels stay clear of
+    // the title, subtitle, and Back button at 1280×720.
     let columns = ids.len().clamp(1, 3);
-    let gap = 16.0_f32;
-    let width = ((900.0 - gap * (columns.saturating_sub(1) as f32)) / columns as f32)
+    let gap_x = 14.0_f32;
+    let gap_y = 10.0_f32;
+    let width = ((900.0 - gap_x * (columns.saturating_sub(1) as f32)) / columns as f32)
         .clamp(140.0, 280.0);
-    let height = 118.0_f32;
-    let total_w = columns as f32 * width + (columns.saturating_sub(1) as f32) * gap;
+    let height = LOGIN_CHANNEL_CARD_HEIGHT;
+    let rows = ids.len().div_ceil(columns);
+    let total_w = columns as f32 * width + (columns.saturating_sub(1) as f32) * gap_x;
+    let total_h = rows as f32 * height + (rows.saturating_sub(1) as f32) * gap_y;
     let start_x = ((1280.0 - total_w) * 0.5).max(40.0);
-    let start_y = 270.0_f32;
+    // Keep the block between the subtitle (~230) and the Back button (640).
+    let start_y = ((720.0 - total_h) * 0.5).clamp(248.0, 300.0);
     ids.into_iter()
         .enumerate()
         .map(|(index, id)| {
             let col = index % columns;
             let row = index / columns;
-            let x = start_x + col as f32 * (width + gap);
-            let y = start_y + row as f32 * (height + gap);
+            let x = start_x + col as f32 * (width + gap_x);
+            let y = start_y + row as f32 * (height + gap_y);
             (id, [x, y, width, height])
         })
         .collect()
@@ -1076,31 +1083,39 @@ fn paint_login_channel_cards(
         } else {
             [0.18, 0.18, 0.20, 1.0]
         };
+        // Compact vertical rhythm (height 82): name → status → population → bar.
+        // SELECTED replaces the population line so the occupancy bar never overlaps text.
+        let selected = runtime.selected_channel() == Some(id) && selectable;
         frame.texts.push(TextBlock {
             content: TextContent(row.name.clone()),
-            style: TextStyle::at_size(15.0 * scale, text_color, TextAlignment::Center),
-            anchor: layout.point([x + width / 2.0, y + 14.0]),
+            style: TextStyle::at_size(14.0 * scale, text_color, TextAlignment::Center),
+            anchor: layout.point([x + width / 2.0, y + 10.0]),
             max_width: Some((width - 16.0) * layout.scale()),
             clip: None,
         });
         frame.texts.push(TextBlock {
             content: TextContent(status.to_string()),
-            style: TextStyle::at_size(12.0 * scale, text_color, TextAlignment::Center),
-            anchor: layout.point([x + width / 2.0, y + 36.0]),
+            style: TextStyle::at_size(11.0 * scale, text_color, TextAlignment::Center),
+            anchor: layout.point([x + width / 2.0, y + 28.0]),
             max_width: Some((width - 16.0) * layout.scale()),
             clip: None,
         });
+        let mid_line = if selected {
+            format!("SELECTED · {pop}")
+        } else {
+            pop
+        };
         frame.texts.push(TextBlock {
-            content: TextContent(pop),
-            style: TextStyle::at_size(12.0 * scale, text_color, TextAlignment::Center),
-            anchor: layout.point([x + width / 2.0, y + 56.0]),
+            content: TextContent(mid_line),
+            style: TextStyle::at_size(11.0 * scale, text_color, TextAlignment::Center),
+            anchor: layout.point([x + width / 2.0, y + 46.0]),
             max_width: Some((width - 16.0) * layout.scale()),
             clip: None,
         });
-        let bar_x = x + 16.0;
-        let bar_w = width - 32.0;
-        let bar_y = y + height - 28.0;
-        let bar_h = 10.0;
+        let bar_x = x + 14.0;
+        let bar_w = width - 28.0;
+        let bar_y = y + height - 18.0;
+        let bar_h = 8.0;
         frame
             .rects
             .push(layout.fill([bar_x, bar_y, bar_w, bar_h], LOGIN_CHANNEL_BAR_TRACK));
@@ -1110,15 +1125,6 @@ fn paint_login_channel_cards(
                 [bar_x, bar_y, bar_w * occupancy.fill, bar_h],
                 occupancy.color,
             ));
-        }
-        if runtime.selected_channel() == Some(id) && selectable {
-            frame.texts.push(TextBlock {
-                content: TextContent("SELECTED".into()),
-                style: TextStyle::at_size(11.0 * scale, text_color, TextAlignment::Center),
-                anchor: layout.point([x + width / 2.0, y + 76.0]),
-                max_width: Some((width - 16.0) * layout.scale()),
-                clip: None,
-            });
         }
     }
 }
@@ -2225,8 +2231,46 @@ mod tests {
             .collect();
         assert_eq!(ids, vec![1, 2]);
         for (_, bounds) in &cards {
+            assert!((bounds[3] - LOGIN_CHANNEL_CARD_HEIGHT).abs() < 0.01);
             assert!(bounds[0] >= 0.0 && bounds[0] + bounds[2] <= 1280.0);
             assert!(bounds[1] >= 0.0 && bounds[1] + bounds[3] <= 720.0);
+            // Clear of Back (y=640) and above the subtitle band.
+            assert!(bounds[1] + bounds[3] <= 620.0, "{bounds:?}");
+            assert!(bounds[1] >= 240.0, "{bounds:?}");
+        }
+    }
+
+    #[test]
+    fn channel_select_compact_grid_fits_one_through_nine() {
+        for count in [1usize, 2, 3, 4, 6, 9] {
+            let ids: Vec<u32> = (1..=count as u32).collect();
+            let (mut runtime, _) = at(FrontendStage::ChannelSelect);
+            runtime.login_directory = Some(directory_ids(&ids));
+            let cards = login_channel_card_layout(&runtime);
+            assert_eq!(cards.len(), count, "count={count}");
+            let columns = count.clamp(1, 3);
+            let rows = count.div_ceil(columns);
+            let mut distinct_ys: Vec<f32> = cards.iter().map(|(_, b)| b[1]).collect();
+            distinct_ys.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            distinct_ys.dedup_by(|a, b| (*a - *b).abs() < 0.01);
+            assert_eq!(distinct_ys.len(), rows, "count={count} rows");
+            for (_, bounds) in &cards {
+                assert!(
+                    (bounds[3] - LOGIN_CHANNEL_CARD_HEIGHT).abs() < 0.01,
+                    "count={count} {bounds:?}"
+                );
+                assert!(bounds[0] >= 0.0 && bounds[0] + bounds[2] <= 1280.0, "{bounds:?}");
+                assert!(bounds[1] >= 0.0 && bounds[1] + bounds[3] <= 720.0, "{bounds:?}");
+                assert!(bounds[1] + bounds[3] <= 620.0, "crowds Back: {bounds:?}");
+            }
+            // Vertical gap stays compact between stacked rows.
+            if rows > 1 {
+                let mut ys: Vec<_> = cards.iter().map(|(_, b)| b[1]).collect();
+                ys.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                ys.dedup_by(|a, b| (*a - *b).abs() < 0.01);
+                let gap = ys[1] - ys[0] - LOGIN_CHANNEL_CARD_HEIGHT;
+                assert!((8.0..=12.0).contains(&gap), "count={count} gap={gap}");
+            }
         }
     }
 
@@ -2241,6 +2285,20 @@ mod tests {
             assert!(bounds[1] >= 0.0 && bounds[1] + bounds[3] <= 720.0, "{bounds:?}");
         }
         assert_eq!(login_channel_actions(&runtime).len(), 9);
+        // Mid-line stays above the occupancy bar inside the compact card.
+        let mut scene = FrontendScene::new();
+        runtime.act(FrontendAction::SelectChannel(1), &mut scene);
+        let mut frame = FrontendFrame::default();
+        let layout = Layout(crate::renderer::constrained_pixel_viewport(1280, 720).unwrap());
+        paint_login_channel_cards(&mut frame, &layout, &runtime, 1.0);
+        assert!(frame
+            .texts
+            .iter()
+            .any(|text| text.content.0.starts_with("SELECTED")));
+        let (_, first) = cards[0];
+        let bar_top = first[1] + first[3] - 18.0;
+        let mid_y = first[1] + 46.0;
+        assert!(mid_y + 12.0 <= bar_top, "mid-line overlaps bar");
     }
 
     #[test]
