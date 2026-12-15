@@ -12,6 +12,7 @@ pub mod load;
 pub mod log_buffer;
 pub mod log_tail;
 pub mod metrics_series;
+pub mod server_log;
 pub mod paths;
 pub mod phase78;
 pub mod process;
@@ -46,4 +47,5 @@ pub use validation::{
     RunSummaryBrief, StatusReasonView, ValidationDuration, ValidationLastResult,
     ValidationLiveStatus, ValidationPreset, ValidationSpec, ValidationState, read_capacity_live,
 };
+pub use server_log::ServerLogSource;
 pub use world::{WorldLaunchConfig, WorldServiceKey, WorldServiceView, WorldTopology};

@@ -59,17 +59,43 @@ pub fn show(
 
     ui.add_space(theme::CARD_GAP);
     let _ = hub_card(ui, "≡", "Server Log", |ui| {
+        if let Some(command) = server_log_toolbar(ui, snap) {
+            cmd = Some(command);
+        }
+        ui.add_space(5.0);
         if log_console::show(
             ui,
             "server_log_console",
             &snap.server_log_lines,
             "SERVER",
-            "(empty — start the server or wait for output)",
+            if snap.world_topology == WorldTopology::Multi {
+                "(empty — start the Multi-Channel World or wait for service output)"
+            } else {
+                "(empty — start the server or wait for output)"
+            },
         ) {
             cmd = Some(HubCommand::ClearServerLog);
         }
     });
 
+    cmd
+}
+
+fn server_log_toolbar(ui: &mut egui::Ui, snap: &HubSnapshot) -> Option<HubCommand> {
+    let mut cmd = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.label(egui::RichText::new("Source").color(theme::muted()));
+        for (source, label) in &snap.server_log_sources {
+            let selected = snap.server_log_selected == *source;
+            if ui.selectable_label(selected, label.as_str()).clicked() && !selected {
+                cmd = Some(HubCommand::SetServerLogSource { source: *source });
+            }
+        }
+        if ui.add(btn_ghost("Open Log")).clicked() {
+            cmd = Some(HubCommand::OpenServerLog);
+        }
+    });
     cmd
 }
 

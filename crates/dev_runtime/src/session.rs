@@ -19,6 +19,7 @@ use crate::load::{
 use crate::log_buffer::{ActivityLog, IncomingLog, append_file_line, ensure_log_dir, stamp_line};
 use crate::log_tail::FileTail;
 use crate::metrics_series::{METRICS_SERIES_CAP, MetricsSeries, read_metrics_series};
+use crate::server_log::{ServerLogConsole, ServerLogSource};
 use crate::paths::{WorkspacePaths, find_in_path};
 use crate::process::{
     BuildReason, CheckStatus, ListenerDiag, ProcessLifetime, ProcessOrigin, ServerLaunchOptions,
@@ -77,7 +78,7 @@ pub struct HubSession<B: ProcessBackend, H: HealthSource> {
     server_launch: ServerLaunchOptions,
     validation_restart_after_stop: bool,
     load_restart_after_stop: bool,
-    server_log: FileTail,
+    server_log: ServerLogConsole,
     client_log: FileTail,
     load_log: FileTail,
     clients: Vec<TrackedProcess>,
@@ -171,6 +172,9 @@ pub struct HubSnapshot {
     pub validation_metrics: MetricsSeries,
     pub validation_capacity: purgatory_common::CapacityLiveSnapshot,
     pub server_log_lines: Vec<String>,
+    /// Server Log source selector labels (Single = Server; Multi = All + services).
+    pub server_log_sources: Vec<(ServerLogSource, String)>,
+    pub server_log_selected: ServerLogSource,
     pub load: LoadState,
     pub load_reason: Option<String>,
     pub can_start_load: bool,
@@ -294,7 +298,7 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
         let (local_database, database_config_error) = load_local_database(&paths.root);
         let lock = Some(WorkspaceLock::acquire(&paths)?);
         let identity = CodeIdentity::load(&paths);
-        let server_log = FileTail::new(paths.dev_log_dir().join("server.log"), "server");
+        let server_log = ServerLogConsole::new(paths.dev_log_dir());
         let client_log = FileTail::new(paths.dev_log_dir().join("client.log"), "client");
         let load_log = FileTail::new(paths.dev_log_dir().join("load.log"), "load");
         let world = WorldRuntime::load(&paths.dev_log_dir());
@@ -446,6 +450,14 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
                 self.server_log.clear_view();
                 CommandOutcome::Accepted
             }
+            HubCommand::SetServerLogSource { source } => {
+                self.server_log.set_selected(source);
+                CommandOutcome::Accepted
+            }
+            HubCommand::OpenServerLog => {
+                open_explorer(&self.server_log.open_path(self.world.config().topology));
+                CommandOutcome::Accepted
+            }
             HubCommand::ClearClientLog => {
                 self.client_log.clear_view();
                 CommandOutcome::Accepted
@@ -490,6 +502,9 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             let line = self.redact_secrets(&line);
             self.activity.push(stamp_line(&format!("{name} | {line}")));
         }
+        let topology = self.world.config().topology;
+        let service_keys: Vec<_> = self.world.views().iter().map(|view| view.key).collect();
+        self.server_log.sync_topology(topology, &service_keys);
         self.server_log.poll();
         self.client_log.poll();
         self.load_log.poll();
@@ -585,7 +600,17 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             )
         });
         let log_lines = self.redact_many(self.activity.view_lines());
-        let server_log_lines = self.redact_many(self.server_log.view_lines());
+        let topology = self.world.config().topology;
+        let service_keys: Vec<_> = self.world.views().iter().map(|view| view.key).collect();
+        self.server_log.sync_topology(topology, &service_keys);
+        let server_log_lines = self.redact_many(self.server_log.view_lines(topology));
+        let server_log_sources = self
+            .server_log
+            .source_choices(topology)
+            .into_iter()
+            .map(|source| (source, source.label()))
+            .collect();
+        let server_log_selected = self.server_log.selected();
         let load_log_lines = self.redact_many(self.load_log.view_lines());
         let client_log_lines = self.redact_many(self.client_log.view_lines());
         let last_failure = if matches!(self.state, ServerState::Failed | ServerState::Degraded) {
@@ -648,6 +673,8 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             validation_metrics,
             validation_capacity,
             server_log_lines,
+            server_log_sources,
+            server_log_selected,
             load: self.load_phase(),
             load_reason: self.load.as_ref().and_then(|v| v.reason.clone()),
             can_start_load: self.can_start_load(),
@@ -5111,6 +5138,77 @@ PURGATORY_DATABASE_ADMIN_USER=postgres
         let snap = session.snapshot(now);
         assert!(snap.server_log_lines.is_empty());
         assert_eq!(snap.server_state, ServerState::Stopped);
+    }
+
+    #[test]
+    fn multi_channel_server_log_shows_tagged_service_lines() {
+        let (mut session, now) = harness(
+            "server-log-multi",
+            FakeProcessBackend::new(),
+            FakeHealthSource::none(),
+        );
+        assert_eq!(
+            session.command(
+                HubCommand::SetWorldLaunch {
+                    topology: WorldTopology::Multi,
+                    channels: 2,
+                    capacity: 200,
+                },
+                now
+            ),
+            CommandOutcome::Accepted
+        );
+        let dir = session.paths.dev_log_dir();
+        fs::write(dir.join("director.log"), "director boot\n").unwrap();
+        fs::write(dir.join("channel-1.log"), "channel one\n").unwrap();
+        fs::write(dir.join("channel-2.log"), "channel two\n").unwrap();
+        session.tick(now + LIFECYCLE_IDLE);
+        let snap = session.snapshot(now);
+        assert_eq!(snap.server_log_selected, ServerLogSource::All);
+        assert!(
+            snap.server_log_sources
+                .iter()
+                .any(|(source, _)| *source == ServerLogSource::Director)
+        );
+        assert!(
+            snap.server_log_sources
+                .iter()
+                .any(|(source, _)| *source == ServerLogSource::Channel(1))
+        );
+        assert!(
+            snap.server_log_lines
+                .iter()
+                .any(|l| l.contains("[Director]") && l.contains("director boot")),
+            "got {:?}",
+            snap.server_log_lines
+        );
+        assert!(
+            snap.server_log_lines
+                .iter()
+                .any(|l| l.contains("[CH 1]") && l.contains("channel one"))
+        );
+        assert!(
+            snap.server_log_lines
+                .iter()
+                .any(|l| l.contains("[CH 2]") && l.contains("channel two"))
+        );
+        assert_eq!(
+            session.command(
+                HubCommand::SetServerLogSource {
+                    source: ServerLogSource::Channel(2)
+                },
+                now
+            ),
+            CommandOutcome::Accepted
+        );
+        let snap = session.snapshot(now);
+        assert!(snap.server_log_lines.iter().all(|l| l.contains("[CH 2]")));
+        assert_eq!(
+            session.command(HubCommand::ClearServerLog, now),
+            CommandOutcome::Accepted
+        );
+        let snap = session.snapshot(now);
+        assert!(snap.server_log_lines.is_empty());
     }
 
     #[test]

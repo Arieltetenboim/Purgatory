@@ -124,6 +124,12 @@ pub enum HubCommand {
     ClearActivityLog,
     /// Clear server.log file-tail view (file on disk kept).
     ClearServerLog,
+    /// Select which Server Log source the Hub console shows.
+    SetServerLogSource {
+        source: crate::server_log::ServerLogSource,
+    },
+    /// Open the current Server Log file (or log directory for All Services).
+    OpenServerLog,
     /// Clear client.log file-tail view (file on disk kept).
     ClearClientLog,
     /// Clear load.log file-tail view (file on disk kept).
