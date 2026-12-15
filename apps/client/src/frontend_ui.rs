@@ -157,7 +157,7 @@ impl FrontendUi {
             return None;
         }
         if self.password.is_empty() {
-            return Some(crate::network::LoginRequest::Dev(username.to_string()));
+            return Some(crate::network::LoginRequest::Dev { name: username.to_string(), preferred_channel: None });
         }
         Some(crate::network::LoginRequest::Account {
             username: username.to_string(),
@@ -182,14 +182,20 @@ impl FrontendUi {
         ))
     }
 
-    /// Consume the password into an account Connect for a chosen channel.
+    /// Connect request for a chosen authoritative channel (DEV or Account).
     pub(crate) fn take_account_login_for_channel(
         &mut self,
         username: &str,
         channel: u32,
     ) -> Option<crate::network::LoginRequest> {
         if self.password.is_empty() {
-            return None;
+            if !self.login_form().can_continue(username) {
+                return None;
+            }
+            return Some(crate::network::LoginRequest::Dev {
+                name: username.to_string(),
+                preferred_channel: Some(channel),
+            });
         }
         Some(crate::network::LoginRequest::Account {
             username: username.to_string(),
@@ -600,14 +606,8 @@ impl FrontendUi {
                     .rects
                     .push(layout.fill([390.0, 190.0, 500.0, 320.0], [0.025, 0.03, 0.04, 0.94]));
                 label(&mut frame, "SELECT CHANNEL", 640.0, 220.0, 420.0, 28.0);
-                label(
-                    &mut frame,
-                    "Select a gameplay channel",
-                    640.0,
-                    270.0,
-                    420.0,
-                    16.0,
-                );
+                let subtitle = channel_select_subtitle(runtime);
+                label(&mut frame, subtitle, 640.0, 270.0, 520.0, 16.0);
             }
             FrontendStage::CharacterSelect => {
                 if let Some(reason) = runtime.enter_rejection {
@@ -837,6 +837,7 @@ impl FrontendUi {
                         None => format!("{name} {id}{selected}"),
                     }
                 }
+                FrontendAction::RetryChannels => "RETRY".into(),
                 FrontendAction::SelectCharacter(slot) => {
                     if runtime.selected_character() == Some(slot) {
                         "SELECTED"
@@ -989,10 +990,27 @@ fn cancel_button(slot: u8) -> [f32; 4] {
     [246.0 + f32::from(slot) * 400.0, 535.0, 144.0, 48.0]
 }
 
-/// Login channel buttons from the authoritative directory (or the connected
-/// channel alone while the directory is still loading).
+fn channel_select_subtitle(runtime: &FrontendRuntime) -> &'static str {
+    match runtime.login_directory.as_ref() {
+        None if runtime.discovering_channels || runtime.session == FrontendSession::Pending => {
+            "Loading channels..."
+        }
+        None => "Channel list unavailable.",
+        Some(directory)
+            if directory.availability
+                == purgatory_protocol::ChannelDirectoryAvailability::Unavailable =>
+        {
+            "Channel list unavailable."
+        }
+        Some(directory) if directory.channels.is_empty() => "No channels currently available.",
+        Some(_) => "Select a gameplay channel",
+    }
+}
+
+/// Login channel buttons from the authoritative directory.
 fn login_channel_actions(runtime: &FrontendRuntime) -> Vec<([f32; 4], Control)> {
     let action = |bounds, intent| (bounds, Control::Action(intent));
+    let mut controls = Vec::new();
     let mut ids: Vec<u32> = runtime
         .login_directory
         .as_ref()
@@ -1011,25 +1029,34 @@ fn login_channel_actions(runtime: &FrontendRuntime) -> Vec<([f32; 4], Control)> 
                 .collect()
         })
         .unwrap_or_default();
-    if ids.is_empty() {
-        if let Some(id) = runtime.account_channel {
-            ids.push(id);
-        }
-    }
     ids.sort_unstable();
     ids.dedup();
-    let count = ids.len().max(1);
-    let width = (380.0_f32).min(900.0 / count as f32).max(160.0);
-    let gap = 16.0_f32;
-    let total = count as f32 * width + (count.saturating_sub(1) as f32) * gap;
-    let start_x = ((1280.0 - total) * 0.5).max(40.0);
-    ids.into_iter()
-        .enumerate()
-        .map(|(index, id)| {
-            let x = start_x + index as f32 * (width + gap);
-            action([x, 300.0, width, 110.0], FrontendAction::SelectChannel(id))
-        })
-        .collect()
+    if !ids.is_empty() {
+        // Responsive grid: up to three columns so nine channels stay on-screen.
+        let columns = ids.len().clamp(1, 3);
+        let rows = ids.len().div_ceil(columns);
+        let gap = 16.0_f32;
+        let width = ((900.0 - gap * (columns.saturating_sub(1) as f32)) / columns as f32)
+            .clamp(140.0, 280.0);
+        let height = 110.0_f32;
+        let total_w = columns as f32 * width + (columns.saturating_sub(1) as f32) * gap;
+        let start_x = ((1280.0 - total_w) * 0.5).max(40.0);
+        let start_y = 300.0_f32;
+        for (index, id) in ids.into_iter().enumerate() {
+            let col = index % columns;
+            let row = index / columns;
+            let x = start_x + col as f32 * (width + gap);
+            let y = start_y + row as f32 * (height + gap);
+            let _ = rows;
+            controls.push(action(
+                [x, y, width, height],
+                FrontendAction::SelectChannel(id),
+            ));
+        }
+    } else if !runtime.discovering_channels {
+        controls.push(action([540.0, 360.0, 200.0, 48.0], FrontendAction::RetryChannels));
+    }
+    controls
 }
 
 #[cfg(test)]
@@ -2027,8 +2054,111 @@ mod tests {
         let mut ui = FrontendUi::default();
         assert_eq!(
             ui.take_login_request("dev.local"),
-            Some(crate::network::LoginRequest::Dev("dev.local".into()))
+            Some(crate::network::LoginRequest::Dev { name: "dev.local".into(), preferred_channel: None })
         );
         assert!(ui.take_login_request("Bad Name").is_none());
+    }
+
+    #[test]
+    fn channel_select_shows_loading_unavailable_empty_and_retry() {
+        let (mut runtime, _) = at(FrontendStage::ChannelSelect);
+        runtime.login_directory = None;
+        runtime.discovering_channels = true;
+        assert_eq!(channel_select_subtitle(&runtime), "Loading channels...");
+        assert!(
+            !login_channel_actions(&runtime)
+                .iter()
+                .any(|(_, c)| matches!(c, Control::Action(FrontendAction::RetryChannels)))
+        );
+
+        runtime.discovering_channels = false;
+        assert_eq!(channel_select_subtitle(&runtime), "Channel list unavailable.");
+        assert!(
+            login_channel_actions(&runtime)
+                .iter()
+                .any(|(_, c)| matches!(c, Control::Action(FrontendAction::RetryChannels)))
+        );
+
+        runtime.login_directory = Some(purgatory_protocol::ChannelDirectory {
+            availability: purgatory_protocol::ChannelDirectoryAvailability::Unavailable,
+            current_channel: 0,
+            channels: vec![],
+        });
+        assert_eq!(channel_select_subtitle(&runtime), "Channel list unavailable.");
+
+        runtime.login_directory = Some(purgatory_protocol::ChannelDirectory {
+            availability: purgatory_protocol::ChannelDirectoryAvailability::Ok,
+            current_channel: 0,
+            channels: vec![],
+        });
+        assert_eq!(
+            channel_select_subtitle(&runtime),
+            "No channels currently available."
+        );
+        assert!(
+            login_channel_actions(&runtime)
+                .iter()
+                .any(|(_, c)| matches!(c, Control::Action(FrontendAction::RetryChannels)))
+        );
+    }
+
+    fn directory_ids(ids: &[u32]) -> purgatory_protocol::ChannelDirectory {
+        purgatory_protocol::ChannelDirectory {
+            availability: purgatory_protocol::ChannelDirectoryAvailability::Ok,
+            current_channel: ids.first().copied().unwrap_or(0),
+            channels: ids
+                .iter()
+                .map(|&id| purgatory_protocol::ChannelDirectoryRow {
+                    id,
+                    name: format!("Channel {id}"),
+                    players: 0,
+                    capacity: 200,
+                    status: purgatory_protocol::ChannelDirectoryRowStatus::Up,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn channel_select_lists_two_authoritative_channels_in_bounded_grid() {
+        let (mut runtime, _) = at(FrontendStage::ChannelSelect);
+        runtime.login_directory = Some(directory_ids(&[1, 2]));
+        let actions = login_channel_actions(&runtime);
+        let ids: Vec<_> = actions
+            .iter()
+            .filter_map(|(_, c)| match c {
+                Control::Action(FrontendAction::SelectChannel(id)) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, vec![1, 2]);
+        for (bounds, _) in &actions {
+            assert!(bounds[0] >= 0.0 && bounds[0] + bounds[2] <= 1280.0);
+            assert!(bounds[1] >= 0.0 && bounds[1] + bounds[3] <= 720.0);
+        }
+    }
+
+    #[test]
+    fn channel_select_supports_nine_channels_without_overflow() {
+        let (mut runtime, _) = at(FrontendStage::ChannelSelect);
+        runtime.login_directory = Some(directory_ids(&[1, 2, 3, 4, 5, 6, 7, 8, 9]));
+        let actions = login_channel_actions(&runtime);
+        assert_eq!(actions.len(), 9);
+        for (bounds, _) in &actions {
+            assert!(bounds[0] >= 0.0 && bounds[0] + bounds[2] <= 1280.0, "{bounds:?}");
+            assert!(bounds[1] >= 0.0 && bounds[1] + bounds[3] <= 720.0, "{bounds:?}");
+        }
+    }
+
+    #[test]
+    fn selecting_channel_builds_dev_login_with_preferred_destination() {
+        let mut ui = FrontendUi::default();
+        assert_eq!(
+            ui.take_account_login_for_channel("dev.local", 2),
+            Some(crate::network::LoginRequest::Dev {
+                name: "dev.local".into(),
+                preferred_channel: Some(2),
+            })
+        );
     }
 }

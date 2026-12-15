@@ -1654,10 +1654,23 @@ async fn live_loop(
                 let Some(first) = maybe_input else {
                     continue;
                 };
-                if !gameplay_ready { drain_inputs(inputs); continue; }
                 let mut batch = vec![first];
                 while let Ok(next) = inputs.try_recv() {
                     batch.push(next);
+                }
+                if !gameplay_ready {
+                    // Frontend session may list channels before character
+                    // admission. Drop movement/combat/inventory and other
+                    // gameplay until Welcome.
+                    for msg in batch {
+                        if !matches!(msg, ClientGameplayMsg::ListChannels) {
+                            continue;
+                        }
+                        if let Err(kind) = write_gameplay_msg(&mut send, msg).await {
+                            return Err(NetworkEvent::Disconnected { attempt_id, kind });
+                        }
+                    }
+                    continue;
                 }
                 for msg in batch {
                     if impairment.should_queue_input() {
@@ -1784,7 +1797,9 @@ async fn live_loop(
                     Ok(ServerControl::ChangeChannelRejected(reason)) if gameplay_ready => {
                         events.emit(NetworkEvent::ChannelChangeRejected { attempt_id, reason }, control).await;
                     }
-                    Ok(ServerControl::ChannelDirectory(directory)) if gameplay_ready => {
+                    Ok(ServerControl::ChannelDirectory(directory)) => {
+                        // Directory is valid during the frontend session
+                        // (before Welcome) and after gameplay admission.
                         events
                             .emit(
                                 NetworkEvent::ChannelDirectory {
@@ -1800,8 +1815,7 @@ async fn live_loop(
                         events.emit(NetworkEvent::CharacterEnterRejected { attempt_id, reason }, control).await;
                     }
                     Ok(ServerControl::EnterCharacterRejected(_)) | Ok(ServerControl::FrontendSessionReady(_)) | Ok(ServerControl::Welcome(_))
-                    | Ok(ServerControl::TransferTo(_)) | Ok(ServerControl::ChangeChannelRejected(_))
-                    | Ok(ServerControl::ChannelDirectory(_)) => {
+                    | Ok(ServerControl::TransferTo(_)) | Ok(ServerControl::ChangeChannelRejected(_)) => {
                         return Err(NetworkEvent::Disconnected {
                             attempt_id,
                             kind: NetworkFailureKind::UnexpectedMessage,
@@ -2056,12 +2070,47 @@ async fn resolve_target(
     trust: &ServerTrust,
 ) -> Result<SessionTarget, (NetworkFailureKind, String)> {
     match login {
-        LoginRequest::Dev(name) => Ok(SessionTarget {
+        LoginRequest::Dev {
+            name,
+            preferred_channel: None,
+        } => Ok(SessionTarget {
             channel: None,
             address: config.server,
             server_name: "localhost".into(),
             credential: HelloCredential::DevLogin(name.clone()),
         }),
+        LoginRequest::Dev {
+            name,
+            preferred_channel: Some(preferred),
+        } => {
+            let auth = AuthEndpoint::from_env()
+                .map_err(|err| (NetworkFailureKind::AuthUnavailable, err))?;
+            let channels = super::auth_client::list_public_channels(&auth, trust)
+                .await
+                .map_err(|failure| match failure {
+                    AuthFailure::Rejected(code) => (NetworkFailureKind::AuthUnavailable, code),
+                    AuthFailure::Unavailable(why) => (NetworkFailureKind::AuthUnavailable, why),
+                    AuthFailure::Untrusted => (
+                        NetworkFailureKind::TlsNotConfigured,
+                        "account service".into(),
+                    ),
+                })?;
+            let channel = select_account_channel(&channels, Some(*preferred))?;
+            let address = super::auth_client::resolve_channel(channel)
+                .await
+                .ok_or((NetworkFailureKind::ConnectFailed, channel.address.clone()))?;
+            println!(
+                "PURGATORY dev login; entering channel {} \"{}\"",
+                channel.id,
+                channel.name.escape_debug()
+            );
+            Ok(SessionTarget {
+                channel: Some(channel.id),
+                address,
+                server_name: channel.server_name.clone(),
+                credential: HelloCredential::DevLogin(name.clone()),
+            })
+        }
         LoginRequest::Account {
             username,
             password,
@@ -2520,7 +2569,7 @@ mod tests {
             let handle = NetworkHandle::start(closed_port_config()).expect("start");
             assert!(handle.try_send(NetworkCommand::Connect {
                 attempt_id: ConnectionAttemptId::from_raw(round as u64 + 1),
-                login: LoginRequest::Dev("dev.local".into()),
+                login: LoginRequest::Dev { name: "dev.local".into(), preferred_channel: None },
             }));
             if delay_ms > 0 {
                 std::thread::sleep(Duration::from_millis(delay_ms));
@@ -2540,7 +2589,7 @@ mod tests {
             let handle = NetworkHandle::start(closed_port_config()).expect("start");
             assert!(handle.try_send(NetworkCommand::Connect {
                 attempt_id: ConnectionAttemptId::from_raw(round + 1),
-                login: LoginRequest::Dev("dev.local".into()),
+                login: LoginRequest::Dev { name: "dev.local".into(), preferred_channel: None },
             }));
             // Repeated Disconnect and Shutdown in both orders must be harmless.
             for _ in 0..4 {
@@ -2563,13 +2612,13 @@ mod tests {
         let mut handle = NetworkHandle::start(closed_port_config()).expect("start");
         assert!(handle.try_send(NetworkCommand::Connect {
             attempt_id: ConnectionAttemptId::from_raw(1),
-            login: LoginRequest::Dev("dev.local".into()),
+            login: LoginRequest::Dev { name: "dev.local".into(), preferred_channel: None },
         }));
         let mut accepted = 0;
         for i in 0..64 {
             if handle.try_send(NetworkCommand::Connect {
                 attempt_id: ConnectionAttemptId::from_raw(i + 2),
-                login: LoginRequest::Dev("dev.local".into()),
+                login: LoginRequest::Dev { name: "dev.local".into(), preferred_channel: None },
             }) {
                 accepted += 1;
             }
@@ -2736,7 +2785,7 @@ mod tests {
         let attempt = ConnectionAttemptId::from_raw(round + 1);
         assert!(handle.try_send(NetworkCommand::Connect {
             attempt_id: attempt,
-            login: LoginRequest::Dev("dev.local".into()),
+            login: LoginRequest::Dev { name: "dev.local".into(), preferred_channel: None },
         }));
 
         let mut saw_handshaking = false;
@@ -2811,7 +2860,7 @@ mod tests {
         .expect("start");
         assert!(handle.try_send(NetworkCommand::Connect {
             attempt_id: ConnectionAttemptId::from_raw(1),
-            login: LoginRequest::Dev("dev.local".into()),
+            login: LoginRequest::Dev { name: "dev.local".into(), preferred_channel: None },
         }));
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -2828,7 +2877,7 @@ mod tests {
         for i in 0..32 {
             let _ = handle.try_send(NetworkCommand::Connect {
                 attempt_id: ConnectionAttemptId::from_raw(i + 1),
-                login: LoginRequest::Dev("dev.local".into()),
+                login: LoginRequest::Dev { name: "dev.local".into(), preferred_channel: None },
             });
         }
         assert!(handle.try_send(NetworkCommand::Shutdown));
@@ -2850,7 +2899,7 @@ mod tests {
         .expect("start");
         assert!(handle.try_send(NetworkCommand::Connect {
             attempt_id: ConnectionAttemptId::from_raw(1),
-            login: LoginRequest::Dev("dev.local".into()),
+            login: LoginRequest::Dev { name: "dev.local".into(), preferred_channel: None },
         }));
         std::thread::sleep(Duration::from_millis(20));
         assert!(handle.try_send(NetworkCommand::Disconnect));
@@ -2921,6 +2970,8 @@ mod tests {
     enum UniAfterWelcome {
         Frontend,
         FrontendEnter,
+        /// FrontendSessionReady → ListChannels → ChannelDirectory (pre-Welcome).
+        FrontendListChannels,
         Immediate,
         Delayed,
         TwoFrames,
@@ -3108,7 +3159,9 @@ mod tests {
         }
         if matches!(
             mode,
-            UniAfterWelcome::Frontend | UniAfterWelcome::FrontendEnter
+            UniAfterWelcome::Frontend
+                | UniAfterWelcome::FrontendEnter
+                | UniAfterWelcome::FrontendListChannels
         ) {
             let ready =
                 ServerControl::FrontendSessionReady(purgatory_protocol::FrontendSessionReady {
@@ -3117,6 +3170,58 @@ mod tests {
                 });
             let frame = encode_frame(&encode_server_control(&ready).unwrap()).unwrap();
             send.write_all(&frame).await.unwrap();
+            if matches!(mode, UniAfterWelcome::FrontendListChannels) {
+                // Wait for pre-admission ListChannels; ignore dropped gameplay.
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+                loop {
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        panic!("timed out waiting for ListChannels before Welcome");
+                    }
+                    let mut prefix = [0; 4];
+                    match tokio::time::timeout(remaining, recv.read_exact(&mut prefix)).await {
+                        Ok(Ok(())) => {}
+                        _ => panic!("ListChannels frame missing"),
+                    }
+                    let mut bytes = vec![0; peek_frame_len(&prefix).unwrap() as usize];
+                    recv.read_exact(&mut bytes).await.unwrap();
+                    match purgatory_protocol::decode_client_control(&bytes).unwrap() {
+                        ClientControl::ListChannels(_) => break,
+                        other => {
+                            // Pre-admission gameplay must be client-dropped; if it
+                            // arrives here the C8A guard regressed.
+                            panic!("unexpected pre-admission control: {other:?}");
+                        }
+                    }
+                }
+                let directory = ServerControl::ChannelDirectory(purgatory_protocol::ChannelDirectory {
+                    availability: purgatory_protocol::ChannelDirectoryAvailability::Ok,
+                    current_channel: 1,
+                    channels: vec![
+                        purgatory_protocol::ChannelDirectoryRow {
+                            id: 1,
+                            name: "Channel 1".into(),
+                            players: 3,
+                            capacity: 200,
+                            status: purgatory_protocol::ChannelDirectoryRowStatus::Up,
+                        },
+                        purgatory_protocol::ChannelDirectoryRow {
+                            id: 2,
+                            name: "Channel 2".into(),
+                            players: 1,
+                            capacity: 200,
+                            status: purgatory_protocol::ChannelDirectoryRowStatus::Up,
+                        },
+                    ],
+                });
+                send.write_all(&encode_frame(&encode_server_control(&directory).unwrap()).unwrap())
+                    .await
+                    .unwrap();
+                // Hold the frontend session open briefly so the client can poll.
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                let _ = connection.closed().await;
+                return;
+            }
             let mut prefix = [0; 4];
             recv.read_exact(&mut prefix).await.unwrap();
             let mut bytes = vec![0; peek_frame_len(&prefix).unwrap() as usize];
@@ -3167,7 +3272,9 @@ mod tests {
             return;
         }
         match mode {
-            UniAfterWelcome::Frontend | UniAfterWelcome::FrontendEnter => unreachable!(),
+            UniAfterWelcome::Frontend
+            | UniAfterWelcome::FrontendEnter
+            | UniAfterWelcome::FrontendListChannels => unreachable!(),
             UniAfterWelcome::Immediate => {
                 let _ = write_snapshot_uni(&connection).await;
             }
@@ -3270,7 +3377,7 @@ mod tests {
         .expect("start");
         assert!(handle.try_send(NetworkCommand::Connect {
             attempt_id: ConnectionAttemptId::from_raw(1),
-            login: LoginRequest::Dev("dev.local".into()),
+            login: LoginRequest::Dev { name: "dev.local".into(), preferred_channel: None },
         }));
         (server, handle)
     }
@@ -3471,6 +3578,62 @@ mod tests {
         assert!(src.contains("drain_due_inputs"));
         assert!(src.contains("session_cut"));
     }
+    #[test]
+    fn frontend_list_channels_before_welcome_delivers_directory() {
+        let (mut server, mut handle) = connect_scripted(UniAfterWelcome::FrontendListChannels);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut ready = false;
+        let mut directory_rows = None;
+        while Instant::now() < deadline && directory_rows.is_none() {
+            let mut received = Vec::new();
+            handle.poll(|event| received.push(event));
+            for event in received {
+                match event {
+                    NetworkEvent::FrontendSessionReady { .. } => {
+                        ready = true;
+                        // Gameplay must stay client-local before Welcome.
+                        assert!(handle.try_send_input(purgatory_protocol::InputCommand {
+                            input_epoch: 0,
+                            sequence: 1,
+                            move_axis: purgatory_protocol::MoveAxis::Right,
+                            jump_pressed: false,
+                            down_held: false,
+                            portal_held: false,
+                        }));
+                        assert!(handle.request_list_channels());
+                    }
+                    NetworkEvent::ChannelDirectory { directory, .. } => {
+                        assert_eq!(
+                            directory.availability,
+                            purgatory_protocol::ChannelDirectoryAvailability::Ok
+                        );
+                        assert_eq!(directory.current_channel, 1);
+                        directory_rows = Some(
+                            directory
+                                .channels
+                                .iter()
+                                .map(|row| row.id)
+                                .collect::<Vec<_>>(),
+                        );
+                    }
+                    NetworkEvent::GameplayReady { .. } | NetworkEvent::Connected { .. } => {
+                        panic!("pre-admission directory must not require Welcome");
+                    }
+                    NetworkEvent::Disconnected { kind, .. } => {
+                        panic!("unexpected disconnect during directory: {kind:?}");
+                    }
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(ready, "FrontendSessionReady required");
+        assert_eq!(directory_rows.as_deref(), Some([1_u32, 2].as_slice()));
+        assert!(handle.try_send(NetworkCommand::Shutdown));
+        drop(handle);
+        server.stop();
+    }
+
     #[test]
     fn frontend_network_handle_delivers_reliable_roster_and_create_without_gameplay() {
         let (mut server, mut handle) = connect_scripted(UniAfterWelcome::Frontend);

@@ -529,6 +529,78 @@ mod tests {
     }
 
     #[test]
+    fn stale_channel_directory_after_reconnect_is_ignored() {
+        let mut life = ClientLifecycle::new(SERVER);
+        let first = start_handshaking(&mut life);
+        life.apply(NetworkEvent::FrontendSessionReady {
+            attempt_id: first,
+            ready: purgatory_protocol::FrontendSessionReady {
+                connection_id: ConnectionId::from_raw(4),
+                roster: Vec::new(),
+            },
+            channel: None,
+        });
+        life.apply(disconnected(first.get(), NetworkFailureKind::ClientRequestedDisconnect));
+        let second = start_handshaking(&mut life);
+        life.apply(NetworkEvent::FrontendSessionReady {
+            attempt_id: second,
+            ready: purgatory_protocol::FrontendSessionReady {
+                connection_id: ConnectionId::from_raw(5),
+                roster: Vec::new(),
+            },
+            channel: None,
+        });
+        let stale = purgatory_protocol::ChannelDirectory {
+            availability: purgatory_protocol::ChannelDirectoryAvailability::Ok,
+            current_channel: 1,
+            channels: vec![purgatory_protocol::ChannelDirectoryRow {
+                id: 1,
+                name: "Stale".into(),
+                players: 0,
+                capacity: 200,
+                status: purgatory_protocol::ChannelDirectoryRowStatus::Up,
+            }],
+        };
+        assert!(
+            !life.apply(NetworkEvent::ChannelDirectory {
+                attempt_id: first,
+                directory: stale,
+            }),
+            "directory from a prior attempt must not apply"
+        );
+        assert!(life.view().channel_directory.is_none());
+        let fresh = purgatory_protocol::ChannelDirectory {
+            availability: purgatory_protocol::ChannelDirectoryAvailability::Ok,
+            current_channel: 2,
+            channels: vec![
+                purgatory_protocol::ChannelDirectoryRow {
+                    id: 1,
+                    name: "Channel 1".into(),
+                    players: 0,
+                    capacity: 200,
+                    status: purgatory_protocol::ChannelDirectoryRowStatus::Up,
+                },
+                purgatory_protocol::ChannelDirectoryRow {
+                    id: 2,
+                    name: "Channel 2".into(),
+                    players: 0,
+                    capacity: 200,
+                    status: purgatory_protocol::ChannelDirectoryRowStatus::Up,
+                },
+            ],
+        };
+        assert!(life.apply(NetworkEvent::ChannelDirectory {
+            attempt_id: second,
+            directory: fresh.clone(),
+        }));
+        assert_eq!(
+            life.view().channel_directory.as_ref().map(|d| d.channels.len()),
+            Some(2)
+        );
+        assert_eq!(life.view().channel, Some(2));
+    }
+
+    #[test]
     fn the_session_channel_comes_from_the_connect_target_and_is_cleared() {
         let mut life = ClientLifecycle::new(SERVER);
         let id = start_handshaking(&mut life);

@@ -3,9 +3,12 @@
 use crate::frontend_scene::{FrontendScene, FrontendSceneStop};
 use purgatory_common::CharacterId;
 use purgatory_protocol::{CharacterCreateRejection, CharacterSummary, CreateCharacterResult};
+use std::time::{Duration, Instant};
 
 /// Intro presentation time, supplied by the client frame delta (never wall-clock reads).
 const INTRO_DELAY_SECONDS: f32 = 1.25;
+/// Bound for an unanswered ListChannels / Auth directory request on Channel Select.
+pub(crate) const CHANNEL_DIRECTORY_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FrontendStage {
@@ -31,6 +34,8 @@ pub(crate) enum FrontendAction {
     ContinueFromLogin,
     /// Authoritative channel id (1..=99), never a zero-based UI slot.
     SelectChannel(u32),
+    /// Re-request the authoritative channel directory from the open session.
+    RetryChannels,
     SelectCharacter(u8),
     BeginCreate(u8),
     CancelCreation,
@@ -155,6 +160,8 @@ pub(crate) struct FrontendRuntime {
     pub(crate) login_directory: Option<purgatory_protocol::ChannelDirectory>,
     /// True while account directory discovery is in flight.
     pub(crate) discovering_channels: bool,
+    /// Wall deadline for the in-flight directory request (None when idle).
+    channels_discover_deadline: Option<Instant>,
     pub(crate) character_area: CharacterArea,
 }
 
@@ -171,7 +178,34 @@ impl FrontendRuntime {
             account_channel: None,
             login_directory: None,
             discovering_channels: false,
+            channels_discover_deadline: None,
             character_area: CharacterArea::new(),
+        }
+    }
+
+    /// Start (or restart) a bounded channel-directory wait. Returns false when a
+    /// request is already outstanding so callers can avoid flooding ListChannels.
+    pub(crate) fn begin_channel_discovery(&mut self) -> bool {
+        if self.discovering_channels {
+            return false;
+        }
+        self.discovering_channels = true;
+        self.channels_discover_deadline = Some(Instant::now() + CHANNEL_DIRECTORY_TIMEOUT);
+        true
+    }
+
+    pub(crate) fn finish_channel_discovery(&mut self) {
+        self.discovering_channels = false;
+        self.channels_discover_deadline = None;
+    }
+
+    /// Clear the loading state when the directory request exceeds the bound.
+    pub(crate) fn poll_channel_discovery_timeout(&mut self) {
+        let Some(deadline) = self.channels_discover_deadline else {
+            return;
+        };
+        if Instant::now() >= deadline {
+            self.finish_channel_discovery();
         }
     }
 
@@ -270,6 +304,13 @@ impl FrontendRuntime {
             {
                 FrontendStage::ChannelSelect
             }
+            (FrontendStage::ChannelSelect, FrontendAction::RetryChannels) => {
+                // App arms discovery + ListChannels; ignore clicks while in flight.
+                if !self.discovering_channels {
+                    self.login_directory = None;
+                }
+                return;
+            }
             (FrontendStage::ChannelSelect, FrontendAction::SelectChannel(channel))
                 if self.channel_selectable(channel) =>
             {
@@ -337,7 +378,7 @@ impl FrontendRuntime {
     ) {
         self.account_channel = channel.filter(|&id| purgatory_protocol::channel_id_valid(id));
         self.session = FrontendSession::Ready;
-        self.discovering_channels = false;
+        self.finish_channel_discovery();
         self.replace_roster(roster);
         if self
             .selected_channel
@@ -354,7 +395,7 @@ impl FrontendRuntime {
         directory: purgatory_protocol::ChannelDirectory,
         scene: &mut FrontendScene,
     ) {
-        self.discovering_channels = false;
+        self.finish_channel_discovery();
         self.login_directory = Some(directory);
         self.session = FrontendSession::Ready;
         self.request(FrontendStage::ChannelSelect, scene);
@@ -475,7 +516,7 @@ impl FrontendRuntime {
         self.selected_channel = None;
         self.account_channel = None;
         self.login_directory = None;
-        self.discovering_channels = false;
+        self.finish_channel_discovery();
         self.target = Some(FrontendStage::Login);
         scene.request(FrontendSceneStop::Login);
     }
@@ -1091,5 +1132,29 @@ mod account_channel_tests {
         assert_eq!(runtime.selected_channel(), Some(3));
         runtime.disconnected(&mut scene);
         assert_eq!(runtime.account_channel, None);
+    }
+
+    #[test]
+    fn selecting_non_default_channel_does_not_silently_advance() {
+        let (mut runtime, mut scene) = super::tests::at(FrontendStage::ChannelSelect);
+        runtime.login_directory = Some(super::tests::test_directory(&[1, 2]));
+        runtime.account_channel = Some(1);
+        runtime.session = FrontendSession::Ready;
+        runtime.act(FrontendAction::SelectChannel(2), &mut scene);
+        assert_eq!(runtime.selected_channel(), Some(2));
+        assert_eq!(runtime.target, None, "must wait for reconnect, not fake advance");
+        assert_eq!(runtime.visible_stage(), Some(FrontendStage::ChannelSelect));
+        runtime.act(FrontendAction::SelectChannel(1), &mut scene);
+        assert_eq!(runtime.selected_channel(), Some(1));
+        assert_eq!(runtime.target, Some(FrontendStage::CharacterSelect));
+    }
+
+    #[test]
+    fn channel_discovery_blocks_duplicate_begin_until_finished() {
+        let mut runtime = FrontendRuntime::new();
+        assert!(runtime.begin_channel_discovery());
+        assert!(!runtime.begin_channel_discovery());
+        runtime.finish_channel_discovery();
+        assert!(runtime.begin_channel_discovery());
     }
 }

@@ -100,7 +100,14 @@ pub enum NetworkCommand {
 #[derive(Clone, Eq, PartialEq)]
 pub enum LoginRequest {
     /// Development login (servers built with `dev-login` only).
-    Dev(String),
+    ///
+    /// `preferred_channel` selects a destination from the public Auth channel
+    /// list (`GET /v1/channels`) when set. `None` connects to the configured
+    /// default endpoint and discovers membership after `FrontendSessionReady`.
+    Dev {
+        name: String,
+        preferred_channel: Option<u32>,
+    },
     /// Sign in to the account service, optionally registering first, then
     /// enter the selected (or sole) listed channel with the session token.
     Account {
@@ -117,7 +124,14 @@ pub enum LoginRequest {
 impl std::fmt::Debug for LoginRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Dev(login) => f.debug_tuple("Dev").field(login).finish(),
+            Self::Dev {
+                name,
+                preferred_channel,
+            } => f
+                .debug_struct("Dev")
+                .field("name", name)
+                .field("preferred_channel", preferred_channel)
+                .finish(),
             Self::Account {
                 username,
                 register,

@@ -1227,9 +1227,16 @@ impl ClientApp {
                             channel,
                             &mut self.frontend_scene,
                         );
-                        // Dev / single-process: refresh the authoritative directory
-                        // for the login selector and in-game Channel window.
-                        let _ = self.network.as_ref().map(|net| net.request_list_channels());
+                        // Frontend session may list channels before character admission.
+                        if self.frontend_runtime.begin_channel_discovery() {
+                            let sent = self
+                                .network
+                                .as_ref()
+                                .is_some_and(|net| net.request_list_channels());
+                            if !sent {
+                                self.frontend_runtime.finish_channel_discovery();
+                            }
+                        }
                     }
                     NetworkEvent::AccountDirectory { directory, .. } => self
                         .frontend_runtime
@@ -1241,6 +1248,16 @@ impl ClientApp {
                         {
                             self.frontend_runtime.login_directory = Some(directory.clone());
                         }
+                        // DEV connects without a preferred channel; adopt the
+                        // process membership from the authoritative directory.
+                        if self.frontend_runtime.account_channel.is_none()
+                            && directory.current_channel != 0
+                            && purgatory_protocol::channel_id_valid(directory.current_channel)
+                        {
+                            self.frontend_runtime.account_channel =
+                                Some(directory.current_channel);
+                        }
+                        self.frontend_runtime.finish_channel_discovery();
                     }
                     NetworkEvent::GameplayReady { .. } => self.frontend_runtime.gameplay_ready(),
                     NetworkEvent::CharacterEnterRejected { reason, .. } => {
@@ -2677,6 +2694,17 @@ impl ClientApp {
                 }
             }
         }
+        if action == FrontendAction::RetryChannels
+            && self.frontend_runtime.begin_channel_discovery()
+        {
+            let sent = self
+                .network
+                .as_ref()
+                .is_some_and(|net| net.request_list_channels());
+            if !sent {
+                self.frontend_runtime.finish_channel_discovery();
+            }
+        }
         if action == FrontendAction::CreateCharacter
             && can_create
             && self.frontend_runtime.character_area.creation == CreationState::Pending
@@ -2743,8 +2771,8 @@ impl ClientApp {
             return;
         };
         self.frontend_runtime.session = crate::frontend_runtime::FrontendSession::Pending;
-        self.frontend_runtime.discovering_channels = true;
         self.frontend_runtime.login_directory = None;
+        let _ = self.frontend_runtime.begin_channel_discovery();
         println!("PURGATORY account discover requested attempt={id}");
         let sent = self.network.as_ref().is_some_and(|net| {
             net.try_send(NetworkCommand::DiscoverAccount {
@@ -2775,17 +2803,13 @@ impl ClientApp {
             .frontend_ui
             .take_account_login_for_channel(&self.dev_login, channel)
         else {
-            // Dev login has no auth directory addresses; membership is the
-            // process already connected.
-            if self.frontend_runtime.account_channel == Some(channel) {
-                self.frontend_runtime.request(
-                    crate::frontend_runtime::FrontendStage::CharacterSelect,
-                    &mut self.frontend_scene,
-                );
-            }
             return;
         };
-        if self.frontend_runtime.account_channel.is_some() {
+        // Leaving the current channel process requires a fresh admission to
+        // the selected destination — never silently stay on Channel 1.
+        if self.frontend_runtime.session == crate::frontend_runtime::FrontendSession::Ready
+            || self.frontend_runtime.account_channel.is_some()
+        {
             let _ = self
                 .network
                 .as_ref()
@@ -2795,6 +2819,7 @@ impl ClientApp {
             return;
         };
         self.frontend_runtime.session = crate::frontend_runtime::FrontendSession::Pending;
+        self.frontend_runtime.login_directory = None;
         println!("PURGATORY connect channel={channel} attempt={id}");
         let sent = self.network.as_ref().is_some_and(|net| {
             net.try_send(NetworkCommand::Connect {
@@ -4025,6 +4050,7 @@ impl ClientApp {
         self.network_frames_this_frame = 0;
         self.last_ticks_executed = 0;
         self.poll_network();
+        self.frontend_runtime.poll_channel_discovery_timeout();
         self.resolve_drop_dialog();
         self.sync_death_respawn_modal();
         // Canonical client frame wall delta (same span historically used as fade_dt).

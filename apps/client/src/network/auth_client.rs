@@ -187,6 +187,22 @@ pub(crate) async fn resolve_channel(channel: &ChannelEntry) -> Option<SocketAddr
         .find(SocketAddr::is_ipv4)
 }
 
+/// Public channel directory from Auth (`GET /v1/channels`). No credentials.
+/// Used by DEV login to resolve a selected channel's admission address.
+pub(crate) async fn list_public_channels(
+    endpoint: &AuthEndpoint,
+    trust: &ServerTrust,
+) -> Result<Vec<ChannelEntry>, AuthFailure> {
+    #[derive(Deserialize)]
+    struct ChannelsBody {
+        channels: Vec<ChannelEntry>,
+    }
+    let bytes = get(endpoint, trust, "/v1/channels").await?;
+    let body: ChannelsBody = serde_json::from_slice(&bytes)
+        .map_err(|_| AuthFailure::Unavailable("channels response".into()))?;
+    Ok(body.channels)
+}
+
 #[must_use]
 pub(crate) fn directory_from_entries(
     entries: &[ChannelEntry],
@@ -233,6 +249,62 @@ pub(crate) fn directory_from_entries(
         availability,
         current_channel: 0,
         channels,
+    }
+}
+
+async fn get(
+    endpoint: &AuthEndpoint,
+    trust: &ServerTrust,
+    path: &str,
+) -> Result<Bytes, AuthFailure> {
+    tokio::time::timeout(AUTH_TIMEOUT, get_inner(endpoint, trust, path))
+        .await
+        .map_err(|_| AuthFailure::Unavailable("timed out".into()))?
+}
+
+async fn get_inner(
+    endpoint: &AuthEndpoint,
+    trust: &ServerTrust,
+    path: &str,
+) -> Result<Bytes, AuthFailure> {
+    let unavailable = |what: &str| AuthFailure::Unavailable(what.to_string());
+    let resolved = tokio::net::lookup_host((endpoint.host.as_str(), endpoint.port))
+        .await
+        .map_err(|_| unavailable("lookup"))?;
+    let addr = connect_address(endpoint.tls, resolved).ok_or_else(|| {
+        if endpoint.tls {
+            unavailable("lookup")
+        } else {
+            unavailable("http:// host does not resolve to loopback")
+        }
+    })?;
+    let tcp = tokio::net::TcpStream::connect(addr)
+        .await
+        .map_err(|_| unavailable("connect"))?;
+    let host_header = if endpoint.host.contains(':') {
+        format!("[{}]:{}", endpoint.host, endpoint.port)
+    } else {
+        format!("{}:{}", endpoint.host, endpoint.port)
+    };
+    let request = Request::get(path)
+        .header(hyper::header::HOST, host_header)
+        .header(hyper::header::ACCEPT, "application/json")
+        .body(Full::new(Bytes::new()))
+        .map_err(|_| unavailable("request"))?;
+    if endpoint.tls {
+        let mut config = trust
+            .client_config(addr.ip())
+            .map_err(|_| AuthFailure::Untrusted)?;
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let name = rustls::pki_types::ServerName::try_from(endpoint.host.clone())
+            .map_err(|_| unavailable("server name"))?;
+        let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+            .connect(name, tcp)
+            .await
+            .map_err(|_| AuthFailure::Untrusted)?;
+        exchange(TokioIo::new(tls), request).await
+    } else {
+        exchange(TokioIo::new(tcp), request).await
     }
 }
 
