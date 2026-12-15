@@ -1673,6 +1673,16 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             || detail.contains("protocol mismatch")
     }
 
+    fn client_log_name(slot: u32) -> &'static str {
+        match slot {
+            1 => "client-1",
+            2 => "client-2",
+            3 => "client-3",
+            4 => "client-4",
+            _ => "client",
+        }
+    }
+
     fn client_launch_env(&self) -> Vec<(String, String)> {
         let mut env = self.child_env();
         // Public Director list only. The service token stays on channel processes.
@@ -1691,13 +1701,16 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
         }
         self.client_serial = self.client_serial.saturating_add(1);
         let n = self.client_serial;
+        let log_name = Self::client_log_name(n);
+        let mut env = self.client_launch_env();
+        env.push(("PURGATORY_CLIENT_SLOT".to_string(), n.to_string()));
         let spec = SpawnSpec {
             program: exe.clone(),
             args: Vec::new(),
             cwd: self.paths.root.clone(),
-            env: self.client_launch_env(),
+            env,
             env_remove: inherited_database_keys(),
-            log_name: "client",
+            log_name,
             ui_pump: false,
             lifetime: ProcessLifetime::Detached,
         };
@@ -1713,7 +1726,10 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
                     slot: n,
                 });
                 self.last_client_live = self.clients.len();
-                self.log_hub(&format!("Opening client {n} EXE={}", exe.display()));
+                self.log_hub(&format!(
+                    "Opening client {n} pid={pid} log={log_name}.log EXE={}",
+                    exe.display()
+                ));
                 true
             }
             Err(e) => {
@@ -3963,6 +3979,18 @@ PURGATORY_DATABASE_ADMIN_USER=postgres
                 .all(|(key, _)| key != "PURGATORY_DIRECTOR_SERVICE_TOKEN")
         );
         assert!(env.iter().all(|(key, _)| !key.contains("DATABASE")));
+    }
+
+    #[test]
+    fn simultaneous_clients_get_separate_log_names() {
+        assert_eq!(
+            HubSession::<FakeProcessBackend, FakeHealthSource>::client_log_name(1),
+            "client-1"
+        );
+        assert_eq!(
+            HubSession::<FakeProcessBackend, FakeHealthSource>::client_log_name(2),
+            "client-2"
+        );
     }
 
     #[test]

@@ -241,15 +241,70 @@ impl ServerLogConsole {
             ServerLogSource::Channel(id) => (2, id),
             _ => (9, 0),
         });
-        for source in keys {
-            if let Some(tail) = self.multi.get(&source) {
-                merged.extend(tail.view_lines());
+        let mut historical = Vec::new();
+        let mut current = Vec::new();
+        for (source_ord, source) in keys.into_iter().enumerate() {
+            let Some(tail) = self.multi.get(&source) else {
+                continue;
+            };
+            let lines = tail.view_lines();
+            let (old, new) = split_run_lines(&lines);
+            for (index, line) in old.into_iter().enumerate() {
+                historical.push((source_ord, index, line));
+            }
+            for (index, line) in new.into_iter().enumerate() {
+                current.push((leading_hms_secs(&line), source_ord, index, line));
             }
         }
-        merged.sort_by(|a, b| a.cmp(b));
+        historical.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        current.sort_by(|a, b| match (a.0, b.0) {
+            (Some(left), Some(right)) => left
+                .cmp(&right)
+                .then(a.1.cmp(&b.1))
+                .then(a.2.cmp(&b.2)),
+            (None, None) => a.1.cmp(&b.1).then(a.2.cmp(&b.2)),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+        });
+        if !historical.is_empty() {
+            merged.push("--- historical run (no event time) ---".to_string());
+            merged.extend(historical.into_iter().map(|(_, _, line)| line));
+            if !current.is_empty() {
+                merged.push("--- current run ---".to_string());
+            }
+        }
+        merged.extend(current.into_iter().map(|(_, _, _, line)| line));
         let skip = merged.len().saturating_sub(ACTIVITY_VIEW_LINES);
         merged.into_iter().skip(skip).collect()
     }
+}
+
+fn split_run_lines(lines: &[String]) -> (Vec<String>, Vec<String>) {
+    let separator = lines
+        .iter()
+        .rposition(|line| line.contains("PURGATORY RUN unix="));
+    match separator {
+        Some(index) => (
+            lines[..=index].to_vec(),
+            lines[index + 1..].to_vec(),
+        ),
+        None => (Vec::new(), lines.to_vec()),
+    }
+}
+
+fn leading_hms_secs(line: &str) -> Option<u32> {
+    let hms = line.split_once(' ')?.0;
+    let bytes = hms.as_bytes();
+    if bytes.len() != 8 || bytes.get(2) != Some(&b':') || bytes.get(5) != Some(&b':') {
+        return None;
+    }
+    let hours: u32 = hms[0..2].parse().ok()?;
+    let minutes: u32 = hms[3..5].parse().ok()?;
+    let seconds: u32 = hms[6..8].parse().ok()?;
+    if hours > 23 || minutes > 59 || seconds > 59 {
+        return None;
+    }
+    Some(hours * 3600 + minutes * 60 + seconds)
 }
 
 #[cfg(test)]
@@ -392,5 +447,65 @@ mod tests {
                 ServerLogSource::Channel(2),
             ]
         );
+    }
+
+    #[test]
+    fn merged_view_orders_the_current_run_by_time_and_keeps_history_unstamped() {
+        let dir = temp_dir("chrono");
+        fs::write(
+            dir.join("director.log"),
+            "\
+old director
+======== PURGATORY RUN unix=100 service=Director log=director.log version=13.1.0 ========
+12:00:05 zebra late
+",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("channel-1.log"),
+            "\
+old channel
+======== PURGATORY RUN unix=101 service=Channel log=channel-1.log version=13.1.0 ========
+12:00:01 zebra
+12:00:01 alpha
+",
+        )
+        .unwrap();
+        let mut console = ServerLogConsole::new(dir);
+        console.sync_topology(
+            WorldTopology::Multi,
+            &[WorldServiceKey::Director, WorldServiceKey::Channel(1)],
+        );
+        console.set_selected(ServerLogSource::All);
+        console.poll();
+        let lines = console.view_lines(WorldTopology::Multi);
+        let historical = lines
+            .iter()
+            .position(|line| line.contains("old director"))
+            .expect("historical director line");
+        let current = lines
+            .iter()
+            .position(|line| line.contains("--- current run ---"))
+            .expect("current section");
+        assert!(historical < current);
+        assert!(
+            !lines[historical].as_bytes().get(2).is_some_and(|b| *b == b':'),
+            "historical line must not gain a poll-time clock: {}",
+            lines[historical]
+        );
+        let zebra = lines
+            .iter()
+            .position(|line| line.contains("12:00:01") && line.contains("zebra"))
+            .expect("same-second zebra");
+        let alpha = lines
+            .iter()
+            .position(|line| line.contains("12:00:01") && line.contains("alpha"))
+            .expect("same-second alpha");
+        let late = lines
+            .iter()
+            .position(|line| line.contains("12:00:05"))
+            .expect("later line");
+        assert!(zebra < alpha, "same-second lines keep file order");
+        assert!(alpha < late, "later clock time follows, not source name");
     }
 }

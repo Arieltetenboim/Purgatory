@@ -358,6 +358,9 @@ struct ClientApp {
     /// Destination frames held until the source world is retired at full black.
     /// Applying them earlier, then clearing the replica, drops the only baseline.
     membership_held_frames: Vec<ReplicationFrame>,
+    /// When the last channel-list request was sent, and whether it is unanswered.
+    channel_list_sent_at: Option<Instant>,
+    channel_list_inflight: bool,
     pending_basic_attack_seq: Option<u32>,
     /// Client-local Basic Strike cadence gate (ticks). Prevents control-rate
     /// floods that silently drop AbilityActivate and permanently Gap the seq.
@@ -805,6 +808,8 @@ impl ClientApp {
             pending_channel_change: None,
             pending_membership_world_reset: false,
             membership_held_frames: Vec::new(),
+            channel_list_sent_at: None,
+            channel_list_inflight: false,
             pending_transition_failure: false,
             pending_basic_attack_seq: None,
             basic_attack_ready_at_tick: 0,
@@ -1221,7 +1226,9 @@ impl ClientApp {
                                 .network
                                 .as_ref()
                                 .is_some_and(|net| net.request_list_channels());
-                            if !sent {
+                            if sent {
+                                self.note_channel_list_request();
+                            } else {
                                 self.frontend_runtime.finish_channel_discovery();
                             }
                         }
@@ -1246,6 +1253,7 @@ impl ClientApp {
                                 Some(directory.current_channel);
                         }
                         self.frontend_runtime.finish_channel_discovery();
+                        self.channel_list_inflight = false;
                     }
                     NetworkEvent::GameplayReady { .. } => self.frontend_runtime.gameplay_ready(),
                     NetworkEvent::CharacterEnterRejected { reason, .. } => {
@@ -1370,8 +1378,40 @@ impl ClientApp {
         }
         self.channel_window.open();
         self.focus_normal_window(NormalWindowKind::Channel);
-        if let Some(network) = &self.network {
-            let _ = network.request_list_channels();
+        if let Some(network) = &self.network
+            && network.request_list_channels()
+        {
+            self.note_channel_list_request();
+        }
+    }
+
+    fn note_channel_list_request(&mut self) {
+        self.channel_list_sent_at = Some(Instant::now());
+        self.channel_list_inflight = true;
+    }
+
+    /// Refresh the authoritative channel list while a selector is on screen.
+    /// At most one request is outstanding, and not more often than every two
+    /// seconds. Closing the selector stops the timer. The frontend stage is
+    /// left alone.
+    fn refresh_visible_channel_directory(&mut self) {
+        let visible = self.channel_window.is_visible()
+            || self.frontend_runtime.visible_stage()
+                == Some(crate::frontend_runtime::FrontendStage::ChannelSelect);
+        if !should_refresh_channel_list(
+            visible,
+            self.channel_list_inflight,
+            self.channel_list_sent_at.map(|at| at.elapsed()),
+        ) {
+            return;
+        }
+        self.channel_list_inflight = false;
+        let sent = self
+            .network
+            .as_ref()
+            .is_some_and(|network| network.request_list_channels());
+        if sent {
+            self.note_channel_list_request();
         }
     }
 
@@ -2789,7 +2829,9 @@ impl ClientApp {
                 .network
                 .as_ref()
                 .is_some_and(|net| net.request_list_channels());
-            if !sent {
+            if sent {
+                self.note_channel_list_request();
+            } else {
                 self.frontend_runtime.finish_channel_discovery();
             }
         }
@@ -4181,6 +4223,7 @@ impl ClientApp {
         self.network_frames_this_frame = 0;
         self.last_ticks_executed = 0;
         self.poll_network();
+        self.refresh_visible_channel_directory();
         self.frontend_runtime.poll_channel_discovery_timeout();
         self.resolve_drop_dialog();
         self.sync_death_respawn_modal();
@@ -6460,6 +6503,23 @@ enum MapTransitionStep {
 
 /// Keep destination-channel frames across the black reset. A zero destination
 /// means the fade has no address yet, so nothing is classified as stale.
+const CHANNEL_DIRECTORY_REFRESH: Duration = Duration::from_secs(2);
+
+/// One list request at a time, and not again until the interval has elapsed.
+fn should_refresh_channel_list(
+    visible: bool,
+    inflight: bool,
+    since_send: Option<Duration>,
+) -> bool {
+    if !visible {
+        return false;
+    }
+    if inflight && since_send.is_some_and(|elapsed| elapsed < CHANNEL_DIRECTORY_REFRESH) {
+        return false;
+    }
+    !since_send.is_some_and(|elapsed| elapsed < CHANNEL_DIRECTORY_REFRESH)
+}
+
 fn retain_destination_membership_frames(
     dest_channel: u32,
     frames: Vec<ReplicationFrame>,
@@ -8894,6 +8954,33 @@ mod tests {
             }],
             aoi_debug: None,
         }
+    }
+
+    #[test]
+    fn channel_list_refresh_is_one_at_a_time_while_visible() {
+        let interval = super::CHANNEL_DIRECTORY_REFRESH;
+        assert!(!super::should_refresh_channel_list(false, false, None));
+        assert!(super::should_refresh_channel_list(true, false, None));
+        assert!(!super::should_refresh_channel_list(
+            true,
+            true,
+            Some(Duration::from_millis(500))
+        ));
+        assert!(!super::should_refresh_channel_list(
+            true,
+            false,
+            Some(Duration::from_millis(500))
+        ));
+        assert!(super::should_refresh_channel_list(
+            true,
+            true,
+            Some(interval)
+        ));
+        assert!(super::should_refresh_channel_list(
+            true,
+            false,
+            Some(interval)
+        ));
     }
 
     #[test]
