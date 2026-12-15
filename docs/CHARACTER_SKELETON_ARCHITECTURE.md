@@ -39,7 +39,7 @@ Evaluation visibility and debug-draw visibility are **separate**. Debug overlay 
 - Replication carries pose + velocity ([`crates/protocol/src/snapshot.rs`](../crates/protocol/src/snapshot.rs)). No facing bit, no bone channels.
 - Local player draw uses predicted + remainder presentation ([`apps/client/src/local_presentation.rs`](../apps/client/src/local_presentation.rs)). Remotes and NPCs use interpolation ([`apps/client/src/interp.rs`](../apps/client/src/interp.rs)).
 - The renderer uploads colored AABBs / triangles (`DrawQuad`). Debug “lines” are thin quads ([`apps/client/src/debug/viz.rs`](../apps/client/src/debug/viz.rs)).
-- `MAX_QUADS = 192` ([`apps/client/src/renderer/gpu.rs`](../apps/client/src/renderer/gpu.rs)). Excess is truncated. Early debug visualization targets **one** local/selected humanoid. Do **not** raise `MAX_QUADS` to show many debug skeletons.
+- `MAX_QUADS = 192` ([`apps/client/src/renderer/gpu.rs`](../apps/client/src/renderer/gpu.rs)) is one batch of world quads. Further quads open another batch up to the frame safety ceiling. Early debug visualization still targets **one** local/selected humanoid. Do **not** raise `MAX_QUADS` to show many debug skeletons; batching already carries the extra quads.
 - World `+Y` is up. Side-scroller. Authored character facing is **right**.
 - `Graphic/` is not a runtime content pipeline ([`CONTENT_PIPELINE.md`](CONTENT_PIPELINE.md)). This foundation does not import sheets, atlases, or Character Lab.
 
@@ -136,7 +136,7 @@ S3 binds a root to a presented entity. That binding is adapter code, not core ma
 
 - Evaluate is `O(bone_count)` per evaluated pose, index walks only.
 - Early stages evaluate **one** humanoid (roadmap S2). Many-character cost is S8, after a visible one-character path.
-- Debug-draw for S2–S4 must fit the **existing** `MAX_QUADS` budget for **one** skeleton plus the current scene. If one debug skeleton plus world quads would truncate, reduce debug primitive count (fewer axis ticks, thinner set) — do not raise the cap to visualize a crowd.
+- Debug-draw for S2–S4 must stay a thin set for **one** skeleton plus the current scene. Extra quads batch; they are not a reason to thicken the debug skeleton. Do not raise `MAX_QUADS` to visualize a crowd.
 - Do not add work in core for characters the adapter did not ask to evaluate.
 - Record measurements in [`PERFORMANCE_BUDGETS.md`](PERFORMANCE_BUDGETS.md) when S8 runs; do not invent player-capacity claims here.
 
@@ -221,7 +221,7 @@ The immutable owner sheets, extracted PNGs, crop rectangles, landmarks, coverage
 
 **Known limitations:** far cloth sleeve depth read remains provisional; SmoothChain is two-bone only (no finger bones); depth projection is verified separately from bind retune; owner visual acceptance is required before merging anatomy changes.
 
-Deformable slices share one frame budget (`MAX_MESH_VERTICES` 2048, `MAX_MESH_INDICES` 12288, `u16` indices). A character is submitted as a group and is fully rendered only when every slice in that group fits. Groups that do not fit are skipped whole and counted. The budget is not raised to make a benchmark succeed. A wireframe that exceeds the remaining quad budget is a labeled sample, not a silent skip. GPU timestamps are not enabled. CPU packing time is not GPU time, and a software-rendered VM frame is not a native GPU measurement.
+Deformable slices are submitted in `u16` batches (`MAX_MESH_VERTICES` / `MAX_MESH_INDICES` in `apps/client/src/renderer/gpu.rs`). A group that does not fit the current batch opens another batch instead of disappearing. A single malformed slice, or a slice that cannot fit an empty batch, is still rejected. A frame safety ceiling remains so a bug cannot allocate without bound; groups past that ceiling are counted and logged once per change. `MAX_QUADS` is the quad count of one batch, not a character population cap. GPU timestamps are not enabled. CPU packing time is not GPU time, and a software-rendered VM frame is not a native GPU measurement.
 
 ## Explicitly out of scope (all current roadmap stages)
 

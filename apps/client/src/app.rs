@@ -4360,6 +4360,8 @@ impl ClientApp {
         let mut quads = Vec::new();
         let mut mesh_groups: Vec<Vec<crate::renderer::MeshSplice>> = Vec::new();
         let mut canonical_map_visuals = false;
+        let mut characters_seen = 0u32;
+        let mut characters_culled = 0u32;
         if !on_connection {
             self.interp.sample(Instant::now());
             // FadeOut may already have the destination replica applied. Keep the
@@ -4585,6 +4587,16 @@ impl ClientApp {
                         .replica
                         .local_player()
                         .is_some_and(|id| id.index == key.index && id.generation == key.generation);
+                    characters_seen += 1;
+                    let on_screen = self.renderer.as_ref().is_none_or(|renderer| {
+                        renderer
+                            .camera()
+                            .contains_point_with_margin(entry.state().pose, 4.0)
+                    });
+                    if !is_local && !on_screen {
+                        characters_culled += 1;
+                        continue;
+                    }
                     #[cfg(feature = "dev-diagnostics")]
                     let draw = {
                         let params = if is_local {
@@ -5299,6 +5311,12 @@ impl ClientApp {
         #[cfg(feature = "dev-diagnostics")]
         let mut actions = Vec::new();
 
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.note_character_visibility(
+                characters_seen.saturating_sub(characters_culled),
+                characters_culled,
+            );
+        }
         let status = {
             let Some(renderer) = self.renderer.as_mut() else {
                 return;
@@ -5380,7 +5398,8 @@ impl ClientApp {
         #[cfg(feature = "dev-diagnostics")]
         if let (Some(renderer), Some(debug)) = (self.renderer.as_ref(), self.debug.as_mut()) {
             debug.ui.prototype_submit_us = renderer.last_submit_us();
-            if renderer.mesh_overflow_skips() > 0 {
+            let submit = renderer.last_submit_stats();
+            if submit.groups_skipped > 0 || renderer.mesh_overflow_skips() > 0 {
                 debug.ui.prototype_mesh_skipped = true;
             }
         }

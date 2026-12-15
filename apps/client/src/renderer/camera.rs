@@ -201,6 +201,14 @@ impl Camera {
         );
     }
 
+    /// True when `point` lies inside the visible world rect expanded by `margin`.
+    #[must_use]
+    pub fn contains_point_with_margin(self, point: [f32; 2], margin: f32) -> bool {
+        let dx = (point[0] - self.position[0]).abs();
+        let dy = (point[1] - self.position[1]).abs();
+        dx <= self.viewport_width * 0.5 + margin && dy <= self.viewport_height * 0.5 + margin
+    }
+
     /// Map a world-space point to clip-space XY in `[-1, 1]`.
     ///
     /// Float-only. This must not round, floor, or snap to pixels; screen

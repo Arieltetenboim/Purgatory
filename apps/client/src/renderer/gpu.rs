@@ -96,20 +96,36 @@ const VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 4] = [
     },
 ];
 const DUMMY_UVS: [[f32; 2]; 4] = [[0.0, 0.0]; 4];
-/// Hard cap on world quads uploaded this frame. Excess is truncated.
+/// Quads stored in one world batch. Further quads open another batch.
+/// This is a batch size, not a frame population cap.
 pub const MAX_QUADS: usize = 192;
-/// Gameplay mesh budget for Development Master V1.
+/// One Development Master V1 body, measured from the production mesh.
+pub const MASTER_V1_BODY_VERTICES: usize = 1608;
+/// Triangle-list indices for one Development Master V1 body.
+pub const MASTER_V1_BODY_INDICES: usize = 5580;
+/// Bodies whose vertices still fit in one `u16` batch beside [`MAX_QUADS`].
 ///
-/// One body is 1608 vertices and 5580 indices. Ten bodies fit with the world
-/// quad budget inside the `u16` index space. Each character is one group and
-/// is skipped whole when the remainder cannot hold it. The cap is this
-/// production admission limit. It is not a benchmark target, and a run that
-/// skips groups is not a full-character render.
-pub const MAX_MESH_VERTICES: usize = 10 * 1608;
-/// Triangle-list indices for those bodies, not quad indices.
-pub const MAX_MESH_INDICES: usize = 10 * 5580;
+/// `40 * 1608 + 192 * 4 = 65088`, which is below `u16::MAX`. A later body
+/// opens another batch. It is not dropped.
+pub const MESH_BATCH_BODIES: usize = 40;
+/// Vertices admitted into one mesh batch. A single slice above this cannot
+/// be addressed by a `u16` index and is rejected.
+pub const MAX_MESH_VERTICES: usize = MESH_BATCH_BODIES * MASTER_V1_BODY_VERTICES;
+/// Indices admitted into one mesh batch.
+pub const MAX_MESH_INDICES: usize = MESH_BATCH_BODIES * MASTER_V1_BODY_INDICES;
+/// Safety ceiling for one frame. Not a target population.
+/// Groups past this cap are skipped and reported. 512 bodies cover the
+/// 200-character submission check with headroom for equipment meshes.
+pub const FRAME_MESH_VERTEX_LIMIT: usize = 512 * MASTER_V1_BODY_VERTICES;
+/// Index safety ceiling matching [`FRAME_MESH_VERTEX_LIMIT`].
+pub const FRAME_MESH_INDEX_LIMIT: usize = 512 * MASTER_V1_BODY_INDICES;
+/// World-quad safety ceiling. Batches of [`MAX_QUADS`] submit up to this.
+pub const FRAME_QUAD_LIMIT: usize = 4096;
+/// Initial GPU buffer: one batch. Upload grows this toward the frame ceiling.
 pub(crate) const WORLD_VERTEX_CAPACITY: usize = MAX_QUADS * 4 + MAX_MESH_VERTICES;
 pub(crate) const WORLD_INDEX_CAPACITY: usize = MAX_QUADS * 6 + MAX_MESH_INDICES;
+pub(crate) const FRAME_VERTEX_CAPACITY: usize = FRAME_QUAD_LIMIT * 4 + FRAME_MESH_VERTEX_LIMIT;
+pub(crate) const FRAME_INDEX_CAPACITY: usize = FRAME_QUAD_LIMIT * 6 + FRAME_MESH_INDEX_LIMIT;
 
 /// Renderer/client identity for a texture used by a world sprite.
 ///
@@ -409,6 +425,24 @@ struct DrawRun {
     texture: Option<SpriteTextureId>,
     first_index: u32,
     index_count: u32,
+    /// Added to each `u16` index. Lets a later batch address vertices past 65535.
+    base_vertex: i32,
+}
+
+/// CPU submission counters for one world pack. Not GPU time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WorldSubmitStats {
+    pub groups_requested: u32,
+    pub groups_drawn: u32,
+    pub groups_skipped: u32,
+    pub slices_skipped: u32,
+    pub vertices: u32,
+    pub indices: u32,
+    pub batches: u32,
+    pub draw_calls: u32,
+    pub prepare_us: u32,
+    pub characters_visible: u32,
+    pub characters_culled: u32,
 }
 
 fn build_draw_runs(world_quads: &[DrawQuad]) -> Vec<DrawRun> {
@@ -425,6 +459,7 @@ fn build_draw_runs(world_quads: &[DrawQuad]) -> Vec<DrawRun> {
                 texture,
                 first_index: (quad_index * 6) as u32,
                 index_count: 6,
+                base_vertex: 0,
             });
         }
     }
@@ -470,7 +505,11 @@ struct PackedWorld {
     groups_requested: u32,
     #[cfg_attr(not(test), allow(dead_code))]
     groups_drawn: u32,
+    #[cfg_attr(not(test), allow(dead_code))]
+    groups_skipped: u32,
     slices_skipped: u32,
+    #[cfg_attr(not(test), allow(dead_code))]
+    batches: u32,
 }
 
 fn mesh_well_formed(mesh: &MeshSplice, quad_count: usize) -> bool {
@@ -483,60 +522,162 @@ fn mesh_well_formed(mesh: &MeshSplice, quad_count: usize) -> bool {
         && mesh.indices.iter().all(|index| usize::from(*index) < verts)
 }
 
-fn group_fits(
-    group: &[MeshSplice],
-    quad_count: usize,
-    used_vertices: usize,
-    used_indices: usize,
-) -> bool {
-    if group.is_empty() {
-        return false;
-    }
-    let mut add_vertices = 0usize;
-    let mut add_indices = 0usize;
-    for mesh in group {
-        if !mesh_well_formed(mesh, quad_count) {
-            return false;
-        }
-        add_vertices += mesh.vertices.len();
-        add_indices += mesh.indices.len();
-    }
-    let vertices = used_vertices + add_vertices;
-    let indices = used_indices + add_indices;
-    vertices <= MAX_MESH_VERTICES
-        && indices <= MAX_MESH_INDICES
-        && quad_count * 4 + vertices <= WORLD_VERTEX_CAPACITY
-        && quad_count * 6 + indices <= WORLD_INDEX_CAPACITY
-        && quad_count * 4 + vertices <= usize::from(u16::MAX)
+fn slice_exceeds_batch(mesh: &MeshSplice) -> bool {
+    mesh.vertices.len() > MAX_MESH_VERTICES
+        || mesh.indices.len() > MAX_MESH_INDICES
+        || mesh.vertices.len() > usize::from(u16::MAX)
 }
 
-/// Admit character groups in order. A group is one character's slices.
-/// The group is skipped whole when any slice is invalid or the remainder
-/// of the shared budget cannot hold every slice.
+struct BatchWriter {
+    vertices: Vec<Vertex>,
+    indices: Vec<u16>,
+    runs: Vec<DrawRun>,
+    cursor: u32,
+    mesh_vertices: usize,
+    mesh_indices: usize,
+    quads: usize,
+}
+
+impl BatchWriter {
+    fn new() -> Self {
+        Self {
+            vertices: Vec::new(),
+            indices: Vec::new(),
+            runs: Vec::new(),
+            cursor: 0,
+            mesh_vertices: 0,
+            mesh_indices: 0,
+            quads: 0,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.vertices.is_empty()
+    }
+
+    fn fits_quad(&self) -> bool {
+        self.quads < MAX_QUADS
+            && self.vertices.len() + 4 <= usize::from(u16::MAX)
+            && self.mesh_vertices + 4 <= MAX_MESH_VERTICES
+    }
+
+    fn fits_mesh(&self, mesh: &MeshSplice) -> bool {
+        let verts = mesh.vertices.len();
+        let indices = mesh.indices.len();
+        self.vertices.len() + verts <= usize::from(u16::MAX)
+            && self.mesh_vertices + verts <= MAX_MESH_VERTICES
+            && self.mesh_indices + indices <= MAX_MESH_INDICES
+    }
+
+    fn push_quad(&mut self, quad: &DrawQuad) {
+        let base = self.vertices.len();
+        self.vertices.extend_from_slice(&quad_vertices(*quad));
+        push_quad_indices(&mut self.indices, base);
+        push_run(&mut self.runs, quad.sprite_texture_id(), &mut self.cursor, 6);
+        self.mesh_vertices += 4;
+        self.quads += 1;
+    }
+
+    fn push_mesh(&mut self, mesh: &MeshSplice) {
+        let base = self.vertices.len();
+        let base_u16 = u16::try_from(base).unwrap_or(u16::MAX);
+        for vertex in &mesh.vertices {
+            self.vertices.push(Vertex {
+                position: vertex.position,
+                color: vertex.color,
+                uv: vertex.uv,
+                textured: 1.0,
+            });
+        }
+        for index in &mesh.indices {
+            let local = base_u16.saturating_add(*index);
+            self.indices.push(local);
+        }
+        push_run(
+            &mut self.runs,
+            Some(mesh.texture),
+            &mut self.cursor,
+            mesh.indices.len() as u32,
+        );
+        self.mesh_vertices += mesh.vertices.len();
+        self.mesh_indices += mesh.indices.len();
+    }
+}
+
+fn finish_batches(batches: Vec<BatchWriter>) -> (Vec<Vertex>, Vec<u16>, Vec<DrawRun>) {
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    let mut runs: Vec<DrawRun> = Vec::new();
+    for batch in batches {
+        let base_vertex = i32::try_from(vertices.len()).unwrap_or(i32::MAX);
+        let index_base = u32::try_from(indices.len()).unwrap_or(u32::MAX);
+        vertices.extend(batch.vertices);
+        indices.extend(batch.indices);
+        for run in batch.runs {
+            let first_index = index_base.saturating_add(run.first_index);
+            let merged = runs.last_mut().is_some_and(|prev| {
+                prev.texture == run.texture
+                    && prev.base_vertex == base_vertex
+                    && prev.first_index.saturating_add(prev.index_count) == first_index
+            });
+            if merged {
+                if let Some(prev) = runs.last_mut() {
+                    prev.index_count = prev.index_count.saturating_add(run.index_count);
+                }
+            } else {
+                runs.push(DrawRun {
+                    texture: run.texture,
+                    first_index,
+                    index_count: run.index_count,
+                    base_vertex,
+                });
+            }
+        }
+    }
+    (vertices, indices, runs)
+}
+
+/// Admit character groups in order.
+///
+/// A malformed group, or a single slice that cannot fit in an empty `u16`
+/// batch, is rejected. A well-formed group that does not fit the current
+/// batch opens the next batch. Groups past the frame safety ceiling are
+/// skipped and counted.
 fn pack_groups(quads: &[DrawQuad], groups: &[&[MeshSplice]]) -> PackedWorld {
-    let quad_count = quads.len().min(MAX_QUADS);
-    let mut admitted: Vec<&MeshSplice> = Vec::new();
-    let mut used_vertices = 0usize;
-    let mut used_indices = 0usize;
-    let mut groups_drawn = 0u32;
-    let mut slices_skipped = 0u32;
+    let quad_count = quads.len().min(FRAME_QUAD_LIMIT);
     let groups_requested = groups.iter().filter(|group| !group.is_empty()).count() as u32;
+    let mut groups_drawn = 0u32;
+    let mut groups_skipped = 0u32;
+    let mut slices_skipped = 0u32;
+    let mut frame_vertices = 0usize;
+    let mut frame_indices = 0usize;
+    let mut admitted: Vec<&MeshSplice> = Vec::new();
     for group in groups {
         if group.is_empty() {
             continue;
         }
-        if group_fits(group, quad_count, used_vertices, used_indices) {
-            for mesh in *group {
-                used_vertices += mesh.vertices.len();
-                used_indices += mesh.indices.len();
-                admitted.push(mesh);
-            }
-            groups_drawn += 1;
-        } else {
+        let well_formed = group.iter().all(|mesh| mesh_well_formed(mesh, quad_count));
+        let fits_some_batch = group.iter().all(|mesh| !slice_exceeds_batch(mesh));
+        if !well_formed || !fits_some_batch {
+            groups_skipped += 1;
             slices_skipped += group.len() as u32;
+            continue;
         }
+        let add_vertices: usize = group.iter().map(|mesh| mesh.vertices.len()).sum();
+        let add_indices: usize = group.iter().map(|mesh| mesh.indices.len()).sum();
+        if frame_vertices.saturating_add(add_vertices) > FRAME_MESH_VERTEX_LIMIT
+            || frame_indices.saturating_add(add_indices) > FRAME_MESH_INDEX_LIMIT
+        {
+            groups_skipped += 1;
+            slices_skipped += group.len() as u32;
+            continue;
+        }
+        frame_vertices += add_vertices;
+        frame_indices += add_indices;
+        admitted.extend(*group);
+        groups_drawn += 1;
     }
-    if admitted.is_empty() {
+    if admitted.is_empty() && quad_count <= MAX_QUADS {
         return PackedWorld {
             vertices: quads
                 .iter()
@@ -549,57 +690,44 @@ fn pack_groups(quads: &[DrawQuad], groups: &[&[MeshSplice]]) -> PackedWorld {
             mesh_skipped: slices_skipped > 0,
             groups_requested,
             groups_drawn,
+            groups_skipped,
             slices_skipped,
+            batches: u32::from(quad_count > 0),
         };
     }
     admitted.sort_by_key(|mesh| mesh.before_quad);
-    let mut vertices = Vec::with_capacity(quad_count * 4 + used_vertices);
-    let mut indices = Vec::with_capacity(quad_count * 6 + used_indices);
-    let mut runs = Vec::new();
-    let mut cursor = 0u32;
+    let mut batches: Vec<BatchWriter> = Vec::new();
+    let mut batch = BatchWriter::new();
     let mut quad_cursor = 0usize;
+    let seal = |batch: &mut BatchWriter, batches: &mut Vec<BatchWriter>| {
+        if !batch.is_empty() {
+            batches.push(std::mem::replace(batch, BatchWriter::new()));
+        }
+    };
     for mesh in &admitted {
         let before = mesh.before_quad.min(quad_count);
-        if before > quad_cursor {
-            let start = vertices.len();
-            for quad in quads.iter().take(before).skip(quad_cursor) {
-                vertices.extend_from_slice(&quad_vertices(*quad));
+        while quad_cursor < before {
+            if !batch.fits_quad() {
+                seal(&mut batch, &mut batches);
             }
-            for quad in 0..(before - quad_cursor) {
-                push_quad_indices(&mut indices, start + quad * 4);
-            }
-            push_quad_runs(&mut runs, &quads[quad_cursor..before], &mut cursor);
-            quad_cursor = before;
+            batch.push_quad(&quads[quad_cursor]);
+            quad_cursor += 1;
         }
-        let mesh_base = vertices.len();
-        for vertex in &mesh.vertices {
-            vertices.push(Vertex {
-                position: vertex.position,
-                color: vertex.color,
-                uv: vertex.uv,
-                textured: 1.0,
-            });
+        if !batch.fits_mesh(mesh) {
+            seal(&mut batch, &mut batches);
         }
-        for index in &mesh.indices {
-            indices.push(mesh_base as u16 + index);
-        }
-        push_run(
-            &mut runs,
-            Some(mesh.texture),
-            &mut cursor,
-            mesh.indices.len() as u32,
-        );
+        batch.push_mesh(mesh);
     }
-    if quad_cursor < quad_count {
-        let start = vertices.len();
-        for quad in quads.iter().take(quad_count).skip(quad_cursor) {
-            vertices.extend_from_slice(&quad_vertices(*quad));
+    while quad_cursor < quad_count {
+        if !batch.fits_quad() {
+            seal(&mut batch, &mut batches);
         }
-        for quad in 0..(quad_count - quad_cursor) {
-            push_quad_indices(&mut indices, start + quad * 4);
-        }
-        push_quad_runs(&mut runs, &quads[quad_cursor..quad_count], &mut cursor);
+        batch.push_quad(&quads[quad_cursor]);
+        quad_cursor += 1;
     }
+    seal(&mut batch, &mut batches);
+    let batch_count = batches.len() as u32;
+    let (vertices, indices, runs) = finish_batches(batches);
     PackedWorld {
         vertices,
         indices,
@@ -608,7 +736,9 @@ fn pack_groups(quads: &[DrawQuad], groups: &[&[MeshSplice]]) -> PackedWorld {
         mesh_skipped: slices_skipped > 0,
         groups_requested,
         groups_drawn,
+        groups_skipped,
         slices_skipped,
+        batches: batch_count,
     }
 }
 
@@ -654,12 +784,6 @@ fn push_quad_indices(indices: &mut Vec<u16>, base: usize) {
     indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
 }
 
-fn push_quad_runs(runs: &mut Vec<DrawRun>, quads: &[DrawQuad], cursor: &mut u32) {
-    for quad in quads {
-        push_run(runs, quad.sprite_texture_id(), cursor, 6);
-    }
-}
-
 fn push_run(
     runs: &mut Vec<DrawRun>,
     texture: Option<SpriteTextureId>,
@@ -678,6 +802,7 @@ fn push_run(
             texture,
             first_index: *cursor,
             index_count: count,
+            base_vertex: 0,
         });
     }
     *cursor += count;
@@ -757,6 +882,10 @@ pub struct Renderer {
     quad_indices_resident: bool,
     mesh_overflow_skips: u64,
     last_submit_us: u32,
+    last_submit: WorldSubmitStats,
+    last_skip_log: (u32, u32, u32),
+    pending_visible: u32,
+    pending_culled: u32,
     draw_runs: Vec<DrawRun>,
     camera_buffer: wgpu::Buffer,
     camera_bind_group: wgpu::BindGroup,
@@ -781,6 +910,33 @@ pub struct Renderer {
     rf_ab: Option<RfAbGpu>,
     #[cfg(feature = "dev-diagnostics")]
     rf_ab_elapsed: Option<f32>,
+}
+
+fn grow_buffer(
+    device: &wgpu::Device,
+    current: &mut wgpu::Buffer,
+    needed_bytes: usize,
+    hard_cap_bytes: usize,
+    usage: wgpu::BufferUsages,
+    label: &'static str,
+) -> bool {
+    if needed_bytes <= current.size() as usize {
+        return true;
+    }
+    if needed_bytes > hard_cap_bytes {
+        return false;
+    }
+    let grown = needed_bytes
+        .saturating_mul(2)
+        .next_power_of_two()
+        .clamp(needed_bytes, hard_cap_bytes);
+    *current = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: grown as wgpu::BufferAddress,
+        usage,
+        mapped_at_creation: false,
+    });
+    true
 }
 
 impl Renderer {
@@ -1080,6 +1236,10 @@ impl Renderer {
             quad_indices_resident: true,
             mesh_overflow_skips: 0,
             last_submit_us: 0,
+            last_submit: WorldSubmitStats::default(),
+            last_skip_log: (0, 0, 0),
+            pending_visible: 0,
+            pending_culled: 0,
             draw_runs: Vec::new(),
             camera_buffer,
             camera_bind_group,
@@ -1430,7 +1590,11 @@ impl Renderer {
                     continue;
                 };
                 pass.set_bind_group(1, &sprite.bind_group, &[]);
-                pass.draw_indexed(run.first_index..run.first_index + run.index_count, 0, 0..1);
+                pass.draw_indexed(
+                    run.first_index..run.first_index + run.index_count,
+                    run.base_vertex,
+                    0..1,
+                );
             }
         }
 
@@ -1585,10 +1749,19 @@ impl Renderer {
         let started = Instant::now();
         let packed = pack_groups(world_quads, mesh_groups);
         let vertex_bytes = bytemuck::cast_slice(&packed.vertices);
-        let vertex_capacity = self.vertex_buffer.size() as usize;
-        let index_capacity = self.index_buffer.size() as usize;
-        if vertex_bytes.len() > vertex_capacity {
+        let vertex_cap =
+            FRAME_VERTEX_CAPACITY.saturating_mul(std::mem::size_of::<Vertex>());
+        let index_cap = FRAME_INDEX_CAPACITY.saturating_mul(std::mem::size_of::<u16>());
+        if !grow_buffer(
+            &self.device,
+            &mut self.vertex_buffer,
+            vertex_bytes.len(),
+            vertex_cap,
+            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            "purgatory-vertices",
+        ) {
             self.mesh_overflow_skips = self.mesh_overflow_skips.saturating_add(1);
+            self.draw_runs.clear();
             self.last_submit_us = elapsed_us(started);
             return;
         }
@@ -1601,30 +1774,85 @@ impl Renderer {
             IndexWrite::RestoreQuadPattern => {
                 let pattern = quad_index_pattern();
                 let bytes = bytemuck::cast_slice(&pattern);
-                if bytes.len() <= index_capacity {
+                if grow_buffer(
+                    &self.device,
+                    &mut self.index_buffer,
+                    bytes.len(),
+                    index_cap,
+                    wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                    "purgatory-indices",
+                ) {
                     self.queue.write_buffer(&self.index_buffer, 0, bytes);
                     self.quad_indices_resident = true;
                 }
             }
             IndexWrite::WriteDynamic => {
                 let bytes = bytemuck::cast_slice(&packed.indices);
-                if bytes.len() <= index_capacity {
-                    self.queue.write_buffer(&self.index_buffer, 0, bytes);
-                    self.quad_indices_resident = false;
-                } else {
+                if !grow_buffer(
+                    &self.device,
+                    &mut self.index_buffer,
+                    bytes.len(),
+                    index_cap,
+                    wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                    "purgatory-indices",
+                ) {
                     self.mesh_overflow_skips = self.mesh_overflow_skips.saturating_add(1);
+                    self.draw_runs.clear();
                     self.last_submit_us = elapsed_us(started);
                     return;
                 }
+                self.queue.write_buffer(&self.index_buffer, 0, bytes);
+                self.quad_indices_resident = false;
             }
         }
         if packed.slices_skipped > 0 {
             self.mesh_overflow_skips = self
                 .mesh_overflow_skips
                 .saturating_add(u64::from(packed.slices_skipped));
+            let signature = (packed.groups_requested, packed.groups_skipped, packed.batches);
+            if signature != self.last_skip_log {
+                tracing::warn!(
+                    requested = packed.groups_requested,
+                    drawn = packed.groups_drawn,
+                    skipped = packed.groups_skipped,
+                    slices = packed.slices_skipped,
+                    vertices = packed.vertices.len(),
+                    indices = packed.indices.len(),
+                    batches = packed.batches,
+                    draws = packed.runs.len(),
+                    "character mesh submission skipped groups"
+                );
+                self.last_skip_log = signature;
+            }
         }
+        let prepare_us = elapsed_us(started);
         self.draw_runs = packed.runs;
-        self.last_submit_us = elapsed_us(started);
+        self.last_submit_us = prepare_us;
+        self.last_submit = WorldSubmitStats {
+            groups_requested: packed.groups_requested,
+            groups_drawn: packed.groups_drawn,
+            groups_skipped: packed.groups_skipped,
+            slices_skipped: packed.slices_skipped,
+            vertices: u32::try_from(packed.vertices.len()).unwrap_or(u32::MAX),
+            indices: u32::try_from(packed.indices.len()).unwrap_or(u32::MAX),
+            batches: packed.batches,
+            draw_calls: u32::try_from(self.draw_runs.len()).unwrap_or(u32::MAX),
+            prepare_us,
+            characters_visible: self.pending_visible,
+            characters_culled: self.pending_culled,
+        };
+    }
+
+    /// Characters considered for this frame, and how many were off-screen.
+    pub fn note_character_visibility(&mut self, visible_candidates: u32, culled: u32) {
+        self.pending_visible = visible_candidates;
+        self.pending_culled = culled;
+    }
+
+    #[must_use]
+    #[cfg_attr(not(feature = "dev-diagnostics"), allow(dead_code))]
+    pub fn last_submit_stats(&self) -> WorldSubmitStats {
+        self.last_submit
     }
 
     #[must_use]
@@ -2308,17 +2536,20 @@ mod tests {
                 DrawRun {
                     texture: Some(a),
                     first_index: 0,
-                    index_count: 6
+                    index_count: 6,
+                    base_vertex: 0,
                 },
                 DrawRun {
                     texture: Some(b),
                     first_index: 6,
-                    index_count: 6
+                    index_count: 6,
+                    base_vertex: 0,
                 },
                 DrawRun {
                     texture: Some(a),
                     first_index: 12,
-                    index_count: 6
+                    index_count: 6,
+                    base_vertex: 0,
                 }
             ]
         );
@@ -2351,7 +2582,8 @@ mod tests {
             [DrawRun {
                 texture: Some(a),
                 first_index: 0,
-                index_count: 18
+                index_count: 18,
+                base_vertex: 0,
             }]
         );
     }
@@ -2537,15 +2769,15 @@ mod tests {
         let second_slice: &[MeshSplice] = &second;
         let limited = pack_groups(&quads, &[character_slice, second_slice]);
         assert_eq!(limited.groups_requested, 2);
-        assert_eq!(limited.groups_drawn, 1);
-        assert_eq!(limited.slices_skipped, 2);
-        assert!(limited.mesh_skipped);
+        assert_eq!(limited.groups_drawn, 2);
+        assert_eq!(limited.groups_skipped, 0);
+        assert!(limited.batches >= 2);
+        assert!(!limited.mesh_skipped);
         assert!(MAX_QUADS * 4 + MAX_MESH_VERTICES <= usize::from(u16::MAX));
-        assert!(MAX_QUADS * 6 + MAX_MESH_INDICES <= usize::from(u16::MAX));
     }
 
     #[test]
-    fn ten_master_v1_bodies_fit_and_the_eleventh_is_skipped_whole() {
+    fn eleven_master_v1_bodies_submit_and_the_batch_boundary_opens_another_batch() {
         let body = MeshSplice {
             before_quad: 0,
             texture: SpriteTextureId::from_raw(2),
@@ -2566,8 +2798,37 @@ mod tests {
         let groups: Vec<&[MeshSplice]> = characters.iter().map(Vec::as_slice).collect();
         let packed = pack_groups(&[], &groups);
         assert_eq!(packed.groups_requested, 11);
-        assert_eq!(packed.groups_drawn, 10);
-        assert_eq!(packed.slices_skipped, 1);
+        assert_eq!(packed.groups_drawn, 11);
+        assert_eq!(packed.groups_skipped, 0);
+        assert_eq!(packed.slices_skipped, 0);
+        assert_eq!(packed.vertices.len(), 11 * 1608);
+        assert_eq!(packed.batches, 1);
+
+        characters.clear();
+        for _ in 0..(MESH_BATCH_BODIES + 1) {
+            characters.push(vec![body.clone()]);
+        }
+        let groups: Vec<&[MeshSplice]> = characters.iter().map(Vec::as_slice).collect();
+        let packed = pack_groups(&[], &groups);
+        assert_eq!(packed.groups_requested, (MESH_BATCH_BODIES + 1) as u32);
+        assert_eq!(packed.groups_drawn, (MESH_BATCH_BODIES + 1) as u32);
+        assert_eq!(packed.groups_skipped, 0);
+        assert_eq!(packed.batches, 2);
+        assert!(packed.runs.iter().any(|run| run.base_vertex > 0));
+        assert_eq!(
+            packed.vertices.len(),
+            (MESH_BATCH_BODIES + 1) * MASTER_V1_BODY_VERTICES
+        );
+    }
+
+    #[test]
+    fn quads_past_one_batch_submit_in_the_next_batch() {
+        let quads = vec![test_sprite(SpriteTextureId::from_raw(1)); MAX_QUADS + 3];
+        let packed = pack_groups(&quads, &[]);
+        assert_eq!(packed.vertices.len(), (MAX_QUADS + 3) * 4);
+        assert_eq!(packed.indices.len(), (MAX_QUADS + 3) * 6);
+        assert!(packed.batches >= 2);
+        assert!(packed.dynamic_mesh);
     }
 
     #[test]
@@ -2592,15 +2853,14 @@ mod tests {
         let groups: Vec<&[MeshSplice]> = characters.iter().map(Vec::as_slice).collect();
         let packed = pack_groups(&[], &groups);
         let verts_per_character = region.vertices.len() * 2;
-        let fully = (MAX_MESH_VERTICES / verts_per_character) as u32;
         println!(
-            "CAPACITY synthetic=true kind=geometry_admission gpu=not_submitted vm=software_raster_not_native requested_characters=50 fully_rendered={} groups_drawn={} slices_skipped={} verts_per_character={verts_per_character} budget_vertices={MAX_MESH_VERTICES} note=a run with skipped groups is not a successful full-character render",
-            packed.groups_drawn, packed.groups_drawn, packed.slices_skipped
+            "CAPACITY synthetic=true kind=batched_submission gpu=not_submitted requested_characters=50 fully_rendered={} batches={} slices_skipped={} verts_per_character={verts_per_character}",
+            packed.groups_drawn, packed.batches, packed.slices_skipped
         );
         assert_eq!(packed.groups_requested, 50);
-        assert_eq!(packed.groups_drawn, fully);
-        assert!(packed.groups_drawn < 50);
-        assert_eq!(packed.slices_skipped, (50 - fully) * 2);
+        assert_eq!(packed.groups_drawn, 50);
+        assert_eq!(packed.slices_skipped, 0);
+        assert_eq!(packed.vertices.len(), 50 * verts_per_character);
     }
 
     #[test]
