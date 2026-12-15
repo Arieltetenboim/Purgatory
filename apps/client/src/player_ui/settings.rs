@@ -37,7 +37,8 @@ pub(crate) enum SettingsAction {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct SettingsSessionState {
     pub(crate) first_channel: u32,
-    pub(crate) current_channel: u32,
+    /// Authoritative membership when known. Never invent Channel 1.
+    pub(crate) current_channel: Option<u32>,
     pub(crate) pending_channel: Option<u32>,
     pub(crate) max_channel: u32,
 }
@@ -335,7 +336,7 @@ impl SettingsWindow {
     fn default_session_state() -> SettingsSessionState {
         SettingsSessionState {
             first_channel: 0,
-            current_channel: 0,
+            current_channel: None,
             pending_channel: None,
             max_channel: 0,
         }
@@ -445,7 +446,7 @@ impl SettingsWindow {
                 SETTINGS_DISABLED_TEXT_COLOR
             };
             texts.push(settings_text(
-                settings_control_name(control),
+                &settings_control_name(control, session),
                 SETTINGS_ROW_FONT_SIZE_UNITS,
                 color,
                 [
@@ -704,17 +705,6 @@ fn settings_heading(label: &str, bounds: ScreenRect, pixels_per_unit: f32) -> Te
     )
 }
 
-fn next_settings_channel(session: SettingsSessionState) -> Option<u32> {
-    if session.max_channel <= session.first_channel {
-        return None;
-    }
-    Some(if session.current_channel >= session.max_channel {
-        session.first_channel
-    } else {
-        session.current_channel + 1
-    })
-}
-
 fn settings_control_enabled(
     control: SettingsControl,
     settings: DisplaySettings,
@@ -727,16 +717,19 @@ fn settings_control_enabled(
     }
 }
 
-fn settings_control_name(control: SettingsControl) -> &'static str {
+fn settings_control_name(control: SettingsControl, session: SettingsSessionState) -> String {
     match control {
-        SettingsControl::Fullscreen => "Fullscreen",
-        SettingsControl::Resolution => "Resolution",
-        SettingsControl::RenderQuality => "Render Quality",
-        SettingsControl::UiScale => "UI Scale",
-        SettingsControl::ChangeChannel => "Change Channel",
+        SettingsControl::Fullscreen => "Fullscreen".to_owned(),
+        SettingsControl::Resolution => "Resolution".to_owned(),
+        SettingsControl::RenderQuality => "Render Quality".to_owned(),
+        SettingsControl::UiScale => "UI Scale".to_owned(),
+        SettingsControl::ChangeChannel => match session.current_channel {
+            Some(channel) => format!("Change Channel — CH. {channel}"),
+            None => "Change Channel — …".to_owned(),
+        },
         #[cfg(feature = "dev-diagnostics")]
-        SettingsControl::ReturnToLogin => "Return to Login",
-        SettingsControl::ExitGame => "Exit Game",
+        SettingsControl::ReturnToLogin => "Return to Login".to_owned(),
+        SettingsControl::ExitGame => "Exit Game".to_owned(),
     }
 }
 
@@ -755,16 +748,10 @@ fn settings_control_value(
             format!("{} ▼", render_quality_label(settings.render_scale))
         }
         SettingsControl::UiScale => format!("{}% ▼", settings.ui_scale.percent()),
-        SettingsControl::ChangeChannel => {
-            let offset = 1 - session.first_channel;
-            let current = session.current_channel + offset;
-            match session.pending_channel {
-                Some(target) => format!("{current} -> {}...", target + offset),
-                None => next_settings_channel(session)
-                    .map(|target| format!("{current} -> {} ▼", target + offset))
-                    .unwrap_or_else(|| current.to_string()),
-            }
-        }
+        SettingsControl::ChangeChannel => match session.pending_channel {
+            Some(target) => format!("CH. {target}..."),
+            None => "OPEN ▼".to_string(),
+        },
         #[cfg(feature = "dev-diagnostics")]
         SettingsControl::ReturnToLogin => "RETURN".to_string(),
         SettingsControl::ExitGame => "EXIT".to_string(),
@@ -819,9 +806,9 @@ fn settings_action(
         }
         // Always emit — App opens the picker (or "no other channel" dialog).
         // Do not silently cycle into unregistered ids when max_channel is wrong.
-        SettingsControl::ChangeChannel => {
-            Some(SettingsAction::ChangeChannel(session.current_channel))
-        }
+        SettingsControl::ChangeChannel => Some(SettingsAction::ChangeChannel(
+            session.current_channel.unwrap_or(0),
+        )),
         #[cfg(feature = "dev-diagnostics")]
         SettingsControl::ReturnToLogin => Some(SettingsAction::ReturnToLogin),
         SettingsControl::ExitGame => Some(SettingsAction::ExitGame),

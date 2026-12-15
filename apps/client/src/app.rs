@@ -84,8 +84,9 @@ use crate::npc_presentation::{
 };
 use crate::platform::{diagnostic_title, window_attributes};
 use crate::player_ui::{
-    AttributesLiveData, AttributesWindow, AttributesWindowFrame, DragDestination, DragResolution,
-    DragSource, EquipmentV2Assets, EquipmentWindow, EquipmentWindowFrame,
+    AttributesLiveData, AttributesWindow, AttributesWindowFrame, ChannelWindow,
+    ChannelWindowAction, ChannelWindowFrame, ChannelWindowLiveData, DragDestination,
+    DragResolution, DragSource, EquipmentV2Assets, EquipmentWindow, EquipmentWindowFrame,
     EquipmentWindowFrameInput, GameplayHud, GameplayHudAction, GameplayHudAssets, GameplayHudFrame,
     GameplayHudLiveData, InventoryV2Assets, InventoryWindow, InventoryWindowFrame,
     InventoryWindowFrameInput, SettingsAction, SettingsLauncher, SettingsLauncherFrame,
@@ -362,6 +363,7 @@ struct ClientApp {
     gameplay_hud: GameplayHud,
     attributes_window: AttributesWindow,
     skills_window: SkillsWindow,
+    channel_window: ChannelWindow,
     settings_launcher: SettingsLauncher,
     normal_window_order: Vec<NormalWindowKind>,
     pointer_window: Option<NormalWindowKind>,
@@ -443,6 +445,7 @@ enum NormalWindowKind {
     Settings,
     Attributes,
     Skills,
+    Channel,
 }
 
 fn reorder_normal_window(order: &mut Vec<NormalWindowKind>, kind: NormalWindowKind) {
@@ -797,6 +800,7 @@ impl ClientApp {
             gameplay_hud: GameplayHud::default(),
             attributes_window: AttributesWindow::default(),
             skills_window: SkillsWindow::default(),
+            channel_window: ChannelWindow::default(),
             settings_launcher: SettingsLauncher::default(),
             normal_window_order: vec![
                 NormalWindowKind::Inventory,
@@ -804,6 +808,7 @@ impl ClientApp {
                 NormalWindowKind::Settings,
                 NormalWindowKind::Attributes,
                 NormalWindowKind::Skills,
+                NormalWindowKind::Channel,
             ],
             pointer_window: None,
             message_dialog: MessageDialog::default(),
@@ -934,6 +939,11 @@ impl ClientApp {
                 self.skills_window
                     .contains_window(cursor, viewport, pixels_per_unit)
             }
+            NormalWindowKind::Channel => {
+                let live = self.channel_window_live_data();
+                self.channel_window
+                    .contains_window(&live, cursor, viewport, pixels_per_unit)
+            }
         }
     }
 
@@ -944,6 +954,7 @@ impl ClientApp {
             NormalWindowKind::Settings => self.settings_window.is_visible(),
             NormalWindowKind::Attributes => self.attributes_window.is_visible(),
             NormalWindowKind::Skills => self.skills_window.is_visible(),
+            NormalWindowKind::Channel => self.channel_window.is_visible(),
         }
     }
 
@@ -953,6 +964,7 @@ impl ClientApp {
         self.settings_window.close();
         self.attributes_window.close();
         self.skills_window.close();
+        self.channel_window.close();
         self.pointer_window = None;
     }
 
@@ -963,6 +975,7 @@ impl ClientApp {
             NormalWindowKind::Settings => self.settings_window.close(),
             NormalWindowKind::Attributes => self.attributes_window.close(),
             NormalWindowKind::Skills => self.skills_window.close(),
+            NormalWindowKind::Channel => self.channel_window.close(),
         }
         self.pointer_window = None;
     }
@@ -1012,6 +1025,11 @@ impl ClientApp {
             NormalWindowKind::Skills => {
                 self.skills_window
                     .apply_pointer_button(state, cursor, viewport, pixels_per_unit)
+            }
+            NormalWindowKind::Channel => {
+                let live = self.channel_window_live_data();
+                self.channel_window
+                    .apply_pointer_button(&live, state, cursor, viewport, pixels_per_unit)
             }
         }
     }
@@ -1273,6 +1291,7 @@ impl ClientApp {
         self.equipment_window.cancel_pointer_interaction();
         self.attributes_window.cancel_pointer_interaction();
         self.skills_window.cancel_pointer_interaction();
+        self.channel_window.cancel_pointer_interaction();
         self.last_item_click = None;
         self.pending_basic_attack_seq = None;
         self.basic_attack_ready_at_tick = 0;
@@ -1293,27 +1312,48 @@ impl ClientApp {
         }
     }
 
-    /// Open the channel picker (Settings → Change Channel).
-    fn open_channel_picker(&mut self) {
+    /// Open the player Channel window (Settings → Change Channel).
+    fn open_channel_window(&mut self) {
         if self.message_dialog.is_active() {
             return;
         }
-        let current = self.lifecycle.view().channel;
-        let count = crate::channel_ui::channel_count_from_env();
-        if let Some(request) = crate::channel_ui::picker_dialog(current, count) {
-            let _ = self.message_dialog.open(request);
-        } else {
-            // Only one configured channel (typical single-process Hub): nothing
-            // to move to — avoid inventing destinations that UnknownChannel.
-            self.message_dialog.open(MessageDialogRequest {
-                id: crate::channel_ui::CHANNEL_REFUSED_DIALOG_ID,
-                title: "Change Channel".into(),
-                body: "No other channel is available. Start additional channel processes and set PURGATORY_CLIENT_CHANNELS to match.".into(),
-                buttons: vec![DialogButton::new("OK", DialogAction::Ok)],
-                default_action: Some(DialogAction::Ok),
-                cancel_action: Some(DialogAction::Ok),
-                dismissible: true,
-            });
+        if self.pending_channel_change.is_some()
+            || self.lifecycle.view().transferring_to.is_some()
+        {
+            return;
+        }
+        self.channel_window.open();
+        self.focus_normal_window(NormalWindowKind::Channel);
+        if let Some(network) = &self.network {
+            let _ = network.request_list_channels();
+        }
+    }
+
+    fn apply_channel_window_actions(&mut self) {
+        while let Some(action) = self.channel_window.take_action() {
+            match action {
+                ChannelWindowAction::Cancel => {
+                    self.channel_window.close();
+                }
+                ChannelWindowAction::Select(channel) => {
+                    if self.pending_channel_change.is_some() {
+                        continue;
+                    }
+                    if let Some(network) = &self.network {
+                        if network.try_send_change_channel(channel) {
+                            self.pending_channel_change = Some((channel, Instant::now()));
+                            self.channel_window.close();
+                        } else {
+                            eprintln!(
+                                "PURGATORY channel change send failed (input channel full or closed)"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if !self.channel_window.is_visible() {
+            // Closed via chrome X — treat as cancel.
         }
     }
 
@@ -1424,15 +1464,26 @@ impl ClientApp {
     }
 
     fn settings_session_state(&self) -> SettingsSessionState {
-        // Use the process channel id from the session (1-based), not WorldAddress
-        // ChannelId (DEFAULT=0). Offer only PURGATORY_CLIENT_CHANNELS destinations.
-        let current = self.lifecycle.view().channel.unwrap_or(1);
-        let max_channel = crate::channel_ui::channel_count_from_env().max(current);
+        // Authoritative membership only — never invent Channel 1.
+        let current = self.lifecycle.view().channel;
+        let max_channel = current
+            .map(|channel| crate::channel_ui::channel_count_from_env().max(channel))
+            .unwrap_or_else(crate::channel_ui::channel_count_from_env);
         SettingsSessionState {
             first_channel: 1,
             current_channel: current,
             pending_channel: self.pending_channel_change.map(|(channel, _)| channel),
             max_channel,
+        }
+    }
+
+    fn channel_window_live_data(&self) -> ChannelWindowLiveData {
+        let view = self.lifecycle.view();
+        ChannelWindowLiveData {
+            membership: view.channel,
+            transferring_to: view.transferring_to,
+            directory: view.channel_directory.clone(),
+            loading: self.channel_window.is_visible() && view.channel_directory.is_none(),
         }
     }
 
@@ -3610,9 +3661,7 @@ impl ClientApp {
                 );
             }
             SettingsAction::ChangeChannel(_channel) => {
-                // Open the explicit picker (production ChangeChannel path) instead
-                // of silently cycling through possibly unregistered ids.
-                self.open_channel_picker();
+                self.open_channel_window();
             }
             #[cfg(feature = "dev-diagnostics")]
             SettingsAction::ReturnToLogin => {
@@ -3663,8 +3712,11 @@ impl ClientApp {
             NormalWindowKind::Settings => self.settings_window.open(),
             NormalWindowKind::Attributes => self.attributes_window.open(),
             NormalWindowKind::Skills => self.skills_window.open(),
+            NormalWindowKind::Channel => self.open_channel_window(),
         }
-        self.focus_normal_window(kind);
+        if kind != NormalWindowKind::Channel {
+            self.focus_normal_window(kind);
+        }
     }
 
     fn apply_gameplay_hud_action(&mut self, action: GameplayHudAction) {
@@ -4537,6 +4589,7 @@ impl ClientApp {
         let mut settings_frame: Option<SettingsWindowFrame> = None;
         let mut attributes_frame: Option<AttributesWindowFrame> = None;
         let mut skills_frame: Option<SkillsWindowFrame> = None;
+        let mut channel_frame: Option<ChannelWindowFrame> = None;
         let mut gameplay_hud_frame: Option<GameplayHudFrame> = None;
         let mut settings_launcher_frame: Option<SettingsLauncherFrame> = None;
         let mut message_frame: Option<MessageDialogFrame> = None;
@@ -4634,6 +4687,19 @@ impl ClientApp {
                 )
                 .ok()
                 .flatten();
+            let channel_live = self.channel_window_live_data();
+            channel_frame = self
+                .channel_window
+                .frame(
+                    &self.settings_v2,
+                    &channel_live,
+                    viewport,
+                    pixels_per_unit,
+                    self.cursor_position,
+                )
+                .ok()
+                .flatten();
+            self.apply_channel_window_actions();
             if self.lifecycle.screen() == ClientScreen::Game {
                 let (hp_name, hp_health) = {
                     let live = self.gameplay_hud_live_data();
@@ -4813,6 +4879,14 @@ impl ClientApp {
                 NormalWindowKind::Skills => {
                     if let Some(frame) = skills_frame.as_ref() {
                         let mut skins = UiComposition::new(&[], &[], &frame.texts);
+                        skins.textured_quads = &frame.skin_quads;
+                        ui_compositions.push(skins);
+                    }
+                }
+                NormalWindowKind::Channel => {
+                    if let Some(frame) = channel_frame.as_ref() {
+                        let mut skins =
+                            UiComposition::new(&[], &frame.rects, &frame.texts);
                         skins.textured_quads = &frame.skin_quads;
                         ui_compositions.push(skins);
                     }
@@ -6775,6 +6849,7 @@ impl ApplicationHandler for ClientApp {
                     self.settings_window.cancel_pointer_interaction();
                     self.attributes_window.cancel_pointer_interaction();
                     self.skills_window.cancel_pointer_interaction();
+                    self.channel_window.cancel_pointer_interaction();
                     self.settings_launcher.cancel_pointer_interaction();
                     #[cfg(feature = "dev-diagnostics")]
                     {
@@ -6834,7 +6909,12 @@ impl ApplicationHandler for ClientApp {
                             )
                             || self
                                 .skills_window
-                                .pointer_moved(cursor, viewport, pixels_per_unit))
+                                .pointer_moved(cursor, viewport, pixels_per_unit)
+                            || self.channel_window.pointer_moved(
+                                cursor,
+                                viewport,
+                                pixels_per_unit,
+                            ))
                     {
                         window.request_redraw();
                     }
@@ -6908,6 +6988,7 @@ impl ApplicationHandler for ClientApp {
                     self.settings_window.cancel_pointer_interaction();
                     self.attributes_window.cancel_pointer_interaction();
                     self.skills_window.cancel_pointer_interaction();
+                    self.channel_window.cancel_pointer_interaction();
                     self.settings_launcher.cancel_pointer_interaction();
                     #[cfg(feature = "dev-diagnostics")]
                     {
@@ -7059,6 +7140,32 @@ impl ApplicationHandler for ClientApp {
                         window.request_redraw();
                     }
                     return;
+                }
+                if self.channel_window.is_visible() {
+                    let rows = match delta {
+                        winit::event::MouseScrollDelta::LineDelta(_, y) => {
+                            if y > 0.0 {
+                                -1
+                            } else if y < 0.0 {
+                                1
+                            } else {
+                                0
+                            }
+                        }
+                        winit::event::MouseScrollDelta::PixelDelta(pos) => {
+                            if pos.y > 0.0 {
+                                -1
+                            } else if pos.y < 0.0 {
+                                1
+                            } else {
+                                0
+                            }
+                        }
+                    };
+                    if rows != 0 {
+                        self.channel_window.scroll(rows);
+                        window.request_redraw();
+                    }
                 }
                 #[cfg(not(feature = "dev-diagnostics"))]
                 {
