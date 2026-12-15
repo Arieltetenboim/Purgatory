@@ -84,6 +84,14 @@ pub enum NetworkCommand {
         attempt_id: ConnectionAttemptId,
         login: LoginRequest,
     },
+    /// Account HTTP sign-in only: returns the authoritative channel directory
+    /// without opening a gameplay session.
+    DiscoverAccount {
+        attempt_id: ConnectionAttemptId,
+        username: String,
+        password: String,
+        register: bool,
+    },
     Disconnect,
     Shutdown,
 }
@@ -94,11 +102,15 @@ pub enum LoginRequest {
     /// Development login (servers built with `dev-login` only).
     Dev(String),
     /// Sign in to the account service, optionally registering first, then
-    /// enter the first listed channel with the session token.
+    /// enter the selected (or sole) listed channel with the session token.
     Account {
         username: String,
         password: String,
         register: bool,
+        /// Authoritative channel id from the account directory. `None` keeps
+        /// the historical first-listed placement only when the directory has
+        /// exactly one channel.
+        preferred_channel: Option<u32>,
     },
 }
 
@@ -107,12 +119,16 @@ impl std::fmt::Debug for LoginRequest {
         match self {
             Self::Dev(login) => f.debug_tuple("Dev").field(login).finish(),
             Self::Account {
-                username, register, ..
+                username,
+                register,
+                preferred_channel,
+                ..
             } => f
                 .debug_struct("Account")
                 .field("username", username)
                 .field("password", &"<redacted>")
                 .field("register", register)
+                .field("preferred_channel", preferred_channel)
                 .finish(),
         }
     }
@@ -226,6 +242,11 @@ pub enum NetworkEvent {
         attempt_id: ConnectionAttemptId,
         directory: purgatory_protocol::ChannelDirectory,
     },
+    /// Account sign-in succeeded; gameplay connect has not started.
+    AccountDirectory {
+        attempt_id: ConnectionAttemptId,
+        directory: purgatory_protocol::ChannelDirectory,
+    },
 }
 
 impl NetworkEvent {
@@ -254,7 +275,8 @@ impl NetworkEvent {
             | Self::ChannelTransferStarted { attempt_id, .. }
             | Self::ChannelChanged { attempt_id, .. }
             | Self::ChannelChangeRejected { attempt_id, .. }
-            | Self::ChannelDirectory { attempt_id, .. } => attempt_id,
+            | Self::ChannelDirectory { attempt_id, .. }
+            | Self::AccountDirectory { attempt_id, .. } => attempt_id,
         }
     }
 
@@ -643,6 +665,14 @@ impl NetworkView {
                 if self.transferring_to.is_none() && directory.current_channel != 0 {
                     self.channel = Some(directory.current_channel);
                 }
+            }
+            NetworkEvent::AccountDirectory { directory, .. } => {
+                // Directory discovery finished; release the connect attempt so
+                // the selected channel can open a real gameplay session next.
+                self.channel_directory = Some(directory.clone());
+                self.state = ConnectionState::Disconnected;
+                self.active_attempt = ConnectionAttemptId::NONE;
+                self.counters.lifecycle_events = self.counters.lifecycle_events.saturating_add(1);
             }
         }
     }

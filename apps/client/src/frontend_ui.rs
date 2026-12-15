@@ -163,6 +163,39 @@ impl FrontendUi {
             username: username.to_string(),
             password: std::mem::take(&mut self.password),
             register: self.register,
+            preferred_channel: None,
+        })
+    }
+
+    /// Account credentials for directory discovery without consuming the password.
+    pub(crate) fn account_discover_request(
+        &self,
+        username: &str,
+    ) -> Option<(String, String, bool)> {
+        if self.password.is_empty() || !self.login_form().can_continue(username) {
+            return None;
+        }
+        Some((
+            username.to_string(),
+            self.password.clone(),
+            self.register,
+        ))
+    }
+
+    /// Consume the password into an account Connect for a chosen channel.
+    pub(crate) fn take_account_login_for_channel(
+        &mut self,
+        username: &str,
+        channel: u32,
+    ) -> Option<crate::network::LoginRequest> {
+        if self.password.is_empty() {
+            return None;
+        }
+        Some(crate::network::LoginRequest::Account {
+            username: username.to_string(),
+            password: std::mem::take(&mut self.password),
+            register: self.register,
+            preferred_channel: Some(channel),
         })
     }
 
@@ -773,15 +806,37 @@ impl FrontendUi {
                 .push(layout.fill([x + 2.0, y + 2.0, width - 4.0, height - 4.0], color));
             let text = match action {
                 FrontendAction::ContinueFromLogin => self.login_form().continue_label().into(),
-                FrontendAction::SelectChannel(slot) => format!(
-                    "Channel {}{}",
-                    runtime.account_channel.unwrap_or(slot.saturating_add(1)),
-                    if runtime.selected_channel() == Some(slot) {
+                FrontendAction::SelectChannel(id) => {
+                    let row = runtime.login_directory.as_ref().and_then(|directory| {
+                        directory.channels.iter().find(|row| row.id == id)
+                    });
+                    let name = row
+                        .map(|row| row.name.as_str())
+                        .unwrap_or("Channel");
+                    let pop = row.map(|row| {
+                        crate::channel_occupancy::population_label(
+                            if row.capacity == 0 && row.players == 0 {
+                                None
+                            } else {
+                                Some(row.players)
+                            },
+                            if row.capacity == 0 {
+                                None
+                            } else {
+                                Some(row.capacity)
+                            },
+                        )
+                    });
+                    let selected = if runtime.selected_channel() == Some(id) {
                         "  • SELECTED"
                     } else {
                         ""
+                    };
+                    match pop {
+                        Some(pop) => format!("{name}\n{pop}{selected}"),
+                        None => format!("{name} {id}{selected}"),
                     }
-                ),
+                }
                 FrontendAction::SelectCharacter(slot) => {
                     if runtime.selected_character() == Some(slot) {
                         "SELECTED"
@@ -934,6 +989,49 @@ fn cancel_button(slot: u8) -> [f32; 4] {
     [246.0 + f32::from(slot) * 400.0, 535.0, 144.0, 48.0]
 }
 
+/// Login channel buttons from the authoritative directory (or the connected
+/// channel alone while the directory is still loading).
+fn login_channel_actions(runtime: &FrontendRuntime) -> Vec<([f32; 4], Control)> {
+    let action = |bounds, intent| (bounds, Control::Action(intent));
+    let mut ids: Vec<u32> = runtime
+        .login_directory
+        .as_ref()
+        .filter(|directory| {
+            directory.availability
+                != purgatory_protocol::ChannelDirectoryAvailability::Unavailable
+        })
+        .map(|directory| {
+            directory
+                .channels
+                .iter()
+                .filter(|row| {
+                    row.status != purgatory_protocol::ChannelDirectoryRowStatus::Down
+                })
+                .map(|row| row.id)
+                .collect()
+        })
+        .unwrap_or_default();
+    if ids.is_empty() {
+        if let Some(id) = runtime.account_channel {
+            ids.push(id);
+        }
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    let count = ids.len().max(1);
+    let width = (380.0_f32).min(900.0 / count as f32).max(160.0);
+    let gap = 16.0_f32;
+    let total = count as f32 * width + (count.saturating_sub(1) as f32) * gap;
+    let start_x = ((1280.0 - total) * 0.5).max(40.0);
+    ids.into_iter()
+        .enumerate()
+        .map(|(index, id)| {
+            let x = start_x + index as f32 * (width + gap);
+            action([x, 300.0, width, 110.0], FrontendAction::SelectChannel(id))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 fn controls(runtime: &FrontendRuntime, login: &str) -> Vec<([f32; 4], Control)> {
     controls_for(
@@ -971,24 +1069,11 @@ fn controls_for(
             }
             controls
         }
-        Some(FrontendStage::ChannelSelect) if let Some(id) = runtime.account_channel => vec![
-            action(
-                [450.0, 325.0, 380.0, 50.0],
-                FrontendAction::SelectChannel(id),
-            ),
-            action(BACK, FrontendAction::Back),
-        ],
-        Some(FrontendStage::ChannelSelect) => vec![
-            action(
-                [450.0, 325.0, 380.0, 50.0],
-                FrontendAction::SelectChannel(0),
-            ),
-            action(
-                [450.0, 405.0, 380.0, 50.0],
-                FrontendAction::SelectChannel(1),
-            ),
-            action(BACK, FrontendAction::Back),
-        ],
+        Some(FrontendStage::ChannelSelect) => {
+            let mut controls = login_channel_actions(runtime);
+            controls.push(action(BACK, FrontendAction::Back));
+            controls
+        },
         Some(FrontendStage::CharacterSelect) => match runtime.character_area.mode {
             CharacterAreaMode::Creating { slot } => {
                 let mut controls = vec![
@@ -1632,7 +1717,7 @@ mod tests {
             .unwrap();
         for action in [
             action,
-            FrontendAction::SelectChannel(0),
+            FrontendAction::SelectChannel(1),
             FrontendAction::SelectCharacter(1),
             FrontendAction::BeginCreate(1),
         ] {
@@ -1870,6 +1955,7 @@ mod tests {
                 username: "ann.player".into(),
                 password: "pässword 1".into(),
                 register: true,
+                preferred_channel: None,
             }
         );
         assert!(!format!("{request:?}").contains("pässword"));

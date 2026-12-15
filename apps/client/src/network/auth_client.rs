@@ -107,11 +107,17 @@ fn connect_address(
 /// A channel the account service lists.
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct ChannelEntry {
-    #[allow(dead_code)] // shown by the channel list once it reads from here
     pub(crate) id: u32,
     pub(crate) name: String,
     pub(crate) address: String,
     pub(crate) server_name: String,
+    #[serde(default)]
+    pub(crate) players: Option<u32>,
+    #[serde(default)]
+    pub(crate) capacity: Option<u32>,
+    /// `up`, `full`, or `down` when the list comes from the Director.
+    #[serde(default)]
+    pub(crate) status: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -179,6 +185,55 @@ pub(crate) async fn resolve_channel(channel: &ChannelEntry) -> Option<SocketAddr
         .await
         .ok()?
         .find(SocketAddr::is_ipv4)
+}
+
+#[must_use]
+pub(crate) fn directory_from_entries(
+    entries: &[ChannelEntry],
+) -> purgatory_protocol::ChannelDirectory {
+    let mut channels: Vec<_> = entries
+        .iter()
+        .filter(|entry| purgatory_protocol::channel_id_valid(entry.id))
+        .map(|entry| {
+            let status = match entry.status.as_deref() {
+                Some("full") => purgatory_protocol::ChannelDirectoryRowStatus::Full,
+                Some("down") => purgatory_protocol::ChannelDirectoryRowStatus::Down,
+                _ => {
+                    if entry
+                        .capacity
+                        .zip(entry.players)
+                        .is_some_and(|(cap, players)| cap > 0 && players >= cap)
+                    {
+                        purgatory_protocol::ChannelDirectoryRowStatus::Full
+                    } else {
+                        purgatory_protocol::ChannelDirectoryRowStatus::Up
+                    }
+                }
+            };
+            purgatory_protocol::ChannelDirectoryRow {
+                id: entry.id,
+                name: entry.name.clone(),
+                // 0 means unknown on the wire when capacity is also 0; UI treats
+                // missing auth fields as unknown via capacity == 0 && players == 0
+                // only when both were absent — callers pass through Options.
+                players: entry.players.unwrap_or(0),
+                capacity: entry.capacity.unwrap_or(0),
+                status,
+            }
+        })
+        .collect();
+    channels.sort_by_key(|row| row.id);
+    channels.dedup_by_key(|row| row.id);
+    let availability = if channels.is_empty() {
+        purgatory_protocol::ChannelDirectoryAvailability::Unavailable
+    } else {
+        purgatory_protocol::ChannelDirectoryAvailability::Ok
+    };
+    purgatory_protocol::ChannelDirectory {
+        availability,
+        current_channel: 0,
+        channels,
+    }
 }
 
 async fn post(

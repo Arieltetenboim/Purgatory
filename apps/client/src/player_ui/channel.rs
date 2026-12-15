@@ -16,7 +16,6 @@ const CHANNEL_STATUS_CURRENT: [f32; 4] = [0.18, 0.32, 0.55, 1.0];
 const CHANNEL_STATUS_FULL: [f32; 4] = [0.55, 0.28, 0.12, 1.0];
 const CHANNEL_STATUS_UNAVAILABLE: [f32; 4] = [0.40, 0.40, 0.42, 1.0];
 const CHANNEL_BAR_TRACK: [f32; 4] = [0.78, 0.80, 0.84, 1.0];
-const CHANNEL_BAR_FILL: [f32; 4] = [0.22, 0.48, 0.72, 1.0];
 const CHANNEL_ROW_HOVER: [f32; 4] = [0.92, 0.94, 0.97, 0.95];
 const CHANNEL_ROW_DISABLED: [f32; 4] = [0.88, 0.89, 0.91, 0.75];
 
@@ -309,7 +308,7 @@ impl ChannelWindow {
                 .channels
                 .iter()
                 .any(|row| Self::classify_row(row, live.membership).selectable());
-            if !selectable_others {
+            if !selectable_others && layout.rows.is_empty() {
                 texts.push(channel_body_text(
                     "No other channel is currently available.",
                     layout.content.min[0],
@@ -317,6 +316,17 @@ impl ChannelWindow {
                     content_width,
                     SETTINGS_TEXT_COLOR,
                     CHANNEL_NAME_FONT_SIZE_UNITS,
+                ));
+            } else if !selectable_others {
+                // Keep the banner above the first row so it cannot cover it.
+                texts.push(channel_body_text(
+                    "No other channel is currently available.",
+                    layout.content.min[0],
+                    layout.content.min[1]
+                        - (CHANNEL_STATUS_FONT_SIZE_UNITS + 4.0) * pixels_per_unit,
+                    content_width,
+                    SETTINGS_TEXT_COLOR,
+                    CHANNEL_STATUS_FONT_SIZE_UNITS,
                 ));
             }
             for (id, bounds, kind) in &layout.rows {
@@ -341,6 +351,22 @@ impl ChannelWindow {
                     });
                 }
                 let name_y = bounds.min[1] + 4.0 * pixels_per_unit;
+                let players = if row.capacity == 0 && row.players == 0 {
+                    None
+                } else {
+                    Some(row.players)
+                };
+                let capacity = if row.capacity == 0 {
+                    None
+                } else {
+                    Some(row.capacity)
+                };
+                let status = crate::channel_occupancy::busy_label(
+                    row.status,
+                    row.players,
+                    row.capacity,
+                    *kind == ChannelRowKind::Current,
+                );
                 texts.push(channel_body_text(
                     &row.name,
                     bounds.min[0] + 6.0 * pixels_per_unit,
@@ -350,14 +376,14 @@ impl ChannelWindow {
                     CHANNEL_NAME_FONT_SIZE_UNITS,
                 ));
                 texts.push(channel_body_text(
-                    kind.label(),
+                    status,
                     bounds.min[0] + content_width * 0.58,
                     name_y,
                     content_width * 0.4,
                     kind.color(),
                     CHANNEL_STATUS_FONT_SIZE_UNITS,
                 ));
-                let pop = format!("{}/{}", row.players, row.capacity.max(1));
+                let pop = crate::channel_occupancy::population_label(players, capacity);
                 let meta_y = name_y + CHANNEL_NAME_FONT_SIZE_UNITS * pixels_per_unit + 2.0;
                 texts.push(channel_body_text(
                     &pop,
@@ -376,16 +402,12 @@ impl ChannelWindow {
                     max: [bar_x + bar_w, bar_y + bar_h],
                     color: CHANNEL_BAR_TRACK,
                 });
-                let fill = if row.capacity == 0 {
-                    0.0
-                } else {
-                    (row.players as f32 / row.capacity as f32).clamp(0.0, 1.0)
-                };
-                if fill > 0.0 {
+                let occupancy = crate::channel_occupancy::occupancy_bar(players, capacity);
+                if occupancy.known && occupancy.fill > 0.0 {
                     rects.push(UiRect {
                         min: [bar_x, bar_y],
-                        max: [bar_x + bar_w * fill, bar_y + bar_h],
-                        color: CHANNEL_BAR_FILL,
+                        max: [bar_x + bar_w * occupancy.fill, bar_y + bar_h],
+                        color: occupancy.color,
                     });
                 }
             }

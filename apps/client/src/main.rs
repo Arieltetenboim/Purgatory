@@ -4,6 +4,7 @@ mod app;
 mod asset_runtime;
 mod assets;
 mod camera_follow;
+mod channel_occupancy;
 mod channel_ui;
 mod character_assets;
 mod character_presentation;

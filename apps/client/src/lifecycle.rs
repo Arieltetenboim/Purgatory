@@ -235,6 +235,13 @@ impl ClientLifecycle {
                     directory.channels.len()
                 ));
             }
+            NetworkEvent::AccountDirectory { directory, .. } => {
+                self.emit_log(&format!(
+                    "AccountDirectory availability={:?} rows={}",
+                    directory.availability,
+                    directory.channels.len()
+                ));
+            }
         }
     }
 
@@ -287,6 +294,9 @@ impl ClientLifecycle {
             | NetworkEvent::ChannelChangeRejected { .. }
             | NetworkEvent::ChannelDirectory { .. } => {
                 matches!(state, ConnectionState::Connected)
+            }
+            NetworkEvent::AccountDirectory { .. } => {
+                matches!(state, ConnectionState::Connecting)
             }
         }
     }

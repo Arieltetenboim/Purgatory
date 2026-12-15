@@ -29,7 +29,8 @@ impl FrontendStage {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FrontendAction {
     ContinueFromLogin,
-    SelectChannel(u8),
+    /// Authoritative channel id (1..=99), never a zero-based UI slot.
+    SelectChannel(u32),
     SelectCharacter(u8),
     BeginCreate(u8),
     CancelCreation,
@@ -146,9 +147,14 @@ pub(crate) struct FrontendRuntime {
     stage: FrontendStage,
     target: Option<FrontendStage>,
     intro_elapsed: f32,
-    // Zero-based local placeholder slots, never authoritative identities.
-    selected_channel: Option<u8>,
-    pub(crate) account_channel: Option<u8>,
+    /// Authoritative channel id chosen on the login selector.
+    selected_channel: Option<u32>,
+    /// Connected channel id after a gameplay Hello, when known.
+    pub(crate) account_channel: Option<u32>,
+    /// Directory shown on the login ChannelSelect screen.
+    pub(crate) login_directory: Option<purgatory_protocol::ChannelDirectory>,
+    /// True while account directory discovery is in flight.
+    pub(crate) discovering_channels: bool,
     pub(crate) character_area: CharacterArea,
 }
 
@@ -163,6 +169,8 @@ impl FrontendRuntime {
             intro_elapsed: 0.0,
             selected_channel: None,
             account_channel: None,
+            login_directory: None,
+            discovering_channels: false,
             character_area: CharacterArea::new(),
         }
     }
@@ -172,8 +180,26 @@ impl FrontendRuntime {
         (self.target.is_none() && self.stage != FrontendStage::Intro).then_some(self.stage)
     }
 
-    pub(crate) fn selected_channel(&self) -> Option<u8> {
+    pub(crate) fn selected_channel(&self) -> Option<u32> {
         self.selected_channel
+    }
+
+    fn channel_selectable(&self, channel: u32) -> bool {
+        if !purgatory_protocol::channel_id_valid(channel) {
+            return false;
+        }
+        let Some(directory) = self.login_directory.as_ref() else {
+            return self.account_channel == Some(channel);
+        };
+        if directory.availability
+            == purgatory_protocol::ChannelDirectoryAvailability::Unavailable
+        {
+            return false;
+        }
+        directory.channels.iter().any(|row| {
+            row.id == channel
+                && row.status == purgatory_protocol::ChannelDirectoryRowStatus::Up
+        })
     }
 
     pub(crate) fn selected_character(&self) -> Option<u8> {
@@ -244,11 +270,18 @@ impl FrontendRuntime {
             {
                 FrontendStage::ChannelSelect
             }
-            (FrontendStage::ChannelSelect, FrontendAction::SelectChannel(slot))
-                if self.account_channel.map_or(slot <= 1, |id| id == slot) =>
+            (FrontendStage::ChannelSelect, FrontendAction::SelectChannel(channel))
+                if self.channel_selectable(channel) =>
             {
-                self.selected_channel = Some(slot);
-                FrontendStage::CharacterSelect
+                self.selected_channel = Some(channel);
+                // Already connected to this channel (dev / prior connect): advance.
+                if self.account_channel == Some(channel) && self.session == FrontendSession::Ready
+                {
+                    FrontendStage::CharacterSelect
+                } else {
+                    // App reconnects to the selected channel before character select.
+                    return;
+                }
             }
             (FrontendStage::CharacterSelect, FrontendAction::SelectCharacter(slot @ 0..=2)) => {
                 self.character_area.selected_slot = Some(slot);
@@ -302,9 +335,28 @@ impl FrontendRuntime {
         channel: Option<u32>,
         scene: &mut FrontendScene,
     ) {
-        self.account_channel = channel.and_then(|id| u8::try_from(id).ok());
+        self.account_channel = channel.filter(|&id| purgatory_protocol::channel_id_valid(id));
         self.session = FrontendSession::Ready;
+        self.discovering_channels = false;
         self.replace_roster(roster);
+        if self
+            .selected_channel
+            .is_some_and(|id| self.account_channel == Some(id))
+        {
+            self.request(FrontendStage::CharacterSelect, scene);
+        } else {
+            self.request(FrontendStage::ChannelSelect, scene);
+        }
+    }
+
+    pub(crate) fn account_directory_ready(
+        &mut self,
+        directory: purgatory_protocol::ChannelDirectory,
+        scene: &mut FrontendScene,
+    ) {
+        self.discovering_channels = false;
+        self.login_directory = Some(directory);
+        self.session = FrontendSession::Ready;
         self.request(FrontendStage::ChannelSelect, scene);
     }
 
@@ -422,6 +474,8 @@ impl FrontendRuntime {
         self.character_area = CharacterArea::new();
         self.selected_channel = None;
         self.account_channel = None;
+        self.login_directory = None;
+        self.discovering_channels = false;
         self.target = Some(FrontendStage::Login);
         scene.request(FrontendSceneStop::Login);
     }
@@ -491,7 +545,7 @@ mod tests {
         }
         for action in [
             FrontendAction::SelectCharacter(0),
-            FrontendAction::SelectChannel(0),
+            FrontendAction::SelectChannel(99),
             FrontendAction::BeginCreate(2),
         ] {
             runtime.act(action, &mut scene);
@@ -599,6 +653,8 @@ mod tests {
     pub(super) fn at(stage: FrontendStage) -> (FrontendRuntime, FrontendScene) {
         let mut runtime = FrontendRuntime::new();
         runtime.session = crate::frontend_runtime::FrontendSession::Ready;
+        runtime.login_directory = Some(test_directory(&[1, 2]));
+        runtime.account_channel = Some(1);
         runtime.character_area.slots[0] = CharacterSlotState::Occupied {
             character_id: purgatory_common::CharacterId::from_raw(10),
             name: "Wanderer".into(),
@@ -613,6 +669,23 @@ mod tests {
             runtime.advance(1.0, &mut scene);
         }
         (runtime, scene)
+    }
+
+    pub(crate) fn test_directory(ids: &[u32]) -> purgatory_protocol::ChannelDirectory {
+        purgatory_protocol::ChannelDirectory {
+            availability: purgatory_protocol::ChannelDirectoryAvailability::Ok,
+            current_channel: 0,
+            channels: ids
+                .iter()
+                .map(|&id| purgatory_protocol::ChannelDirectoryRow {
+                    id,
+                    name: format!("Channel {id}"),
+                    players: 0,
+                    capacity: 200,
+                    status: purgatory_protocol::ChannelDirectoryRowStatus::Up,
+                })
+                .collect(),
+        }
     }
 
     #[test]
@@ -705,20 +778,20 @@ mod tests {
     #[test]
     fn transition_ignores_spam_back_selection_and_diagnostic_retarget() {
         let (mut runtime, mut scene) = at(FrontendStage::ChannelSelect);
-        runtime.act(FrontendAction::SelectChannel(0), &mut scene);
+        runtime.act(FrontendAction::SelectChannel(1), &mut scene);
         runtime.advance(0.5, &mut scene);
         let rect = scene.source_rect();
         for action in [
             FrontendAction::Back,
             FrontendAction::ContinueFromLogin,
-            FrontendAction::SelectChannel(1),
+            FrontendAction::SelectChannel(2),
             FrontendAction::SelectCharacter(2),
         ] {
             runtime.act(action, &mut scene);
         }
         runtime.request(FrontendStage::Login, &mut scene);
         assert_eq!(scene.source_rect(), rect);
-        assert_eq!(runtime.selected_channel(), Some(0));
+        assert_eq!(runtime.selected_channel(), Some(1));
         assert_eq!(runtime.selected_character(), None);
         assert_eq!(runtime.stage, FrontendStage::ChannelSelect);
         runtime.advance(0.5, &mut scene);
@@ -766,7 +839,7 @@ mod tests {
             FrontendStage::CharacterSelect,
         ] {
             let (mut runtime, mut scene) = at(stage);
-            runtime.act(FrontendAction::SelectChannel(9), &mut scene);
+            runtime.act(FrontendAction::SelectChannel(99), &mut scene);
             runtime.act(FrontendAction::SelectCharacter(9), &mut scene);
             assert_eq!(runtime.target, None);
             assert_eq!(runtime.selected_channel(), None);
@@ -883,9 +956,11 @@ mod pregame_tests {
                 );
             }
         }
-        runtime.session_ready(&[], None, &mut scene);
+        runtime.login_directory = Some(super::tests::test_directory(&[1]));
+        runtime.session_ready(&[], Some(1), &mut scene);
         runtime.advance(1.0, &mut scene);
-        runtime.act(FrontendAction::SelectChannel(0), &mut scene);
+        runtime.selected_channel = Some(1);
+        runtime.act(FrontendAction::SelectChannel(1), &mut scene);
         runtime.advance(1.0, &mut scene);
         runtime.act(FrontendAction::SelectCharacter(0), &mut scene);
         runtime.act(FrontendAction::BeginCreate(0), &mut scene);
@@ -1007,6 +1082,7 @@ mod account_channel_tests {
     #[test]
     fn account_session_only_enters_the_connected_channel() {
         let (mut runtime, mut scene) = super::tests::at(FrontendStage::Login);
+        runtime.login_directory = Some(super::tests::test_directory(&[3]));
         runtime.session_ready(&[], Some(3), &mut scene);
         runtime.advance(1.0, &mut scene);
         runtime.act(FrontendAction::SelectChannel(1), &mut scene);
