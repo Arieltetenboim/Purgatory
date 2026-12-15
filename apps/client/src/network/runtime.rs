@@ -975,6 +975,9 @@ async fn network_loop(
             }
         }
     }
+    // Quinn queues CONNECTION_CLOSE. Keep the driver alive until it drains,
+    // bounded so an unreachable peer cannot hold the window shutdown open.
+    let _ = tokio::time::timeout(Duration::from_secs(1), endpoint.wait_idle()).await;
 }
 
 fn drain_inputs(inputs: &mut mpsc::Receiver<ClientGameplayMsg>) {
@@ -2694,6 +2697,7 @@ mod tests {
     /// Welcome. That holds a live client in `Handshaking` deterministically
     /// without any production sleep or handshake-timing change.
     struct StalledServer {
+        peer_closed: std::sync::mpsc::Receiver<()>,
         addr: SocketAddr,
         hellos: Arc<AtomicU64>,
         stop: Option<tokio::sync::oneshot::Sender<()>>,
@@ -2702,6 +2706,7 @@ mod tests {
 
     impl StalledServer {
         fn start() -> Self {
+            let (close_tx, peer_closed) = std::sync::mpsc::channel();
             let (addr_tx, addr_rx) = std::sync::mpsc::channel();
             let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
             let hellos = Arc::new(AtomicU64::new(0));
@@ -2724,6 +2729,7 @@ mod tests {
                                 incoming = endpoint.accept() => {
                                     let Some(incoming) = incoming else { break };
                                     let counter = Arc::clone(&counter);
+                                    let closed = close_tx.clone();
                                     held.push(tokio::spawn(async move {
                                         let Ok(connection) = incoming.await else { return };
                                         let Ok((send, mut recv)) = connection.accept_bi().await
@@ -2734,7 +2740,12 @@ mod tests {
                                             counter.fetch_add(1, Ordering::Relaxed);
                                         }
                                         // No Welcome is ever written.
-                                        let _ = connection.closed().await;
+                                        if matches!(
+                                            connection.closed().await,
+                                            quinn::ConnectionError::ApplicationClosed(_)
+                                        ) {
+                                            let _ = closed.send(());
+                                        }
                                         drop(send);
                                     }));
                                 }
@@ -2754,6 +2765,7 @@ mod tests {
             Self {
                 addr,
                 hellos,
+                peer_closed,
                 stop: Some(stop_tx),
                 thread: Some(thread),
             }
@@ -2868,6 +2880,10 @@ mod tests {
             Duration::from_secs(5),
             &format!("live handshake shutdown round {round}"),
         );
+        server
+            .peer_closed
+            .recv_timeout(Duration::from_secs(2))
+            .expect("listener must receive application close before idle timeout");
         server.stop();
     }
 

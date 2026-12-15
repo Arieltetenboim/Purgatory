@@ -74,7 +74,8 @@ use crate::local_presentation::{
 };
 use crate::map_fade::{
     DestinationReady, MapFade, MembershipReady, ReadinessFlags, TransitionKind,
-    TransitionTickEvent, pose_stable, world_interaction_cleared_for_membership,
+    TransitionTickEvent, pose_stable, presented_pose_seeded,
+    world_interaction_cleared_for_membership,
 };
 #[cfg(feature = "dev-diagnostics")]
 use crate::network::NetworkImpairmentConfig;
@@ -2670,17 +2671,10 @@ impl ClientApp {
                     .presentation_loaded(MapId::from_raw(observer.0), &self.registry)
             })
             .unwrap_or(false);
-        let pose_ok = match (
-            self.map_fade.kind(),
-            self.map_fade.pose_at_start(),
-            local_pose,
-        ) {
-            (TransitionKind::Membership, Some(start), Some(now)) => pose_stable(start, now),
-            (TransitionKind::Map, _, Some(now)) => {
-                auth_pose.is_some_and(|auth| pose_stable(auth, now))
-            }
-            _ => local_pose.is_some(),
-        };
+        // Safe Point arrival is authoritative. Comparing with the Fade Out
+        // start pose leaves local_seeded false for the whole hold whenever
+        // the player was not already standing on that point.
+        let pose_ok = presented_pose_seeded(auth_pose, local_pose);
         ReadinessFlags {
             observer_accepted,
             epoch_applied: self.replica.last_sequence().is_some() && observer_accepted,

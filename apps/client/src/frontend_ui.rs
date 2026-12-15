@@ -1037,8 +1037,9 @@ fn paint_login_channel_cards(
         let Some(row) = directory.channels.iter().find(|row| row.id == id) else {
             continue;
         };
-        let current = runtime.account_channel == Some(id);
         let selectable = row.status == purgatory_protocol::ChannelDirectoryRowStatus::Up;
+        // A bootstrap connection does not make a full channel playable.
+        let current = selectable && runtime.account_channel == Some(id);
         let [x, y, width, height] = bounds;
         let fill = if current {
             LOGIN_CHANNEL_CARD_CURRENT
@@ -2248,7 +2249,12 @@ mod tests {
         let mut directory = directory_ids(&[1, 2]);
         directory.channels[1].status = purgatory_protocol::ChannelDirectoryRowStatus::Full;
         directory.channels[1].players = 200;
+        runtime.account_channel = Some(2);
         runtime.login_directory = Some(directory);
+        let mut frame = FrontendFrame::default();
+        let layout = Layout(crate::renderer::constrained_pixel_viewport(1280, 720).unwrap());
+        paint_login_channel_cards(&mut frame, &layout, &runtime, 1.0);
+        assert!(frame.texts.iter().any(|text| text.content.0 == "Full"));
         let cards = login_channel_card_layout(&runtime);
         assert_eq!(cards.len(), 2);
         let selectable: Vec<_> = login_channel_actions(&runtime)
