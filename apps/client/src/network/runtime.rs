@@ -2083,33 +2083,12 @@ async fn resolve_target(
             name,
             preferred_channel: Some(preferred),
         } => {
-            let auth = AuthEndpoint::from_env()
-                .map_err(|err| (NetworkFailureKind::AuthUnavailable, err))?;
-            let channels = super::auth_client::list_public_channels(&auth, trust)
-                .await
-                .map_err(|failure| match failure {
-                    AuthFailure::Rejected(code) => (NetworkFailureKind::AuthUnavailable, code),
-                    AuthFailure::Unavailable(why) => (NetworkFailureKind::AuthUnavailable, why),
-                    AuthFailure::Untrusted => (
-                        NetworkFailureKind::TlsNotConfigured,
-                        "account service".into(),
-                    ),
-                })?;
-            let channel = select_account_channel(&channels, Some(*preferred))?;
-            let address = super::auth_client::resolve_channel(channel)
-                .await
-                .ok_or((NetworkFailureKind::ConnectFailed, channel.address.clone()))?;
-            println!(
-                "PURGATORY dev login; entering channel {} \"{}\"",
-                channel.id,
-                channel.name.escape_debug()
-            );
-            Ok(SessionTarget {
-                channel: Some(channel.id),
-                address,
-                server_name: channel.server_name.clone(),
-                credential: HelloCredential::DevLogin(name.clone()),
-            })
+            // Development admission does not require the account service.
+            // The Director's public loopback list is the same directory Auth
+            // proxies, and it carries no service token.
+            let director = super::auth_client::AuthEndpoint::director_from_env()
+                .map_err(|err| (NetworkFailureKind::ConnectFailed, err))?;
+            resolve_dev_channel(&director, name, *preferred, trust).await
         }
         LoginRequest::Account {
             username,
@@ -2148,6 +2127,62 @@ async fn resolve_target(
     }
 }
 
+/// Direct development Hello for one published channel. A missing, down, or
+/// full channel fails here. It is not rewritten to channel 1.
+async fn resolve_dev_channel(
+    endpoint: &AuthEndpoint,
+    name: &str,
+    preferred: u32,
+    trust: &ServerTrust,
+) -> Result<SessionTarget, (NetworkFailureKind, String)> {
+    let channels = super::auth_client::list_director_channels(endpoint, trust)
+        .await
+        .map_err(|failure| match failure {
+            AuthFailure::Rejected(code) | AuthFailure::Unavailable(code) => (
+                NetworkFailureKind::ConnectFailed,
+                format!("director channel list: {code}"),
+            ),
+            AuthFailure::Untrusted => (NetworkFailureKind::TlsNotConfigured, "director".into()),
+        })?;
+    let channel =
+        super::auth_client::select_dev_channel(&channels, preferred).map_err(|reject| {
+            let detail = match reject {
+                super::auth_client::DevChannelReject::Missing => {
+                    format!("channel {preferred} is not in the director directory")
+                }
+                super::auth_client::DevChannelReject::Down => {
+                    format!("channel {preferred} is down")
+                }
+                super::auth_client::DevChannelReject::Full => {
+                    format!("channel {preferred} is full")
+                }
+                super::auth_client::DevChannelReject::NoAddress => {
+                    format!("channel {preferred} has no admission address")
+                }
+            };
+            (NetworkFailureKind::ConnectFailed, detail)
+        })?;
+    let address = super::auth_client::resolve_channel(channel)
+        .await
+        .ok_or_else(|| {
+            (
+                NetworkFailureKind::ConnectFailed,
+                format!("channel {} address {}", channel.id, channel.address),
+            )
+        })?;
+    println!(
+        "PURGATORY dev login; entering channel {} \"{}\" at {address}",
+        channel.id,
+        channel.name.escape_debug()
+    );
+    Ok(SessionTarget {
+        channel: Some(channel.id),
+        address,
+        server_name: channel.server_name.clone(),
+        credential: HelloCredential::DevLogin(name.to_string()),
+    })
+}
+
 fn select_account_channel(
     channels: &[super::auth_client::ChannelEntry],
     preferred: Option<u32>,
@@ -2159,13 +2194,10 @@ fn select_account_channel(
         ));
     }
     if let Some(id) = preferred {
-        return channels
-            .iter()
-            .find(|channel| channel.id == id)
-            .ok_or((
-                NetworkFailureKind::AuthUnavailable,
-                format!("channel {id} is not in the account directory"),
-            ));
+        return channels.iter().find(|channel| channel.id == id).ok_or((
+            NetworkFailureKind::AuthUnavailable,
+            format!("channel {id} is not in the account directory"),
+        ));
     }
     if channels.len() == 1 {
         return Ok(&channels[0]);
@@ -2569,7 +2601,10 @@ mod tests {
             let handle = NetworkHandle::start(closed_port_config()).expect("start");
             assert!(handle.try_send(NetworkCommand::Connect {
                 attempt_id: ConnectionAttemptId::from_raw(round as u64 + 1),
-                login: LoginRequest::Dev { name: "dev.local".into(), preferred_channel: None },
+                login: LoginRequest::Dev {
+                    name: "dev.local".into(),
+                    preferred_channel: None
+                },
             }));
             if delay_ms > 0 {
                 std::thread::sleep(Duration::from_millis(delay_ms));
@@ -2589,7 +2624,10 @@ mod tests {
             let handle = NetworkHandle::start(closed_port_config()).expect("start");
             assert!(handle.try_send(NetworkCommand::Connect {
                 attempt_id: ConnectionAttemptId::from_raw(round + 1),
-                login: LoginRequest::Dev { name: "dev.local".into(), preferred_channel: None },
+                login: LoginRequest::Dev {
+                    name: "dev.local".into(),
+                    preferred_channel: None
+                },
             }));
             // Repeated Disconnect and Shutdown in both orders must be harmless.
             for _ in 0..4 {
@@ -2612,13 +2650,19 @@ mod tests {
         let mut handle = NetworkHandle::start(closed_port_config()).expect("start");
         assert!(handle.try_send(NetworkCommand::Connect {
             attempt_id: ConnectionAttemptId::from_raw(1),
-            login: LoginRequest::Dev { name: "dev.local".into(), preferred_channel: None },
+            login: LoginRequest::Dev {
+                name: "dev.local".into(),
+                preferred_channel: None
+            },
         }));
         let mut accepted = 0;
         for i in 0..64 {
             if handle.try_send(NetworkCommand::Connect {
                 attempt_id: ConnectionAttemptId::from_raw(i + 2),
-                login: LoginRequest::Dev { name: "dev.local".into(), preferred_channel: None },
+                login: LoginRequest::Dev {
+                    name: "dev.local".into(),
+                    preferred_channel: None,
+                },
             }) {
                 accepted += 1;
             }
@@ -2785,7 +2829,10 @@ mod tests {
         let attempt = ConnectionAttemptId::from_raw(round + 1);
         assert!(handle.try_send(NetworkCommand::Connect {
             attempt_id: attempt,
-            login: LoginRequest::Dev { name: "dev.local".into(), preferred_channel: None },
+            login: LoginRequest::Dev {
+                name: "dev.local".into(),
+                preferred_channel: None
+            },
         }));
 
         let mut saw_handshaking = false;
@@ -2860,7 +2907,10 @@ mod tests {
         .expect("start");
         assert!(handle.try_send(NetworkCommand::Connect {
             attempt_id: ConnectionAttemptId::from_raw(1),
-            login: LoginRequest::Dev { name: "dev.local".into(), preferred_channel: None },
+            login: LoginRequest::Dev {
+                name: "dev.local".into(),
+                preferred_channel: None
+            },
         }));
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -2877,7 +2927,10 @@ mod tests {
         for i in 0..32 {
             let _ = handle.try_send(NetworkCommand::Connect {
                 attempt_id: ConnectionAttemptId::from_raw(i + 1),
-                login: LoginRequest::Dev { name: "dev.local".into(), preferred_channel: None },
+                login: LoginRequest::Dev {
+                    name: "dev.local".into(),
+                    preferred_channel: None,
+                },
             });
         }
         assert!(handle.try_send(NetworkCommand::Shutdown));
@@ -2899,7 +2952,10 @@ mod tests {
         .expect("start");
         assert!(handle.try_send(NetworkCommand::Connect {
             attempt_id: ConnectionAttemptId::from_raw(1),
-            login: LoginRequest::Dev { name: "dev.local".into(), preferred_channel: None },
+            login: LoginRequest::Dev {
+                name: "dev.local".into(),
+                preferred_channel: None
+            },
         }));
         std::thread::sleep(Duration::from_millis(20));
         assert!(handle.try_send(NetworkCommand::Disconnect));
@@ -3194,26 +3250,27 @@ mod tests {
                         }
                     }
                 }
-                let directory = ServerControl::ChannelDirectory(purgatory_protocol::ChannelDirectory {
-                    availability: purgatory_protocol::ChannelDirectoryAvailability::Ok,
-                    current_channel: 1,
-                    channels: vec![
-                        purgatory_protocol::ChannelDirectoryRow {
-                            id: 1,
-                            name: "Channel 1".into(),
-                            players: 3,
-                            capacity: 200,
-                            status: purgatory_protocol::ChannelDirectoryRowStatus::Up,
-                        },
-                        purgatory_protocol::ChannelDirectoryRow {
-                            id: 2,
-                            name: "Channel 2".into(),
-                            players: 1,
-                            capacity: 200,
-                            status: purgatory_protocol::ChannelDirectoryRowStatus::Up,
-                        },
-                    ],
-                });
+                let directory =
+                    ServerControl::ChannelDirectory(purgatory_protocol::ChannelDirectory {
+                        availability: purgatory_protocol::ChannelDirectoryAvailability::Ok,
+                        current_channel: 1,
+                        channels: vec![
+                            purgatory_protocol::ChannelDirectoryRow {
+                                id: 1,
+                                name: "Channel 1".into(),
+                                players: 3,
+                                capacity: 200,
+                                status: purgatory_protocol::ChannelDirectoryRowStatus::Up,
+                            },
+                            purgatory_protocol::ChannelDirectoryRow {
+                                id: 2,
+                                name: "Channel 2".into(),
+                                players: 1,
+                                capacity: 200,
+                                status: purgatory_protocol::ChannelDirectoryRowStatus::Up,
+                            },
+                        ],
+                    });
                 send.write_all(&encode_frame(&encode_server_control(&directory).unwrap()).unwrap())
                     .await
                     .unwrap();
@@ -3377,7 +3434,10 @@ mod tests {
         .expect("start");
         assert!(handle.try_send(NetworkCommand::Connect {
             attempt_id: ConnectionAttemptId::from_raw(1),
-            login: LoginRequest::Dev { name: "dev.local".into(), preferred_channel: None },
+            login: LoginRequest::Dev {
+                name: "dev.local".into(),
+                preferred_channel: None
+            },
         }));
         (server, handle)
     }
@@ -3556,6 +3616,77 @@ mod tests {
             "close between Welcome and uni",
         );
         server.stop();
+    }
+
+    #[test]
+    fn dev_preferred_channel_uses_the_director_list_not_channel_one() {
+        let body = r#"{"channels":[
+            {"id":1,"name":"Channel 1","address":"127.0.0.1:5001","server_name":"localhost","players":0,"capacity":2,"status":"up"},
+            {"id":2,"name":"Channel 2","address":"127.0.0.1:5011","server_name":"localhost","players":0,"capacity":2,"status":"up"}
+        ]}"#;
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let director_body = body.to_string();
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 1024];
+                loop {
+                    match std::io::Read::read(&mut stream, &mut tmp) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&tmp[..n]);
+                            if buf.windows(4).any(|window| window == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{director_body}",
+                    director_body.len()
+                );
+                let _ = std::io::Write::write_all(&mut stream, response.as_bytes());
+            }
+        });
+        let endpoint = AuthEndpoint::parse(&format!("http://127.0.0.1:{port}")).unwrap();
+        let trust = ServerTrust::none();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let target = runtime
+            .block_on(resolve_dev_channel(&endpoint, "dev.two", 2, &trust))
+            .expect("channel 2");
+        assert_eq!(target.channel, Some(2));
+        assert_eq!(
+            target.address,
+            "127.0.0.1:5011".parse().unwrap(),
+            "must not admit to channel 1"
+        );
+        assert!(
+            matches!(target.credential, HelloCredential::DevLogin(ref name) if name == "dev.two")
+        );
+        let missing = runtime.block_on(resolve_dev_channel(&endpoint, "dev.two", 9, &trust));
+        let Err((kind, detail)) = missing else {
+            panic!("missing channel must not resolve");
+        };
+        assert_eq!(kind, NetworkFailureKind::ConnectFailed);
+        assert!(detail.contains('9'), "{detail}");
+        assert!(!detail.contains("5001"), "{detail}");
+        let request = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(request.starts_with("GET /v1/channels "), "{request}");
+        assert!(
+            !request.to_ascii_lowercase().contains("authorization"),
+            "{request}"
+        );
     }
 
     #[test]

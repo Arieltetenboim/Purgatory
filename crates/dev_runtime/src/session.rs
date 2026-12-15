@@ -1673,6 +1673,16 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             || detail.contains("protocol mismatch")
     }
 
+    fn client_launch_env(&self) -> Vec<(String, String)> {
+        let mut env = self.child_env();
+        // Public Director list only. The service token stays on channel processes.
+        env.push((
+            "PURGATORY_DIRECTOR_URL".to_string(),
+            format!("http://{LISTEN_HOST}:{DIRECTOR_PORT}"),
+        ));
+        env
+    }
+
     fn start_one_client(&mut self) -> bool {
         let exe = self.paths.client_exe();
         if !exe.is_file() {
@@ -1685,7 +1695,7 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             program: exe.clone(),
             args: Vec::new(),
             cwd: self.paths.root.clone(),
-            env: self.child_env(),
+            env: self.client_launch_env(),
             env_remove: inherited_database_keys(),
             log_name: "client",
             ui_pump: false,
@@ -3932,6 +3942,27 @@ PURGATORY_DATABASE_ADMIN_USER=postgres
             "multi-channel preference must not kill workspace servers on startup"
         );
         assert_eq!(session.state, ServerState::Stopped);
+    }
+
+    #[test]
+    fn client_launch_env_points_at_the_director_without_the_service_token() {
+        let (session, _) = harness(
+            "client-director-env",
+            FakeProcessBackend::new(),
+            FakeHealthSource::none(),
+        );
+        let env = session.client_launch_env();
+        assert!(
+            env.iter().any(|(key, value)| {
+                key == "PURGATORY_DIRECTOR_URL" && value == "http://127.0.0.1:7790"
+            }),
+            "{env:?}"
+        );
+        assert!(
+            env.iter()
+                .all(|(key, _)| key != "PURGATORY_DIRECTOR_SERVICE_TOKEN")
+        );
+        assert!(env.iter().all(|(key, _)| !key.contains("DATABASE")));
     }
 
     #[test]

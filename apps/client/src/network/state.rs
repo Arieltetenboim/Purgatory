@@ -101,9 +101,11 @@ pub enum NetworkCommand {
 pub enum LoginRequest {
     /// Development login (servers built with `dev-login` only).
     ///
-    /// `preferred_channel` selects a destination from the public Auth channel
-    /// list (`GET /v1/channels`) when set. `None` connects to the configured
-    /// default endpoint and discovers membership after `FrontendSessionReady`.
+    /// `preferred_channel` selects a destination from the Director's public
+    /// loopback channel list when set. `None` connects to the configured
+    /// default endpoint (single server, or the directory session) and
+    /// discovers membership after `FrontendSessionReady`. Account login is
+    /// unchanged and still uses the account service.
     Dev {
         name: String,
         preferred_channel: Option<u32>,

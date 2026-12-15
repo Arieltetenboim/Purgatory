@@ -24,6 +24,10 @@ const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 /// Largest response body read.
 const MAX_RESPONSE_BYTES: usize = 16 * 1024;
 const DEFAULT_AUTH_URL: &str = "http://127.0.0.1:7780";
+/// Public World Director list. Same default bind the Hub uses.
+const DEFAULT_DIRECTOR_URL: &str = "http://127.0.0.1:7790";
+/// DEV channel lookup. Short enough that a missing Director is a visible failure.
+const DIRECTOR_LIST_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct AuthEndpoint {
@@ -60,6 +64,25 @@ impl AuthEndpoint {
             return Err("PURGATORY_AUTH_URL: http:// is only allowed for a loopback host".into());
         }
         Ok(Self { tls, host, port })
+    }
+
+    /// Loopback Director `GET /v1/channels`. No service token.
+    ///
+    /// `PURGATORY_DIRECTOR_URL` overrides the Hub default. Plain HTTP stays
+    /// loopback-only, same as the account service.
+    pub(crate) fn director_from_env() -> Result<Self, String> {
+        let url = std::env::var("PURGATORY_DIRECTOR_URL").unwrap_or_default();
+        let url = url.trim();
+        Self::parse_director_url(if url.is_empty() {
+            DEFAULT_DIRECTOR_URL
+        } else {
+            url
+        })
+    }
+
+    pub(crate) fn parse_director_url(url: &str) -> Result<Self, String> {
+        Self::parse(url)
+            .map_err(|err| err.replacen("PURGATORY_AUTH_URL", "PURGATORY_DIRECTOR_URL", 1))
     }
 }
 
@@ -187,20 +210,58 @@ pub(crate) async fn resolve_channel(channel: &ChannelEntry) -> Option<SocketAddr
         .find(SocketAddr::is_ipv4)
 }
 
-/// Public channel directory from Auth (`GET /v1/channels`). No credentials.
-/// Used by DEV login to resolve a selected channel's admission address.
-pub(crate) async fn list_public_channels(
+/// Director public channel list (`GET /v1/channels`). No service token.
+/// Development routing only. Account login still signs in to the account service.
+pub(crate) async fn list_director_channels(
     endpoint: &AuthEndpoint,
     trust: &ServerTrust,
+) -> Result<Vec<ChannelEntry>, AuthFailure> {
+    list_channels_at(endpoint, trust, DIRECTOR_LIST_TIMEOUT).await
+}
+
+async fn list_channels_at(
+    endpoint: &AuthEndpoint,
+    trust: &ServerTrust,
+    timeout: Duration,
 ) -> Result<Vec<ChannelEntry>, AuthFailure> {
     #[derive(Deserialize)]
     struct ChannelsBody {
         channels: Vec<ChannelEntry>,
     }
-    let bytes = get(endpoint, trust, "/v1/channels").await?;
+    let bytes = get_timeout(endpoint, trust, "/v1/channels", timeout).await?;
     let body: ChannelsBody = serde_json::from_slice(&bytes)
         .map_err(|_| AuthFailure::Unavailable("channels response".into()))?;
     Ok(body.channels)
+}
+
+/// Why a development login cannot enter the selected channel.
+/// Never substitutes another channel.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DevChannelReject {
+    Missing,
+    Down,
+    Full,
+    NoAddress,
+}
+
+/// The published row for `preferred`, or a refusal. Does not return a
+/// different id when the requested one is missing, down, or full.
+pub(crate) fn select_dev_channel(
+    channels: &[ChannelEntry],
+    preferred: u32,
+) -> Result<&ChannelEntry, DevChannelReject> {
+    let Some(channel) = channels.iter().find(|channel| channel.id == preferred) else {
+        return Err(DevChannelReject::Missing);
+    };
+    match channel.status.as_deref() {
+        Some("down") => return Err(DevChannelReject::Down),
+        Some("full") => return Err(DevChannelReject::Full),
+        _ => {}
+    }
+    if channel.address.is_empty() {
+        return Err(DevChannelReject::NoAddress);
+    }
+    Ok(channel)
 }
 
 #[must_use]
@@ -252,12 +313,13 @@ pub(crate) fn directory_from_entries(
     }
 }
 
-async fn get(
+async fn get_timeout(
     endpoint: &AuthEndpoint,
     trust: &ServerTrust,
     path: &str,
+    timeout: Duration,
 ) -> Result<Bytes, AuthFailure> {
-    tokio::time::timeout(AUTH_TIMEOUT, get_inner(endpoint, trust, path))
+    tokio::time::timeout(timeout, get_inner(endpoint, trust, path))
         .await
         .map_err(|_| AuthFailure::Unavailable("timed out".into()))?
 }
@@ -458,6 +520,61 @@ mod tests {
             connect_address(true, [addr("203.0.113.7:443")]),
             Some(addr("203.0.113.7:443"))
         );
+    }
+
+    fn entry(id: u32, address: &str, status: &str) -> ChannelEntry {
+        ChannelEntry {
+            id,
+            name: format!("Channel {id}"),
+            address: address.into(),
+            server_name: "localhost".into(),
+            players: Some(0),
+            capacity: Some(2),
+            status: Some(status.into()),
+        }
+    }
+
+    #[test]
+    fn dev_channel_selection_uses_only_the_requested_row() {
+        let channels = vec![
+            entry(1, "127.0.0.1:5001", "up"),
+            entry(2, "127.0.0.1:5011", "up"),
+        ];
+        let chosen = select_dev_channel(&channels, 2).unwrap();
+        assert_eq!(chosen.id, 2);
+        assert_eq!(chosen.address, "127.0.0.1:5011");
+        assert!(matches!(
+            select_dev_channel(&channels, 9),
+            Err(DevChannelReject::Missing)
+        ));
+        let mut full = channels.clone();
+        full[1].status = Some("full".into());
+        assert!(matches!(
+            select_dev_channel(&full, 2),
+            Err(DevChannelReject::Full)
+        ));
+        let mut down = channels.clone();
+        down[1].status = Some("down".into());
+        assert!(matches!(
+            select_dev_channel(&down, 2),
+            Err(DevChannelReject::Down)
+        ));
+        let mut bare = channels.clone();
+        bare[1].address.clear();
+        assert!(matches!(
+            select_dev_channel(&bare, 2),
+            Err(DevChannelReject::NoAddress)
+        ));
+    }
+
+    #[test]
+    fn director_url_is_loopback_only() {
+        let local = AuthEndpoint::parse_director_url("http://127.0.0.1:7790").unwrap();
+        assert!(!local.tls);
+        assert_eq!(local.port, 7790);
+        let err = AuthEndpoint::parse_director_url("http://10.1.1.1:7790").unwrap_err();
+        assert!(err.contains("PURGATORY_DIRECTOR_URL"), "{err}");
+        assert!(!err.contains("PURGATORY_AUTH_URL"), "{err}");
     }
 
     #[test]
