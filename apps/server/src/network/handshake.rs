@@ -1236,8 +1236,8 @@ async fn serve_connection(live: LiveSession) {
                                         Ok((drain, wake, rx, leased)) => {
                                             if ticket.is_some() {
                                                 channel.transfers_in.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                                channel_change_after = tokio::time::Instant::now() + super::channel::CHANNEL_CHANGE_COOLDOWN;
                                             }
-                                            channel_change_after = tokio::time::Instant::now() + super::channel::CHANNEL_CHANGE_COOLDOWN;
                                             occupancy = Some(OccupancyLease::new(tx.clone(), id));
                                             replication = Some((drain, wake));
                                             interact_rx = Some(rx);

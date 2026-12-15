@@ -37,7 +37,7 @@ use purgatory_world_link::{
 use super::gameplay::{EnterError, GameplayTx};
 use super::persist::PersistenceHandle;
 
-/// Wait after entering a channel, and after a refused change, before another
+/// Wait after arriving by transfer, and after a refused change, before another
 /// change is accepted.
 pub(crate) const CHANNEL_CHANGE_COOLDOWN: Duration = Duration::from_secs(5);
 /// How long a change waits for a pending durable command to settle.
@@ -61,6 +61,7 @@ pub(crate) struct ChannelRuntime {
     pub public_addr: String,
     pub server_name: String,
     pub capacity: u32,
+    pub(super) population: std::sync::atomic::AtomicUsize,
     pub director: Option<DirectorClient>,
     /// Set once the channel generation is claimed; sent in heartbeats.
     generation: AtomicU64,
@@ -158,6 +159,7 @@ impl ChannelRuntime {
             server_name,
             capacity,
             director,
+            population: Default::default(),
             generation: AtomicU64::new(0),
             transfers_out: AtomicU64::new(0),
             transfers_lost: AtomicU64::new(0),
@@ -268,15 +270,14 @@ impl ChannelRuntime {
 /// `stop` is set or the channel generation is lost (`channel_live` false).
 pub(crate) fn spawn_heartbeat(
     channel: Arc<ChannelRuntime>,
-    sessions: Arc<std::sync::Mutex<super::session::SessionTable>>,
     channel_live: Arc<AtomicBool>,
     stop: tokio::sync::watch::Receiver<bool>,
 ) -> Option<tokio::task::JoinHandle<()>> {
     let director = channel.director.clone()?;
     Some(tokio::spawn(heartbeat_loop(
-        channel,
+        channel.clone(),
         director,
-        move || super::session::lock_sessions(&sessions).len(),
+        move || channel.population.load(Ordering::Relaxed),
         channel_live,
         stop,
     )))
@@ -326,10 +327,14 @@ async fn heartbeat_loop(
                     "PURGATORY director heartbeat restored channel={}",
                     channel.id
                 );
-                channel.refresh_directory(&director, heartbeat.players).await;
+                channel
+                    .refresh_directory(&director, heartbeat.players)
+                    .await;
             }
             Ok(()) => {
-                channel.refresh_directory(&director, heartbeat.players).await;
+                channel
+                    .refresh_directory(&director, heartbeat.players)
+                    .await;
             }
             Err(err) if !failing => {
                 failing = true;

@@ -1277,7 +1277,8 @@ impl WorldRuntime {
         ));
         env.push((
             "PURGATORY_ADMISSION_CAP".into(),
-            self.config.capacity.to_string(),
+            // Reserve bounded transport headroom for frontend sessions and probes.
+            self.config.capacity.saturating_add(32).min(512).to_string(),
         ));
         env.push((
             "PURGATORY_DIRECTOR_URL".into(),

@@ -599,6 +599,7 @@ pub struct GameplayOwner {
     dialogues: DialogueRuntime,
     narrative: NarrativeRuntime,
     bindings: HashMap<ConnectionId, PlayerBinding>,
+    channel_capacity: usize,
     occupancy: HashMap<CharacterId, ConnectionId>,
     /// Set by a channel-generation stop. A binding created afterward must not
     /// enter `World`; the stop may already have been drained.
@@ -823,6 +824,7 @@ pub fn superseded_disconnect() -> ServerControl {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EnterError {
+    ChannelFull,
     Occupied,
     RestoreFailed,
     SpawnFailed,
@@ -1655,6 +1657,7 @@ impl GameplayOwner {
             dialogues: DialogueRuntime::default(),
             narrative: NarrativeRuntime::default(),
             bindings: HashMap::new(),
+            channel_capacity: usize::MAX,
             occupancy: HashMap::new(),
             admission_stopped: false,
             channel_deadline: None,
@@ -1930,6 +1933,14 @@ impl GameplayOwner {
         )
     }
 
+    pub(super) fn set_channel_capacity(&mut self, capacity: u32) {
+        self.channel_capacity = capacity as usize;
+    }
+
+    pub(super) fn population(&self) -> usize {
+        self.occupancy.len()
+    }
+
     fn enter_placed(
         &mut self,
         connection_id: ConnectionId,
@@ -1946,6 +1957,10 @@ impl GameplayOwner {
         let character_id = character.character_id;
         if self.occupancy.contains_key(&character_id) {
             return Err(EnterError::Occupied);
+        }
+        // Serialized with all other entries, before spawning or publishing a binding.
+        if self.population() >= self.channel_capacity {
+            return Err(EnterError::ChannelFull);
         }
         self.occupancy.insert(character_id, connection_id);
         let logical = resolve_restore(&self.registry, &character.restore);
@@ -7619,6 +7634,26 @@ mod tests {
         let grounded = owner.world().player_body_of(new).unwrap();
         assert!(grounded.grounded);
         assert_eq!(grounded.velocity, [0.0, 0.0]);
+    }
+
+    #[test]
+    fn channel_capacity_counts_gameplay_and_reopens_on_detach() {
+        let mut owner = GameplayOwner::new();
+        owner.set_channel_capacity(1);
+        let a = ConnectionId::from_raw(1);
+        let b = ConnectionId::from_raw(2);
+        let player = |id| PersistentCharacter::new_default(CharacterId::from_raw(id));
+        assert_eq!(owner.population(), 0);
+        assert_eq!(owner.enter(a, player(7), None, None), Ok(()));
+        assert_eq!(
+            owner.enter(b, player(8), None, None),
+            Err(EnterError::ChannelFull)
+        );
+        assert!(owner.entity_of(b).is_none());
+        assert_eq!(owner.population(), 1);
+        owner.detach(a);
+        assert_eq!(owner.population(), 0);
+        assert_eq!(owner.enter(b, player(8), None, None), Ok(()));
     }
 
     #[test]
