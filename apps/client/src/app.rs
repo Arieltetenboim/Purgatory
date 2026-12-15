@@ -355,6 +355,9 @@ struct ClientApp {
     pending_channel_change: Option<(u32, Instant)>,
     /// Defer `reset_session_world` until membership FadeOut is fully black.
     pending_membership_world_reset: bool,
+    /// Destination frames held until the source world is retired at full black.
+    /// Applying them earlier, then clearing the replica, drops the only baseline.
+    membership_held_frames: Vec<ReplicationFrame>,
     pending_basic_attack_seq: Option<u32>,
     /// Client-local Basic Strike cadence gate (ticks). Prevents control-rate
     /// floods that silently drop AbilityActivate and permanently Gap the seq.
@@ -801,6 +804,7 @@ impl ClientApp {
             settings_window: SettingsWindow::default(),
             pending_channel_change: None,
             pending_membership_world_reset: false,
+            membership_held_frames: Vec::new(),
             pending_transition_failure: false,
             pending_basic_attack_seq: None,
             basic_attack_ready_at_tick: 0,
@@ -1064,61 +1068,39 @@ impl ClientApp {
         let before = self.lifecycle.screen();
         let mut events = Vec::new();
         let mut dropped = 0;
+        let mut frames = Vec::new();
         if let Some(network) = &mut self.network {
             dropped = network.telemetry_dropped();
             self.snapshot_malformed = network.snapshot_malformed();
             network.poll(|event| events.push(event));
-            for frame in network.poll_frames() {
-                self.maybe_capture_source_presentation(&frame);
-                match self.replica.apply_frame(frame) {
-                    FrameDecision::IgnoredOlderEpoch => {}
-                    FrameDecision::Applied { epoch_reset } => {
-                        if epoch_reset {
-                            self.interp.clear();
-                            println!(
-                                "6D_POSE epoch_reset epoch={} tick={} seq={:?} replica_self={:?} pred_active={} last_observer={:?} new_observer={:?} world_pose={:?} replica_pose={:?}",
-                                self.replica.observer_epoch(),
-                                self.replica.last_server_tick(),
-                                self.replica.last_sequence(),
-                                self.replica.local_player(),
-                                self.prediction.active(),
-                                self.last_observer,
-                                self.replica.observer_address(),
-                                self.world.player_body().map(|b| b.position),
-                                self.replica.local_entity().map(|e| e.position),
-                            );
-                        }
-                        self.intent.set_epoch(self.replica.input_epoch());
-                        if let Err(err) = self.apply_observer_baseline_if_due() {
-                            eprintln!("{err}");
-                            self.fatal = Some(err);
-                            return;
-                        }
-                        if self.replica_matches_local_map() {
-                            let view = self.replica.to_snapshot_view();
-                            self.interp.push(&view);
-                            self.prediction.sync_from_replica(
-                                &self.replica,
-                                &mut self.world,
-                                self.clock.tick().get(),
-                            );
-                            self.apply_presentation_sync_hint();
-                            self.reconciled_this_frame = true;
-                            self.network_frames_this_frame =
-                                self.network_frames_this_frame.saturating_add(1);
-                            self.trace_replica_apply_once();
-                            self.note_replica_interactable_lifetime();
-                        }
-                    }
-                }
+            frames = network.poll_frames();
+        }
+        if let Some(channel) = events.iter().find_map(|event| match event {
+            crate::network::state::NetworkEvent::ChannelTransferStarted { channel, .. } => {
+                Some(*channel)
             }
-            if self.snapshot_malformed > 0 && !self.trace_malformed {
-                self.trace_malformed = true;
-                println!(
-                    "6B_TRACE snapshot_malformed count={}",
-                    self.snapshot_malformed
-                );
+            _ => None,
+        }) {
+            // Arm before this poll's frames so a fast local transfer cannot
+            // apply the destination baseline and then have the black reset
+            // discard it.
+            self.arm_membership_fade(channel);
+        }
+        for frame in frames {
+            if self.pending_membership_world_reset {
+                self.membership_held_frames.push(frame);
+                continue;
             }
+            if !self.ingest_replication_frame(frame) {
+                return;
+            }
+        }
+        if self.snapshot_malformed > 0 && !self.trace_malformed {
+            self.trace_malformed = true;
+            println!(
+                "6B_TRACE snapshot_malformed count={}",
+                self.snapshot_malformed
+            );
         }
         self.lifecycle.set_events_dropped(dropped);
         for event in events {
@@ -1274,6 +1256,8 @@ impl ClientApp {
                     }
                     NetworkEvent::Disconnected { .. } | NetworkEvent::Rejected { .. } => {
                         self.close_channel_transfer_dialog();
+                        self.pending_membership_world_reset = false;
+                        self.membership_held_frames.clear();
                         if let Some(login) = self.pending_channel_login.take() {
                             self.spawn_channel_admission(login);
                         } else {
@@ -1281,27 +1265,9 @@ impl ClientApp {
                         }
                     }
                     NetworkEvent::ChannelTransferStarted { channel, .. } => {
-                        self.pending_channel_change = None;
-                        // Fade Out from the coherent source scene before the
-                        // destination presentation replaces it. World reset is
-                        // deferred until the overlay is fully black.
-                        if let Some(from) = self.last_observer {
-                            let to = (from.0, channel, from.2);
-                            let pose = self.presented_local_pose();
-                            if self.map_fade.begin_transition(
-                                crate::map_fade::TransitionKind::Membership,
-                                from,
-                                to,
-                                pose,
-                            ) {
-                                println!(
-                                    "6D_CHANNEL transfer_fade_start from={from:?} to={to:?} pose={pose:?}"
-                                );
-                            }
-                            self.pending_membership_world_reset = true;
-                        } else {
-                            self.reset_session_world();
-                        }
+                        // Already armed before this poll's frames. A second
+                        // call does not retire the source world again.
+                        self.arm_membership_fade(channel);
                         self.pending_drop = None;
                         if self.message_dialog.is_active() {
                             self.message_dialog.close();
@@ -1312,15 +1278,19 @@ impl ClientApp {
                     }
                     NetworkEvent::ChannelChanged { channel, .. } => {
                         self.close_channel_transfer_dialog();
-                        if self.pending_membership_world_reset && self.map_fade.is_fully_black() {
-                            self.pending_membership_world_reset = false;
-                            self.reset_session_world();
-                        }
                         println!("PURGATORY channel changed to {channel}");
                     }
                     NetworkEvent::ChannelChangeRejected { reason, .. } => {
                         self.pending_channel_change = None;
                         self.pending_membership_world_reset = false;
+                        // Rejection is before surrender. Frames held during
+                        // Fade Out still belong to the source session.
+                        let held = std::mem::take(&mut self.membership_held_frames);
+                        for frame in held {
+                            if !self.ingest_replication_frame(frame) {
+                                return;
+                            }
+                        }
                         if !self.map_fade.is_idle()
                             && self.map_fade.kind() == crate::map_fade::TransitionKind::Membership
                         {
@@ -1392,7 +1362,8 @@ impl ClientApp {
         if self.message_dialog.is_active() {
             return;
         }
-        if self.pending_channel_change.is_some()
+        if self.channel_actions_blocked()
+            || self.pending_channel_change.is_some()
             || self.lifecycle.view().transferring_to.is_some()
         {
             return;
@@ -1405,6 +1376,16 @@ impl ClientApp {
     }
 
     fn apply_channel_window_actions(&mut self) {
+        if self.channel_actions_blocked() {
+            // Drop selects queued during the black hold so they cannot fire
+            // after the destination is revealed.
+            while let Some(action) = self.channel_window.take_action() {
+                if matches!(action, ChannelWindowAction::Cancel) {
+                    self.channel_window.close();
+                }
+            }
+            return;
+        }
         while let Some(action) = self.channel_window.take_action() {
             match action {
                 ChannelWindowAction::Cancel => {
@@ -1432,6 +1413,105 @@ impl ClientApp {
         }
     }
 
+    /// Apply one replication frame to the live replica. Returns false when the
+    /// observer baseline is fatal and the caller must stop the frame.
+    fn ingest_replication_frame(&mut self, frame: ReplicationFrame) -> bool {
+        self.maybe_capture_source_presentation(&frame);
+        match self.replica.apply_frame(frame) {
+            FrameDecision::IgnoredOlderEpoch => {}
+            FrameDecision::Applied { epoch_reset } => {
+                if epoch_reset {
+                    self.interp.clear();
+                    println!(
+                        "6D_POSE epoch_reset epoch={} tick={} seq={:?} replica_self={:?} pred_active={} last_observer={:?} new_observer={:?} world_pose={:?} replica_pose={:?}",
+                        self.replica.observer_epoch(),
+                        self.replica.last_server_tick(),
+                        self.replica.last_sequence(),
+                        self.replica.local_player(),
+                        self.prediction.active(),
+                        self.last_observer,
+                        self.replica.observer_address(),
+                        self.world.player_body().map(|b| b.position),
+                        self.replica.local_entity().map(|e| e.position),
+                    );
+                }
+                self.intent.set_epoch(self.replica.input_epoch());
+                if let Err(err) = self.apply_observer_baseline_if_due() {
+                    eprintln!("{err}");
+                    self.fatal = Some(err);
+                    return false;
+                }
+                if self.replica_matches_local_map() {
+                    let view = self.replica.to_snapshot_view();
+                    self.interp.push(&view);
+                    self.prediction.sync_from_replica(
+                        &self.replica,
+                        &mut self.world,
+                        self.clock.tick().get(),
+                    );
+                    self.apply_presentation_sync_hint();
+                    self.reconciled_this_frame = true;
+                    self.network_frames_this_frame =
+                        self.network_frames_this_frame.saturating_add(1);
+                    self.trace_replica_apply_once();
+                    self.note_replica_interactable_lifetime();
+                }
+            }
+        }
+        true
+    }
+
+    /// Start the membership fade once. Later calls in the same transfer do
+    /// not reset the source world again.
+    fn arm_membership_fade(&mut self, channel: u32) {
+        self.pending_channel_change = None;
+        if self.pending_membership_world_reset {
+            return;
+        }
+        if let Some(from) = self.last_observer {
+            let to = (from.0, channel, from.2);
+            let pose = self.presented_local_pose();
+            if self
+                .map_fade
+                .begin_transition(TransitionKind::Membership, from, to, pose)
+            {
+                println!(
+                    "6D_CHANNEL transfer_fade_start from={from:?} to={to:?} pose={pose:?}"
+                );
+                self.pending_membership_world_reset = true;
+            }
+        } else {
+            self.reset_session_world();
+        }
+    }
+
+    /// Retire the source world once, at full black, then apply only the
+    /// destination frames that arrived during Fade Out.
+    fn commit_membership_source_reset(&mut self) -> bool {
+        if !self.pending_membership_world_reset || !self.map_fade.is_fully_black() {
+            return true;
+        }
+        self.pending_membership_world_reset = false;
+        let held = std::mem::take(&mut self.membership_held_frames);
+        let dest_channel = self.map_fade.dest_address().1;
+        let kept = retain_destination_membership_frames(dest_channel, held);
+        println!(
+            "6D_CHANNEL membership_reset dest_channel={dest_channel} kept_frames={}",
+            kept.len()
+        );
+        self.reset_session_world();
+        for frame in kept {
+            if !self.ingest_replication_frame(frame) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn channel_actions_blocked(&self) -> bool {
+        self.map_fade.kind() == TransitionKind::Membership && !self.map_fade.is_idle()
+    }
+
     /// Drop everything that belongs to the current server session's world
     /// (replica, prediction, presentation, request sequences). Windows stay:
     /// a channel change keeps them, leaving the game screen closes them.
@@ -1447,10 +1527,8 @@ impl ClientApp {
         self.choice_bubble_hits.clear();
         self.choice_click_edge = None;
         self.bubble_click_edge = false;
+        self.membership_held_frames.clear();
         {
-            if let Some(network) = &mut self.network {
-                let _ = network.poll_frames();
-            }
             let before = replica_interactable_count(&self.replica);
             self.replica.clear();
             self.interp.clear();
@@ -4185,9 +4263,8 @@ impl ClientApp {
             self.fatal = Some(err);
             return;
         }
-        if self.pending_membership_world_reset && self.map_fade.is_fully_black() {
-            self.pending_membership_world_reset = false;
-            self.reset_session_world();
+        if !self.commit_membership_source_reset() {
+            return;
         }
         self.release_frozen_presentation_if_committed();
         if simulation_should_advance(self.lifecycle.screen()) {
@@ -5748,6 +5825,10 @@ impl ClientApp {
                 DebugCommand::Connect => self.request_connect(),
                 DebugCommand::Disconnect => self.request_disconnect(),
                 DebugCommand::SetChannel(channel) => {
+                    if self.channel_actions_blocked() {
+                        eprintln!("6D_CHANNEL change blocked during membership transition");
+                        continue;
+                    }
                     if let Some(network) = &self.network {
                         println!("6D_CHANNEL send ChangeChannel channel={channel}");
                         if !network.try_send_dev_set_channel(channel) {
@@ -6375,6 +6456,21 @@ enum MapTransitionStep {
     WaitFade,
     SwapBaseline,
     RetargetAddress,
+}
+
+/// Keep destination-channel frames across the black reset. A zero destination
+/// means the fade has no address yet, so nothing is classified as stale.
+fn retain_destination_membership_frames(
+    dest_channel: u32,
+    frames: Vec<ReplicationFrame>,
+) -> Vec<ReplicationFrame> {
+    if dest_channel == 0 {
+        return frames;
+    }
+    frames
+        .into_iter()
+        .filter(|frame| frame.local_channel == dest_channel)
+        .collect()
 }
 
 fn map_transition_step(
@@ -8760,6 +8856,92 @@ mod tests {
         assert_eq!(
             super::map_transition_step(true, Some((1, 0, 0)), (1, 0, 2), false, true, true),
             super::MapTransitionStep::RetargetAddress
+        );
+    }
+
+    fn membership_frame(
+        local: purgatory_protocol::WireEntityId,
+        channel: u32,
+        sequence: u32,
+        position: [f32; 2],
+    ) -> purgatory_protocol::ReplicationFrame {
+        use purgatory_protocol::{ReplicationRecord, SnapshotEntity};
+        purgatory_protocol::ReplicationFrame {
+            snapshot_sequence: sequence,
+            server_tick: u64::from(sequence),
+            local_player_entity: local,
+            input_epoch: 0,
+            last_acknowledged_input_sequence: 0,
+            local_grounded: false,
+            local_grounded_on: purgatory_protocol::PlatformSupportId::NONE,
+            local_ignored_platform: purgatory_protocol::PlatformSupportId::NONE,
+            continuation_debt: 0,
+            local_dash: None,
+            local_map: 1,
+            local_channel: channel,
+            local_instance: 0,
+            observer_baseline_epoch: 0,
+            records: vec![ReplicationRecord::Enter {
+                entity: SnapshotEntity {
+                    entity_id: local,
+                    kind: purgatory_protocol::ReplicatedKind::Player,
+                    position,
+                    velocity: [0.0, 0.0],
+                },
+                content_id: None,
+                health: None,
+                equipment: None,
+            }],
+            aoi_debug: None,
+        }
+    }
+
+    #[test]
+    fn membership_reset_keeps_early_destination_baseline_same_epoch() {
+        use purgatory_protocol::WireEntityId;
+        let local = WireEntityId {
+            index: 1,
+            generation: 1,
+        };
+        let source = membership_frame(local, 1, 1, [1.0, 2.0]);
+        let destination = membership_frame(local, 2, 2, [9.0, 4.0]);
+        let late_source = membership_frame(local, 1, 3, [0.0, 0.0]);
+
+        let mut wiped = crate::replica::ReplicatedWorld::new();
+        assert!(matches!(
+            wiped.apply_frame(source.clone()),
+            crate::replica::FrameDecision::Applied { .. }
+        ));
+        assert!(matches!(
+            wiped.apply_frame(destination.clone()),
+            crate::replica::FrameDecision::Applied {
+                epoch_reset: false
+            }
+        ));
+        wiped.clear();
+        assert!(
+            wiped.local_entity().is_none(),
+            "clearing after a same-epoch destination apply drops the only baseline"
+        );
+
+        let mut kept = crate::replica::ReplicatedWorld::new();
+        let _ = kept.apply_frame(source);
+        kept.clear();
+        let kept_frames = super::retain_destination_membership_frames(
+            2,
+            vec![destination, late_source],
+        );
+        assert_eq!(kept_frames.len(), 1);
+        assert!(matches!(
+            kept.apply_frame(kept_frames.into_iter().next().expect("dest frame")),
+            crate::replica::FrameDecision::Applied {
+                epoch_reset: false
+            }
+        ));
+        assert_eq!(kept.observer_address().1, 2);
+        assert_eq!(
+            kept.local_entity().expect("destination self").position,
+            [9.0, 4.0]
         );
     }
 

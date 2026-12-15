@@ -487,9 +487,49 @@ async fn thaw(tx: &GameplayTx, id: ConnectionId, saved_revision: Option<u64>) {
     }
 }
 
+/// A cooldown rejection must not move the existing deadline. Rate-limit
+/// refusals stay on the transport limiter and do not start a gameplay cooldown.
+#[must_use]
+pub(crate) fn restart_channel_change_cooldown(
+    reason: ChangeChannelRejection,
+    rate_limited: bool,
+) -> bool {
+    !rate_limited && reason != ChangeChannelRejection::Cooldown
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cooldown_rejection_does_not_restart_the_deadline() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let mut deadline = start + Duration::from_secs(5);
+        let during = start + Duration::from_secs(1);
+        for _ in 0..3 {
+            assert!(!super::restart_channel_change_cooldown(
+                ChangeChannelRejection::Cooldown,
+                false
+            ));
+            if super::restart_channel_change_cooldown(ChangeChannelRejection::Cooldown, false) {
+                deadline = during + super::CHANNEL_CHANGE_COOLDOWN;
+            }
+        }
+        assert_eq!(deadline, start + Duration::from_secs(5));
+        assert!(!super::restart_channel_change_cooldown(
+            ChangeChannelRejection::Busy,
+            true
+        ));
+        assert!(super::restart_channel_change_cooldown(
+            ChangeChannelRejection::ChannelFull,
+            false
+        ));
+        assert!(super::restart_channel_change_cooldown(
+            ChangeChannelRejection::Unavailable,
+            false
+        ));
+    }
 
     fn vars(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
         move |key| {

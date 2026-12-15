@@ -1925,7 +1925,8 @@ async fn serve_connection(live: LiveSession) {
                             break;
                         }
                         let now = tokio::time::Instant::now();
-                        let outcome = if matches!(decision, RateDecision::Drop) {super::channel::ChangeOutcome::Rejected(R::Busy)} else if request.channel==0 {super::channel::ChangeOutcome::Rejected(R::UnknownChannel)} else if now < channel_change_after {
+                        let rate_limited = matches!(decision, RateDecision::Drop);
+                        let outcome = if rate_limited {super::channel::ChangeOutcome::Rejected(R::Busy)} else if request.channel==0 {super::channel::ChangeOutcome::Rejected(R::UnknownChannel)} else if now < channel_change_after {
                             super::channel::ChangeOutcome::Rejected(R::Cooldown)
                         } else {
                             match (&persist, &gameplay) {
@@ -1963,7 +1964,9 @@ async fn serve_connection(live: LiveSession) {
                         };
                         match outcome {
                             super::channel::ChangeOutcome::Rejected(reason) => {
-                                channel_change_after = tokio::time::Instant::now() + super::channel::CHANNEL_CHANGE_COOLDOWN;
+                                if super::channel::restart_channel_change_cooldown(reason, rate_limited) {
+                                    channel_change_after = tokio::time::Instant::now() + super::channel::CHANNEL_CHANGE_COOLDOWN;
+                                }
                                 if write_server_control(&mut send, &ServerControl::ChangeChannelRejected(reason)).await.is_err() {
                                     break;
                                 }
