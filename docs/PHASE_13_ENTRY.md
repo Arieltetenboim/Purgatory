@@ -58,6 +58,10 @@ Record results against the revision under test. Automation alone does **not** cl
 | F1 transition regression | **PENDING** | Manual |
 | F2 channel regression | **PENDING** | Manual |
 | F3–F4 Skills authority | **PENDING** | Manual / prior unit coverage on DEV |
+| D — Two independent accounts/clients | **PENDING** | Same-channel visibility, movement/combat presentation, different-channel isolation, reunion after transfer, independent monster/loot, disconnect/reconnect, no duplicated characters. Explicitly deferred for later native acceptance — do not classify as passed. |
+| E — Capacity | **PENDING** | Two channels with capacity 1; full destination non-selectable; authoritative capacity enforcement; refresh after a player leaves. Explicitly deferred — do not classify as passed. |
+| B3 — Intentional stop and process adoption | **PENDING** | Confirm intentionally stopped processes are not re-adopted while exiting; confirm proper graceful restart. |
+| F — Large topology | **PENDING** | Nine-channel operational readiness; vertical layout owner-accepted; horizontal layout still requires correction evidence. |
 
 ## Foundation bug triage (#146–#149, #154)
 
