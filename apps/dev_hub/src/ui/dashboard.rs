@@ -128,18 +128,6 @@ fn open_server_button(ui: &mut egui::Ui, outcome: &mut PageOutcome) {
     }
 }
 
-fn fill_edit(ui: &mut egui::Ui, text: &mut String, password: bool, hint: &str) {
-    let width = ui.available_width().max(0.0);
-    let mut edit = egui::TextEdit::singleline(text).desired_width(width);
-    if password {
-        edit = edit.password(true);
-    }
-    if !hint.is_empty() {
-        edit = edit.hint_text(hint);
-    }
-    ui.add(edit);
-}
-
 fn server_panel(
     ui: &mut egui::Ui,
     snap: &purgatory_dev_runtime::HubSnapshot,
@@ -231,103 +219,35 @@ fn server_panel(
                 });
             }
         }
-        database_panel(ui, snap, outcome);
+        database_summary(ui, snap, outcome);
     });
 }
 
-fn database_panel(
+fn database_summary(
     ui: &mut egui::Ui,
     snap: &purgatory_dev_runtime::HubSnapshot,
     outcome: &mut PageOutcome,
 ) {
     ui.add_space(8.0);
     ui.separator();
-    ui.label(format!(
-        "Database {} — {}",
-        snap.database_name, snap.database_status
-    ));
-    if !snap.database_detail.is_empty() {
-        ui.label(snap.database_detail.as_str());
-    }
-    let user_id = egui::Id::new("purgatory-dev-user");
-    let confirm_id = egui::Id::new("purgatory-dev-reset-confirm");
-    let admin_id = egui::Id::new("purgatory-dev-admin-password");
-    let mut user = ui
-        .ctx()
-        .data_mut(|data| data.get_temp::<String>(user_id))
-        .unwrap_or_default();
-    let mut confirm = ui
-        .ctx()
-        .data_mut(|data| data.get_temp::<String>(confirm_id))
-        .unwrap_or_default();
-    let mut admin_password = ui
-        .ctx()
-        .data_mut(|data| data.get_temp::<String>(admin_id))
-        .unwrap_or_default();
-    table_row(ui, 8.0, &[0.46, 0.54], |row| {
+    table_row(ui, 8.0, &[1.2, 0.8], |row| {
         row.cell(|ui| {
-            ui.add(egui::Label::new("Development user").truncate());
-        });
-        row.cell(|ui| fill_edit(ui, &mut user, false, ""));
-    });
-    table_row(ui, 8.0, &[0.46, 0.54], |row| {
-        row.cell(|ui| {
-            ui.add(egui::Label::new("Administrator password").truncate());
-        });
-        row.cell(|ui| fill_edit(ui, &mut admin_password, true, "Create / Reset only"));
-    });
-    let busy = snap.database_busy;
-    table_row(ui, 8.0, &[1.0, 1.0, 1.0], |row| {
-        row.cell(|ui| {
-            if fill_button(ui, !busy, btn_ghost("Check")).clicked() {
-                outcome.command = Some(purgatory_dev_runtime::HubCommand::DatabaseStatus);
-            }
+            ui.add(
+                egui::Label::new(format!(
+                    "Database {} — {}",
+                    snap.database_name, snap.database_status
+                ))
+                .truncate(),
+            );
         });
         row.cell(|ui| {
-            if fill_button(ui, !busy, btn_primary("Create"))
-                .on_hover_text(
-                    "Create Purgatory_dev if it is missing, then add the username above. Uses the administrator password in this panel, not the local database file.",
-                )
+            if fill_button(ui, true, btn_ghost("Manage Database"))
+                .on_hover_text("Open System → Database for connection checks and admin controls.")
                 .clicked()
             {
-                outcome.command = Some(purgatory_dev_runtime::HubCommand::DatabaseCreate {
-                    user: user.clone(),
-                    admin_password: admin_password.clone(),
-                });
+                outcome.navigate = Some(HubPage::Database);
             }
         });
-        row.cell(|ui| {
-            if fill_button(ui, !busy && !user.trim().is_empty(), btn_ghost("Add User")).clicked() {
-                outcome.command =
-                    Some(purgatory_dev_runtime::HubCommand::DatabaseAddUser { user: user.clone() });
-            }
-        });
-    });
-    table_row(ui, 8.0, &[0.46, 0.34, 0.20], |row| {
-        row.cell(|ui| {
-            ui.add(egui::Label::new("Type Purgatory_dev to reset").wrap());
-        });
-        row.cell(|ui| fill_edit(ui, &mut confirm, false, ""));
-        row.cell(|ui| {
-            let armed = confirm == snap.database_name && !snap.database_busy;
-            if fill_button(ui, armed, btn_destructive("Reset"))
-                .on_hover_text(
-                    "Deletes every local user, character, item, lease, and reservation in Purgatory_dev.",
-                )
-                .clicked()
-            {
-                outcome.command = Some(purgatory_dev_runtime::HubCommand::DatabaseReset {
-                    confirm: confirm.clone(),
-                    admin_password: admin_password.clone(),
-                });
-                confirm.clear();
-            }
-        });
-    });
-    ui.ctx().data_mut(|data| {
-        data.insert_temp(user_id, user);
-        data.insert_temp(confirm_id, confirm);
-        data.insert_temp(admin_id, admin_password);
     });
 }
 

@@ -314,6 +314,11 @@ impl eframe::App for DevHubApp {
                                         HubPage::Diagnostics => {
                                             ui::diagnostics::show(ui, &snap);
                                         }
+                                        HubPage::Database => {
+                                            if let Some(c) = ui::database::show(ui, &snap) {
+                                                cmd = Some(c);
+                                            }
+                                        }
                                         HubPage::Settings => {
                                             if let Some(c) =
                                                 ui::settings::show(ui, &snap, &mut self.settings)

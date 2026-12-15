@@ -1,6 +1,7 @@
 pub mod clients;
 pub mod content;
 pub mod dashboard;
+pub mod database;
 pub mod dashboard_model;
 pub mod diagnostics;
 pub mod doctor;
