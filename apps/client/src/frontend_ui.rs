@@ -604,10 +604,11 @@ impl FrontendUi {
             FrontendStage::ChannelSelect => {
                 frame
                     .rects
-                    .push(layout.fill([390.0, 190.0, 500.0, 320.0], [0.025, 0.03, 0.04, 0.94]));
-                label(&mut frame, "SELECT CHANNEL", 640.0, 220.0, 420.0, 28.0);
+                    .push(layout.fill([40.0, 170.0, 1200.0, 470.0], [0.025, 0.03, 0.04, 0.94]));
+                label(&mut frame, "SELECT CHANNEL", 640.0, 200.0, 420.0, 28.0);
                 let subtitle = channel_select_subtitle(runtime);
-                label(&mut frame, subtitle, 640.0, 270.0, 520.0, 16.0);
+                label(&mut frame, subtitle, 640.0, 240.0, 720.0, 16.0);
+                paint_login_channel_cards(&mut frame, &layout, runtime, pixels_per_unit);
             }
             FrontendStage::CharacterSelect => {
                 if let Some(reason) = runtime.enter_rejection {
@@ -786,6 +787,10 @@ impl FrontendUi {
             } else {
                 bounds
             };
+            // Channel cards are painted with occupancy bars in the ChannelSelect stage.
+            if matches!(action, FrontendAction::SelectChannel(_)) {
+                continue;
+            }
             let hit_bounds = layout.rect(bounds);
             let hover = cursor.is_some_and(|point| hit_bounds.contains(point));
             // Broad frontend controls use the existing flat primitive: the small
@@ -806,37 +811,7 @@ impl FrontendUi {
                 .push(layout.fill([x + 2.0, y + 2.0, width - 4.0, height - 4.0], color));
             let text = match action {
                 FrontendAction::ContinueFromLogin => self.login_form().continue_label().into(),
-                FrontendAction::SelectChannel(id) => {
-                    let row = runtime.login_directory.as_ref().and_then(|directory| {
-                        directory.channels.iter().find(|row| row.id == id)
-                    });
-                    let name = row
-                        .map(|row| row.name.as_str())
-                        .unwrap_or("Channel");
-                    let pop = row.map(|row| {
-                        crate::channel_occupancy::population_label(
-                            if row.capacity == 0 && row.players == 0 {
-                                None
-                            } else {
-                                Some(row.players)
-                            },
-                            if row.capacity == 0 {
-                                None
-                            } else {
-                                Some(row.capacity)
-                            },
-                        )
-                    });
-                    let selected = if runtime.selected_channel() == Some(id) {
-                        "  • SELECTED"
-                    } else {
-                        ""
-                    };
-                    match pop {
-                        Some(pop) => format!("{name}\n{pop}{selected}"),
-                        None => format!("{name} {id}{selected}"),
-                    }
-                }
+                FrontendAction::SelectChannel(_) => continue,
                 FrontendAction::RetryChannels => "RETRY".into(),
                 FrontendAction::SelectCharacter(slot) => {
                     if runtime.selected_character() == Some(slot) {
@@ -1007,54 +982,165 @@ fn channel_select_subtitle(runtime: &FrontendRuntime) -> &'static str {
     }
 }
 
-/// Login channel buttons from the authoritative directory.
-fn login_channel_actions(runtime: &FrontendRuntime) -> Vec<([f32; 4], Control)> {
-    let action = |bounds, intent| (bounds, Control::Action(intent));
-    let mut controls = Vec::new();
-    let mut ids: Vec<u32> = runtime
-        .login_directory
-        .as_ref()
-        .filter(|directory| {
-            directory.availability
-                != purgatory_protocol::ChannelDirectoryAvailability::Unavailable
-        })
-        .map(|directory| {
-            directory
-                .channels
-                .iter()
-                .filter(|row| {
-                    row.status != purgatory_protocol::ChannelDirectoryRowStatus::Down
-                })
-                .map(|row| row.id)
-                .collect()
-        })
-        .unwrap_or_default();
+const LOGIN_CHANNEL_BAR_TRACK: [f32; 4] = [0.78, 0.80, 0.84, 1.0];
+const LOGIN_CHANNEL_CARD_BORDER: [f32; 4] = [0.83, 0.73, 0.51, 1.0];
+const LOGIN_CHANNEL_CARD_UP: [f32; 4] = [0.55, 0.46, 0.31, 1.0];
+const LOGIN_CHANNEL_CARD_DISABLED: [f32; 4] = [0.34, 0.34, 0.36, 1.0];
+const LOGIN_CHANNEL_CARD_CURRENT: [f32; 4] = [0.28, 0.38, 0.55, 1.0];
+
+/// Card bounds for every directory row (including Full / Down), sorted by id.
+fn login_channel_card_layout(runtime: &FrontendRuntime) -> Vec<(u32, [f32; 4])> {
+    let Some(directory) = runtime.login_directory.as_ref() else {
+        return Vec::new();
+    };
+    if directory.availability == purgatory_protocol::ChannelDirectoryAvailability::Unavailable {
+        return Vec::new();
+    }
+    let mut ids: Vec<u32> = directory.channels.iter().map(|row| row.id).collect();
     ids.sort_unstable();
     ids.dedup();
-    if !ids.is_empty() {
-        // Responsive grid: up to three columns so nine channels stay on-screen.
-        let columns = ids.len().clamp(1, 3);
-        let rows = ids.len().div_ceil(columns);
-        let gap = 16.0_f32;
-        let width = ((900.0 - gap * (columns.saturating_sub(1) as f32)) / columns as f32)
-            .clamp(140.0, 280.0);
-        let height = 110.0_f32;
-        let total_w = columns as f32 * width + (columns.saturating_sub(1) as f32) * gap;
-        let start_x = ((1280.0 - total_w) * 0.5).max(40.0);
-        let start_y = 300.0_f32;
-        for (index, id) in ids.into_iter().enumerate() {
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    // Responsive grid: up to three columns so nine channels stay on-screen at 1280×720.
+    let columns = ids.len().clamp(1, 3);
+    let gap = 16.0_f32;
+    let width = ((900.0 - gap * (columns.saturating_sub(1) as f32)) / columns as f32)
+        .clamp(140.0, 280.0);
+    let height = 118.0_f32;
+    let total_w = columns as f32 * width + (columns.saturating_sub(1) as f32) * gap;
+    let start_x = ((1280.0 - total_w) * 0.5).max(40.0);
+    let start_y = 270.0_f32;
+    ids.into_iter()
+        .enumerate()
+        .map(|(index, id)| {
             let col = index % columns;
             let row = index / columns;
             let x = start_x + col as f32 * (width + gap);
             let y = start_y + row as f32 * (height + gap);
-            let _ = rows;
-            controls.push(action(
-                [x, y, width, height],
-                FrontendAction::SelectChannel(id),
+            (id, [x, y, width, height])
+        })
+        .collect()
+}
+
+fn paint_login_channel_cards(
+    frame: &mut FrontendFrame,
+    layout: &Layout,
+    runtime: &FrontendRuntime,
+    pixels_per_unit: f32,
+) {
+    let Some(directory) = runtime.login_directory.as_ref() else {
+        return;
+    };
+    let scale = layout.scale() / pixels_per_unit;
+    for (id, bounds) in login_channel_card_layout(runtime) {
+        let Some(row) = directory.channels.iter().find(|row| row.id == id) else {
+            continue;
+        };
+        let current = runtime.account_channel == Some(id);
+        let selectable = row.status == purgatory_protocol::ChannelDirectoryRowStatus::Up;
+        let [x, y, width, height] = bounds;
+        let fill = if current {
+            LOGIN_CHANNEL_CARD_CURRENT
+        } else if selectable {
+            LOGIN_CHANNEL_CARD_UP
+        } else {
+            LOGIN_CHANNEL_CARD_DISABLED
+        };
+        frame
+            .rects
+            .push(layout.fill(bounds, LOGIN_CHANNEL_CARD_BORDER));
+        frame
+            .rects
+            .push(layout.fill([x + 2.0, y + 2.0, width - 4.0, height - 4.0], fill));
+        let players = if row.capacity == 0 && row.players == 0 {
+            None
+        } else {
+            Some(row.players)
+        };
+        let capacity = if row.capacity == 0 {
+            None
+        } else {
+            Some(row.capacity)
+        };
+        let status = crate::channel_occupancy::busy_label(
+            row.status,
+            row.players,
+            row.capacity,
+            current,
+        );
+        let pop = crate::channel_occupancy::population_label(players, capacity);
+        let text_color = if selectable {
+            [0.04, 0.03, 0.02, 1.0]
+        } else {
+            [0.18, 0.18, 0.20, 1.0]
+        };
+        frame.texts.push(TextBlock {
+            content: TextContent(row.name.clone()),
+            style: TextStyle::at_size(15.0 * scale, text_color, TextAlignment::Center),
+            anchor: layout.point([x + width / 2.0, y + 14.0]),
+            max_width: Some((width - 16.0) * layout.scale()),
+            clip: None,
+        });
+        frame.texts.push(TextBlock {
+            content: TextContent(status.to_string()),
+            style: TextStyle::at_size(12.0 * scale, text_color, TextAlignment::Center),
+            anchor: layout.point([x + width / 2.0, y + 36.0]),
+            max_width: Some((width - 16.0) * layout.scale()),
+            clip: None,
+        });
+        frame.texts.push(TextBlock {
+            content: TextContent(pop),
+            style: TextStyle::at_size(12.0 * scale, text_color, TextAlignment::Center),
+            anchor: layout.point([x + width / 2.0, y + 56.0]),
+            max_width: Some((width - 16.0) * layout.scale()),
+            clip: None,
+        });
+        let bar_x = x + 16.0;
+        let bar_w = width - 32.0;
+        let bar_y = y + height - 28.0;
+        let bar_h = 10.0;
+        frame
+            .rects
+            .push(layout.fill([bar_x, bar_y, bar_w, bar_h], LOGIN_CHANNEL_BAR_TRACK));
+        let occupancy = crate::channel_occupancy::occupancy_bar(players, capacity);
+        if occupancy.known && occupancy.fill > 0.0 {
+            frame.rects.push(layout.fill(
+                [bar_x, bar_y, bar_w * occupancy.fill, bar_h],
+                occupancy.color,
             ));
         }
-    } else if !runtime.discovering_channels {
-        controls.push(action([540.0, 360.0, 200.0, 48.0], FrontendAction::RetryChannels));
+        if runtime.selected_channel() == Some(id) && selectable {
+            frame.texts.push(TextBlock {
+                content: TextContent("SELECTED".into()),
+                style: TextStyle::at_size(11.0 * scale, text_color, TextAlignment::Center),
+                anchor: layout.point([x + width / 2.0, y + 76.0]),
+                max_width: Some((width - 16.0) * layout.scale()),
+                clip: None,
+            });
+        }
+    }
+}
+
+/// Login channel hit targets from the authoritative directory (selectable rows only).
+fn login_channel_actions(runtime: &FrontendRuntime) -> Vec<([f32; 4], Control)> {
+    let action = |bounds, intent| (bounds, Control::Action(intent));
+    let mut controls = Vec::new();
+    let cards = login_channel_card_layout(runtime);
+    if cards.is_empty() {
+        if !runtime.discovering_channels {
+            controls.push(action([540.0, 360.0, 200.0, 48.0], FrontendAction::RetryChannels));
+        }
+        return controls;
+    }
+    let directory = runtime.login_directory.as_ref();
+    for (id, bounds) in cards {
+        let selectable = directory
+            .and_then(|directory| directory.channels.iter().find(|row| row.id == id))
+            .is_some_and(|row| row.status == purgatory_protocol::ChannelDirectoryRowStatus::Up);
+        if selectable {
+            controls.push(action(bounds, FrontendAction::SelectChannel(id)));
+        }
     }
     controls
 }
@@ -2123,6 +2209,11 @@ mod tests {
     fn channel_select_lists_two_authoritative_channels_in_bounded_grid() {
         let (mut runtime, _) = at(FrontendStage::ChannelSelect);
         runtime.login_directory = Some(directory_ids(&[1, 2]));
+        let cards = login_channel_card_layout(&runtime);
+        assert_eq!(
+            cards.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
         let actions = login_channel_actions(&runtime);
         let ids: Vec<_> = actions
             .iter()
@@ -2132,7 +2223,7 @@ mod tests {
             })
             .collect();
         assert_eq!(ids, vec![1, 2]);
-        for (bounds, _) in &actions {
+        for (_, bounds) in &cards {
             assert!(bounds[0] >= 0.0 && bounds[0] + bounds[2] <= 1280.0);
             assert!(bounds[1] >= 0.0 && bounds[1] + bounds[3] <= 720.0);
         }
@@ -2142,12 +2233,32 @@ mod tests {
     fn channel_select_supports_nine_channels_without_overflow() {
         let (mut runtime, _) = at(FrontendStage::ChannelSelect);
         runtime.login_directory = Some(directory_ids(&[1, 2, 3, 4, 5, 6, 7, 8, 9]));
-        let actions = login_channel_actions(&runtime);
-        assert_eq!(actions.len(), 9);
-        for (bounds, _) in &actions {
+        let cards = login_channel_card_layout(&runtime);
+        assert_eq!(cards.len(), 9);
+        for (_, bounds) in &cards {
             assert!(bounds[0] >= 0.0 && bounds[0] + bounds[2] <= 1280.0, "{bounds:?}");
             assert!(bounds[1] >= 0.0 && bounds[1] + bounds[3] <= 720.0, "{bounds:?}");
         }
+        assert_eq!(login_channel_actions(&runtime).len(), 9);
+    }
+
+    #[test]
+    fn channel_select_keeps_full_visible_but_not_selectable() {
+        let (mut runtime, _) = at(FrontendStage::ChannelSelect);
+        let mut directory = directory_ids(&[1, 2]);
+        directory.channels[1].status = purgatory_protocol::ChannelDirectoryRowStatus::Full;
+        directory.channels[1].players = 200;
+        runtime.login_directory = Some(directory);
+        let cards = login_channel_card_layout(&runtime);
+        assert_eq!(cards.len(), 2);
+        let selectable: Vec<_> = login_channel_actions(&runtime)
+            .iter()
+            .filter_map(|(_, c)| match c {
+                Control::Action(FrontendAction::SelectChannel(id)) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(selectable, vec![1]);
     }
 
     #[test]
