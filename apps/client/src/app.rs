@@ -1512,13 +1512,29 @@ impl ClientApp {
     }
 
     fn settings_session_state(&self) -> SettingsSessionState {
-        // Authoritative membership only — never invent Channel 1.
-        let current = self.lifecycle.view().channel;
-        let max_channel = current
-            .map(|channel| crate::channel_ui::channel_count_from_env().max(channel))
-            .unwrap_or_else(crate::channel_ui::channel_count_from_env);
+        // Authoritative membership only — never invent Channel 1 from env.
+        let view = self.lifecycle.view();
+        let current = view.channel;
+        let max_channel = view
+            .channel_directory
+            .as_ref()
+            .map(|directory| {
+                directory
+                    .channels
+                    .iter()
+                    .map(|row| row.id)
+                    .max()
+                    .unwrap_or(0)
+            })
+            .or(current)
+            .unwrap_or(0);
         SettingsSessionState {
-            first_channel: 1,
+            first_channel: view
+                .channel_directory
+                .as_ref()
+                .and_then(|directory| directory.channels.first().map(|row| row.id))
+                .or(current)
+                .unwrap_or(0),
             current_channel: current,
             pending_channel: self.pending_channel_change.map(|(channel, _)| channel),
             max_channel,
@@ -1527,11 +1543,14 @@ impl ClientApp {
 
     fn channel_window_live_data(&self) -> ChannelWindowLiveData {
         let view = self.lifecycle.view();
+        let waiting = self.channel_window.is_visible() && view.channel_directory.is_none();
+        let timed_out = waiting && self.channel_window.directory_wait_timed_out();
         ChannelWindowLiveData {
             membership: view.channel,
             transferring_to: view.transferring_to,
             directory: view.channel_directory.clone(),
-            loading: self.channel_window.is_visible() && view.channel_directory.is_none(),
+            loading: waiting && !timed_out,
+            timed_out,
         }
     }
 
@@ -1999,19 +2018,6 @@ impl ClientApp {
                 let _ = self
                     .message_dialog
                     .open(crate::channel_ui::transfer_dialog(channel));
-                return;
-            }
-            if let Some(channel) = crate::channel_ui::picked_channel(result)
-                && self.pending_channel_change.is_none()
-                && let Some(network) = &self.network
-            {
-                if network.try_send_change_channel(channel) {
-                    self.pending_channel_change = Some((channel, Instant::now()));
-                } else {
-                    eprintln!(
-                        "PURGATORY channel change send failed (input channel full or closed)"
-                    );
-                }
             }
             return;
         }

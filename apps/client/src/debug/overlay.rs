@@ -639,19 +639,11 @@ fn draw_center_toast(ctx: &Context, ui_state: &DebugUiState) {
         });
 }
 
-/// Channel processes 1..=N (ADR-0081): a click sends `ChangeChannel`, the
-/// same request as the in-game picker (`C`). The in-process DevSetChannel
-/// is no longer sent by the client.
-fn draw_channel_buttons(ui: &mut egui::Ui, _frame: &DiagnosticsFrame, ui_state: &mut DebugUiState) {
-    for ch in 1..=crate::channel_ui::channel_count_from_env().min(9) {
-        if ui
-            .selectable_label(false, format!("[{ch}]"))
-            .on_hover_text("DEV: move to channel process (ChangeChannel)")
-            .clicked()
-        {
-            ui_state.request_channel = Some(ch);
-        }
-    }
+/// Channel change belongs on Settings → Change Channel (authoritative
+/// directory). The diagnostics strip must not invent 1..=N from
+/// `PURGATORY_CLIENT_CHANNELS`.
+fn draw_channel_buttons(ui: &mut egui::Ui, _frame: &DiagnosticsFrame, _ui_state: &mut DebugUiState) {
+    ui.label("Use Settings → Change Channel");
 }
 
 fn draw_reset_action(ui: &mut egui::Ui, frame: &DiagnosticsFrame, actions: &mut Vec<DebugCommand>) {

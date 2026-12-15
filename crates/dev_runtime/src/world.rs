@@ -297,6 +297,28 @@ impl WorldRuntime {
         self.scripted_metrics = Some(metrics_ok);
     }
 
+    #[cfg(test)]
+    fn install_cached_status_snapshot(
+        &mut self,
+        age: Duration,
+        list: Result<Vec<ListedChannel>, String>,
+        metrics: Vec<u32>,
+    ) {
+        self.scripted_list = None;
+        self.scripted_metrics = None;
+        self.status_generation = 7;
+        let at = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
+        self.status_slot = Some(std::sync::Arc::new(std::sync::Mutex::new(StatusSnapshot {
+            generation: 7,
+            at,
+            list: Some(list),
+            metrics_channels: metrics,
+        })));
+        // Keep the stop flag clear so ensure_status_worker treats this slot as live
+        // and does not replace the intentionally stale snapshot under test.
+        self.status_stop = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    }
+
     #[must_use]
     pub fn config(&self) -> &WorldLaunchConfig {
         &self.config
@@ -1166,9 +1188,11 @@ impl WorldRuntime {
         incoming: &IncomingLog,
         ctx: &WorldLaunchContext,
     ) -> Result<(), String> {
+        let log_name = log_name_of(key);
         if let Some(svc) = self.services.iter().find(|svc| svc.key == key) {
             let _ = std::fs::remove_file(shutdown_file(ctx, svc.log_name));
         }
+        append_service_run_separator(&ctx.log_dir, log_name, key);
         let program = spec.program.clone();
         let pid = backend.spawn(spec, incoming, &ctx.log_dir)?;
         let identity = backend.process_identity(pid).or(Some(ProcessIdentity {
@@ -1190,7 +1214,11 @@ impl WorldRuntime {
             svc.detail.clear();
             svc.log_offset = 0;
         }
-        self.log(format!("Started {} pid {pid}", key.label()));
+        self.log(format!(
+            "Started {} pid {pid} (see {}.log — historical lines above a RUN separator are prior sessions)",
+            key.label(),
+            log_name_of(key)
+        ));
         Ok(())
     }
 
@@ -1413,6 +1441,12 @@ impl WorldRuntime {
             && let Ok(snap) = slot.lock()
             && snap.generation == self.status_generation
         {
+            let age = now.saturating_duration_since(snap.at);
+            // Validate snapshot age before applying. An expired Ready must not stick.
+            if age > LIST_INTERVAL * 3 {
+                self.cached_list = Some(Err("Director status is stale".into()));
+                return;
+            }
             if let Some(list) = &snap.list {
                 self.cached_list = Some(list.clone());
                 self.next_list_at = Some(snap.at + LIST_INTERVAL);
@@ -1429,7 +1463,10 @@ impl WorldRuntime {
         if self.next_list_at.is_some_and(|at| now < at) && self.cached_list.is_some() {
             return;
         }
-        self.cached_list = Some(fetch_director_channels(DIRECTOR_PORT));
+        // Prefer the background worker; do not block the UI thread on Director I/O.
+        if self.status_slot.is_none() {
+            self.cached_list = Some(Err("Director status worker is unavailable".into()));
+        }
         self.next_list_at = Some(now + LIST_INTERVAL);
     }
 
@@ -1453,6 +1490,11 @@ impl WorldRuntime {
             && let Ok(snap) = slot.lock()
             && snap.generation == self.status_generation
         {
+            let age = now.saturating_duration_since(snap.at);
+            if age > LIST_INTERVAL * 3 {
+                self.metrics_channels.clear();
+                return;
+            }
             self.metrics_channels = snap.metrics_channels.clone();
             self.next_metrics_at = Some(snap.at + LIST_INTERVAL);
             return;
@@ -1845,6 +1887,27 @@ fn log_name_of(key: WorldServiceKey) -> &'static str {
     }
 }
 
+fn append_service_run_separator(log_dir: &Path, log_name: &str, key: WorldServiceKey) {
+    let path = log_dir.join(format!("{log_name}.log"));
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let line = format!(
+        "\n======== PURGATORY RUN unix={stamp} service={} log={log_name}.log version={} ========\n",
+        key.label(),
+        purgatory_common::version()
+    );
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .and_then(|mut file| {
+            use std::io::Write;
+            file.write_all(line.as_bytes())
+        });
+}
+
 fn channel_log_name(index: u32) -> &'static str {
     match index {
         1 => "channel-1",
@@ -2171,6 +2234,48 @@ mod tests {
         assert!(loaded.prefers_multi());
         assert_eq!(loaded.config().channels, MAX_CHANNELS);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_status_snapshot_is_not_applied_as_ready() {
+        let mut world = WorldRuntime::from_config(
+            WorldLaunchConfig {
+                topology: WorldTopology::Multi,
+                channels: 2,
+                capacity: 200,
+            },
+            None,
+        );
+        world.services = planned_services(world.config(), false);
+        world.cached_list = Some(Ok(vec![ListedChannel {
+            id: 1,
+            players: 0,
+            capacity: 200,
+            status: "up".into(),
+        }]));
+        world.metrics_channels = vec![1, 2];
+        world.install_cached_status_snapshot(
+            LIST_INTERVAL * 10,
+            Ok(vec![ListedChannel {
+                id: 1,
+                players: 3,
+                capacity: 200,
+                status: "up".into(),
+            }]),
+            vec![1, 2],
+        );
+        let now = Instant::now();
+        world.refresh_directory(now);
+        world.refresh_metrics(now);
+        assert!(
+            matches!(world.cached_list.as_ref(), Some(Err(msg)) if msg.contains("stale")),
+            "expired status snapshot must not keep a Ready directory: {:?}",
+            world.cached_list
+        );
+        assert!(
+            world.metrics_channels.is_empty(),
+            "expired metrics snapshot must clear channel readiness"
+        );
     }
 
     #[test]

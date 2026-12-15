@@ -63,6 +63,7 @@ pub(crate) struct ChannelWindowLiveData {
     pub(crate) transferring_to: Option<u32>,
     pub(crate) directory: Option<purgatory_protocol::ChannelDirectory>,
     pub(crate) loading: bool,
+    pub(crate) timed_out: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -72,6 +73,7 @@ pub(crate) struct ChannelWindow {
     pressed_row: Option<u32>,
     pressed_cancel: bool,
     completed_action: Option<ChannelWindowAction>,
+    opened_at: Option<std::time::Instant>,
 }
 
 pub(crate) struct ChannelWindowFrame {
@@ -100,6 +102,7 @@ impl Default for ChannelWindow {
             pressed_row: None,
             pressed_cancel: false,
             completed_action: None,
+            opened_at: None,
         }
     }
 }
@@ -110,6 +113,7 @@ impl ChannelWindow {
         self.pressed_row = None;
         self.pressed_cancel = false;
         self.completed_action = None;
+        self.opened_at = Some(std::time::Instant::now());
         self.chrome.open();
     }
 
@@ -117,7 +121,14 @@ impl ChannelWindow {
         self.pressed_row = None;
         self.pressed_cancel = false;
         self.completed_action = None;
+        self.opened_at = None;
         self.chrome.close();
+    }
+
+    /// True when the window has been open long enough without a directory.
+    pub(crate) fn directory_wait_timed_out(&self) -> bool {
+        self.opened_at
+            .is_some_and(|at| at.elapsed() > std::time::Duration::from_secs(4))
     }
 
     pub(crate) fn is_visible(&self) -> bool {
@@ -194,7 +205,22 @@ impl ChannelWindow {
         {
             let row_h = CHANNEL_ROW_HEIGHT_UNITS * pixels_per_unit;
             let row_gap = CHANNEL_ROW_GAP_UNITS * pixels_per_unit;
-            let visible = ((content.height() + row_gap) / (row_h + row_gap))
+            let selectable_others = directory
+                .channels
+                .iter()
+                .any(|row| Self::classify_row(row, live.membership).selectable());
+            let banner_h = if !selectable_others {
+                (CHANNEL_STATUS_FONT_SIZE_UNITS + 8.0) * pixels_per_unit
+            } else if directory.availability
+                == purgatory_protocol::ChannelDirectoryAvailability::Stale
+            {
+                (CHANNEL_STATUS_FONT_SIZE_UNITS + 6.0) * pixels_per_unit
+            } else {
+                0.0
+            };
+            let list_top = content.min[1] + banner_h;
+            let list_height = (content.max[1] - list_top).max(0.0);
+            let visible = ((list_height + row_gap) / (row_h + row_gap))
                 .floor()
                 .max(1.0) as usize;
             let total = directory.channels.len();
@@ -204,7 +230,7 @@ impl ChannelWindow {
             }
             let start = self.scroll_rows as usize;
             let end = (start + visible).min(total);
-            let mut y = content.min[1];
+            let mut y = list_top;
             for row in &directory.channels[start..end] {
                 let kind = Self::classify_row(row, live.membership);
                 let bounds = ScreenRect {
@@ -271,6 +297,15 @@ impl ChannelWindow {
                 SETTINGS_TEXT_COLOR,
                 CHANNEL_NAME_FONT_SIZE_UNITS,
             ));
+        } else if live.timed_out && live.directory.is_none() {
+            texts.push(channel_body_text(
+                "Channel list timed out. Close and reopen to retry.",
+                layout.content.min[0],
+                layout.content.min[1],
+                content_width,
+                SETTINGS_TEXT_COLOR,
+                CHANNEL_NAME_FONT_SIZE_UNITS,
+            ));
         } else if live.loading && live.directory.is_none() {
             texts.push(channel_body_text(
                 "Loading channels...",
@@ -298,7 +333,7 @@ impl ChannelWindow {
                 texts.push(channel_body_text(
                     "Directory may be out of date.",
                     layout.content.min[0],
-                    layout.content.min[1] - CHANNEL_STATUS_FONT_SIZE_UNITS * pixels_per_unit,
+                    layout.content.min[1],
                     content_width,
                     SETTINGS_DISABLED_TEXT_COLOR,
                     CHANNEL_STATUS_FONT_SIZE_UNITS,
@@ -308,22 +343,12 @@ impl ChannelWindow {
                 .channels
                 .iter()
                 .any(|row| Self::classify_row(row, live.membership).selectable());
-            if !selectable_others && layout.rows.is_empty() {
+            if !selectable_others {
+                // Banner occupies reserved space above rows (see layout).
                 texts.push(channel_body_text(
                     "No other channel is currently available.",
                     layout.content.min[0],
                     layout.content.min[1],
-                    content_width,
-                    SETTINGS_TEXT_COLOR,
-                    CHANNEL_NAME_FONT_SIZE_UNITS,
-                ));
-            } else if !selectable_others {
-                // Keep the banner above the first row so it cannot cover it.
-                texts.push(channel_body_text(
-                    "No other channel is currently available.",
-                    layout.content.min[0],
-                    layout.content.min[1]
-                        - (CHANNEL_STATUS_FONT_SIZE_UNITS + 4.0) * pixels_per_unit,
                     content_width,
                     SETTINGS_TEXT_COLOR,
                     CHANNEL_STATUS_FONT_SIZE_UNITS,
