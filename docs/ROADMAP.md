@@ -200,9 +200,21 @@ Officially opened 2026-12-13 under owner instruction. Build a usable normal-play
 
 The original 13A–13G and F1–F4 foundation was merged into `DEV` by [#159](https://github.com/Arieltetenboim/Purgatory/pull/159) at `0b9d08f`. [Branch evidence](PHASE_13_PLAYER_EXPERIENCE.md) is historical implementation evidence, not current acceptance. **Owner visual acceptance remains pending**. New slice IDs and implementation order must follow the approved character-system design; no automatic 13H or phase promotion. The historical master execution plan used Phase 13 for a scalability harness; that numbering is superseded.
 
-## 14 — Player UI / Interaction Foundation — candidate, not active
+### Phase 13.1 — Developer Hub usability
 
-Owner suggested moving the larger UI work here once Phase 13 establishes authoritative character values and skills. Preserve 13A–13G as the existing foundation, fix in-scope defects now, and include the minimal UI needed to prove each Phase 13 system. A possible Phase 14 would build on that foundation: consistent window/interaction contracts, functional HUD and character/skill/equipment interfaces, information presentation and input/focus behavior. This is a proposed sequence, not authorization, final scope, or visual-finishing milestone. Chat and other UI surfaces requiring unbuilt gameplay systems remain separately scoped. No Phase 14 implementation or version promotion is authorized.
+Improve Runtime / Server and Runtime / Clients together for daily local multiplayer testing. Show the configured world, actual service readiness and per-channel population. Keep client launches, queued requests, running local processes and their logs easy to distinguish. The Dashboard should summarize the same state. Local process counts and admitted player counts have different meanings. This work stays in Phase 13 alongside the existing gameplay acceptance work.
+
+## 14 — Player UI, text interaction and in-game HUD upgrade — planned scope
+
+The owner explicitly includes a dedicated upgrade of the in-game heads-up display (HUD) alongside the player interface and text systems. Build on the Phase 13 HUD and windows. Review visual hierarchy, readability at supported scales, screen space reserved for the player, live resource feedback and animations, shortcuts and interaction with open windows. Preserve the distinction between live values and preview data.
+
+Cover consistent window behavior, character, skills and equipment interfaces, focus and input handling. For NPC dialogue, establish readable layout and pagination (#152) before the typewriter effect and instant completion (#153). Keep Phase 13 responsible for current gameplay defects and the minimum interface needed to use its systems. Chat remains separately scoped. Phase 14 implementation still requires approval.
+
+## 15 — Multiplayer across external networks and cloud hosting — candidate
+
+The owner is considering an end-to-end multiplayer validation phase. Run a cloud-hosted world with a separate server process for each channel and verify real communication between players connecting from independent external networks. Proposed evidence includes mutual visibility and movement on the same map and channel, isolation across channels, successful transfer and reunion, and character continuity after reconnect. Record observed network conditions and distinguish live remote sessions from local or simulated tests.
+
+Provider, deployment layout, cost and acceptance thresholds remain open. This proposal authorizes no deployment, expenditure or phase promotion.
 
 ---
 
