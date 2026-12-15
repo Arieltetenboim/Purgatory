@@ -2758,7 +2758,7 @@ mod tests {
         assert!(map3.spawn_points.is_empty());
         assert!(map3.restore.is_none());
         assert!((map1.bounds.max_x - 23.2).abs() < 1e-4);
-        assert!((map1.bounds.max_y - 13.0).abs() < 1e-4);
+        assert!((map1.bounds.max_y - 15.2).abs() < 1e-4);
         assert!((map2.bounds.max_x - 40.0).abs() < 1e-4);
         assert!((map2.bounds.max_y - 13.0).abs() < 1e-4);
         assert!(matches!(

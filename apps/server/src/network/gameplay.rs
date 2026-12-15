@@ -9765,7 +9765,8 @@ mod tests {
     #[test]
     fn entity_e5_map1_runtime_proof() {
         use purgatory_common::{
-            MONSTER_MOSS_CRAB, MONSTER_SHROOM, content_catalog::NPC_WELCOME_GATE_WATCHMAN,
+            MONSTER_DEV_MIXED_DROPS, MONSTER_MOSS_CRAB, MONSTER_SHROOM,
+            content_catalog::NPC_WELCOME_GATE_WATCHMAN,
         };
         use std::collections::BTreeSet;
 
@@ -9865,13 +9866,43 @@ mod tests {
             .world()
             .entity_with_content_at(map1, MONSTER_SHROOM)
             .expect("authored Shroom");
-        let crab = owner
+        let mixed_drops: Vec<_> = owner
             .world()
-            .entity_with_content_at(map1, MONSTER_MOSS_CRAB)
-            .expect("authored Moss Crab");
-        assert_ne!(shroom, crab);
+            .iter()
+            .filter(|&id| {
+                owner.world().address_of(id) == Some(map1)
+                    && owner.world().content_id_of(id) == Some(MONSTER_DEV_MIXED_DROPS)
+            })
+            .collect();
+        assert_eq!(
+            mixed_drops.len(),
+            2,
+            "MAP1 keeps both authored mixed-drops placements"
+        );
         assert!(owner.world().equipment_of(shroom).is_none());
-        assert!(owner.world().equipment_of(crab).is_none());
+        for &mob in &mixed_drops {
+            assert!(owner.world().equipment_of(mob).is_none());
+        }
+        // Moss Crab is not on the approved map1 roster; prove distinct monster
+        // definitions through a controlled fixture instead of production content.
+        let spawn = owner
+            .world()
+            .transform_of(actor_a)
+            .expect("actor spawn")
+            .position;
+        let crab_request = monster_spawn_request(
+            &owner.registry,
+            MONSTER_MOSS_CRAB,
+            map1,
+            [spawn[0] + 4.0, spawn[1]],
+            42,
+            SimulationTick::from_count(owner.ticks()),
+        )
+        .expect("moss crab fixture request");
+        let crab = owner
+            .world_mut()
+            .spawn(crab_request)
+            .expect("moss crab fixture");
         let shroom_bounds = owner
             .world()
             .npc_of(shroom)
@@ -9888,10 +9919,15 @@ mod tests {
             shroom_bounds, crab_bounds,
             "two monster definitions stay distinct"
         );
+        assert!(owner.world_mut().despawn(crab));
         assert!(identities.contains(&(1, portal_content.token(), false)));
         assert!(identities.contains(&(2, NPC_WELCOME_GATE_WATCHMAN.token(), true)));
         assert!(identities.contains(&(2, MONSTER_SHROOM.token(), false)));
-        assert!(identities.contains(&(2, MONSTER_MOSS_CRAB.token(), false)));
+        assert!(identities.contains(&(2, MONSTER_DEV_MIXED_DROPS.token(), false)));
+        assert!(
+            !identities.contains(&(2, MONSTER_MOSS_CRAB.token(), false)),
+            "approved map1 roster does not place Moss Crab"
+        );
 
         let pipe_a = bind_pipe(&mut owner, client_a);
         let pipe_b = bind_pipe(&mut owner, client_b);
@@ -9947,7 +9983,9 @@ mod tests {
         assert!((owner.world().transform_of(actor_a).unwrap().position[0] - dest_x).abs() < 0.05);
         assert_eq!(owner.world().address_of(actor_b), Some(map1));
         assert!(owner.world().contains(shroom));
-        assert!(owner.world().contains(crab));
+        for &mob in &mixed_drops {
+            assert!(owner.world().contains(mob));
+        }
         assert!(owner.world().contains(npc));
 
         let mut restarted = GameplayOwner::new();

@@ -122,7 +122,9 @@ pub use collision::{
     recover_solid_penetration,
 };
 pub use command::{CommandClass, CommandDenial, validate_command_preamble};
-pub use contact::{CONTACT_EPSILON, MAX_RECOVERY_TRANSLATION, RECOVERY_PENETRATION_MIN};
+pub use contact::{
+    CONTACT_EPSILON, MAX_RECOVERY_TRANSLATION, RECOVERY_PENETRATION_MIN, touches_or_overlaps,
+};
 pub use debug_action::DebugAction;
 pub use dirty::DirtyFlags;
 pub use domain::{DomainRevs, ReplicationDirtyMask};

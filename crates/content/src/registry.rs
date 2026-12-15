@@ -10,7 +10,7 @@ use crate::equipment::{EquipmentDefinition, EquipmentPresentation};
 use crate::error::{ContentError, ValidationIssue};
 use crate::item::{ItemCategory, ItemDefinition, ItemPresentation};
 use crate::monster::{
-    MonsterDefinition, MonsterPresentationDefinition, validate_monster_definition,
+    MonsterBehavior, MonsterDefinition, MonsterPresentationDefinition, validate_monster_definition,
     validate_monster_presentation,
 };
 use crate::schema::{
@@ -18,7 +18,9 @@ use crate::schema::{
     portal_identity_error, resolve_portal_content_id,
 };
 use purgatory_common::{CONTENT_MAP_START, ContentId, ContentKind, MapId};
-use purgatory_simulation::AbilityDefinition;
+use purgatory_simulation::{
+    Aabb, AbilityDefinition, PLAYER_HALF_EXTENTS, touches_or_overlaps,
+};
 
 /// Validated authored definitions. Runtime systems query this, not JSON.
 #[derive(Clone, Debug, Default)]
@@ -769,6 +771,52 @@ impl ContentRegistry {
         }
     }
 
+    /// Detect damaging monsters that overlap a map's designated Safe Point spawn.
+    ///
+    /// Only `RestorePolicy::SafePoint` targets are treated as protected starting areas.
+    /// Checkpoint / non-reenterable policies and ordinary dangerous locations are not
+    /// universally forbidden — intentional hazardous spawn authoring stays allowed when
+    /// it is not bound to a Safe Point restore target.
+    fn safe_spawn_monster_overlap_issues(&self) -> Vec<ValidationIssue> {
+        let mut issues = Vec::new();
+        for (map_authored, map) in &self.maps {
+            let Some(RestorePolicy::SafePoint { point_id }) = &map.restore else {
+                continue;
+            };
+            let Some(spawn) = map.spawn_points.iter().find(|spawn| spawn.id == *point_id) else {
+                continue;
+            };
+            let player_aabb = Aabb::new(spawn.position, PLAYER_HALF_EXTENTS);
+            let Some(placements) = self.placements.get(map_authored) else {
+                continue;
+            };
+            for (index, placement) in placements.iter().enumerate() {
+                if placement.kind != PlacementKind::Monster {
+                    continue;
+                }
+                let Some(monster) = self.monsters.get(&placement.content_authored) else {
+                    continue;
+                };
+                if !monster_deals_contact_damage(monster) {
+                    continue;
+                }
+                let monster_aabb = monster_floor_aabb(monster, placement.position);
+                if !touches_or_overlaps(monster_aabb, player_aabb) {
+                    continue;
+                }
+                issues.push(ValidationIssue::new(
+                    map_authored,
+                    &placement.id,
+                    format!("placements[{index}].position"),
+                    format!(
+                        "damaging monster overlaps Safe Point spawn '{point_id}'"
+                    ),
+                ));
+            }
+        }
+        issues
+    }
+
     fn validate_refs(&self) -> Result<(), ContentError> {
         let mut issues = Vec::new();
         for (map_authored, placements) in &self.placements {
@@ -922,6 +970,7 @@ impl ContentRegistry {
                 issues.extend(error.issues);
             }
         }
+        issues.extend(self.safe_spawn_monster_overlap_issues());
         for dialogue in self.npc_dialogues.values() {
             for (beat_index, beat) in dialogue.beats.iter().enumerate() {
                 for (condition_index, condition) in beat.conditions.iter().enumerate() {
@@ -1005,6 +1054,22 @@ impl ContentRegistry {
 
 fn duplicate(id: &str, kind: &str) -> ContentError {
     ContentError::one(ValidationIssue::new(kind, id, "id", "duplicate ContentId"))
+}
+
+fn monster_deals_contact_damage(monster: &MonsterDefinition) -> bool {
+    matches!(monster.behavior, MonsterBehavior::ChaseContactWhenAttacked)
+}
+
+fn monster_floor_aabb(monster: &MonsterDefinition, floor_position: [f32; 2]) -> Aabb {
+    let origin = [
+        floor_position[0],
+        floor_position[1] + monster.collision_bounds.bottom,
+    ];
+    let center = [
+        origin[0] + monster.collision_bounds.center_offset()[0],
+        origin[1] + monster.collision_bounds.center_offset()[1],
+    ];
+    Aabb::new(center, monster.collision_bounds.half_extents())
 }
 
 fn item_equipment_issue(
@@ -1130,6 +1195,72 @@ mod tests {
                 .iter()
                 .any(|i| i.reason.contains("unresolved entity"))
         );
+    }
+
+    fn sample_contact_monster(authored: &str) -> MonsterDefinition {
+        MonsterDefinition {
+            content_id: ContentId::from_authored(authored).unwrap(),
+            authored_id: authored.into(),
+            debug_name: authored.into(),
+            health_max: 10.0,
+            collision_bounds: crate::monster::MonsterCollisionBounds {
+                left: 0.4,
+                right: 0.4,
+                bottom: 0.45,
+                top: 0.4,
+            },
+            movement_speed: 2.0,
+            behavior: MonsterBehavior::ChaseContactWhenAttacked,
+            home_leash_radius: 3.0,
+            drops: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn safe_point_spawn_rejects_overlapping_contact_monster() {
+        let mut reg = ContentRegistry::new();
+        reg.insert_map(sample_map(MAP1_AUTHORED)).unwrap();
+        reg.insert_monster(sample_contact_monster("monster.test.contact"))
+            .unwrap();
+        reg.insert_placements(
+            MAP1_AUTHORED.into(),
+            vec![Placement {
+                id: "placement.mob_overlap".into(),
+                kind: PlacementKind::Monster,
+                content_authored: "monster.test.contact".into(),
+                content_id: None,
+                position: [0.5, 0.0],
+                portal_link: None,
+            }],
+        )
+        .unwrap();
+        let err = reg.finish().expect_err("overlap");
+        assert!(
+            err.issues
+                .iter()
+                .any(|issue| issue.reason.contains("Safe Point spawn"))
+        );
+    }
+
+    #[test]
+    fn safe_point_spawn_allows_clear_contact_monster() {
+        let mut reg = ContentRegistry::new();
+        reg.insert_map(sample_map(MAP1_AUTHORED)).unwrap();
+        reg.insert_monster(sample_contact_monster("monster.test.contact.clear"))
+            .unwrap();
+        reg.insert_placements(
+            MAP1_AUTHORED.into(),
+            vec![Placement {
+                id: "placement.mob_clear".into(),
+                kind: PlacementKind::Monster,
+                content_authored: "monster.test.contact.clear".into(),
+                content_id: None,
+                position: [4.0, 0.0],
+                portal_link: None,
+            }],
+        )
+        .unwrap();
+        reg.finish().expect("clear of Safe Point");
     }
 
     #[test]
