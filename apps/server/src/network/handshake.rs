@@ -1274,6 +1274,27 @@ async fn serve_connection(live: LiveSession) {
                             Err(reason) => ServerControl::EnterCharacterRejected(reason),
                         };
                         if write_server_control(&mut send, &response).await.is_err() { break; }
+                        if matches!(response, ServerControl::Welcome(_))
+                            && write_server_control(
+                                &mut send,
+                                &ServerControl::ChannelDirectory(channel.directory_for_client()),
+                            )
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Ok(ClientControl::ListChannels(_)) => {
+                        if write_server_control(
+                            &mut send,
+                            &ServerControl::ChannelDirectory(channel.directory_for_client()),
+                        )
+                        .await
+                        .is_err()
+                        {
+                            break;
+                        }
                     }
                     Ok(ClientControl::ChangeChannel(req)) if channel.director.is_none() => {
                         println!(

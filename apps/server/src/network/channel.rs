@@ -25,9 +25,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use purgatory_protocol::{ChangeChannelRejection, ConnectionId, TransferTo, channel_id_valid};
+use purgatory_protocol::{
+    ChangeChannelRejection, ChannelDirectory, ChannelDirectoryAvailability, ChannelDirectoryRow,
+    ChannelDirectoryRowStatus, ConnectionId, TransferTo, channel_id_valid,
+};
 use purgatory_world_link::{
-    ChannelHeartbeat, DirectorClient, HEARTBEAT_INTERVAL, LinkError, TransferRequest,
+    ChannelHeartbeat, ChannelState, DirectorClient, HEARTBEAT_INTERVAL, LinkError, TransferRequest,
     transfer_error,
 };
 
@@ -44,6 +47,12 @@ const PENDING_POLL: Duration = Duration::from_millis(25);
 const DIRECTOR_TIMEOUT: Duration = Duration::from_secs(3);
 const DEFAULT_CAPACITY: u32 = 200;
 
+#[derive(Clone, Debug)]
+struct DirectorySnapshot {
+    availability: ChannelDirectoryAvailability,
+    channels: Vec<ChannelDirectoryRow>,
+}
+
 /// Channel identity and Director link of this process.
 #[derive(Debug)]
 pub(crate) struct ChannelRuntime {
@@ -59,6 +68,8 @@ pub(crate) struct ChannelRuntime {
     pub transfers_out: AtomicU64,
     pub transfers_lost: AtomicU64,
     pub transfers_in: AtomicU64,
+    /// Shared process-local directory for ListChannels / post-Welcome push.
+    directory: std::sync::RwLock<DirectorySnapshot>,
 }
 
 impl ChannelRuntime {
@@ -132,6 +143,16 @@ impl ChannelRuntime {
         };
         Ok(Self {
             id,
+            directory: std::sync::RwLock::new(DirectorySnapshot {
+                availability: ChannelDirectoryAvailability::Ok,
+                channels: vec![ChannelDirectoryRow {
+                    id,
+                    name: name.clone(),
+                    players: 0,
+                    capacity,
+                    status: ChannelDirectoryRowStatus::Up,
+                }],
+            }),
             name,
             public_addr,
             server_name,
@@ -162,6 +183,84 @@ impl ChannelRuntime {
             self.transfers_lost.load(Ordering::Relaxed),
             self.transfers_in.load(Ordering::Relaxed)
         )
+    }
+
+    /// Player-facing directory. Never includes addresses or credentials.
+    pub(crate) fn directory_for_client(&self) -> ChannelDirectory {
+        let snap = self
+            .directory
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone();
+        ChannelDirectory {
+            availability: snap.availability,
+            current_channel: self.id,
+            channels: snap.channels,
+        }
+    }
+
+    fn store_directory(
+        &self,
+        availability: ChannelDirectoryAvailability,
+        channels: Vec<ChannelDirectoryRow>,
+    ) {
+        if let Ok(mut guard) = self.directory.write() {
+            guard.availability = availability;
+            guard.channels = channels;
+        }
+    }
+
+    fn local_directory_row(&self, players: u32) -> ChannelDirectoryRow {
+        let status = if players >= self.capacity {
+            ChannelDirectoryRowStatus::Full
+        } else {
+            ChannelDirectoryRowStatus::Up
+        };
+        ChannelDirectoryRow {
+            id: self.id,
+            name: self.name.clone(),
+            players,
+            capacity: self.capacity,
+            status,
+        }
+    }
+
+    async fn refresh_directory(&self, director: &DirectorClient, local_players: u32) {
+        match director.channels().await {
+            Ok(list) => {
+                let mut channels = Vec::new();
+                for row in list.channels {
+                    if !channel_id_valid(row.id) {
+                        continue;
+                    }
+                    let status = match row.status {
+                        ChannelState::Up => ChannelDirectoryRowStatus::Up,
+                        ChannelState::Full => ChannelDirectoryRowStatus::Full,
+                        ChannelState::Down => ChannelDirectoryRowStatus::Down,
+                    };
+                    channels.push(ChannelDirectoryRow {
+                        id: row.id,
+                        name: row.name,
+                        players: row.players,
+                        capacity: row.capacity,
+                        status,
+                    });
+                    if channels.len() >= purgatory_protocol::MAX_CHANNEL_DIRECTORY_ROWS {
+                        break;
+                    }
+                }
+                if channels.is_empty() {
+                    channels.push(self.local_directory_row(local_players));
+                }
+                self.store_directory(ChannelDirectoryAvailability::Ok, channels);
+            }
+            Err(_) => {
+                self.store_directory(
+                    ChannelDirectoryAvailability::Unavailable,
+                    vec![self.local_directory_row(local_players)],
+                );
+            }
+        }
     }
 }
 
@@ -227,16 +326,28 @@ async fn heartbeat_loop(
                     "PURGATORY director heartbeat restored channel={}",
                     channel.id
                 );
+                channel.refresh_directory(&director, heartbeat.players).await;
             }
-            Ok(()) => {}
+            Ok(()) => {
+                channel.refresh_directory(&director, heartbeat.players).await;
+            }
             Err(err) if !failing => {
                 failing = true;
                 eprintln!(
                     "PURGATORY director heartbeat failed channel={}: {err}",
                     channel.id
                 );
+                channel.store_directory(
+                    ChannelDirectoryAvailability::Stale,
+                    vec![channel.local_directory_row(heartbeat.players)],
+                );
             }
-            Err(_) => {}
+            Err(_) => {
+                channel.store_directory(
+                    ChannelDirectoryAvailability::Stale,
+                    vec![channel.local_directory_row(heartbeat.players)],
+                );
+            }
         }
     }
 }
@@ -718,7 +829,10 @@ mod tests {
             .unwrap();
         assert_eq!(
             seen.lock().unwrap().as_slice(),
-            ["/v1/channels/heartbeat".to_string()]
+            [
+                "/v1/channels/heartbeat".to_string(),
+                "/v1/channels".to_string(),
+            ]
         );
     }
 

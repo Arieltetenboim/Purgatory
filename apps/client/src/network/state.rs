@@ -221,6 +221,11 @@ pub enum NetworkEvent {
         attempt_id: ConnectionAttemptId,
         reason: purgatory_protocol::ChangeChannelRejection,
     },
+    /// Authoritative channel directory (protocol v39).
+    ChannelDirectory {
+        attempt_id: ConnectionAttemptId,
+        directory: purgatory_protocol::ChannelDirectory,
+    },
 }
 
 impl NetworkEvent {
@@ -248,7 +253,8 @@ impl NetworkEvent {
             | Self::AbilityGrants { attempt_id, .. }
             | Self::ChannelTransferStarted { attempt_id, .. }
             | Self::ChannelChanged { attempt_id, .. }
-            | Self::ChannelChangeRejected { attempt_id, .. } => attempt_id,
+            | Self::ChannelChangeRejected { attempt_id, .. }
+            | Self::ChannelDirectory { attempt_id, .. } => attempt_id,
         }
     }
 
@@ -296,6 +302,8 @@ pub struct NetworkView {
     pub channel: Option<u32>,
     /// Set while the runtime reconnects to another channel.
     pub transferring_to: Option<u32>,
+    /// Latest authoritative directory from the current session.
+    pub channel_directory: Option<purgatory_protocol::ChannelDirectory>,
     next_attempt: u64,
 }
 
@@ -326,6 +334,7 @@ impl NetworkView {
             ability_grants: Vec::new(),
             channel: None,
             transferring_to: None,
+            channel_directory: None,
             next_attempt: 0,
         }
     }
@@ -431,6 +440,7 @@ impl NetworkView {
         self.ability_grants.clear();
         self.channel = None;
         self.transferring_to = None;
+        self.channel_directory = None;
     }
 
     pub fn apply_trusted(&mut self, event: NetworkEvent) {
@@ -624,6 +634,15 @@ impl NetworkView {
             }
             NetworkEvent::ChannelChangeRejected { .. } => {
                 self.messages_rx = self.messages_rx.saturating_add(1);
+            }
+            NetworkEvent::ChannelDirectory { directory, .. } => {
+                self.messages_rx = self.messages_rx.saturating_add(1);
+                self.channel_directory = Some(directory.clone());
+                // Establish membership after admission without opening Settings.
+                // Never overwrite a newer successful transfer with a stale list.
+                if self.transferring_to.is_none() && directory.current_channel != 0 {
+                    self.channel = Some(directory.current_channel);
+                }
             }
         }
     }

@@ -701,7 +701,7 @@ fn v3_golden_vectors_remain_frozen() {
 
 #[test]
 fn current_protocol_version_is_38() {
-    assert_eq!(PROTOCOL_VERSION, 38);
+    assert_eq!(PROTOCOL_VERSION, 39);
 }
 
 /// v36 `Hello` with a session token: kind `1`, `u16` LE length, token bytes.

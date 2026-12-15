@@ -8,9 +8,11 @@ use crate::ability::{
     AbilityCommandReject, MAX_GRANTED_ABILITIES, ServerAbility, ServerAbilityGrants,
 };
 use crate::channel::{
-    ChangeChannel, ChangeChannelRejection, TAG_CHANGE_CHANNEL, TAG_CHANGE_CHANNEL_REJECTED,
-    TAG_TRANSFER_TO, TransferTo, decode_change_channel, decode_rejection, decode_transfer_to,
-    encode_change_channel, encode_transfer_to,
+    ChangeChannel, ChangeChannelRejection, ChannelDirectory, ListChannels, TAG_CHANGE_CHANNEL,
+    TAG_CHANGE_CHANNEL_REJECTED, TAG_CHANNEL_DIRECTORY, TAG_LIST_CHANNELS, TAG_TRANSFER_TO,
+    TransferTo, decode_change_channel, decode_channel_directory, decode_list_channels,
+    decode_rejection, decode_transfer_to, encode_change_channel, encode_channel_directory,
+    encode_list_channels, encode_transfer_to,
 };
 use crate::character::*;
 use crate::dialogue::{
@@ -391,6 +393,8 @@ pub enum ClientControl {
     Respawn,
     /// Request a move to another channel (protocol v37).
     ChangeChannel(ChangeChannel),
+    /// Request the current channel directory (protocol v39).
+    ListChannels(ListChannels),
 }
 
 /// Server → client reliable control.
@@ -419,6 +423,8 @@ pub enum ServerControl {
     TransferTo(TransferTo),
     /// The channel change was refused; the player stays (protocol v37).
     ChangeChannelRejected(ChangeChannelRejection),
+    /// Authoritative channel directory for Settings (protocol v39).
+    ChannelDirectory(ChannelDirectory),
 }
 
 /// Server datagram (pong only in Phase 5.0).
@@ -642,6 +648,7 @@ pub fn encode_client_control(msg: &ClientControl) -> Result<Vec<u8>, CodecError>
             Ok(out)
         }
         ClientControl::ChangeChannel(request) => encode_change_channel(*request),
+        ClientControl::ListChannels(_) => encode_list_channels(),
     }
 }
 
@@ -901,6 +908,7 @@ pub fn decode_client_control(bytes: &[u8]) -> Result<ClientControl, CodecError> 
             }))
         }
         TAG_CHANGE_CHANNEL => Ok(ClientControl::ChangeChannel(decode_change_channel(rest)?)),
+        TAG_LIST_CHANNELS => Ok(ClientControl::ListChannels(decode_list_channels(rest)?)),
         other => Err(CodecError::UnknownDiscriminant(other)),
     }
 }
@@ -971,6 +979,7 @@ pub fn encode_server_control(msg: &ServerControl) -> Result<Vec<u8>, CodecError>
         ServerControl::ChangeChannelRejected(reason) => {
             Ok(vec![TAG_CHANGE_CHANNEL_REJECTED, *reason as u8])
         }
+        ServerControl::ChannelDirectory(directory) => encode_channel_directory(directory),
     }
 }
 
@@ -1066,6 +1075,9 @@ pub fn decode_server_control(bytes: &[u8]) -> Result<ServerControl, CodecError> 
         }
         TAG_INVENTORY_SNAPSHOT => Ok(ServerControl::Inventory(decode_server_inventory(rest)?)),
         TAG_TRANSFER_TO => Ok(ServerControl::TransferTo(decode_transfer_to(rest)?)),
+        TAG_CHANNEL_DIRECTORY => Ok(ServerControl::ChannelDirectory(decode_channel_directory(
+            rest,
+        )?)),
         TAG_CHANGE_CHANNEL_REJECTED => Ok(ServerControl::ChangeChannelRejected(decode_rejection(
             rest,
         )?)),

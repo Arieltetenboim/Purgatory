@@ -97,6 +97,7 @@ enum ClientGameplayMsg {
     DialogueChoose(purgatory_protocol::DialogueChoose),
     PortalActivate(purgatory_protocol::WireEntityId),
     ChangeChannel(u32),
+    ListChannels,
     DevSetChannel(u32),
     DevSetSpeed(Option<u16>),
     DevSetJump(Option<u16>),
@@ -283,6 +284,17 @@ impl EventSink {
                     self.trace(&format!(
                         "attempt={attempt_id} ChannelChangeRejected {}",
                         reason.as_str()
+                    ));
+                }
+                NetworkEvent::ChannelDirectory {
+                    attempt_id,
+                    directory,
+                } => {
+                    self.trace(&format!(
+                        "attempt={attempt_id} ChannelDirectory availability={:?} current={} rows={}",
+                        directory.availability,
+                        directory.current_channel,
+                        directory.channels.len()
                     ));
                 }
             }
@@ -531,6 +543,10 @@ impl NetworkHandle {
 
     pub fn try_send_change_channel(&self, channel: u32) -> bool {
         try_enqueue_gameplay(&self.input, ClientGameplayMsg::ChangeChannel(channel))
+    }
+
+    pub fn request_list_channels(&self) -> bool {
+        try_enqueue_gameplay(&self.input, ClientGameplayMsg::ListChannels)
     }
 
     pub fn try_send_dev_set_channel(&self, channel: u32) -> bool {
@@ -1245,7 +1261,8 @@ async fn handshake_and_live(
         Ok(ServerControl::EnterCharacterRejected(_))
         | Ok(ServerControl::CreateCharacterResult(_))
         | Ok(ServerControl::TransferTo(_))
-        | Ok(ServerControl::ChangeChannelRejected(_)) => {
+        | Ok(ServerControl::ChangeChannelRejected(_))
+        | Ok(ServerControl::ChannelDirectory(_)) => {
             return Err(NetworkEvent::Disconnected {
                 attempt_id,
                 kind: NetworkFailureKind::UnexpectedMessage,
@@ -1385,6 +1402,9 @@ fn controls_for_msg(msg: ClientGameplayMsg) -> (ClientControl, Option<ClientCont
         }
         ClientGameplayMsg::ChangeChannel(channel) => {
             ClientControl::ChangeChannel(purgatory_protocol::ChangeChannel { channel })
+        }
+        ClientGameplayMsg::ListChannels => {
+            ClientControl::ListChannels(purgatory_protocol::ListChannels)
         }
         ClientGameplayMsg::DevSetChannel(channel) => {
             ClientControl::DevSetChannel(purgatory_protocol::DevSetChannel { channel })
@@ -1689,12 +1709,24 @@ async fn live_loop(
                     Ok(ServerControl::ChangeChannelRejected(reason)) if gameplay_ready => {
                         events.emit(NetworkEvent::ChannelChangeRejected { attempt_id, reason }, control).await;
                     }
+                    Ok(ServerControl::ChannelDirectory(directory)) if gameplay_ready => {
+                        events
+                            .emit(
+                                NetworkEvent::ChannelDirectory {
+                                    attempt_id,
+                                    directory,
+                                },
+                                control,
+                            )
+                            .await;
+                    }
                     Ok(ServerControl::EnterCharacterRejected(reason)) if entering && !gameplay_ready => {
                         entering = false;
                         events.emit(NetworkEvent::CharacterEnterRejected { attempt_id, reason }, control).await;
                     }
                     Ok(ServerControl::EnterCharacterRejected(_)) | Ok(ServerControl::FrontendSessionReady(_)) | Ok(ServerControl::Welcome(_))
-                    | Ok(ServerControl::TransferTo(_)) | Ok(ServerControl::ChangeChannelRejected(_)) => {
+                    | Ok(ServerControl::TransferTo(_)) | Ok(ServerControl::ChangeChannelRejected(_))
+                    | Ok(ServerControl::ChannelDirectory(_)) => {
                         return Err(NetworkEvent::Disconnected {
                             attempt_id,
                             kind: NetworkFailureKind::UnexpectedMessage,

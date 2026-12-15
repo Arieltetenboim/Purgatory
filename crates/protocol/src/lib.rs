@@ -43,8 +43,9 @@ mod snapshot;
 mod version;
 
 pub use channel::{
-    ChangeChannel, ChangeChannelRejection, MAX_CHANNEL_ID, MAX_TRANSFER_TICKET_BYTES, TransferTo,
-    channel_id_valid,
+    ChangeChannel, ChangeChannelRejection, ChannelDirectory, ChannelDirectoryAvailability,
+    ChannelDirectoryRow, ChannelDirectoryRowStatus, ListChannels, MAX_CHANNEL_DIRECTORY_ROWS,
+    MAX_CHANNEL_ID, MAX_TRANSFER_TICKET_BYTES, TransferTo, channel_id_valid,
 };
 pub use character::{
     CharacterCreateRejection, CharacterEnterRejection, CharacterSummary, CreateCharacterResult,
@@ -138,7 +139,7 @@ mod tests {
 
     #[test]
     fn protocol_version_is_defined() {
-        assert_eq!(PROTOCOL_VERSION, 38);
+        assert_eq!(PROTOCOL_VERSION, 39);
     }
 
     #[test]

@@ -63,7 +63,9 @@
 /// reason `TransferFailed` (10).
 /// Protocol v38 adds requested channel to EnterCharacter. Tags 50/51/52
 /// remain request, transfer ticket and refusal respectively.
-pub const PROTOCOL_VERSION: u32 = 38;
+/// Protocol v39 adds channel directory discovery: client `ListChannels`
+/// (tag 53) and server `ChannelDirectory` (tag 54).
+pub const PROTOCOL_VERSION: u32 = 39;
 
 /// `Hello` includes `dev_login` from this version onward. Older goldens omit it.
 pub const HELLO_DEV_LOGIN_SINCE: u32 = 10;

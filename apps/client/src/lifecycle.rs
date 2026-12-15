@@ -227,6 +227,14 @@ impl ClientLifecycle {
             NetworkEvent::ChannelChangeRejected { reason, .. } => {
                 self.emit_log(&format!("ChannelChangeRejected {}", reason.as_str()));
             }
+            NetworkEvent::ChannelDirectory { directory, .. } => {
+                self.emit_log(&format!(
+                    "ChannelDirectory availability={:?} current={} rows={}",
+                    directory.availability,
+                    directory.current_channel,
+                    directory.channels.len()
+                ));
+            }
         }
     }
 
@@ -276,7 +284,8 @@ impl ClientLifecycle {
             | NetworkEvent::AbilityGrants { .. }
             | NetworkEvent::ChannelTransferStarted { .. }
             | NetworkEvent::ChannelChanged { .. }
-            | NetworkEvent::ChannelChangeRejected { .. } => {
+            | NetworkEvent::ChannelChangeRejected { .. }
+            | NetworkEvent::ChannelDirectory { .. } => {
                 matches!(state, ConnectionState::Connected)
             }
         }
