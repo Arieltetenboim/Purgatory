@@ -98,6 +98,53 @@ Two tickets, one signing envelope (`pgt1`, Ed25519, ADR-0079 / ADR-0083). Differ
 
 The Lobby never takes a character lease in order to transfer it.
 
+### L4 sequence (design only, not implemented)
+
+The Lobby does not mint the ticket and does not hold the Director signing key or the Director service token. The destination channel is the verifier. Gameplay authority stays on that channel. This sequence is the initial-admission design. It is not a transfer.
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant Lobby
+    participant Director
+    participant Channel
+    Client->>Lobby: Enter World (session, generation, character, intent channel)
+    Lobby->>Lobby: Live session, generation, auth expiry, ownership
+    Lobby->>Director: Admission request (no service token, no lease)
+    Director->>Director: No live holder, destination generation, capacity
+    Director-->>Client: admission_ticket (via Lobby or direct body)
+    Client->>Channel: Gameplay connect + admission_ticket
+    Channel->>Channel: Verify signature, destination, generation, expiry, unused jti
+    Channel->>Channel: Short reservation, then lease compare-and-set
+    Channel-->>Client: Welcome
+    Client->>Lobby: Retire the Lobby connection
+```
+
+Ownership is the account's character, checked before a ticket exists. Destination binding is the channel id, registered address, and channel generation inside the ticket. A ticket for channel A is refused by channel B. Replay protection is one `jti` consumed by the destination when the lease commits, not when the ticket is parsed. Expiry is inside the ticket. A capacity race after the ticket is signed is resolved at the channel: the reservation is temporary, and a failed compare-and-set admits nobody. The Lobby does not reserve a gameplay slot.
+
+Lost Welcome: the client retries the same ticket until it expires. If the channel already committed, it returns the existing admission for that `jti` and does not create a second lease. Unknown outcome (timeout with no Welcome and no refusal) is the same retry. It is not a new ticket and not a second gameplay connection. After Welcome, the Lobby connection closes. A Lobby restart drops in-memory sessions and does not drop a channel lease. A channel restart invalidates tickets bound to the old generation; a committed lease follows the existing channel recovery, not a Lobby rollback.
+
+Bounded overlap: the client may hold the Lobby HTTP session and one gameplay connection only while Welcome is outstanding. After Welcome, one gameplay connection remains. Return to character selection is an explicit leave of the channel lease, then a new Lobby session if the old one expired. It is not a second world socket.
+
+### L4 failure matrix
+
+| Case | Result | What is not done |
+|---|---|---|
+| Stale Lobby generation | Refusal, newer session kept | No ticket |
+| Auth expired | Session refused | No ticket |
+| Character not owned | Refusal | No ticket, no population change |
+| Director cannot mint | Lobby session stays, directory unchanged | No lease |
+| Ticket expired or replayed | Channel refuses | No second lease |
+| Wrong channel or old generation | Channel refuses | Client stays in the Lobby |
+| Capacity lost before commit | Reservation expires, no lease | Population unchanged |
+| Welcome lost after commit | Same `jti` returns the existing admission | No duplicate character |
+| Timeout, outcome unknown | Retry the same ticket until expiry | No new ticket, no second socket |
+| Lobby process restarts | In-memory sessions gone | Channel leases unchanged |
+| Channel process restarts | Old-generation tickets die | Committed lease uses channel recovery |
+| Player returns to character selection | Channel lease released by the channel | Lobby does not keep gameplay authority |
+
+Owner decision still open: which existing verifier lets the Director mint an admission ticket without giving the Lobby the Director service token or signing key. The Lobby's public directory read is not that verifier. Transfer tickets stay `channel_ticket` and are not reused for this path.
+
 ### Rollback
 
 | When | What is true | Recovery |
@@ -147,11 +194,13 @@ L2 routes on that contract: `POST /v1/sessions` (development login or an existin
 | L1 | `purgatory-lobby` process, health, Hub supervision | Yes |
 | L2 | Frontend session and directory, no lease and no roster | Yes |
 | S5 | Shared official character presentation | Yes |
-| L3 | Character roster and creation move to the Lobby | No |
+| L3 | Character roster and creation move to the Lobby | Blocked: see below |
 | L4 | Admission tickets | No |
 | L5 | Client cutover to Lobby-then-channel | No |
 | L6 | Remove the channel-hosted frontend | No |
 | L7 | Final acceptance | No |
+
+L3 stays blocked on the crate boundary in `docs/ARCHITECTURE.md`: `purgatory-lobby` may depend on `purgatory-common`, `purgatory-auth-token`, and `purgatory-world-link`, and must not depend on `purgatory-persistence`. Roster and creation already live on `PersistenceService` (`roster`, `create_character`, ownership, slot limits). Reusing them from the Lobby is a new dependency the architecture forbids. No second SQL model was added. Account isolation, name collision, appearance, and the additive client path are not implemented until that boundary is explicitly changed. The client preview can store a per-slot `EquipmentView`, and it does not copy the local gameplay player's equipment onto another slot. Appearance identifiers are not returned by the Lobby.
 
 ## Horizontal scale
 
