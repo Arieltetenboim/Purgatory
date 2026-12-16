@@ -3745,3 +3745,18 @@ fn roster_cards_follow_committed_equipment_and_not_another_account() {
         assert!(service.roster_cards(&alice).unwrap()[0].equipped.is_empty());
     });
 }
+
+/// Leaves schema `p12a_lobby` in place for a Lobby process on the same isolated
+/// database. It does not drop the schema and refuses a reserved database name.
+#[test]
+#[ignore = "bootstraps disposable schema p12a_lobby on PURGATORY_TEST_DATABASE_URL and leaves it"]
+fn prepare_isolated_lobby_schema() {
+    let url = std::env::var("PURGATORY_TEST_DATABASE_URL").expect("test database url");
+    let settings =
+        PostgresSettings::for_tests(url, "p12a_lobby".to_string()).expect("disposable schema");
+    PersistenceService::bootstrap_postgresql(&settings).expect("bootstrap");
+    let mut service = PersistenceService::open_postgresql(&settings).expect("open");
+    let login = DevLogin::parse("dev.l3").expect("login");
+    service.provision_dev_user(&login).expect("provision");
+    assert!(service.user_registered(&login).expect("registered"));
+}

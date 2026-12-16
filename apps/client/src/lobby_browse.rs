@@ -54,8 +54,19 @@ pub(crate) enum LobbyError {
     InvalidName,
     RosterInvalid,
     OutcomeUnknown,
+    WorkerClosed,
     Unreachable,
     Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CreateFollowup {
+    /// The server rejected the name or the roster. Do not read or retry.
+    Reject,
+    /// The insert outcome is unknown. One roster read is allowed.
+    ReadOnce,
+    /// Stop and wait for an explicit retry.
+    Stop,
 }
 
 impl LobbyError {
@@ -74,8 +85,9 @@ impl LobbyError {
                 "The Lobby roster could not be read. This is not an empty account."
             }
             Self::OutcomeUnknown => {
-                "Character creation did not confirm. The roster will be read again."
+                "Character creation did not confirm. The roster will be checked once."
             }
+            Self::WorkerClosed => "The character service stopped. Reopen the Lobby.",
             Self::Unreachable => {
                 "The Lobby is not reachable. Start it from the Hub before Lobby select."
             }
@@ -87,16 +99,18 @@ impl LobbyError {
         matches!(self, Self::SessionExpired | Self::StaleSession)
     }
 
-    /// A create may already be committed. Read the roster before retrying.
-    pub(crate) fn reconciles(self) -> bool {
-        matches!(
+    /// Confirmed rejections stay rejections. Only an unknown insert gets one read.
+    pub(crate) fn follow_create(self, already_reading: bool) -> CreateFollowup {
+        if matches!(
             self,
-            Self::StorageUnavailable
-                | Self::NameTaken
-                | Self::RosterFull
-                | Self::RosterInvalid
-                | Self::OutcomeUnknown
-        )
+            Self::NameTaken | Self::RosterFull | Self::InvalidName | Self::Unregistered
+        ) {
+            return CreateFollowup::Reject;
+        }
+        if self == Self::OutcomeUnknown && !already_reading {
+            return CreateFollowup::ReadOnce;
+        }
+        CreateFollowup::Stop
     }
 
     pub(crate) fn create_rejection(self) -> purgatory_protocol::CharacterCreateRejection {
@@ -118,6 +132,11 @@ pub(crate) enum LobbyEvent {
     Roster {
         channel: Option<u32>,
         cards: Vec<LobbyCard>,
+        from_create: bool,
+    },
+    /// The insert committed and the following roster read failed.
+    Committed {
+        character_id: u64,
     },
     Failed {
         error: LobbyError,
@@ -143,6 +162,9 @@ pub(crate) struct LobbyBrowse {
     epoch: u64,
     directory_id: u64,
     roster_id: u64,
+    create_id: u64,
+    known_ids: Vec<u64>,
+    ids_before_create: Vec<u64>,
     session: Option<OpenSession>,
     reconcile: Option<LobbyError>,
     pub(crate) notice: String,
@@ -172,6 +194,9 @@ impl LobbyBrowse {
             epoch: 0,
             directory_id: 0,
             roster_id: 0,
+            create_id: 0,
+            known_ids: Vec::new(),
+            ids_before_create: Vec::new(),
             session: None,
             reconcile: None,
             notice: "Lobby character select. Development login. Enter World waits for admission."
@@ -186,6 +211,7 @@ impl LobbyBrowse {
         let epoch = self.bump_epoch();
         let id = self.bump_directory();
         self.roster_id = self.roster_id.saturating_add(1);
+        self.create_id = self.create_id.saturating_add(1);
         self.send(Job::OpenDev { epoch, id, login });
     }
 
@@ -212,14 +238,34 @@ impl LobbyBrowse {
         if self.session.is_none() {
             return;
         }
+        self.ids_before_create = self.known_ids.clone();
         let epoch = self.epoch;
-        let id = self.bump_roster();
+        let id = self.bump_create();
         self.send(Job::Create {
             epoch,
             id,
             channel,
             name,
         });
+    }
+
+    pub(crate) fn note_roster_ids(&mut self, ids: &[u64]) {
+        self.known_ids.clear();
+        self.known_ids.extend_from_slice(ids);
+    }
+
+    pub(crate) fn ids_before_create(&self) -> &[u64] {
+        &self.ids_before_create
+    }
+
+    /// Drop an in-flight create reply. The server is not asked to undo a commit.
+    pub(crate) fn abandon_create(&mut self) {
+        self.reconcile = None;
+        self.create_id = self.create_id.saturating_add(1);
+    }
+
+    pub(crate) fn reconciling(&self) -> bool {
+        self.reconcile.is_some()
     }
 
     pub(crate) fn arm_reconcile(&mut self, error: LobbyError) {
@@ -244,6 +290,7 @@ impl LobbyBrowse {
         self.reconcile = None;
         let epoch = self.bump_epoch();
         let id = self.bump_roster();
+        self.create_id = self.create_id.saturating_add(1);
         self.send(Job::Close { epoch, id });
     }
 
@@ -258,6 +305,7 @@ impl LobbyBrowse {
             self.epoch,
             self.directory_id,
             self.roster_id,
+            self.create_id,
             reply.epoch,
             reply.lane,
             reply.id,
@@ -282,6 +330,11 @@ impl LobbyBrowse {
         self.roster_id
     }
 
+    fn bump_create(&mut self) -> u64 {
+        self.create_id = self.create_id.saturating_add(1);
+        self.create_id
+    }
+
     fn send(&mut self, job: Job) {
         if self.jobs.send(job).is_err() {
             self.notice = "The Lobby browser stopped.".into();
@@ -302,11 +355,13 @@ fn parse_loopback(url: &str) -> Option<(String, u16)> {
 const LANE_SESSION: u8 = 0;
 const LANE_DIRECTORY: u8 = 1;
 const LANE_ROSTER: u8 = 2;
+const LANE_CREATE: u8 = 3;
 
 fn reply_is_current(
     epoch: u64,
     directory_id: u64,
     roster_id: u64,
+    create_id: u64,
     reply_epoch: u64,
     lane: u8,
     id: u64,
@@ -317,6 +372,7 @@ fn reply_is_current(
     match lane {
         LANE_DIRECTORY => id == directory_id,
         LANE_ROSTER => id == roster_id,
+        LANE_CREATE => id == create_id,
         _ => true,
     }
 }
@@ -452,17 +508,37 @@ fn roster_job(
     {
         return failed(epoch, LANE_ROSTER, id, error);
     }
-    let result = if let Some(name) = create {
-        post_create(host, port, session, &name)
-    } else {
-        get_roster(host, port, session)
-    };
-    match result {
+    if let Some(name) = create {
+        return match post_create(host, port, session, &name) {
+            CreateBody::Roster(cards) => Reply {
+                epoch,
+                lane: LANE_CREATE,
+                id,
+                event: LobbyEvent::Roster {
+                    channel,
+                    cards,
+                    from_create: true,
+                },
+            },
+            CreateBody::Committed { character_id } => Reply {
+                epoch,
+                lane: LANE_CREATE,
+                id,
+                event: LobbyEvent::Committed { character_id },
+            },
+            CreateBody::Failed(error) => failed(epoch, LANE_CREATE, id, error),
+        };
+    }
+    match get_roster(host, port, session) {
         Ok(cards) => Reply {
             epoch,
             lane: LANE_ROSTER,
             id,
-            event: LobbyEvent::Roster { channel, cards },
+            event: LobbyEvent::Roster {
+                channel,
+                cards,
+                from_create: false,
+            },
         },
         Err(error) => failed(epoch, LANE_ROSTER, id, error),
     }
@@ -579,26 +655,40 @@ fn get_roster(host: &str, port: u16, session: &OpenSession) -> Result<Vec<LobbyC
     parse_roster(status, &text)
 }
 
-fn post_create(
-    host: &str,
-    port: u16,
-    session: &OpenSession,
-    name: &str,
-) -> Result<Vec<LobbyCard>, LobbyError> {
+#[derive(Debug)]
+enum CreateBody {
+    Roster(Vec<LobbyCard>),
+    Committed { character_id: u64 },
+    Failed(LobbyError),
+}
+
+fn post_create(host: &str, port: u16, session: &OpenSession, name: &str) -> CreateBody {
     let body = serde_json::json!({
         "generation": session.generation,
         "name": name,
     })
     .to_string();
-    let (status, text) = http(
+    let Ok((status, text)) = http(
         host,
         port,
         "POST",
         &format!("/v1/sessions/{}/characters", session.id),
         Some(&body),
-    )
-    .map_err(|_| LobbyError::Unreachable)?;
-    parse_roster(status, &text)
+    ) else {
+        return CreateBody::Failed(LobbyError::Unreachable);
+    };
+    parse_create(status, &text)
+}
+
+fn parse_create(status: u16, text: &str) -> CreateBody {
+    let json = serde_json::from_str::<serde_json::Value>(text).unwrap_or_default();
+    if let Some(character_id) = json["committed_character_id"].as_u64().filter(|id| *id > 0) {
+        return CreateBody::Committed { character_id };
+    }
+    match parse_roster(status, text) {
+        Ok(cards) => CreateBody::Roster(cards),
+        Err(error) => CreateBody::Failed(error),
+    }
 }
 
 fn parse_roster(status: u16, text: &str) -> Result<Vec<LobbyCard>, LobbyError> {
@@ -675,7 +765,8 @@ fn parse_roster(status: u16, text: &str) -> Result<Vec<LobbyCard>, LobbyError> {
 
 fn error_code(json: &serde_json::Value) -> LobbyError {
     match json["error"].as_str() {
-        Some("storage_unavailable") => LobbyError::StorageUnavailable,
+        Some("storage_unavailable") | Some("storage_busy") => LobbyError::StorageUnavailable,
+        Some("worker_closed") => LobbyError::WorkerClosed,
         Some("session_expired") => LobbyError::SessionExpired,
         Some("stale_session") => LobbyError::StaleSession,
         Some("unregistered") => LobbyError::Unregistered,
@@ -728,10 +819,79 @@ mod tests {
 
     #[test]
     fn a_directory_refresh_does_not_retire_a_roster_reply() {
-        assert!(reply_is_current(1, 4, 2, 1, LANE_ROSTER, 2));
-        assert!(!reply_is_current(1, 4, 3, 1, LANE_DIRECTORY, 3));
-        assert!(reply_is_current(1, 4, 3, 1, LANE_DIRECTORY, 4));
-        assert!(!reply_is_current(2, 4, 2, 1, LANE_ROSTER, 2));
+        assert!(reply_is_current(1, 4, 2, 7, 1, LANE_ROSTER, 2));
+        assert!(!reply_is_current(1, 4, 3, 7, 1, LANE_DIRECTORY, 3));
+        assert!(reply_is_current(1, 4, 3, 7, 1, LANE_DIRECTORY, 4));
+        assert!(!reply_is_current(2, 4, 2, 7, 1, LANE_ROSTER, 2));
+        assert!(reply_is_current(1, 9, 3, 2, 1, LANE_CREATE, 2));
+        assert!(!reply_is_current(1, 9, 3, 4, 1, LANE_CREATE, 2));
+    }
+
+    #[test]
+    fn create_followup_does_not_retry_a_confirmed_rejection() {
+        assert_eq!(
+            LobbyError::NameTaken.follow_create(false),
+            CreateFollowup::Reject
+        );
+        assert_eq!(
+            LobbyError::RosterFull.follow_create(false),
+            CreateFollowup::Reject
+        );
+        assert_eq!(
+            LobbyError::InvalidName.follow_create(false),
+            CreateFollowup::Reject
+        );
+        assert_eq!(
+            LobbyError::Unregistered.follow_create(false),
+            CreateFollowup::Reject
+        );
+        assert_eq!(
+            LobbyError::OutcomeUnknown.follow_create(false),
+            CreateFollowup::ReadOnce
+        );
+        assert_eq!(
+            LobbyError::OutcomeUnknown.follow_create(true),
+            CreateFollowup::Stop
+        );
+        assert_eq!(
+            LobbyError::StorageUnavailable.follow_create(false),
+            CreateFollowup::Stop
+        );
+        assert_eq!(
+            LobbyError::RosterInvalid.follow_create(true),
+            CreateFollowup::Stop
+        );
+        assert_eq!(
+            LobbyError::WorkerClosed.follow_create(false),
+            CreateFollowup::Stop
+        );
+    }
+
+    #[test]
+    fn a_committed_create_keeps_its_id_when_the_roster_read_fails() {
+        match parse_create(
+            200,
+            r#"{"lobby_api":2,"committed_character_id":44,"error":"roster_refresh_failed"}"#,
+        ) {
+            CreateBody::Committed { character_id } => assert_eq!(character_id, 44),
+            other => panic!("expected the committed id, got {other:?}"),
+        }
+        assert!(matches!(
+            parse_create(503, r#"{"error":"outcome_unknown"}"#),
+            CreateBody::Failed(LobbyError::OutcomeUnknown)
+        ));
+        assert!(matches!(
+            parse_create(409, r#"{"error":"name_taken"}"#),
+            CreateBody::Failed(LobbyError::NameTaken)
+        ));
+        assert!(matches!(
+            parse_create(409, r#"{"error":"roster_full"}"#),
+            CreateBody::Failed(LobbyError::RosterFull)
+        ));
+        assert!(matches!(
+            parse_create(503, r#"{"error":"storage_unavailable"}"#),
+            CreateBody::Failed(LobbyError::StorageUnavailable)
+        ));
     }
 
     #[test]

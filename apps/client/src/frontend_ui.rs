@@ -970,20 +970,108 @@ impl FrontendFrame {
                 let corners = quad
                     .world_corners()
                     .map(|point| fit.place(viewport, slot, creating, point));
-                // Clip to the card. A quad whose bounds miss the card is omitted.
-                // Overlap still paints; the body scale does not shrink to contain it.
-                if !quad_hits_card(corners, card) {
-                    continue;
+                for (corners, uvs) in clip_quad(corners, quad.uvs(), card) {
+                    self.preview_quads.push(UiTexturedQuad {
+                        corners,
+                        uvs,
+                        texture,
+                        tint: quad.color,
+                    });
                 }
-                self.preview_quads.push(UiTexturedQuad {
-                    corners,
-                    uvs: quad.uvs(),
-                    texture,
-                    tint: quad.color,
-                });
             }
         }
     }
+}
+
+type ClipVert = ([f32; 2], [f32; 2]);
+type ClipQuad = ([[f32; 2]; 4], [[f32; 2]; 4]);
+
+fn clip_quad(corners: [[f32; 2]; 4], uvs: [[f32; 2]; 4], card: ScreenRect) -> Vec<ClipQuad> {
+    if corners.iter().all(|point| card.contains(*point)) {
+        return vec![(corners, uvs)];
+    }
+    if !quad_hits_card(corners, card) {
+        return Vec::new();
+    }
+    let mut poly: Vec<ClipVert> = corners.into_iter().zip(uvs).collect();
+    let planes = [
+        (0usize, card.min[0], true),
+        (0, card.max[0], false),
+        (1, card.min[1], true),
+        (1, card.max[1], false),
+    ];
+    for (axis, edge, keep_greater) in planes {
+        if poly.is_empty() {
+            break;
+        }
+        let mut next = Vec::with_capacity(poly.len() + 1);
+        let count = poly.len();
+        for index in 0..count {
+            let current = poly[index];
+            let previous = poly[(index + count - 1) % count];
+            let current_inside = inside_plane(current.0, axis, edge, keep_greater);
+            let previous_inside = inside_plane(previous.0, axis, edge, keep_greater);
+            if current_inside {
+                if !previous_inside {
+                    next.push(cross_plane(previous, current, axis, edge));
+                }
+                next.push(current);
+            } else if previous_inside {
+                next.push(cross_plane(previous, current, axis, edge));
+            }
+        }
+        poly = next;
+    }
+    fan_quads(poly)
+}
+
+fn inside_plane(point: [f32; 2], axis: usize, edge: f32, keep_greater: bool) -> bool {
+    if keep_greater {
+        point[axis] >= edge
+    } else {
+        point[axis] <= edge
+    }
+}
+
+fn cross_plane(start: ClipVert, end: ClipVert, axis: usize, edge: f32) -> ClipVert {
+    let span = end.0[axis] - start.0[axis];
+    let t = if span.abs() <= f32::EPSILON {
+        0.0
+    } else {
+        ((edge - start.0[axis]) / span).clamp(0.0, 1.0)
+    };
+    (
+        [
+            start.0[0] + (end.0[0] - start.0[0]) * t,
+            start.0[1] + (end.0[1] - start.0[1]) * t,
+        ],
+        [
+            start.1[0] + (end.1[0] - start.1[0]) * t,
+            start.1[1] + (end.1[1] - start.1[1]) * t,
+        ],
+    )
+}
+
+fn fan_quads(poly: Vec<ClipVert>) -> Vec<ClipQuad> {
+    if poly.len() < 3 {
+        return Vec::new();
+    }
+    if poly.len() <= 4 {
+        return vec![quad_from(&poly, &[0, 1, 2, poly.len() - 1])];
+    }
+    (1..poly.len() - 1)
+        .map(|index| quad_from(&poly, &[0, index, index + 1, index + 1]))
+        .collect()
+}
+
+fn quad_from(poly: &[ClipVert], indices: &[usize; 4]) -> ClipQuad {
+    let mut corners = [[0.0; 2]; 4];
+    let mut uvs = [[0.0; 2]; 4];
+    for (slot, index) in indices.iter().copied().enumerate() {
+        corners[slot] = poly[index].0;
+        uvs[slot] = poly[index].1;
+    }
+    (corners, uvs)
 }
 
 fn quad_hits_card(corners: [[f32; 2]; 4], card: ScreenRect) -> bool {
@@ -2024,6 +2112,19 @@ mod tests {
                 .any(|quad| quad.texture == SpriteTextureId::from_raw(2)),
             "oversized equipment is drawn when it still meets the card"
         );
+        let card = Layout(view_1280).rect(PreviewBodyFit::card(0, false));
+        for quad in armed_frame
+            .preview_quads
+            .iter()
+            .filter(|quad| quad.texture == SpriteTextureId::from_raw(2))
+        {
+            for corner in quad.corners {
+                assert!(
+                    card.contains(corner),
+                    "clipped equipment left the card: {corner:?} card {card:?}"
+                );
+            }
+        }
         runtime.character_area.selected_slot = Some(0);
         let mut selected = FrontendFrame::default();
         selected.add_previews(&runtime, view_1280, &bare, &fit);
@@ -2042,6 +2143,48 @@ mod tests {
         assert!(
             (low[0] - high[0]).abs() < 0.01 && (low[1] - high[1]).abs() < 0.01,
             "1280 and 1920 must share the card layout, {low:?} vs {high:?}"
+        );
+    }
+
+    #[test]
+    fn a_partial_quad_is_clipped_to_the_card_without_losing_uvs() {
+        let corners = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]];
+        let uvs = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let card = ScreenRect {
+            min: [5.0, 0.0],
+            max: [10.0, 10.0],
+        };
+        let pieces = clip_quad(corners, uvs, card);
+        assert!(!pieces.is_empty());
+        for (clipped, _) in &pieces {
+            for point in *clipped {
+                assert!(card.contains(point), "{point:?}");
+            }
+        }
+        assert!(
+            pieces
+                .iter()
+                .any(|(_, uvs)| { uvs.iter().any(|uv| (uv[0] - 0.5).abs() < 0.02) })
+        );
+        let inside = clip_quad(
+            corners,
+            uvs,
+            ScreenRect {
+                min: [-1.0, -1.0],
+                max: [11.0, 11.0],
+            },
+        );
+        assert_eq!(inside, vec![(corners, uvs)]);
+        assert!(
+            clip_quad(
+                corners,
+                uvs,
+                ScreenRect {
+                    min: [20.0, 20.0],
+                    max: [30.0, 30.0],
+                },
+            )
+            .is_empty()
         );
     }
 

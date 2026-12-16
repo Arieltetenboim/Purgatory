@@ -481,11 +481,17 @@ async fn create_character(
             "storage_unavailable",
         ));
     };
-    let cards = characters
-        .create(login, body.name)
-        .await
-        .map_err(frontend_error)?;
-    Ok(Json(roster_json(&cards)))
+    // Cancelling this handler drops the oneshot receiver. The character worker
+    // treats that as a missed reply and keeps serving other sessions.
+    match characters.create(login, body.name).await {
+        Ok(cards) => Ok(Json(roster_json(&cards))),
+        Err(FrontendError::Committed { character_id }) => Ok(Json(json!({
+            "lobby_api": LOBBY_API_VERSION,
+            "committed_character_id": character_id,
+            "error": "roster_refresh_failed",
+        }))),
+        Err(err) => Err(frontend_error(err)),
+    }
 }
 
 fn live_login(state: &LobbyState, id: &str, generation: u64) -> Result<String, ApiError> {
@@ -526,11 +532,13 @@ fn roster_json(cards: &[CharacterFrontendCard]) -> Value {
 
 fn frontend_error(err: FrontendError) -> ApiError {
     match err {
-        FrontendError::Busy | FrontendError::Closed => {
-            ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable")
-        }
+        FrontendError::Busy => ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "storage_busy"),
+        FrontendError::Closed => ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "worker_closed"),
         FrontendError::OutcomeUnknown => {
             ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "outcome_unknown")
+        }
+        FrontendError::Committed { .. } => {
+            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "roster_refresh_failed")
         }
         FrontendError::Store(PersistError::CreateRejected(reason)) => match reason {
             CreateCharacterRejection::InvalidName(_) => {

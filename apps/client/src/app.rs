@@ -2816,7 +2816,7 @@ impl ClientApp {
 
     fn poll_lobby(&mut self) {
         use crate::frontend_runtime::CreationState;
-        use crate::lobby_browse::LobbyEvent;
+        use crate::lobby_browse::{CreateFollowup, LobbyError, LobbyEvent};
         let Some(event) = self.lobby.as_mut().and_then(|lobby| lobby.poll()) else {
             return;
         };
@@ -2851,28 +2851,99 @@ impl ClientApp {
                 self.frontend_runtime
                     .account_directory_ready(directory, &mut self.frontend_scene);
             }
-            LobbyEvent::Roster { channel, cards } => {
-                let draft = self
-                    .frontend_runtime
-                    .character_area
-                    .draft
+            LobbyEvent::Roster {
+                channel,
+                cards,
+                from_create,
+            } => {
+                let pending =
+                    self.frontend_runtime.character_area.creation == CreationState::Pending;
+                let before = self
+                    .lobby
                     .as_ref()
-                    .map(|draft| draft.name.clone());
+                    .map(|lobby| lobby.ids_before_create().to_vec())
+                    .unwrap_or_default();
+                if let Some(lobby) = self.lobby.as_mut() {
+                    lobby.note_roster_ids(
+                        &cards
+                            .iter()
+                            .map(|card| card.character_id.raw())
+                            .collect::<Vec<_>>(),
+                    );
+                }
                 let reconcile = self.lobby.as_mut().and_then(|lobby| lobby.take_reconcile());
-                self.frontend_runtime
-                    .show_lobby_roster(&cards, channel, &mut self.frontend_scene);
-                let committed = draft
-                    .as_deref()
-                    .is_some_and(|name| cards.iter().any(|card| card.name == name));
-                if let Some(error) = reconcile.filter(|_| !committed) {
-                    self.frontend_runtime.character_area.creation =
-                        CreationState::Rejected(error.create_rejection());
-                    if let Some(lobby) = self.lobby.as_mut() {
-                        lobby.notice = error.notice().to_string();
+                let keep_pending = pending && !from_create && reconcile.is_none();
+                self.frontend_runtime.show_lobby_roster(
+                    &cards,
+                    channel,
+                    &mut self.frontend_scene,
+                    keep_pending,
+                );
+                if keep_pending {
+                    return;
+                }
+                let newcomers: Vec<_> = cards
+                    .iter()
+                    .filter(|card| !before.contains(&card.character_id.raw()))
+                    .map(|card| card.character_id)
+                    .collect();
+                if from_create || reconcile == Some(LobbyError::OutcomeUnknown) {
+                    if newcomers.len() == 1 {
+                        self.frontend_runtime.character_area.selected_id = Some(newcomers[0]);
+                        self.frontend_runtime.character_area.selected_slot = self
+                            .frontend_runtime
+                            .character_area
+                            .slots
+                            .iter()
+                            .position(|slot| {
+                                matches!(
+                                    slot,
+                                    crate::frontend_runtime::CharacterSlotState::Occupied {
+                                        character_id,
+                                        ..
+                                    } if *character_id == newcomers[0]
+                                )
+                            })
+                            .map(|index| index as u8);
+                        if let Some(lobby) = self.lobby.as_mut() {
+                            lobby.notice =
+                                "Character created. Enter World is not connected.".into();
+                        }
+                    } else if from_create && !newcomers.is_empty() {
+                        if let Some(lobby) = self.lobby.as_mut() {
+                            lobby.notice = "Character created. Select it from the roster.".into();
+                        }
+                    } else {
+                        self.frontend_runtime.character_area.creation = CreationState::Rejected(
+                            purgatory_protocol::CharacterCreateRejection::StorageFailure,
+                        );
+                        if let Some(lobby) = self.lobby.as_mut() {
+                            lobby.notice =
+                                "Creation was not confirmed. Check the roster before trying again."
+                                    .into();
+                        }
                     }
                 } else if let Some(lobby) = self.lobby.as_mut() {
                     lobby.notice =
                         "Roster loaded from the Lobby. Enter World is not connected.".into();
+                }
+            }
+            LobbyEvent::Committed { character_id } => {
+                let draft = self.frontend_runtime.character_area.draft.clone();
+                if let Some(draft) = draft {
+                    self.frontend_runtime.note_committed_character(
+                        purgatory_common::CharacterId::from_raw(character_id),
+                        draft.name,
+                        draft.slot,
+                    );
+                } else {
+                    self.frontend_runtime.character_area.creation = CreationState::Idle;
+                }
+                let channel = self.frontend_runtime.selected_channel();
+                if let Some(lobby) = self.lobby.as_mut() {
+                    lobby.notice =
+                        "Character created. The roster list could not be refreshed.".into();
+                    lobby.roster(channel);
                 }
             }
             LobbyEvent::Failed { error } => {
@@ -2890,7 +2961,11 @@ impl ClientApp {
                         );
                     }
                     self.frontend_runtime.disconnected(&mut self.frontend_scene);
-                } else if pending && error.reconciles() {
+                } else if pending
+                    && error
+                        .follow_create(self.lobby.as_ref().is_some_and(|lobby| lobby.reconciling()))
+                        == CreateFollowup::ReadOnce
+                {
                     let channel = self.frontend_runtime.selected_channel();
                     if let Some(lobby) = self.lobby.as_mut() {
                         lobby.arm_reconcile(error);
@@ -2954,6 +3029,14 @@ impl ClientApp {
             }
             self.frontend_runtime.disconnected(&mut self.frontend_scene);
             return;
+        }
+        if matches!(
+            action,
+            FrontendAction::Back | FrontendAction::CancelCreation
+        ) && self.frontend_runtime.character_area.creation == CreationState::Pending
+            && let Some(lobby) = self.lobby.as_mut()
+        {
+            lobby.abandon_create();
         }
         let can_create = self.frontend_runtime.character_area.can_create();
         let selected_before = self.frontend_runtime.selected_channel();

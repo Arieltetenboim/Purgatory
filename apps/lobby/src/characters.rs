@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -85,7 +85,7 @@ impl CharacterFrontend {
         let (reply, rx) = oneshot::channel();
         self.tx
             .try_send(Job::Roster { login, reply })
-            .map_err(|_| FrontendError::Busy)?;
+            .map_err(|err| queue_error(&err))?;
         rx.await.map_err(|_| FrontendError::Closed)?
     }
 
@@ -97,7 +97,7 @@ impl CharacterFrontend {
         let (reply, rx) = oneshot::channel();
         self.tx
             .try_send(Job::Create { login, name, reply })
-            .map_err(|_| FrontendError::Busy)?;
+            .map_err(|err| queue_error(&err))?;
         rx.await.map_err(|_| FrontendError::Closed)?
     }
 }
@@ -127,12 +127,24 @@ fn worker(
                 name,
             ),
         };
-        let sent = match job {
+        // A cancelled HTTP handler drops only this oneshot. The worker stays up
+        // for every other session. Shutdown is the job channel closing.
+        let delivered = match job {
             Job::Roster { reply, .. } | Job::Create { reply, .. } => reply.send(result).is_ok(),
         };
-        if !sent {
-            break;
+        if !delivered {
+            tracing::debug!(
+                target: "purgatory_lobby",
+                "a character request was cancelled; the worker stayed up"
+            );
         }
+    }
+}
+
+fn queue_error(err: &TrySendError<Job>) -> FrontendError {
+    match err {
+        TrySendError::Full(_) => FrontendError::Busy,
+        TrySendError::Disconnected(_) => FrontendError::Closed,
     }
 }
 
@@ -224,11 +236,13 @@ fn create_then_roster(
         ))
     })?;
     match store.create_character(&login, name) {
-        Ok(_) => match store.roster_cards(&login) {
+        Ok(created) => match store.roster_cards(&login) {
             Ok(cards) => Ok(cards),
             Err(PersistError::Storage { .. }) => {
                 lose_connection(service, storage, failures, next_try);
-                Err(FrontendError::OutcomeUnknown)
+                Err(FrontendError::Committed {
+                    character_id: created.character_id.raw(),
+                })
             }
             Err(other) => Err(FrontendError::Store(other)),
         },
@@ -246,11 +260,16 @@ fn retry_delay(failures: u32) -> Duration {
     Duration::from_millis(250u64.saturating_mul(1 << shift)).min(Duration::from_secs(30))
 }
 
+#[derive(Debug)]
 pub enum FrontendError {
     Busy,
     Closed,
-    /// The create may have committed. The caller must read the roster.
+    /// The create may have committed. Do not run it again.
     OutcomeUnknown,
+    /// The row committed. The following roster read failed.
+    Committed {
+        character_id: u64,
+    },
     Store(PersistError),
 }
 
@@ -284,5 +303,72 @@ mod tests {
             FrontendError::Store(PersistError::Storage { .. })
         ));
         assert!(service.is_none());
+    }
+
+    #[test]
+    fn a_dropped_reply_does_not_stop_later_requests() {
+        use purgatory_common::DevLogin;
+
+        let mut service = PersistenceService::unit_fixture();
+        let login = DevLogin::parse("dev.ada").unwrap();
+        service.provision_dev_user(&login).unwrap();
+        let (tx, rx) = sync_channel(4);
+        let storage = Arc::new(AtomicU8::new(STORAGE_READY));
+        let (gone_roster, gone_roster_rx) = oneshot::channel();
+        drop(gone_roster_rx);
+        tx.send(Job::Roster {
+            login: "dev.ada".into(),
+            reply: gone_roster,
+        })
+        .unwrap();
+        // The receiver is already gone when the insert runs. The worker still
+        // commits Ada, then serves the following roster.
+        let (gone, gone_rx) = oneshot::channel();
+        drop(gone_rx);
+        tx.send(Job::Create {
+            login: "dev.ada".into(),
+            name: "Ada".into(),
+            reply: gone,
+        })
+        .unwrap();
+        let (keep, keep_rx) = oneshot::channel();
+        tx.send(Job::Roster {
+            login: "dev.ada".into(),
+            reply: keep,
+        })
+        .unwrap();
+        drop(tx);
+        worker(Some(service), false, storage, rx);
+        let cards = keep_rx.blocking_recv().unwrap().unwrap();
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].display_name.as_str(), "Ada");
+    }
+
+    #[test]
+    fn a_full_queue_is_not_a_closed_worker() {
+        let (tx, rx) = sync_channel(1);
+        let (reply, _recv) = oneshot::channel();
+        tx.try_send(Job::Roster {
+            login: "dev.ada".into(),
+            reply,
+        })
+        .unwrap();
+        let (reply, _recv) = oneshot::channel();
+        let full = tx
+            .try_send(Job::Roster {
+                login: "dev.ada".into(),
+                reply,
+            })
+            .unwrap_err();
+        assert!(matches!(queue_error(&full), FrontendError::Busy));
+        drop(rx);
+        let (reply, _recv) = oneshot::channel();
+        let closed = tx
+            .try_send(Job::Roster {
+                login: "dev.ada".into(),
+                reply,
+            })
+            .unwrap_err();
+        assert!(matches!(queue_error(&closed), FrontendError::Closed));
     }
 }

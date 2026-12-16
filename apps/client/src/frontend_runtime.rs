@@ -66,7 +66,7 @@ pub(crate) fn validate_character_name(name: &str) -> Result<(), CharacterNameErr
     purgatory_common::CharacterName::parse(name).map(|_| ())
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CharacterCreationDraft {
     pub(crate) slot: u8,
     pub(crate) name: String,
@@ -168,6 +168,7 @@ pub(crate) struct FrontendRuntime {
     appearances: std::collections::HashMap<CharacterId, Vec<(String, u32)>>,
 }
 
+#[derive(Debug)]
 pub(crate) struct LobbyCard {
     pub(crate) character_id: CharacterId,
     pub(crate) name: String,
@@ -203,6 +204,7 @@ impl FrontendRuntime {
         cards: &[LobbyCard],
         channel: Option<u32>,
         scene: &mut FrontendScene,
+        keep_pending: bool,
     ) {
         self.session = FrontendSession::Ready;
         if let Some(channel) = channel {
@@ -232,8 +234,32 @@ impl FrontendRuntime {
                 matches!(slot, CharacterSlotState::Occupied { character_id, .. } if *character_id == id)
             }).map(|index| index as u8)
         });
-        self.character_area.cancel_creation();
+        let pending = self.character_area.creation;
+        let draft = self.character_area.draft.clone();
+        let mode = self.character_area.mode;
+        if !(keep_pending && pending == CreationState::Pending) {
+            self.character_area.cancel_creation();
+        }
         self.request(FrontendStage::CharacterSelect, scene);
+        if keep_pending && pending == CreationState::Pending {
+            self.character_area.creation = pending;
+            self.character_area.draft = draft;
+            self.character_area.mode = mode;
+        }
+    }
+
+    /// Record a committed character without clearing the rest of the roster.
+    pub(crate) fn note_committed_character(&mut self, id: CharacterId, name: String, slot: u8) {
+        let index = usize::from(slot);
+        if index < self.character_area.slots.len() {
+            self.character_area.slots[index] = CharacterSlotState::Occupied {
+                character_id: id,
+                name,
+            };
+        }
+        self.character_area.selected_id = Some(id);
+        self.character_area.selected_slot = Some(slot);
+        self.character_area.cancel_creation();
     }
 
     /// Start (or restart) a bounded channel-directory wait. Returns false when a
@@ -331,7 +357,16 @@ impl FrontendRuntime {
             }
             return;
         }
-        if self.character_area.creation == CreationState::Pending || self.target.is_some() {
+        if self.character_area.creation == CreationState::Pending {
+            if matches!(
+                action,
+                FrontendAction::Back | FrontendAction::CancelCreation
+            ) {
+                self.character_area.cancel_creation();
+            }
+            return;
+        }
+        if self.target.is_some() {
             return;
         }
         if self.stage == FrontendStage::CharacterSelect
@@ -1225,6 +1260,7 @@ mod account_channel_tests {
             ],
             Some(2),
             &mut scene,
+            false,
         );
         assert_eq!(
             runtime.appearance_pairs(ada),
@@ -1244,6 +1280,7 @@ mod account_channel_tests {
             }],
             Some(2),
             &mut scene,
+            false,
         );
         assert!(runtime.appearance_pairs(ada).is_empty());
         assert!(matches!(
@@ -1252,6 +1289,64 @@ mod account_channel_tests {
         ));
         runtime.disconnected(&mut scene);
         assert!(runtime.appearance_pairs(bea).is_empty());
+    }
+
+    #[test]
+    fn a_second_create_click_stays_pending_and_back_leaves_it() {
+        let (mut runtime, mut scene) = super::tests::at(FrontendStage::CharacterSelect);
+        runtime.act(FrontendAction::SelectCharacter(1), &mut scene);
+        runtime.act(FrontendAction::BeginCreate(1), &mut scene);
+        runtime.character_area.draft.as_mut().unwrap().name = "Hero123".into();
+        runtime.act(FrontendAction::CreateCharacter, &mut scene);
+        assert_eq!(runtime.character_area.creation, CreationState::Pending);
+        runtime.act(FrontendAction::CreateCharacter, &mut scene);
+        assert_eq!(runtime.character_area.creation, CreationState::Pending);
+        runtime.act(FrontendAction::Back, &mut scene);
+        assert_eq!(runtime.character_area.creation, CreationState::Idle);
+        assert_eq!(runtime.character_area.mode, CharacterAreaMode::Browsing);
+        assert_eq!(
+            runtime.visible_stage(),
+            Some(FrontendStage::CharacterSelect)
+        );
+    }
+
+    #[test]
+    fn a_roster_refresh_does_not_clear_a_pending_create() {
+        let (mut runtime, mut scene) = super::tests::at(FrontendStage::CharacterSelect);
+        runtime.act(FrontendAction::SelectCharacter(1), &mut scene);
+        runtime.act(FrontendAction::BeginCreate(1), &mut scene);
+        runtime.character_area.draft.as_mut().unwrap().name = "Hero123".into();
+        runtime.act(FrontendAction::CreateCharacter, &mut scene);
+        runtime.show_lobby_roster(
+            &[LobbyCard {
+                character_id: CharacterId::from_raw(7),
+                name: "Existing".into(),
+                roster_position: 0,
+                equipped: Vec::new(),
+            }],
+            Some(1),
+            &mut scene,
+            true,
+        );
+        assert_eq!(runtime.character_area.creation, CreationState::Pending);
+        assert_eq!(
+            runtime
+                .character_area
+                .draft
+                .as_ref()
+                .map(|draft| draft.name.as_str()),
+            Some("Hero123")
+        );
+        runtime.note_committed_character(CharacterId::from_raw(8), "Hero123".into(), 1);
+        assert_eq!(runtime.character_area.creation, CreationState::Idle);
+        assert!(matches!(
+            runtime.character_area.slots[1],
+            CharacterSlotState::Occupied { character_id, .. } if character_id == CharacterId::from_raw(8)
+        ));
+        assert!(matches!(
+            runtime.character_area.slots[0],
+            CharacterSlotState::Occupied { character_id, .. } if character_id == CharacterId::from_raw(7)
+        ));
     }
 
     #[test]

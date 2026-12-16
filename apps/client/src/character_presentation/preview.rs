@@ -327,6 +327,7 @@ mod tests {
             ],
             Some(1),
             &mut scene,
+            false,
         );
         runtime.advance(1.0, &mut scene);
         let viewport = crate::renderer::constrained_pixel_viewport(1280, 720).unwrap();
