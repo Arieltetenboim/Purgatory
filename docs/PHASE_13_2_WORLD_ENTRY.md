@@ -1,6 +1,6 @@
 # Phase 13.2 — World entry and channel separation
 
-**Status: L0–L3 roster and creation are implemented on `phase13/continue-from-dev`. L4 is design only. L5–L7 are not started. Root `VERSION` stays `13.1.1`. `PHASE` stays `13`. Gameplay `PROTOCOL_VERSION` stays 39.**
+**Status: L0–L3 roster and creation are implemented on `phase13/continue-from-dev`. L4 is design only. L5–L7 are not started. Root `VERSION` stays `13.1.1`. `PHASE` stays `13`. Gameplay `PROTOCOL_VERSION` stays 39. Lobby `LOBBY_API_VERSION` stays 2. Migration `0011_credential_kind.sql` stores whether an occupancy credential is `development` or `password_session`. It does not start L4.**
 
 This document is the Phase 13.2 design. ADR-0089 is the decision. L5–L7 are not authorization to continue.
 

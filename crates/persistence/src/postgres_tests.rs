@@ -4573,7 +4573,8 @@ fn gameplay_renewal_survives_the_browsing_cap_and_a_stale_generation_does_not() 
             channel
                 .renew_account_occupancy(&bob, revoked.generation, "auth:bob-hex")
                 .unwrap(),
-            RenewOccupancy::CredentialRevoked
+            RenewOccupancy::Renewed,
+            "a development user stays development when the credential is 32 hex"
         );
         channel
             .release_account_occupancy(&bob, revoked.generation)
@@ -4690,6 +4691,455 @@ fn gameplay_renewal_survives_the_browsing_cap_and_a_stale_generation_does_not() 
             "{fresh:?}"
         );
     });
+}
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn credential_kind_keeps_development_and_password_sessions_distinct() {
+    use crate::accounts::{AccountStore, PostgresAccounts, RegisterOutcome};
+    use crate::lifecycle::CHARACTER_LEASE_RENEWAL;
+    use crate::{AcquireOccupancy, CredentialKind, RenewOccupancy};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    with_db(|_dir, settings| {
+        let _roles_live = postgres::provision_ephemeral_roles(settings).expect("roles");
+        let roles = &_roles_live;
+        PersistenceService::bootstrap_postgresql(&roles.runtime).expect("bootstrap");
+        let migration = PostgresSettings {
+            url: roles.runtime.migration_url.clone().expect("migration url"),
+            migration_url: None,
+            schema: roles.runtime.schema.clone(),
+            deployment_id: roles.runtime.deployment_id.clone(),
+        };
+        {
+            let mut admin = PersistenceService::open_postgresql(&migration).expect("migrator");
+            for name in ["alice", "bob"] {
+                assert!(admin.provision_dev_user(&login(name)).unwrap());
+            }
+        }
+        let mut channel = PersistenceService::open_postgresql(&roles.runtime).expect("runtime");
+        channel.set_durable_content_rules(rules());
+        let mut admin_client = postgres::connect_url(&settings.url).unwrap();
+        postgres::prepare_schema(&mut admin_client, &roles.runtime.schema, false).unwrap();
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let hash = crate::accounts::contract::HASH;
+        let mut auth = PostgresAccounts::open(&roles.runtime).unwrap();
+        let register = |auth: &mut PostgresAccounts, name: &str| -> u64 {
+            match auth.register(&login(name), hash, now).unwrap() {
+                RegisterOutcome::Created { account_id } => account_id,
+                other => panic!("{name} was not created: {other:?}"),
+            }
+        };
+        let dana_id = register(&mut auth, "dana");
+        register(&mut auth, "evan");
+        let fran_id = register(&mut auth, "fran");
+        register(&mut auth, "gina");
+        let hank_id = register(&mut auth, "hank");
+
+        let shared: crate::accounts::SessionId = [0xab; 16];
+        let shared_hex = crate::hex_id(&shared);
+        let dev_hex = purgatory_auth_token::random_id_hex().expect("credential");
+        assert_eq!(dev_hex.len(), 32);
+        assert_ne!(dev_hex, shared_hex);
+        auth.open_session(dana_id, shared, [1; 32], now).unwrap();
+        let fran_session: crate::accounts::SessionId = [0x11; 16];
+        auth.open_session(fran_id, fran_session, [2; 32], now)
+            .unwrap();
+        let hank_session: crate::accounts::SessionId = [0x22; 16];
+        auth.open_session(hank_id, hank_session, [3; 32], now)
+            .unwrap();
+
+        let bob = login("bob");
+        let holder = "channel:wave1-dev";
+        let granted_dev = channel
+            .acquire_account_occupancy(&bob, &dev_hex, &dev_hex, holder, true)
+            .unwrap();
+        let AcquireOccupancy::Granted(dev_grant) = granted_dev else {
+            panic!("dev grant: {granted_dev:?}");
+        };
+        assert_eq!(
+            kind_of(&mut admin_client, "bob"),
+            CredentialKind::Development.as_str()
+        );
+        assert_eq!(
+            kind_of(&mut admin_client, "dana"),
+            CredentialKind::PasswordSession.as_str()
+        );
+        let auth_holder = crate::stable_process_holder("auth");
+        let dana_generation = channel
+            .account_occupancy_generation(&login("dana"))
+            .unwrap()
+            .expect("dana occupancy");
+        assert_eq!(
+            channel
+                .renew_account_occupancy(&login("dana"), dana_generation, &auth_holder)
+                .unwrap(),
+            RenewOccupancy::Renewed
+        );
+        assert_eq!(
+            channel
+                .renew_account_occupancy(&bob, dev_grant.generation, holder)
+                .unwrap(),
+            RenewOccupancy::Renewed,
+            "the real development generator must not be classified as a password session"
+        );
+
+        claimed(&mut channel, 1);
+        let entry = channel.create_character(&bob, "Bobby").unwrap();
+        let (lease, _) = granted(channel.admit(&bob, entry.character_id).unwrap());
+        let adopted = channel
+            .adopt_gameplay_occupancy(&bob, Some(&dev_hex), holder)
+            .unwrap();
+        let AcquireOccupancy::Granted(adopted) = adopted else {
+            panic!("adopt: {adopted:?}");
+        };
+        assert_eq!(adopted.generation, dev_grant.generation);
+        assert_eq!(CHARACTER_LEASE_RENEWAL, std::time::Duration::from_secs(10));
+        let before_lease: SystemTime = admin_client
+            .query_one(
+                "SELECT expires_at FROM character_leases WHERE owner_login = 'bob'",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        for _ in 0..3 {
+            channel.renew_lease(&lease).unwrap();
+            assert_eq!(
+                channel
+                    .renew_account_occupancy(&bob, dev_grant.generation, holder)
+                    .unwrap(),
+                RenewOccupancy::Renewed
+            );
+        }
+        let after_lease: SystemTime = admin_client
+            .query_one(
+                "SELECT expires_at FROM character_leases WHERE owner_login = 'bob'",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert!(after_lease > before_lease);
+        channel.release_lease(&lease).unwrap();
+        channel
+            .release_account_occupancy(&bob, dev_grant.generation)
+            .unwrap();
+        let dana_live: bool = admin_client
+            .query_one(
+                "SELECT revoked_at IS NULL FROM account_sessions WHERE session_id = $1",
+                &[&shared.as_slice()],
+            )
+            .unwrap()
+            .get(0);
+        assert!(
+            dana_live,
+            "development logout must not revoke another account's password session"
+        );
+        assert_eq!(
+            channel
+                .renew_account_occupancy(&login("dana"), dana_generation, &auth_holder)
+                .unwrap(),
+            RenewOccupancy::Renewed
+        );
+
+        let bob_password = channel
+            .acquire_account_occupancy(&bob, &shared_hex, &shared_hex, holder, true)
+            .unwrap();
+        let AcquireOccupancy::Granted(bob_again) = bob_password else {
+            panic!("second dev grant: {bob_password:?}");
+        };
+        assert_eq!(
+            channel
+                .renew_account_occupancy(&bob, bob_again.generation, holder)
+                .unwrap(),
+            RenewOccupancy::Renewed
+        );
+        let gina = channel
+            .acquire_account_occupancy(
+                &login("gina"),
+                &shared_hex,
+                &shared_hex,
+                &auth_holder,
+                false,
+            )
+            .unwrap();
+        let AcquireOccupancy::Granted(gina_grant) = gina else {
+            panic!("gina grant: {gina:?}");
+        };
+        assert_eq!(
+            channel
+                .renew_account_occupancy(&login("gina"), gina_grant.generation, &auth_holder)
+                .unwrap(),
+            RenewOccupancy::CredentialInconsistent
+        );
+        let still_live: bool = admin_client
+            .query_one(
+                "SELECT revoked_at IS NULL FROM account_sessions WHERE session_id = $1",
+                &[&shared.as_slice()],
+            )
+            .unwrap()
+            .get(0);
+        assert!(still_live);
+
+        let missing_hex = purgatory_auth_token::random_id_hex().unwrap();
+        let evan = channel
+            .acquire_account_occupancy(
+                &login("evan"),
+                &missing_hex,
+                &missing_hex,
+                &auth_holder,
+                false,
+            )
+            .unwrap();
+        let AcquireOccupancy::Granted(evan_grant) = evan else {
+            panic!("evan grant: {evan:?}");
+        };
+        assert_eq!(
+            kind_of(&mut admin_client, "evan"),
+            CredentialKind::PasswordSession.as_str()
+        );
+        assert_eq!(
+            channel
+                .renew_account_occupancy(&login("evan"), evan_grant.generation, &auth_holder)
+                .unwrap(),
+            RenewOccupancy::CredentialMissing
+        );
+
+        admin_client
+            .execute(
+                "UPDATE account_sessions
+                 SET revoked_at = floor(extract(epoch FROM clock_timestamp()))::bigint,
+                     revoke_reason = 'logout'
+                 WHERE session_id = $1",
+                &[&fran_session.as_slice()],
+            )
+            .unwrap();
+        let fran_generation = channel
+            .account_occupancy_generation(&login("fran"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            channel
+                .renew_account_occupancy(&login("fran"), fran_generation, &auth_holder)
+                .unwrap(),
+            RenewOccupancy::CredentialRevoked
+        );
+
+        admin_client
+            .execute(
+                "UPDATE account_sessions SET created_at = 1, expires_at = 2 WHERE session_id = $1",
+                &[&hank_session.as_slice()],
+            )
+            .unwrap();
+        let hank_generation = channel
+            .account_occupancy_generation(&login("hank"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            channel
+                .renew_account_occupancy(&login("hank"), hank_generation, &auth_holder)
+                .unwrap(),
+            RenewOccupancy::CredentialExpired
+        );
+    });
+}
+
+fn kind_of(client: &mut ::postgres::Client, login_name: &str) -> String {
+    client
+        .query_one(
+            "SELECT credential_kind FROM account_occupancy WHERE owner_login = $1",
+            &[&login_name],
+        )
+        .unwrap()
+        .get(0)
+}
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn credential_kind_migration_preserves_rows_and_aborts_when_ambiguous() {
+    use crate::CredentialKind;
+
+    with_db(|_dir, settings| {
+        let roles = postgres::provision_ephemeral_roles(settings).expect("roles");
+        let migration = PostgresSettings {
+            url: roles.runtime.migration_url.clone().expect("migration url"),
+            migration_url: None,
+            schema: roles.runtime.schema.clone(),
+            deployment_id: roles.runtime.deployment_id.clone(),
+        };
+        let mut client = postgres::install_schema_prefix(&migration, 10).unwrap();
+        client
+            .batch_execute(
+                "
+                INSERT INTO dev_users (login) VALUES ('kept.dev'), ('kept.pw');
+                INSERT INTO characters (
+                    character_id, owner_login, display_name, name_key, roster_position,
+                    persistence_revision, restore_revision, restore_map_authored, restore_point_id
+                ) VALUES (
+                    '\\x0102030405060708', 'kept.dev', 'Kept', 'kept', 0,
+                    1, 1, 'town', 'gate'
+                );
+                INSERT INTO item_instances (
+                    item_instance_id, definition_content_id, quantity, state,
+                    owner_character_id, location_kind, equipment_slot
+                ) VALUES (
+                    '\\x0102030405060709', 1, 1, 'live',
+                    '\\x0102030405060708', 'equipped', 'weapon'
+                );
+                INSERT INTO item_instances (
+                    item_instance_id, definition_content_id, quantity, state,
+                    owner_character_id, location_kind, inventory_slot
+                ) VALUES (
+                    '\\x010203040506070a', 1, 1, 'live',
+                    '\\x0102030405060708', 'inventory', 0
+                );
+                INSERT INTO character_leases (
+                    owner_login, character_id, generation, expires_at, continuity, holder_channel
+                ) VALUES (
+                    'kept.dev', '\\x0102030405060708', 4,
+                    clock_timestamp() - interval '1 minute', 'settled', 1
+                );
+                INSERT INTO accounts (login, password_hash, created_at)
+                VALUES ('kept.pw', 'fixture-password-hash-0000', 10);
+                INSERT INTO account_occupancy (
+                    owner_login, generation, credential_id, attempt_id, holder_process_id,
+                    phase, created_at, expires_at, liveness_expires_at
+                ) VALUES
+                ('kept.dev', 2, 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+                 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'lobby:kept', 'authenticated',
+                 clock_timestamp(), clock_timestamp() + interval '1 hour',
+                 clock_timestamp() + interval '1 hour'),
+                ('kept.pw', 5, 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+                 'attempt-kept-pw-01', 'auth:kept', 'authenticated',
+                 clock_timestamp(), clock_timestamp() + interval '1 hour',
+                 clock_timestamp() + interval '1 hour');
+                ",
+            )
+            .unwrap();
+        postgres::migrate(&mut client).expect("credential kind migration");
+        assert_eq!(
+            kind_of(&mut client, "kept.dev"),
+            CredentialKind::Development.as_str()
+        );
+        assert_eq!(
+            kind_of(&mut client, "kept.pw"),
+            CredentialKind::PasswordSession.as_str(),
+            "a password account with no session row stays a password credential"
+        );
+        let counts: (i64, i64, i64) = {
+            let row = client
+                .query_one(
+                    "SELECT
+                        (SELECT count(*) FROM characters),
+                        (SELECT count(*) FROM item_instances),
+                        (SELECT count(*) FROM character_leases)",
+                    &[],
+                )
+                .unwrap();
+            (row.get(0), row.get(1), row.get(2))
+        };
+        assert_eq!(counts, (1, 2, 1));
+        let version: i32 = client
+            .query_one("SELECT max(version) FROM schema_migrations", &[])
+            .unwrap()
+            .get(0);
+        assert_eq!(version, 11);
+        let runtime_user = postgres::database_user(&roles.runtime.url).unwrap();
+        postgres::grant_runtime(&mut client, &migration.schema, &runtime_user).unwrap();
+        let mut runtime = postgres::connect_url(&roles.runtime.url).unwrap();
+        postgres::prepare_schema(&mut runtime, &migration.schema, false).unwrap();
+        assert_eq!(
+            kind_of(&mut runtime, "kept.dev"),
+            CredentialKind::Development.as_str()
+        );
+        assert_eq!(runtime_count(&mut runtime, "item_instances"), 2);
+    });
+
+    with_db(|_dir, settings| {
+        let roles = postgres::provision_ephemeral_roles(settings).expect("roles");
+        let migration = PostgresSettings {
+            url: roles.runtime.migration_url.clone().expect("migration url"),
+            migration_url: None,
+            schema: roles.runtime.schema.clone(),
+            deployment_id: roles.runtime.deployment_id.clone(),
+        };
+        let mut client = postgres::install_schema_prefix(&migration, 10).unwrap();
+        client
+            .batch_execute(
+                "
+                INSERT INTO dev_users (login) VALUES ('own.pw'), ('other.pw');
+                INSERT INTO characters (
+                    character_id, owner_login, display_name, name_key, roster_position,
+                    persistence_revision, restore_revision, restore_map_authored, restore_point_id
+                ) VALUES (
+                    '\\x0a0b0c0d0e0f1011', 'own.pw', 'Owner', 'owner', 0,
+                    1, 1, 'town', 'gate'
+                );
+                INSERT INTO accounts (login, password_hash, created_at) VALUES
+                    ('own.pw', 'fixture-password-hash-0000', 10),
+                    ('other.pw', 'fixture-password-hash-0000', 10);
+                INSERT INTO account_sessions (
+                    session_id, account_id, created_at, expires_at
+                ) VALUES (
+                    decode('00112233445566778899aabbccddeeff', 'hex'),
+                    (SELECT account_id FROM accounts WHERE login = 'own.pw'),
+                    10, 20
+                );
+                INSERT INTO account_occupancy (
+                    owner_login, generation, credential_id, attempt_id, holder_process_id,
+                    phase, created_at, expires_at, liveness_expires_at
+                ) VALUES (
+                    'other.pw', 1, '00112233445566778899aabbccddeeff',
+                    'attempt-other-01', 'auth:other', 'authenticated',
+                    clock_timestamp(), clock_timestamp() + interval '1 hour',
+                    clock_timestamp() + interval '1 hour'
+                );
+                ",
+            )
+            .unwrap();
+        let failed = postgres::migrate(&mut client);
+        assert!(
+            failed.is_err(),
+            "a credential owned by another account must abort the migration"
+        );
+        let column: bool = client
+            .query_one(
+                "SELECT EXISTS (
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_schema = current_schema()
+                      AND table_name = 'account_occupancy'
+                      AND column_name = 'credential_kind'
+                 )",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert!(!column, "a failed migration must not leave the new column");
+        let version: i32 = client
+            .query_one("SELECT max(version) FROM schema_migrations", &[])
+            .unwrap()
+            .get(0);
+        assert_eq!(version, 10);
+        assert_eq!(runtime_count(&mut client, "characters"), 1);
+        let credential: String = client
+            .query_one(
+                "SELECT credential_id FROM account_occupancy WHERE owner_login = 'other.pw'",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(credential, "00112233445566778899aabbccddeeff");
+    });
+}
+
+fn runtime_count(client: &mut ::postgres::Client, table: &str) -> i64 {
+    client
+        .query_one(&format!("SELECT count(*) FROM {table}"), &[])
+        .unwrap()
+        .get(0)
 }
 
 #[test]

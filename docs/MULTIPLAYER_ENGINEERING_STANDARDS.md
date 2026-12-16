@@ -8,6 +8,8 @@ Related decisions: [ADR-0073](DECISIONS.md) (PostgreSQL is the only durable writ
 
 **Authoritative ownership.** The server simulates. Clients send intents. PostgreSQL is the durable record of accounts, character leases, items, and settlement. A channel process holds at most the generation it claimed. A second process that still names the old generation cannot renew or release the newer one.
 
+**Credential kind.** `account_occupancy.credential_kind` is `development` or `password_session`. An `accounts` row is a password identity even when its session is missing, expired, or revoked. A development allowlist login has no `accounts` row. Kind is stored. It is not inferred from credential length, hexadecimal text, or a missing session. A password renewal must match that account's own live session. A development logout does not revoke a password session, including one that happens to use the same credential text.
+
 **One account session, one gameplay character.** `account_occupancy` is the authenticated session. `account_sessions` is the password credential. `character_leases` is gameplay authority. These are not interchangeable. A second login is refused while the occupancy row still blocks and while a character lease is unresolved or unexpired. Developer Hub Multiplayer Test Mode may start four local clients. Each client still needs a distinct account. The server rules do not change.
 
 **Generation fencing.** Account generation and character-lease generation only move forward. A release, renewal, or liveness note names the generation and the holder captured when that process became the owner. A stale generation is a no-op. It does not expire the newer row and it does not revoke a newer credential.

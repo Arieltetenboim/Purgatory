@@ -213,6 +213,17 @@ fn session_id_from(bytes: &[u8]) -> Result<SessionId, PersistError> {
         .map_err(|_| PersistError::storage("session id has the wrong width"))
 }
 
+fn session_id_from_hex(credential: &str) -> Option<SessionId> {
+    if credential.len() != 32 || !credential.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut id = [0u8; 16];
+    for (index, byte) in id.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&credential[index * 2..index * 2 + 2], 16).ok()?;
+    }
+    Some(id)
+}
+
 // ---------------------------------------------------------------- PostgreSQL
 
 /// The auth service's own connection. Opens only an initialized deployment
@@ -789,21 +800,66 @@ impl MemoryAccounts {
         self.consumed.len()
     }
 
-    /// End the password session whose id is the occupancy credential.
-    pub(crate) fn revoke_session_hex(&mut self, credential: &str) {
-        if credential.len() != 32 {
+    /// Record a password account for an in-memory fixture.
+    pub(crate) fn ensure_password_account(&mut self, login: &DevLogin) -> u64 {
+        if let Some(id) = self.by_login.get(login.as_str()).copied() {
+            return id;
+        }
+        self.next_id += 1;
+        let account_id = self.next_id;
+        self.accounts.insert(
+            account_id,
+            MemoryAccount {
+                login: login.clone(),
+                password_hash: "fixture-password-hash-0000".to_string(),
+                failed_logins: 0,
+                locked_until: 0,
+                disabled: false,
+            },
+        );
+        self.by_login
+            .insert(login.as_str().to_string(), account_id);
+        account_id
+    }
+
+    /// Revoke this login's session when the credential is that session id.
+    /// A development logout never reaches this method.
+    pub(crate) fn revoke_owned_session(&mut self, login: &DevLogin, credential: &str) {
+        let Some(account_id) = self.account_id(login) else {
             return;
-        }
-        let mut id = [0u8; 16];
-        for (index, byte) in id.iter_mut().enumerate() {
-            let Some(parsed) = u8::from_str_radix(&credential[index * 2..index * 2 + 2], 16).ok()
-            else {
-                return;
-            };
-            *byte = parsed;
-        }
-        if let Some(session) = self.sessions.get_mut(&id) {
+        };
+        let Some(id) = session_id_from_hex(credential) else {
+            return;
+        };
+        if let Some(session) = self.sessions.get_mut(&id)
+            && session.account_id == account_id
+        {
             session.revoked = true;
+        }
+    }
+
+    /// Password renewal for the fixture. `None` means the session may extend.
+    /// Expiry uses the auth clock stored on the session, not the occupancy
+    /// millisecond clock, so a missing or revoked row is the fixture signal.
+    pub(crate) fn password_renewal(
+        &self,
+        login: &DevLogin,
+        credential: &str,
+    ) -> Option<crate::occupancy::RenewOccupancy> {
+        use crate::occupancy::RenewOccupancy;
+        let Some(account_id) = self.account_id(login) else {
+            return Some(RenewOccupancy::CredentialInconsistent);
+        };
+        let Some(id) = session_id_from_hex(credential) else {
+            return Some(RenewOccupancy::CredentialMissing);
+        };
+        match self.sessions.get(&id) {
+            None => Some(RenewOccupancy::CredentialMissing),
+            Some(session) if session.account_id != account_id => {
+                Some(RenewOccupancy::CredentialInconsistent)
+            }
+            Some(session) if session.revoked => Some(RenewOccupancy::CredentialRevoked),
+            Some(_) => None,
         }
     }
 }
@@ -930,7 +986,14 @@ impl AccountStore for MemoryAccounts {
             crate::AcquireOccupancy::Refused(_) => {
                 return Err(PersistError::storage("account occupancy was not granted"));
             }
-            crate::AcquireOccupancy::Granted(_) => {}
+            crate::AcquireOccupancy::Granted(grant) => {
+                if grant.fresh {
+                    self.occupancy.set_kind(
+                        &login,
+                        crate::occupancy::CredentialKind::PasswordSession,
+                    );
+                }
+            }
         }
         let expires_at = now.saturating_add(SESSION_MAX_SECS);
         self.sessions.insert(
@@ -1249,21 +1312,23 @@ pub(crate) mod contract {
             OpenSessionOutcome::Opened
         );
         let third: SessionId = [3; 16];
+        // The second grant's frontend liveness is 45 seconds. These checks
+        // stay inside that window. A 100-second gap is a dead occupancy.
         assert_eq!(
             store
-                .open_session(account_id, third, [31; 32], NOW + 200)
+                .open_session(account_id, third, [31; 32], NOW + 120)
                 .unwrap(),
             OpenSessionOutcome::AlreadyLoggedIn
         );
         assert_eq!(
             store
-                .admit_session_token(&admission(account_id, "ann", second, 4), NOW + 201)
+                .admit_session_token(&admission(account_id, "ann", second, 4), NOW + 130)
                 .unwrap(),
             TokenAdmission::Admitted
         );
         assert_eq!(
             store
-                .admit_session_token(&admission(account_id, "ann", third, 5), NOW + 201)
+                .admit_session_token(&admission(account_id, "ann", third, 5), NOW + 130)
                 .unwrap(),
             TokenAdmission::SessionInactive
         );
@@ -1383,13 +1448,16 @@ mod tests {
         store
             .open_session(account_id, [6; 16], [66; 32], contract::NOW)
             .unwrap();
-        for (index, now) in [(1u8, contract::NOW), (2, contract::NOW + 800)] {
+        for (index, now, keep_until) in [
+            (1u8, contract::NOW, contract::NOW + 20),
+            (2, contract::NOW + 30, contract::NOW + 40),
+        ] {
             let request = SessionTokenAdmission {
                 account_id,
                 login: contract::login("carol"),
                 session_id: [6; 16],
                 token_id: [index; 16],
-                keep_until: now + 700,
+                keep_until,
             };
             assert_eq!(
                 store.admit_session_token(&request, now).unwrap(),

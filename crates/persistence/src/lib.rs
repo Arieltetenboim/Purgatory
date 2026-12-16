@@ -48,9 +48,9 @@ pub use local_config::{
     redact_connection_text,
 };
 pub use occupancy::{
-    AcquireOccupancy, LivenessNote, OCCUPANCY_ABSOLUTE, OCCUPANCY_DISCONNECT_RECOVERY,
-    OCCUPANCY_IDLE, OccupancyBook, OccupancyGrant, OccupancyRefusal, ReleaseOccupancy,
-    RenewOccupancy, hex_id, stable_process_holder,
+    AcquireOccupancy, CredentialKind, LivenessNote, OCCUPANCY_ABSOLUTE,
+    OCCUPANCY_DISCONNECT_RECOVERY, OCCUPANCY_IDLE, OccupancyBook, OccupancyGrant, OccupancyRefusal,
+    ReleaseOccupancy, RenewOccupancy, hex_id, stable_process_holder,
 };
 pub use postgres::{PostgresSettings, drop_test_schema};
 pub use service::{PersistenceService, SessionAdmission};

@@ -845,6 +845,20 @@ impl PersistenceService {
 
     /// Records appearance on the in-memory fixture. PostgreSQL refuses this
     /// and keeps using committed equipment rows.
+    /// In-memory fixture only. Records a password account so occupancy kind
+    /// follows registration. PostgreSQL registration stays on the auth service.
+    pub fn fixture_password_account(&mut self, login: &DevLogin) -> Result<(), PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(_) => Err(PersistError::storage(
+                "password accounts are registered through the auth service",
+            )),
+            Backend::Fixture(store) => {
+                store.note_password_account(login);
+                Ok(())
+            }
+        }
+    }
+
     pub fn note_fixture_equipped(
         &mut self,
         id: CharacterId,

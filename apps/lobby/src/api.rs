@@ -1188,6 +1188,7 @@ mod tests {
         let mut planted = purgatory_persistence::PersistenceService::unit_fixture();
         let login = purgatory_common::DevLogin::parse("acct.one").unwrap();
         planted.provision_dev_user(&login).unwrap();
+        planted.fixture_password_account(&login).unwrap();
         let planted_grant = planted
             .acquire_account_occupancy(&login, &sid, &sid, "auth:planted", false)
             .unwrap();

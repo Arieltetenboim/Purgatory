@@ -82,6 +82,42 @@ pub enum RenewOccupancy {
     Expired,
     /// The password session for this credential is revoked.
     CredentialRevoked,
+    /// The password session exists but its expiry has passed.
+    CredentialExpired,
+    /// This password occupancy has no session row for its credential.
+    CredentialMissing,
+    /// The credential decodes to a session owned by a different account.
+    CredentialInconsistent,
+}
+
+/// Stored classification of an account occupancy credential.
+///
+/// Kind comes from registration: an `accounts` row is a password session, and
+/// a `dev_users` row without one is development. It is not inferred from the
+/// credential text or from the absence of an `account_sessions` row.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CredentialKind {
+    Development,
+    PasswordSession,
+}
+
+impl CredentialKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Development => "development",
+            Self::PasswordSession => "password_session",
+        }
+    }
+
+    pub(crate) fn parse(value: &str) -> Result<Self, PersistError> {
+        match value {
+            "development" => Ok(Self::Development),
+            "password_session" => Ok(Self::PasswordSession),
+            _ => Err(PersistError::storage(
+                "account occupancy credential kind is not recognized",
+            )),
+        }
+    }
 }
 
 impl RenewOccupancy {
@@ -109,6 +145,7 @@ struct Row {
     liveness_ms: u64,
     /// Gameplay renewal ignores the browsing cap.
     phase_gameplay: bool,
+    kind: CredentialKind,
 }
 
 /// In-memory book for the unit fixture. PostgreSQL is the durable writer.
@@ -204,6 +241,7 @@ impl OccupancyBook {
                 expires_ms,
                 liveness_ms: now_ms.saturating_add(recovery_ms()),
                 phase_gameplay: false,
+                kind: CredentialKind::Development,
             },
         );
         AcquireOccupancy::Granted(OccupancyGrant {
@@ -446,6 +484,16 @@ impl OccupancyBook {
         self.rows.get(login).map(|row| row.credential_id.clone())
     }
 
+    pub fn kind(&self, login: &str) -> Option<CredentialKind> {
+        self.rows.get(login).map(|row| row.kind)
+    }
+
+    pub fn set_kind(&mut self, login: &str, kind: CredentialKind) {
+        if let Some(row) = self.rows.get_mut(login) {
+            row.kind = kind;
+        }
+    }
+
     pub fn renew(
         &mut self,
         login: &str,
@@ -612,18 +660,27 @@ pub(crate) fn acquire_tx(
     if !registered {
         return Ok(AcquireOccupancy::Refused(OccupancyRefusal::Unregistered));
     }
-    if dev_login {
-        let account: bool = tx
-            .query_one(
-                "SELECT EXISTS(SELECT 1 FROM accounts WHERE login = $1)",
-                &[&login.as_str()],
-            )
-            .map_err(map_sql_pub)?
-            .get(0);
-        if account {
-            return Ok(AcquireOccupancy::Refused(OccupancyRefusal::NotDevLogin));
-        }
+    let account: bool = tx
+        .query_one(
+            "SELECT EXISTS(SELECT 1 FROM accounts WHERE login = $1)",
+            &[&login.as_str()],
+        )
+        .map_err(map_sql_pub)?
+        .get(0);
+    if dev_login && account {
+        return Ok(AcquireOccupancy::Refused(OccupancyRefusal::NotDevLogin));
     }
+    // A password grant requires an accounts row. Missing session evidence
+    // does not turn the login into a development identity.
+    if !dev_login && !account {
+        return Ok(AcquireOccupancy::Refused(OccupancyRefusal::NotContinuable));
+    }
+    let kind = if account {
+        CredentialKind::PasswordSession
+    } else {
+        CredentialKind::Development
+    };
+    let kind_label = kind.as_str();
     let lease = tx
         .query_opt(
             "SELECT continuity, expires_at > clock_timestamp()
@@ -645,7 +702,8 @@ pub(crate) fn acquire_tx(
             "SELECT generation, credential_id, attempt_id, holder_process_id, phase,
                     expires_at > clock_timestamp(),
                     liveness_expires_at > clock_timestamp(),
-                    created_at + make_interval(secs => $2) > clock_timestamp()
+                    created_at + make_interval(secs => $2) > clock_timestamp(),
+                    credential_kind
              FROM account_occupancy WHERE owner_login = $1 FOR UPDATE",
             &[&login.as_str(), &absolute_secs()],
         )
@@ -659,6 +717,7 @@ pub(crate) fn acquire_tx(
         let activity_live: bool = row.get(5);
         let liveness_live: bool = row.get(6);
         let within_absolute: bool = row.get(7);
+        let stored_kind = CredentialKind::parse(&row.get::<_, String>(8))?;
         let blocks = if phase == "gameplay" {
             activity_live
         } else {
@@ -708,15 +767,16 @@ pub(crate) fn acquire_tx(
                 &[&login.as_str(), &generation],
             )
             .map_err(map_sql_pub)?;
-            revoke_credential_session(tx, &stored_credential)?;
+            revoke_password_session(tx, login, stored_kind, &stored_credential)?;
             return Ok(AcquireOccupancy::Refused(OccupancyRefusal::Stale));
         }
-        revoke_credential_session(tx, &stored_credential)?;
+        revoke_password_session(tx, login, stored_kind, &stored_credential)?;
         let next = generation.saturating_add(1);
         tx.execute(
             "UPDATE account_occupancy
              SET generation = $2, credential_id = $3, attempt_id = $4,
                  holder_process_id = $5, phase = 'authenticated',
+                 credential_kind = $8,
                  created_at = clock_timestamp(),
                  expires_at = clock_timestamp() + make_interval(secs => $6),
                  liveness_expires_at = clock_timestamp() + make_interval(secs => $7)
@@ -729,6 +789,7 @@ pub(crate) fn acquire_tx(
                 &holder,
                 &idle_secs(),
                 &recovery_secs(),
+                &kind_label,
             ],
         )
         .map_err(map_sql_pub)?;
@@ -743,10 +804,10 @@ pub(crate) fn acquire_tx(
     tx.execute(
         "INSERT INTO account_occupancy
             (owner_login, generation, credential_id, attempt_id, holder_process_id,
-             phase, created_at, expires_at, liveness_expires_at)
+             phase, created_at, expires_at, liveness_expires_at, credential_kind)
          VALUES ($1, 1, $2, $3, $4, 'authenticated', clock_timestamp(),
                  clock_timestamp() + make_interval(secs => $5),
-                 clock_timestamp() + make_interval(secs => $6))",
+                 clock_timestamp() + make_interval(secs => $6), $7)",
         &[
             &login.as_str(),
             &credential_id,
@@ -754,6 +815,7 @@ pub(crate) fn acquire_tx(
             &holder,
             &idle_secs(),
             &recovery_secs(),
+            &kind_label,
         ],
     )
     .map_err(map_sql_pub)?;
@@ -790,26 +852,67 @@ pub fn stable_process_holder(role: &'static str) -> String {
         .clone()
 }
 
-fn session_credential_live(
+enum PasswordCredentialState {
+    Live,
+    Revoked,
+    Expired,
+    Missing,
+    Inconsistent,
+}
+
+/// Classify a password credential against the account that owns this login.
+/// Development credentials never call this. Text shape is only used to avoid
+/// decoding a value that is not a session id; it does not choose the kind.
+fn password_credential_state(
     tx: &mut Transaction<'_>,
+    login: &DevLogin,
     credential: &str,
-) -> Result<bool, PersistError> {
-    if credential.len() != 32 || !credential.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Ok(false);
-    }
-    let live: bool = tx
-        .query_one(
-            "SELECT EXISTS(
-                SELECT 1 FROM account_sessions
-                WHERE session_id = decode($1, 'hex')
-                  AND revoked_at IS NULL
-                  AND expires_at > floor(extract(epoch FROM clock_timestamp()))::bigint
-             )",
-            &[&credential],
+) -> Result<PasswordCredentialState, PersistError> {
+    let row = tx
+        .query_opt(
+            "SELECT CASE
+                WHEN $2::text !~ '^[0-9a-f]{32}$' THEN 'missing'
+                WHEN s.session_id IS NULL THEN 'missing'
+                WHEN s.account_id <> a.account_id THEN 'inconsistent'
+                WHEN s.revoked_at IS NOT NULL THEN 'revoked'
+                WHEN s.expires_at <= floor(extract(epoch FROM clock_timestamp()))::bigint
+                    THEN 'expired'
+                ELSE 'live'
+             END
+             FROM accounts AS a
+             LEFT JOIN account_sessions AS s
+               ON s.session_id = (
+                   SELECT decode(c.credential, 'hex')
+                     FROM (SELECT $2::text AS credential) AS c
+                    WHERE c.credential ~ '^[0-9a-f]{32}$'
+               )
+             WHERE a.login = $1",
+            &[&login.as_str(), &credential],
         )
-        .map_err(map_sql_pub)?
-        .get(0);
-    Ok(live)
+        .map_err(map_sql_pub)?;
+    let Some(row) = row else {
+        return Ok(PasswordCredentialState::Inconsistent);
+    };
+    match row.get::<_, String>(0).as_str() {
+        "live" => Ok(PasswordCredentialState::Live),
+        "revoked" => Ok(PasswordCredentialState::Revoked),
+        "expired" => Ok(PasswordCredentialState::Expired),
+        "missing" => Ok(PasswordCredentialState::Missing),
+        "inconsistent" => Ok(PasswordCredentialState::Inconsistent),
+        _ => Err(PersistError::storage(
+            "account session classification failed",
+        )),
+    }
+}
+
+fn renewal_refusal(state: PasswordCredentialState) -> RenewOccupancy {
+    match state {
+        PasswordCredentialState::Live => RenewOccupancy::Renewed,
+        PasswordCredentialState::Revoked => RenewOccupancy::CredentialRevoked,
+        PasswordCredentialState::Expired => RenewOccupancy::CredentialExpired,
+        PasswordCredentialState::Missing => RenewOccupancy::CredentialMissing,
+        PasswordCredentialState::Inconsistent => RenewOccupancy::CredentialInconsistent,
+    }
 }
 
 fn lease_blocks(tx: &mut Transaction<'_>, login: &DevLogin) -> Result<bool, PersistError> {
@@ -872,9 +975,6 @@ pub(crate) fn continue_authenticated_tx(
             "account occupancy id is not a usable token",
         ));
     }
-    if !session_credential_live(tx, credential_id)? {
-        return Ok(AcquireOccupancy::Refused(OccupancyRefusal::NotContinuable));
-    }
     let registered: bool = tx
         .query_one(
             "SELECT EXISTS(SELECT 1 FROM dev_users WHERE login = $1)",
@@ -895,7 +995,8 @@ pub(crate) fn continue_authenticated_tx(
             "SELECT generation, credential_id, holder_process_id, phase,
                     expires_at > clock_timestamp(),
                     liveness_expires_at > clock_timestamp(),
-                    created_at + make_interval(secs => $2) > clock_timestamp()
+                    created_at + make_interval(secs => $2) > clock_timestamp(),
+                    credential_kind
              FROM account_occupancy WHERE owner_login = $1 FOR UPDATE",
             &[&login.as_str(), &absolute_secs()],
         )
@@ -910,6 +1011,7 @@ pub(crate) fn continue_authenticated_tx(
     let live: bool = row.get(4);
     let liveness_live: bool = row.get(5);
     let within_absolute: bool = row.get(6);
+    let stored_kind = CredentialKind::parse(&row.get::<_, String>(7))?;
     if stored_credential != credential_id {
         return Ok(AcquireOccupancy::Refused(if live {
             OccupancyRefusal::AlreadyLoggedIn
@@ -926,7 +1028,15 @@ pub(crate) fn continue_authenticated_tx(
             &[&login.as_str(), &generation],
         )
         .map_err(map_sql_pub)?;
-        revoke_credential_session(tx, &stored_credential)?;
+        revoke_password_session(tx, login, stored_kind, &stored_credential)?;
+        return Ok(AcquireOccupancy::Refused(OccupancyRefusal::NotContinuable));
+    }
+    if stored_kind == CredentialKind::PasswordSession
+        && !matches!(
+            password_credential_state(tx, login, &stored_credential)?,
+            PasswordCredentialState::Live
+        )
+    {
         return Ok(AcquireOccupancy::Refused(OccupancyRefusal::NotContinuable));
     }
     if !live && !within_absolute {
@@ -1051,7 +1161,8 @@ pub(crate) fn release_tx(
     let blocks = lease_blocks(tx, login)?;
     let current = tx
         .query_opt(
-            "SELECT generation, credential_id, expires_at > clock_timestamp()
+            "SELECT generation, credential_id, expires_at > clock_timestamp(),
+                    credential_kind
              FROM account_occupancy WHERE owner_login = $1 FOR UPDATE",
             &[&login.as_str()],
         )
@@ -1062,6 +1173,7 @@ pub(crate) fn release_tx(
     let stored_generation: i64 = row.get(0);
     let credential: String = row.get(1);
     let live: bool = row.get(2);
+    let stored_kind = CredentialKind::parse(&row.get::<_, String>(3))?;
     if stored_generation != generation_i {
         return Ok(ReleaseOccupancy::Stale);
     }
@@ -1081,24 +1193,34 @@ pub(crate) fn release_tx(
         .map_err(map_sql_pub)?;
     }
     // The row may already be expired by the idle or absolute deadline.
-    // Ending this generation still revokes its password session.
-    revoke_credential_session(tx, &credential)?;
+    // Ending this generation revokes only this account's password session.
+    revoke_password_session(tx, login, stored_kind, &credential)?;
     Ok(ReleaseOccupancy::Released)
 }
 
-fn revoke_credential_session(
+fn revoke_password_session(
     tx: &mut Transaction<'_>,
+    login: &DevLogin,
+    kind: CredentialKind,
     credential: &str,
 ) -> Result<(), PersistError> {
-    if credential.len() != 32 || !credential.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    if kind != CredentialKind::PasswordSession {
         return Ok(());
     }
     tx.execute(
-        "UPDATE account_sessions
+        "UPDATE account_sessions AS s
          SET revoked_at = floor(extract(epoch FROM clock_timestamp()))::bigint,
              revoke_reason = 'logout'
-         WHERE session_id = decode($1, 'hex') AND revoked_at IS NULL",
-        &[&credential],
+         FROM accounts AS a
+         WHERE a.login = $1
+           AND s.account_id = a.account_id
+           AND s.revoked_at IS NULL
+           AND s.session_id = (
+               SELECT decode(c.credential, 'hex')
+                 FROM (SELECT $2::text AS credential) AS c
+                WHERE c.credential ~ '^[0-9a-f]{32}$'
+           )",
+        &[&login.as_str(), &credential],
     )
     .map_err(map_sql_pub)?;
     Ok(())
@@ -1116,7 +1238,8 @@ pub(crate) fn renew_tx(
             "SELECT generation, holder_process_id, phase, credential_id,
                     expires_at > clock_timestamp(),
                     liveness_expires_at > clock_timestamp(),
-                    created_at + make_interval(secs => $2) > clock_timestamp()
+                    created_at + make_interval(secs => $2) > clock_timestamp(),
+                    credential_kind
              FROM account_occupancy WHERE owner_login = $1 FOR UPDATE",
             &[&login.as_str(), &absolute_secs()],
         )
@@ -1131,14 +1254,18 @@ pub(crate) fn renew_tx(
     let activity_live: bool = row.get(4);
     let liveness_live: bool = row.get(5);
     let within_absolute: bool = row.get(6);
+    let stored_kind = CredentialKind::parse(&row.get::<_, String>(7))?;
     if stored_generation != generation_i {
         return Ok(RenewOccupancy::StaleGeneration);
     }
     if stored_holder != holder {
         return Ok(RenewOccupancy::WrongHolder);
     }
-    if credential_revoked(tx, &credential)? {
-        return Ok(RenewOccupancy::CredentialRevoked);
+    if stored_kind == CredentialKind::PasswordSession {
+        let state = password_credential_state(tx, login, &credential)?;
+        if !matches!(state, PasswordCredentialState::Live) {
+            return Ok(renewal_refusal(state));
+        }
     }
     if phase == "gameplay" {
         let live_lease: bool = tx
@@ -1164,13 +1291,6 @@ pub(crate) fn renew_tx(
     }
     renew_expiry(tx, login)?;
     Ok(RenewOccupancy::Renewed)
-}
-
-fn credential_revoked(tx: &mut Transaction<'_>, credential: &str) -> Result<bool, PersistError> {
-    if credential.len() != 32 || !credential.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Ok(false);
-    }
-    Ok(!session_credential_live(tx, credential)?)
 }
 
 pub(crate) fn bump_tx(

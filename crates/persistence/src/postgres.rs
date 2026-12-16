@@ -49,6 +49,7 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (8, include_str!("../migrations/0008_channel_leases.sql")),
     (9, include_str!("../migrations/0009_account_occupancy.sql")),
     (10, include_str!("../migrations/0010_account_liveness.sql")),
+    (11, include_str!("../migrations/0011_credential_kind.sql")),
 ];
 const IMPORT_LOCK_KEY: i64 = 0x120A_0001;
 /// Reserved readiness login. It is not inserted into `dev_users` and it is not

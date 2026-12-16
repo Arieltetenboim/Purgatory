@@ -91,9 +91,12 @@ impl MemoryStore {
         if dev_login && self.accounts.is_account(login) {
             return Ok(AcquireOccupancy::Refused(OccupancyRefusal::NotDevLogin));
         }
+        if !dev_login && !self.accounts.is_account(login) {
+            return Ok(AcquireOccupancy::Refused(OccupancyRefusal::NotContinuable));
+        }
         let idle = crate::occupancy::OCCUPANCY_IDLE.as_millis() as u64;
         let absolute = crate::occupancy::OCCUPANCY_ABSOLUTE.as_millis() as u64;
-        Ok(self.accounts.occupancy.acquire(
+        let outcome = self.accounts.occupancy.acquire(
             login.as_str(),
             attempt_id,
             credential_id,
@@ -101,7 +104,25 @@ impl MemoryStore {
             now_ms,
             idle,
             absolute,
-        ))
+        );
+        if let AcquireOccupancy::Granted(grant) = &outcome
+            && grant.fresh
+        {
+            let kind = if self.accounts.is_account(login) {
+                crate::occupancy::CredentialKind::PasswordSession
+            } else {
+                crate::occupancy::CredentialKind::Development
+            };
+            self.accounts.occupancy.set_kind(login.as_str(), kind);
+        }
+        Ok(outcome)
+    }
+
+    /// Fixture helper: record a password account even when the login was
+    /// already provisioned as a development name.
+    pub(crate) fn note_password_account(&mut self, login: &DevLogin) {
+        self.accounts.ensure_password_account(login);
+        self.users.insert(login.as_str().to_string());
     }
 
     pub(crate) fn continue_authenticated_occupancy(
@@ -154,14 +175,16 @@ impl MemoryStore {
         now_ms: u64,
     ) -> crate::occupancy::ReleaseOccupancy {
         let credential = self.accounts.occupancy.credential(login.as_str());
+        let kind = self.accounts.occupancy.kind(login.as_str());
         let result = self
             .accounts
             .occupancy
             .release(login.as_str(), generation, now_ms);
         if result == crate::occupancy::ReleaseOccupancy::Released
+            && kind == Some(crate::occupancy::CredentialKind::PasswordSession)
             && let Some(credential) = credential
         {
-            self.accounts.revoke_session_hex(&credential);
+            self.accounts.revoke_owned_session(login, &credential);
         }
         result
     }
@@ -173,6 +196,18 @@ impl MemoryStore {
         holder: &str,
         now_ms: u64,
     ) -> crate::occupancy::RenewOccupancy {
+        if self.accounts.occupancy.kind(login.as_str())
+            == Some(crate::occupancy::CredentialKind::PasswordSession)
+        {
+            let credential = self
+                .accounts
+                .occupancy
+                .credential(login.as_str())
+                .unwrap_or_default();
+            if let Some(refusal) = self.accounts.password_renewal(login, &credential) {
+                return refusal;
+            }
+        }
         self.accounts.occupancy.renew(
             login.as_str(),
             generation,
