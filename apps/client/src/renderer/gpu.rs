@@ -3186,4 +3186,226 @@ mod tests {
             }
         }
     }
+
+    /// Steady-state cost of the production presentation path.
+    ///
+    /// The structural test above keeps a single bind pose and a synthetic
+    /// sword. This one deforms registered practice-sword and cloth-cap
+    /// visuals through `presentation_production_draw`, mixes locomotion, and
+    /// culls off-screen bodies the way the frame loop does. It does not
+    /// submit a GPU frame.
+    #[test]
+    fn representative_presentation_populations() {
+        use purgatory_content::{LoadMode, default_content_root, load_registry};
+        use purgatory_simulation::EquipmentSlot;
+
+        use crate::character_presentation::EquipmentView;
+        use crate::character_presentation::{
+            CharacterPresentationSet, Facing, LocalMotion, PresentationActivity,
+            PresentationEntityKey, SocialNpcMotion, apply_climb_back_overlay,
+            from_local_with_presentation, from_social_npc, presentation_production_draw,
+            submit_character_draw,
+        };
+        use crate::skeleton_debug::CHARACTER_VISUAL_SCALE_115;
+
+        fn percentile(samples: &[u32], p: f32) -> u32 {
+            let mut ordered = samples.to_vec();
+            ordered.sort_unstable();
+            let index = ((ordered.len() - 1) as f32 * p).round() as usize;
+            ordered[index.min(ordered.len() - 1)]
+        }
+
+        let registry = load_registry(&default_content_root(), LoadMode::Shared).expect("content");
+        let mut assets = crate::asset_runtime::AssetRuntime::new();
+        crate::character_presentation::register_full_body_assets(&mut assets).unwrap();
+        crate::headwear_proof::register_assets(&mut assets).unwrap();
+        crate::practice_sword::register_assets(&mut assets).unwrap();
+        let pack = crate::character_assets::embedded_character_visual_pack(&mut assets).unwrap();
+        assert!(assets.visual(crate::practice_sword::VISUAL_KEY).is_some());
+        assert!(assets.visual("equipment.debug.cloth_cap.side").is_some());
+        let sword = purgatory_common::allocated_id_for_label("equipment.debug.practice_sword")
+            .expect("sword id");
+        let cap =
+            purgatory_common::allocated_id_for_label("equipment.debug.cloth_cap").expect("cap id");
+        let mut equipped_slots = [None; EquipmentSlot::COUNT];
+        equipped_slots[EquipmentSlot::Weapon.index()] = Some(sword);
+        equipped_slots[EquipmentSlot::Headwear.index()] = Some(cap);
+        let equipped = EquipmentView::present(equipped_slots);
+        let bare = EquipmentView::empty_present();
+        let camera = crate::renderer::Camera::default_dev();
+        println!(
+            "BENCH kind=representative_presentation gpu=pending owner_command=\"cargo test -p purgatory-client representative_presentation_populations --release -- --nocapture\""
+        );
+
+        for count in [1usize, 10, 11, 25, 50, 100, 200] {
+            let mut states = Vec::with_capacity(count);
+            let mut npc_count = 0u32;
+            let mut offscreen = 0u32;
+            for index in 0..count {
+                let local_stand_in = index == 0;
+                let pose_x = if !local_stand_in && index % 11 == 0 {
+                    80.0
+                } else {
+                    (index % 4) as f32 * 1.2
+                };
+                let on_screen =
+                    local_stand_in || camera.contains_point_with_margin([pose_x, 0.0], 4.0);
+                if !on_screen {
+                    offscreen += 1;
+                }
+                let gear = if index % 2 == 0 { equipped } else { bare };
+                let facing = if index % 2 == 0 {
+                    Facing::Right
+                } else {
+                    Facing::Left
+                };
+                let motion = LocalMotion {
+                    pose: [pose_x, 0.0],
+                    velocity: [0.0, 0.0],
+                    grounded: true,
+                    equipment: gear,
+                };
+                let state = if index % 5 == 4 {
+                    npc_count += 1;
+                    from_social_npc(
+                        SocialNpcMotion {
+                            pose: [pose_x, 0.0],
+                            equipment: gear,
+                        },
+                        facing,
+                    )
+                } else if index % 9 == 8 {
+                    apply_climb_back_overlay(
+                        from_local_with_presentation(motion, facing, None, false),
+                        true,
+                    )
+                } else {
+                    match index % 4 {
+                        1 => from_local_with_presentation(
+                            LocalMotion {
+                                velocity: [if facing == Facing::Right { 2.0 } else { -2.0 }, 0.0],
+                                grounded: true,
+                                ..motion
+                            },
+                            facing,
+                            None,
+                            false,
+                        ),
+                        2 => from_local_with_presentation(
+                            LocalMotion {
+                                velocity: [0.0, 4.0],
+                                grounded: false,
+                                ..motion
+                            },
+                            facing,
+                            None,
+                            false,
+                        ),
+                        3 => from_local_with_presentation(
+                            motion,
+                            facing,
+                            Some(PresentationActivity::Attack),
+                            false,
+                        ),
+                        _ => from_local_with_presentation(motion, facing, None, false),
+                    }
+                };
+                states.push((
+                    PresentationEntityKey::new(index as u32, 1),
+                    state,
+                    on_screen || local_stand_in,
+                ));
+            }
+            let mut set = CharacterPresentationSet::new();
+            let mut deform_samples = Vec::new();
+            let mut pack_samples = Vec::new();
+            let mut total_samples = Vec::new();
+            let mut last = None;
+            for sample in 0..8 {
+                let frame_dt = if sample == 0 { 0.0 } else { 1.0 / 60.0 };
+                let started = Instant::now();
+                set.sync(
+                    states.iter().map(|(key, state, _)| (*key, *state)),
+                    &registry,
+                    frame_dt,
+                );
+                let mut quads = Vec::new();
+                let mut mesh_groups = Vec::new();
+                let mut submitted = 0u32;
+                for (key, _, visible) in &states {
+                    if !visible {
+                        continue;
+                    }
+                    let entry = set.get(*key).expect("synced entry");
+                    let draw = presentation_production_draw(
+                        set.bone_map(),
+                        entry,
+                        &assets,
+                        &pack,
+                        CHARACTER_VISUAL_SCALE_115,
+                        true,
+                        entry.state().view,
+                        0,
+                    );
+                    if submit_character_draw(&mut quads, &mut mesh_groups, draw) {
+                        submitted += 1;
+                    }
+                }
+                let deform_us = elapsed_us(started);
+                let groups: Vec<&[MeshSplice]> = mesh_groups.iter().map(Vec::as_slice).collect();
+                let pack_started = Instant::now();
+                let packed = pack_groups(&quads, &groups);
+                let pack_us = elapsed_us(pack_started);
+                let total_us = deform_us.saturating_add(pack_us);
+                assert_eq!(submitted, (count as u32) - offscreen);
+                assert_eq!(packed.groups_requested, submitted);
+                assert_eq!(packed.groups_drawn, submitted);
+                assert_eq!(packed.groups_skipped, 0);
+                assert_eq!(packed.slices_skipped, 0);
+                if sample == 0 {
+                    println!(
+                        "BENCH kind=representative_presentation phase=cold characters={count} visible={submitted} culled={offscreen} npcs={npc_count} batches={} vertices={} indices={} draw_calls={} vertex_capacity={} index_capacity={} deform_us={deform_us} pack_us={pack_us} total_us={total_us}",
+                        packed.batches,
+                        packed.vertices.len(),
+                        packed.indices.len(),
+                        packed.runs.len(),
+                        packed.vertices.capacity(),
+                        packed.indices.capacity()
+                    );
+                    continue;
+                }
+                deform_samples.push(deform_us);
+                pack_samples.push(pack_us);
+                total_samples.push(total_us);
+                last = Some(packed);
+            }
+            let packed = last.expect("steady sample");
+            println!(
+                "BENCH kind=representative_presentation phase=steady characters={count} visible={} culled={offscreen} npcs={npc_count} batches={} vertices={} indices={} draw_calls={} deform_p50_us={} deform_p95_us={} deform_p99_us={} pack_p50_us={} pack_p95_us={} pack_p99_us={} total_p50_us={} total_p95_us={} total_p99_us={} skipped=0 gpu=not_submitted",
+                packed.groups_drawn,
+                packed.batches,
+                packed.vertices.len(),
+                packed.indices.len(),
+                packed.runs.len(),
+                percentile(&deform_samples, 0.50),
+                percentile(&deform_samples, 0.95),
+                percentile(&deform_samples, 0.99),
+                percentile(&pack_samples, 0.50),
+                percentile(&pack_samples, 0.95),
+                percentile(&pack_samples, 0.99),
+                percentile(&total_samples, 0.50),
+                percentile(&total_samples, 0.95),
+                percentile(&total_samples, 0.99)
+            );
+            if count > 11 {
+                assert!(offscreen > 0, "population should include off-screen bodies");
+            }
+            if count >= 5 {
+                assert!(npc_count > 0);
+            }
+            if count > MESH_BATCH_BODIES {
+                assert!(packed.batches >= 2);
+            }
+        }
+    }
 }

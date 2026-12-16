@@ -59,7 +59,9 @@ pub(crate) use skeleton_input::skeleton_root;
 #[cfg(test)]
 pub(crate) use skeleton_input::{CHARACTER_COLLISION_FOOT_OVERLAP, SOLE_GROUND_ALIGN_TOLERANCE};
 pub(crate) use smooth_arm::{register_smooth_skin_texture, register_smooth_sleeve_texture};
-pub(crate) use state::{Facing, PresentationActivity, PresentationView, immunity_flash_visible};
+pub(crate) use state::{
+    EquipmentView, Facing, PresentationActivity, PresentationView, immunity_flash_visible,
+};
 #[cfg(any(test, feature = "dev-diagnostics"))]
 pub(crate) use weighted_mesh::ElbowInspect;
 pub(crate) use weighted_mesh::{
