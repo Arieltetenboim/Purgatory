@@ -8,13 +8,13 @@ Related decisions: [ADR-0073](DECISIONS.md) (PostgreSQL is the only durable writ
 
 **Authoritative ownership.** The server simulates. Clients send intents. PostgreSQL is the durable record of accounts, character leases, items, and settlement. A channel process holds at most the generation it claimed. A second process that still names the old generation cannot renew or release the newer one.
 
-**One account session, one gameplay character.** `account_occupancy` is the authenticated session. `account_sessions` is the password credential. `character_leases` is gameplay authority. These are not interchangeable. A second login is refused while the occupancy row still blocks and while a character lease is unresolved or unexpired. Developer Hub Multiplayer Test Mode may start four local clients. Each client still needs a distinct account. The server rules do not change.
+**One account session, one gameplay character.** `account_occupancy` is the authenticated session. `account_sessions` is the password credential. `character_leases` is gameplay authority. These are not interchangeable. A second login is refused if the occupancy row still blocks **or** a character lease is unresolved or unexpired. Developer Hub Multiplayer Test Mode may start four local clients. Each client still needs a distinct account. The server rules do not change.
 
 **Generation fencing.** Account generation and character-lease generation only move forward. A release, renewal, or liveness note names the generation and the holder captured when that process became the owner. A stale generation is a no-op. It does not expire the newer row and it does not revoke a newer credential.
 
-**Failure isolation.** A dead channel process must not permanently strand an account whose character lease can be settled. Settlement uses the ADR-0087 claim fence: the previous channel generation has expired, and each character row moves with a generation compare-and-set. Expired occupancy does not settle a live or recovering lease. The connection-local release retry is best-effort. Claim and later renewal of that claimed generation are the path that still runs after the process is gone.
+**Failure isolation.** ADR-0087 permits fenced recovery of eligible orphans on a claimed channel. Expiry alone never resolves a live or recovering lease. The connection-local release retry is best effort. A settled character row alone cannot identify the abandoned login. Wave 1 must verify the captured session binding before retirement.
 
-**Ambiguous commits.** A channel transfer that does not get a clear Director answer renews the source lease once. `LeaseLost` means the move committed. A successful renew means it did not. A late commit after that renew fails the next source renew. Callers do not invent a second lease to paper over an unknown result.
+**Ambiguous commits.** A failed renewal does not prove that the Director moved the lease. A successful renewal cannot exclude a delayed move. The source must stay frozen until it atomically cancels the exact outstanding attempt and proves current authority, or stop after confirmed authority loss. This is a Wave 2 requirement. The baseline still uses a renewal probe.
 
 **Cancellation and shutdown.** Network reads that sit in `select` are owned by a reader task (ADR-0085). Logout waits a bounded time for a pending durable command, then saves under the lease before release (ADR-0076). Shutdown drains saves that were already admitted. It does not grant a new generation.
 
@@ -22,9 +22,9 @@ Related decisions: [ADR-0073](DECISIONS.md) (PostgreSQL is the only durable writ
 
 **Replication and presentation.** Interest, replication, and presentation one-shots are not authority. A client drawing a character does not mean the lease is held. The Hub shows an account or a channel only when it has authoritative membership data.
 
-**Idempotent recovery.** Auto-settlement of an orphan is exactly once per generation fence. Releasing an already-expired matching generation revokes the matching credential again and does not mint a new login. A late frontend request after the recovery deadline does not resurrect the old generation.
+**Idempotent recovery.** Settle once per fenced generation. Retire only the matching abandoned session. Preserve authenticated continuation for transfers and character selection. An expired frontend attempt cannot resurrect the prior generation. See the [World Session plan](PHASE_13_2_WORLD_SESSION_PLAN.md) for evidence and retirement conditions.
 
-## Measured targets
+## Development settings
 
 These are the current development numbers. They are not promises about a future production deployment.
 
@@ -33,7 +33,7 @@ These are the current development numbers. They are not promises about a future 
 | Frontend disconnect recovery | 45 seconds | `OCCUPANCY_DISCONNECT_RECOVERY` |
 | Frontend activity idle | 15 minutes | `OCCUPANCY_IDLE`, Lobby `IDLE_TIMEOUT_MS` |
 | Frontend browsing cap | 12 hours from the browsing grant | `OCCUPANCY_ABSOLUTE` |
-| Gameplay occupancy | renewed with the character lease, not capped at 12 hours | gameplay phase of `account_occupancy` |
+| Gameplay occupancy | renewed with the character lease, independent of the 12-hour browsing cap | gameplay phase of `account_occupancy` |
 | Character lease | existing expiry and renewal | `CHARACTER_LEASE_EXPIRY`, `CHARACTER_LEASE_RENEWAL` |
 | Occupancy storage failures before gameplay stops | 3 consecutive renewal attempts | `ACCOUNT_STORAGE_RENEW_LIMIT` |
 | Lobby liveness writes | one authenticated request per 15 seconds per session | `POST /v1/sessions/{id}/liveness` |
@@ -45,7 +45,7 @@ A single database error does not disconnect a healthy player. Three consecutive 
 
 Phase 12 showed that logout-time fencing is not enough when PostgreSQL is down at staging, and that expiry alone must not clear an unresolved lease (ADR-0075). ADR-0087 showed that a restarted channel can settle expired orphans for its own `holder_channel` with a generation compare-and-set, and that a channel which never returns still needs the operator path.
 
-Phase 13 showed that one login needs one occupancy row across Auth, Lobby, and channels, and that a connection-owned release task stops after about 85 seconds if the character lease is still unresolved. That task dies with the process. The claim path above is the durable continuation.
+The connection-owned release retry ends after about 85 seconds if settlement stays blocked and dies with the process. The baseline also sweeps historical settled leases during claim and renewal. Wave 1 replaces that sweep with bound recovery. A channel that never returns still needs the authorized operator path.
 
 Database-level adoption of an occupancy row is not evidence that a player moved on a QUIC connection. Channel transfer acceptance has to use the real ticket and the real channel processes. `tools/bot_client` `channel_soak` is the existing transport. It is not a substitute for a named scenario that records process ids and the final lease.
 

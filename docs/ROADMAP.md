@@ -197,13 +197,17 @@ Officially opened 2026-12-13 under owner instruction. Build a usable normal-play
 | Existing gameplay stabilization | Reproduce and resolve or explicitly defer #146–#149 and other in-scope acceptance defects | #146–#149/#154 fixed on `phase13/continue-from-dev`; native confirm still open |
 | Character systems (slice IDs pending design) | Attributes, derived values/modifiers, defense/attack formulas, equipment effects, skills/points and minimum authoritative UI/persistence integration | design in progress; implementation pending |
 | Exit | Native verification, character-system behavior proofs, relevant integration checks and owner approval | open |
-| 13.2 world entry (proposed) | Lobby separated from the gameplay channel (ADR-0089). L0–L2 and shared character presentation are the authorized pass. L3–L7 are not started. Human-facing `13.2.0` waits for owner acceptance of the full migration. Design: [`PHASE_13_2_WORLD_ENTRY.md`](PHASE_13_2_WORLD_ENTRY.md). | design accepted; `VERSION` stays `13.1.1` |
+| 13.2 world entry | L0–L3 implemented on `phase13/continue-from-dev`. Address World Session reliability before resuming character systems. [World entry](PHASE_13_2_WORLD_ENTRY.md) and [World Session plan](PHASE_13_2_WORLD_SESSION_PLAN.md). | L3 acceptance open. H1 before L4. `13.2.0` awaits owner acceptance of the full migration. |
 
 The original 13A–13G and F1–F4 foundation was merged into `DEV` by [#159](https://github.com/Arieltetenboim/Purgatory/pull/159) at `0b9d08f`. [Branch evidence](PHASE_13_PLAYER_EXPERIENCE.md) is historical implementation evidence, not current acceptance. **Owner visual acceptance remains pending**. New slice IDs and implementation order must follow the approved character-system design; no automatic 13H or phase promotion. The historical master execution plan used Phase 13 for a scalability harness; that numbering is superseded.
 
-## 14 — Player UI / Interaction Foundation — candidate, not active
+## 14 — Player UI and Developer Hub — candidate
 
-Owner suggested moving the larger UI work here once Phase 13 establishes authoritative character values and skills. Preserve 13A–13G as the existing foundation, fix in-scope defects now, and include the minimal UI needed to prove each Phase 13 system. A possible Phase 14 would build on that foundation: consistent window/interaction contracts, functional HUD and character/skill/equipment interfaces, information presentation and input/focus behavior. This is a proposed sequence, not authorization, final scope, or visual-finishing milestone. Chat and other UI surfaces requiring unbuilt gameplay systems remain separately scoped. No Phase 14 implementation or version promotion is authorized.
+Plan the in-game HUD and Developer Hub HUD together. Include resource feedback, window layout, input focus, shared text behavior and NPC dialogue typewriter presentation. Keep functional UI needed by Phase 13 and immediate correctness fixes in the current phase. Final scope and implementation require approval.
+
+## 15 — External multiplayer and cloud deployment — candidate
+
+Prove that players on separate networks can join, see each other, communicate and transfer between independently deployed channels. Include a cloud-hosted world, verified endpoints, failure recovery and measured load. Local multi-process tests and configured capacity cannot establish this. Phase 13 retains its loopback deployment boundary.
 
 ---
 

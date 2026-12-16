@@ -77,7 +77,7 @@ Blocking rule: character-systems **design** may proceed in parallel. Only defect
 
 ## World entry (13.2 design)
 
-ADR-0089 and [`PHASE_13_2_WORLD_ENTRY.md`](PHASE_13_2_WORLD_ENTRY.md) separate the pre-gameplay Lobby from the gameplay channel connection. This does not close Phase 13, bump `VERSION`, or authorize roster migration, admission tickets, or removal of the channel-hosted frontend.
+On `phase13/continue-from-dev`, Lobby roster and creation are implemented. L3 acceptance remains open. The playable channel frontend stays until native Lobby parity. Complete the current World Session work before resuming attributes and combat formulas. See [world entry](PHASE_13_2_WORLD_ENTRY.md) and the [World Session plan](PHASE_13_2_WORLD_SESSION_PLAN.md) for scope, H1/H2 and separate native acceptance.
 
 ## Acceptance and integration
 

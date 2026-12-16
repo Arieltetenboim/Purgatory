@@ -1,18 +1,18 @@
 # Phase 13.2 — World entry and channel separation
 
-**Status: L0–L3 roster and creation are implemented on `phase13/continue-from-dev`. L4 is design only. L5–L7 are not started. Root `VERSION` stays `13.1.1`. `PHASE` stays `13`. Gameplay `PROTOCOL_VERSION` stays 39.**
+**Phase 13 · VERSION 13.1.1 · gameplay protocol 39 · Lobby API 2.** L0–L3 have code on `phase13/continue-from-dev` at `8d1379e5`. L3 acceptance is open. L4 and later stages are planned.
 
-This document is the Phase 13.2 design. ADR-0089 is the decision. L5–L7 are not authorization to continue.
+See ADR-0089 in [Decisions](DECISIONS.md) and the [World Session plan](PHASE_13_2_WORLD_SESSION_PLAN.md) for the reliability waves, migration boundaries, verification gates and retirement register. The target lifecycle below includes unimplemented steps.
 
 ## Proposed milestone label
 
-When the owner accepts the full migration (L3 roster, L4 admission tickets, L5 client cutover, L6 legacy frontend removal, L7 acceptance), the human-facing label for that milestone is **`13.2.0`**. This pass does not bump `VERSION`. `13.1.1` remains the label until that acceptance.
+When the owner accepts the full migration (L3 roster, L4 admission tickets, L4.1 safe automatic failover, L5 client cutover, L6 legacy frontend removal, L7 acceptance), the human-facing label for that milestone is **`13.2.0`**. This pass does not bump `VERSION`. `13.1.1` remains the label until that acceptance.
 
 ## Current ownership
 
 Today the pre-gameplay frontend lives on the gameplay channel connection. After Hello the same QUIC session carries login, channel presentation, character roster, character creation, and then authoritative gameplay. The World Director already owns the channel registry, heartbeats, population, transfer compare-and-set, and Director-signed transfer tickets (ADR-0081..0083). Auth owns accounts and session tokens (ADR-0079). PostgreSQL owns durable identity, leases, and settlement (ADR-0073, ADR-0075, ADR-0086, ADR-0087). One account has one live gameplay character.
 
-That channel-hosted frontend is preserved until a later cutover. This pass adds a Lobby beside it. It does not remove the channel frontend and it does not make the client hold two permanent gameplay sockets.
+Hub **+1** still opens the playable channel frontend. Hub **Lobby** opens the separate roster and creation path. Enter World on that path is pending L4. Keep the legacy route until L5 proves replacement and L6 retires it.
 
 ## Target
 
@@ -49,7 +49,7 @@ There is no central gateway that proxies gameplay replication. Channel servers s
 | Service | Owns now | Does not own |
 |---|---|---|
 | Auth | Registration, passwords, session credentials, production account trust | Simulation, channel registry, character leases |
-| Lobby | Pre-gameplay frontend sessions, DEV or account identity check, channel directory presentation, destination intent | Simulation, character leases, admission tickets, roster (until L3) |
+| Lobby | Frontend sessions, DEV or account identity check, directory, destination preference, roster and creation through the restricted worker | Simulation, character leases, ticket signing |
 | World Director | Channel registry, heartbeats, population, transfer coordination, transfer tickets, presence lookup | A second social process; gameplay simulation |
 | Channel server | Gameplay QUIC, simulation, maps, combat, movement, leases, transfer and settlement | The permanent pre-gameplay browsing session |
 | PostgreSQL | Durable accounts, characters, leases, fencing, settlement | A second copy of those facts |
@@ -64,7 +64,7 @@ Launch
 → Authentication or DEV identity
 → Channel directory
 → Selected destination (intent only)
-→ Character selection or creation   (L3, not this pass)
+→ Character selection or creation   (L3 implemented, acceptance open)
 → Enter World
 → Admission authorization           (L4, not this pass)
 → Destination channel connection
@@ -74,9 +74,9 @@ Launch
 
 A player may sit in the Lobby with zero gameplay connections and zero gameplay slots. Choosing a channel records intent on the Lobby session. It does not reserve a slot. Capacity is checked again at admission. A full or down channel leaves the Lobby session usable. Directory failure is not an empty world: an empty registered list and an unreachable Director are different answers.
 
-Frontend silence and the 12-hour browsing cap are separate from gameplay authority. A liveness note extends only the 45-second recovery deadline (`OCCUPANCY_DISCONNECT_RECOVERY`). It does not refresh the 15-minute activity idle. Gameplay renewal does not apply the 12-hour cap. Returning to the frontend starts a new browsing window and a new occupancy generation. A crashed channel process is not the only release path: the successor that claims the channel, and later renewals of that generation, release an abandoned `channel:` occupancy only after that login's lease on the channel is settled and expired. Detail: [ADR-0089](DECISIONS.md) and [`MULTIPLAYER_ENGINEERING_STANDARDS.md`](MULTIPLAYER_ENGINEERING_STANDARDS.md).
+The Lobby liveness note extends only the 45-second silence deadline. Directory polling does not refresh the 15-minute activity idle. The 12-hour browsing cap does not apply to active gameplay renewal. See [engineering standards](MULTIPLAYER_ENGINEERING_STANDARDS.md) for the separate recovery rules.
 
-Returning to character selection settles or releases the gameplay character and keeps a Lobby-held account occupancy. It does not grant a second authenticated login. A same-attempt retry resumes that occupancy and does not replace its holder. A different login attempt is refused while the row is live. A development gameplay Hello creates the row and releases that generation when its connection ends, unless a character lease is still unresolved. A session-token Hello and a channel ticket adopt the existing row. The destination connection owns the new generation and releases it on logout. The source generation cannot release the account after that adoption.
+Returning to character selection must settle gameplay, release the channel slot and retain the authenticated session with the previous channel as preference only. The persistence operation alone does not establish end-to-end client support. Before cutover, the legacy Hello paths below still apply.
 
 Keep these identities distinct:
 
@@ -117,14 +117,14 @@ sequenceDiagram
     Director-->>Client: admission_ticket (via Lobby or direct body)
     Client->>Channel: Gameplay connect + admission_ticket
     Channel->>Channel: Verify signature, destination, generation, expiry, unused jti
-    Channel->>Channel: Short reservation, then lease compare-and-set
+    Channel->>Channel: Reserve, commit lease and session binding, install runtime
     Channel-->>Client: Welcome
     Client->>Lobby: Retire the Lobby connection
 ```
 
 Ownership is the account's character, checked before a ticket exists. Destination binding is the channel id, registered address, and channel generation inside the ticket. A ticket for channel A is refused by channel B. Replay protection is one `jti` consumed by the destination when the lease commits, not when the ticket is parsed. Expiry is inside the ticket. A capacity race after the ticket is signed is resolved at the channel: the reservation is temporary, and a failed compare-and-set admits nobody. The Lobby does not reserve a gameplay slot.
 
-Lost Welcome: the client retries the same ticket until it expires. If the channel already committed, it returns the existing admission for that `jti` and does not create a second lease. Unknown outcome (timeout with no Welcome and no refusal) is the same retry. It is not a new ticket and not a second gameplay connection. After Welcome, the Lobby connection closes. A Lobby restart drops in-memory sessions and does not drop a channel lease. A channel restart invalidates tickets bound to the old generation; a committed lease follows the existing channel recovery, not a Lobby rollback.
+If Welcome is lost, authenticate the original attempt and reconcile its outcome. A consumed ticket may identify an existing result but cannot admit again or displace another connection. A roster, channel count or directory entry cannot establish the result. Retire the Lobby connection after confirmed admission. Recover a committed lease through the channel authority rules.
 
 Bounded overlap: the client may hold the Lobby HTTP session and one gameplay connection only while Welcome is outstanding. That overlap is one account occupancy, not two logins. After Welcome, one gameplay connection remains and the occupancy stays held. Return to character selection is an explicit leave of the channel lease. The account occupancy stays until logout, when the lease is settled and the current generation is released. It is not a second world socket.
 
@@ -145,9 +145,9 @@ Authentication
 
 Canonical identity is `dev_users.login`. The account session is one `account_occupancy` row: credential, attempt, generation, holder process, phase, and expiry. Acquisition is one database transaction and does not span a network call. A live row plus a different attempt returns already-logged-in. The same attempt resumes. Logout expires that generation only. A newer generation is kept. Idle expiry is 15 minutes and the absolute cap is 12 hours, the same bounds as a Lobby frontend session. An unresolved or unexpired character lease blocks both a new grant and release of the occupancy. Account expiry does not settle or bypass that lease.
 
-The ordinary Windows client takes one process-lifetime lock in the global mutex namespace (`Global\Purgatory.GameClient`). It covers every desktop session on the machine, every executable path, and both the debug and shipping binaries. A second launch does not become a second playable client. The operating system releases the lock when the process exits. That lock is not account enforcement. There is no Hub bypass. Concurrent login tests use protocol or HTTP clients, not two ordinary game windows.
+Ordinary Windows clients take `Global\Purgatory.GameClient` for the process lifetime. The development build also has four Hub test slots. At the reviewed baseline the grant checks string shape only. L3R-B must verify Hub authorization, combined limits, shipping isolation and distinct accounts. The server enforces account exclusivity independently.
 
-A development gameplay Hello acquires `account_occupancy` on the persistence worker. A session-token Hello and a channel ticket adopt that row and become its release owner; they do not insert a second row. The previous generation cannot release the account after the destination adopts it. If the destination never arrives, release succeeds when the transfer reservation expires, not after the 15-minute idle deadline. The connection retries a blocked release until it is released or stale. The readiness probe does not take a row. `AlreadyConnected` with detail `account` is the existing wire code; the client shows "This account is already logged in." L4 admission still must not create a second occupancy or release-and-reacquire across a channel move.
+**Legacy path at `8d1379e5`.** A development gameplay Hello acquires `account_occupancy` on the persistence worker. A session-token Hello and a channel ticket adopt that row and become its release owner; they do not insert a second row. The previous generation cannot release the account after the destination adopts it. When the destination never arrives, a release attempt can proceed after the reservation expires if the binding is still current. Wave 2 moves gameplay adoption to admission. The connection retries a blocked release until it is released or stale. The readiness probe does not take a row. `AlreadyConnected` with detail `account` is the existing wire code; the client shows "This account is already logged in." L4 admission still must not create a second occupancy or release-and-reacquire across a channel move.
 
 Auth to Lobby is a continuation of the same session credential. The Lobby replaces an `auth:` holder with its own process incarnation and increases the generation. It does not release and acquire again. A lost Lobby response retries that same token and resumes the same session. Closing the Lobby releases the generation and revokes the password session. Leaving the character-creation screen does not cancel a submitted create and does not leave the control pending. A late success still appears on the roster. A late failure restores the draft only while that account is still in the creation UI. An unknown outcome stays unknown. `GET /health` means the process is up. `GET /ready` stays ready so a storage outage does not restart the process. `GET /v1/status` reports `character_storage` as `unknown`, `ready`, or `unavailable`. Roster and creation return `storage_unavailable` rather than an empty account. Hub shows that storage outage as degraded detail and does not restart the Lobby for it.
 
@@ -162,8 +162,8 @@ Auth to Lobby is a continuation of the same session credential. The Lobby replac
 | Ticket expired or replayed | Channel refuses | No second lease |
 | Wrong channel or old generation | Channel refuses | Client stays in the Lobby |
 | Capacity lost before commit | Reservation expires, no lease | Population unchanged |
-| Welcome lost after commit | Same `jti` returns the existing admission | No duplicate character |
-| Timeout, outcome unknown | Retry the same ticket until expiry | No new ticket, no second socket |
+| Welcome lost after commit | Authenticate and recover the original result | No duplicate character |
+| Timeout, outcome unknown | Resolve the original attempt before retrying entry | No concurrent admission |
 | Lobby process restarts | In-memory presentation is gone; the occupancy row remains until logout or its deadline | Channel leases unchanged; a second login is refused |
 | Channel process restarts | Old-generation tickets die | Committed lease uses channel recovery |
 | Player returns to character selection | Channel lease released by the channel | Lobby does not keep gameplay authority |
@@ -178,9 +178,9 @@ The ticket stays distinct from `channel_ticket`. It names the destination channe
 
 One Lobby session has one admission in flight. A second Enter World while the first ticket is outstanding is refused. The existing rule of one live gameplay character per account is enforced by the destination when it admits, not by a lease in the Lobby. A concurrent attempt for another character of the same account loses there.
 
-Failure before the Director signs leaves no ticket and leaves the Lobby session in place. Failure after the ticket is signed and before the destination commits leaves no lease; the ticket expires and the player can request another. Failure after the destination has committed is the existing lease expiry path. A lost Welcome retries the same `jti` until expiry. After a successful admission the client retires the Lobby session. If the destination then rejects the character, the Lobby session is still there unless the client already closed it, and no lease was taken.
+Before commitment, a confirmed refusal releases the hold or lets it expire and keeps the frontend session usable. After commitment, compensate an installation failure only for the exact uninstalled binding. Otherwise reconcile the existing admission. An unresolved lease still requires settlement even after expiry.
 
-In-game channel transfers keep `channel_ticket` and the source lease. They are not admission requests and do not use the Lobby key.
+In-game transfers use `channel_ticket` and move the existing lease. Once that move commits the source can no longer write. L4 initial admission uses a separate ticket type.
 
 This section does not implement tickets, keys, or the Enter World call.
 
@@ -192,11 +192,11 @@ LobbySession
   -> DirectorReview (Lobby statement verified, no ticket yet)
   -> TicketIssued (Director signed, destination has not committed)
   -> Reserved (destination holds the slot until expiry or commit)
-  -> Admitted (lease committed, Lobby session retired)
-  -> LobbySession (refusal, expiry, or unknown outcome reconciled by directory and roster)
+  -> Admitted (lease and binding committed, runtime installed, Welcome confirmed)
+  -> LobbySession (confirmed refusal or safe compensation with valid session)
 ```
 
-A Lobby session is not a gameplay lease. Population is the channel heartbeat `players` count. A reservation is a short destination hold and is not population until commit. Health probes are neither.
+A Lobby session consumes no gameplay slot. Only installed gameplay members count toward displayed population. Unconsumed reservations and committed entries awaiting installation reduce availability. Probes affect neither count.
 
 #### Failure matrix
 
@@ -206,14 +206,14 @@ A Lobby session is not a gameplay lease. Population is the channel heartbeat `pl
 | Same account, two channels at once | The second admission loses. Exclusivity is account-wide, not per channel. | No concurrent gameplay sockets |
 | Two accounts, two channels | Each may hold one lease. Reservations are per destination. | Lobby sessions are not those leases |
 | Reservation expires | Destination drops the hold. Population is unchanged. | No lease, ticket cannot be replayed |
-| Ticket replay after redeem | Destination rejects the used `jti`. | No second character |
+| Ticket replay after redeem | Refuse another admission. Permit only authenticated result reconciliation. | No second character |
 | Destination generation moves | Ticket for the old generation is refused. | No admission on the new process |
-| Destination crash before commit | Reservation dies with the process. Player stays on the Lobby session. | No lease to recover |
+| Destination crash before commit | Invalidate the old admission ticket and reconcile or expire its hold. | No gameplay writer |
 | Destination crash after commit | Existing channel recovery and ADR-0087. Lobby session is already retired on success. | Lobby does not repair the lease |
 | Director restart before sign | No ticket. Lobby session stays. A new request uses a new nonce. | No replay of an unsigned request |
 | Director restart after sign | The ticket remains valid until its own expiry if the destination still has that generation. The Lobby does not re-sign it. | No second ticket for the same attempt |
-| Welcome lost | Client retries the same `jti` until expiry. | No new ticket |
-| Outcome unknown | Client does not open a second socket. It retries the same ticket, then reads authoritative channel state. | No automatic second admission |
+| Welcome lost | Reconcile the original authenticated attempt. | No new ticket |
+| Outcome unknown | Resolve using authoritative admission state. Remain fenced while uncertain. | No automatic second admission |
 | Lobby session expires or disconnects during admission | Outstanding ticket expires. A committed lease stays with the channel. | Lobby does not release a lease |
 | In-game transfer | Stays on `channel_ticket` and the source lease. | Not an admission and not the Lobby key |
 | Single Server | One directory row. Same ticket rules. Hub Single Server keeps the channel-hosted frontend until L5. | No second gameplay connection |
@@ -239,7 +239,7 @@ Character storage reconnects with a bounded backoff after a failed open or a los
 
 ## Capacity
 
-Gameplay population is the channel heartbeat `players` count. Lobby sessions are a separate counter with their own cap. Browsing does not increment `players`. A full channel still accepts Lobby sessions. All channels full still accepts Lobby sessions. Restarting a channel process does not drop Lobby sessions. The next directory read shows that channel down, then up, which is not a Lobby disconnect.
+**Target.** Gameplay population comes from installed channel members. Lobby sessions have an independent cap even when all channels are full. A channel restart does not terminate browsing. A full destination returns the player to selection with the roster intact. At the baseline the Director still includes pending grants in its count. See the [World Session plan](PHASE_13_2_WORLD_SESSION_PLAN.md) for Wave 2 serialization and last-slot tests.
 
 ## Topologies
 
@@ -270,14 +270,15 @@ L2 routes on that contract: `POST /v1/sessions` (development login or an existin
 
 ## Migration order
 
-| Step | Scope | This pass |
+| Step | Scope | Status at reviewed baseline |
 |---|---|---|
 | L0 | This design and ADR-0089 | Yes |
 | L1 | `purgatory-lobby` process, health, Hub supervision | Yes |
 | L2 | Frontend session and directory, no lease and no roster | Yes |
 | S5 | Shared official character presentation | Yes |
 | L3 | Character roster and creation move to the Lobby | Implemented through the restricted character frontend. Admission is not. |
-| L4 | Admission tickets | No |
+| L4 | Admission tickets | Planned after H1 and owner review |
+| L4.1 | Safe automatic admission to an alternative channel following a crash | Planned after L4. Requires authorized settlement and valid session continuation |
 | L5 | Client cutover to Lobby-then-channel | No |
 | L6 | Remove the channel-hosted frontend | No |
 | L7 | Final acceptance | No |
@@ -292,6 +293,6 @@ More channel processes, each with its own simulation, remain the scale unit (ADR
 
 - Stale Lobby generation: reject the response and do not write the newer session.
 - Client cancel or timeout: the session stays until explicit disconnect, reconnect, or expiry of the idle bound.
-- Director down: directory status `unavailable`. Sessions stay. Gameplay already in a channel is unchanged (ADR-0082).
+- Director outage at baseline (ADR-0082). Directory access degrades and admitted gameplay continues while authority is valid. Wave 3 proposes a bounded grace period and controlled settlement. See the [World Session plan](PHASE_13_2_WORLD_SESSION_PLAN.md).
 - Lobby down: channel gameplay continues. New browsing waits until the Lobby is back. The legacy channel frontend still admits until L6.
 - Channel restart: Lobby sessions remain. Players on that channel follow existing lease and ADR-0087 rules.

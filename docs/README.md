@@ -9,7 +9,7 @@ Do not treat every old Phase report as a statement about current `master`.
 
 - Root [`PHASE`](../PHASE) and [`VERSION`](../VERSION) describe the integrated revision.
 - Phase 12 is formally closed for engineering; production readiness remains unverified ([final closeout](PHASE_12_FINAL_CLOSEOUT.md)).
-- Phase 13 — Player Experience & Character Systems Foundation is active on `DEV` after #159; native acceptance of the integrated foundation remains open. Character systems are the next scope ([entry](PHASE_13_ENTRY.md), [design record](PHASE_13_CHARACTER_SYSTEMS.md)). Phase 14 UI is a candidate, not an active phase.
+- Phase 13 is active. See [entry](PHASE_13_ENTRY.md) and the [character design record](PHASE_13_CHARACTER_SYSTEMS.md). On `phase13/continue-from-dev`, [world entry](PHASE_13_2_WORLD_ENTRY.md) and the [World Session plan](PHASE_13_2_WORLD_SESSION_PLAN.md) take priority before character-system work resumes. See [multiplayer standards](MULTIPLAYER_ENGINEERING_STANDARDS.md) for authority and recovery rules. Phases 14 and 15 remain candidates.
 - PostgreSQL is the only game database.
 - Item Lab V1, Mob Lab drop authoring, and runtime monster loot are integrated.
 - The two CI jobs that regressed on 2026-10-03 were traced to tests depending on editable authored content. PR #127 isolated those fixtures; both canonical Quality and PostgreSQL jobs passed in run `37142280327`. The remaining Item Lab closure evidence is manual and stays explicit in [the Item Lab closeout audit](ITEM_LAB_CLOSEOUT_2026-10-03.md).
