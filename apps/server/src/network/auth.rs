@@ -124,6 +124,25 @@ fn parse_hex16(text: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
+async fn adopt_account(
+    worker: &PersistenceHandle,
+    login: &DevLogin,
+    credential: Option<String>,
+) -> Result<u64, Refusal> {
+    let holder = purgatory_persistence::stable_process_holder("channel");
+    match worker
+        .adopt_account_occupancy(login.clone(), credential, holder)
+        .await
+    {
+        Ok(purgatory_persistence::AcquireOccupancy::Granted(grant)) => Ok(grant.generation),
+        Ok(purgatory_persistence::AcquireOccupancy::Refused(
+            purgatory_persistence::OccupancyRefusal::NotContinuable,
+        )) => Err(unauthenticated("account occupancy is not live")),
+        Ok(purgatory_persistence::AcquireOccupancy::Refused(_)) => Err(account_occupied()),
+        Err(err) => Err(Refusal::StorageUnavailable(err.to_string())),
+    }
+}
+
 fn account_occupied() -> Refusal {
     Refusal::Reject(DisconnectReason::new(
         DisconnectReasonCode::AlreadyConnected,
@@ -137,7 +156,7 @@ async fn acquire_legacy_occupancy(
 ) -> Result<u64, Refusal> {
     let attempt = purgatory_auth_token::random_id_hex()
         .map_err(|_| Refusal::StorageUnavailable("attempt id".into()))?;
-    let holder = format!("channel:{}", std::process::id());
+    let holder = purgatory_persistence::stable_process_holder("channel");
     match worker
         .acquire_account_occupancy(login.clone(), attempt.clone(), attempt, holder, true)
         .await
@@ -200,15 +219,19 @@ pub(crate) async fn resolve(
                 keep_until: claims.exp.saturating_add(CLOCK_SKEW_SECS),
             };
             match worker.admit_session_token(request, now).await {
-                Ok(TokenAdmission::Admitted) => Ok(Identity {
-                    login,
-                    readiness_probe: false,
-                    method: "session_token",
-                    account_id: claims.sub,
-                    session_id: claims.sid,
-                    arrival: None,
-                    release_generation: None,
-                }),
+                Ok(TokenAdmission::Admitted) => {
+                    let generation =
+                        adopt_account(worker, &login, Some(claims.sid.clone())).await?;
+                    Ok(Identity {
+                        login,
+                        readiness_probe: false,
+                        method: "session_token",
+                        account_id: claims.sub,
+                        session_id: claims.sid,
+                        arrival: None,
+                        release_generation: Some(generation),
+                    })
+                }
                 Ok(refused) => Err(unauthenticated(refused.as_str())),
                 Err(err) => Err(Refusal::StorageUnavailable(err.to_string())),
             }
@@ -260,6 +283,12 @@ pub(crate) async fn resolve(
                     Err(err) => return Err(Refusal::StorageUnavailable(err.to_string())),
                 }
             }
+            let credential = if claims.is_development() {
+                None
+            } else {
+                Some(claims.sid.clone())
+            };
+            let generation = adopt_account(worker, &login, credential).await?;
             Ok(Identity {
                 login,
                 readiness_probe: false,
@@ -270,7 +299,7 @@ pub(crate) async fn resolve(
                     character_id: purgatory_common::CharacterId::from_raw(claims.chr),
                     generation: claims.generation,
                 }),
-                release_generation: None,
+                release_generation: Some(generation),
             })
         }
         HelloCredential::DevLogin(text) => {

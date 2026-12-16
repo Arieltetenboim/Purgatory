@@ -49,7 +49,7 @@ pub use local_config::{
 };
 pub use occupancy::{
     AcquireOccupancy, OCCUPANCY_ABSOLUTE, OCCUPANCY_IDLE, OccupancyBook, OccupancyGrant,
-    OccupancyRefusal, ReleaseOccupancy, hex_id,
+    OccupancyRefusal, ReleaseOccupancy, hex_id, stable_process_holder,
 };
 pub use postgres::{PostgresSettings, drop_test_schema};
 pub use service::{PersistenceService, SessionAdmission};

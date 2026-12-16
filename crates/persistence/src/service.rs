@@ -162,6 +162,41 @@ impl PersistenceService {
         }
     }
 
+    pub fn continue_authenticated_occupancy(
+        &mut self,
+        login: &DevLogin,
+        credential_id: &str,
+        holder: &str,
+    ) -> Result<crate::AcquireOccupancy, PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => {
+                store.continue_authenticated_occupancy(login, credential_id, holder)
+            }
+            Backend::Fixture(store) => store.continue_authenticated_occupancy(
+                login,
+                credential_id,
+                holder,
+                occupancy_now_ms(),
+            ),
+        }
+    }
+
+    pub fn adopt_gameplay_occupancy(
+        &mut self,
+        login: &DevLogin,
+        credential_id: Option<&str>,
+        holder: &str,
+    ) -> Result<crate::AcquireOccupancy, PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => {
+                store.adopt_gameplay_occupancy(login, credential_id, holder)
+            }
+            Backend::Fixture(store) => {
+                store.adopt_gameplay_occupancy(login, credential_id, holder, occupancy_now_ms())
+            }
+        }
+    }
+
     pub fn release_account_occupancy(
         &mut self,
         login: &DevLogin,
@@ -179,11 +214,12 @@ impl PersistenceService {
         &mut self,
         login: &DevLogin,
         generation: u64,
+        holder: &str,
     ) -> Result<bool, PersistError> {
         match &mut self.backend {
-            Backend::Postgres(store) => store.renew_account_occupancy(login, generation),
+            Backend::Postgres(store) => store.renew_account_occupancy(login, generation, holder),
             Backend::Fixture(store) => {
-                Ok(store.renew_account_occupancy(login, generation, occupancy_now_ms()))
+                Ok(store.renew_account_occupancy(login, generation, holder, occupancy_now_ms()))
             }
         }
     }
@@ -192,21 +228,27 @@ impl PersistenceService {
         &mut self,
         login: &DevLogin,
         generation: u64,
+        holder: &str,
     ) -> Result<Option<u64>, PersistError> {
         match &mut self.backend {
-            Backend::Postgres(store) => store.bump_account_occupancy(login, generation),
+            Backend::Postgres(store) => store.bump_account_occupancy(login, generation, holder),
             Backend::Fixture(store) => {
-                Ok(store.bump_account_occupancy(login, generation, occupancy_now_ms()))
+                Ok(store.bump_account_occupancy(login, generation, holder, occupancy_now_ms()))
             }
         }
     }
 
-    /// Refresh the live row during gameplay. An expired row stays expired.
-    pub fn touch_account_occupancy(&mut self, login: &DevLogin) -> Result<bool, PersistError> {
-        let Some(generation) = self.account_occupancy_generation(login)? else {
-            return Ok(false);
-        };
-        self.renew_account_occupancy(login, generation)
+    /// Extend the row this gameplay authority holds. The login alone is not
+    /// authority: an older generation or a different holder does not renew a
+    /// newer occupancy. An expired row stays expired and the character lease
+    /// is left to its own rules.
+    pub fn touch_account_occupancy(
+        &mut self,
+        login: &DevLogin,
+        generation: u64,
+        holder: &str,
+    ) -> Result<bool, PersistError> {
+        self.renew_account_occupancy(login, generation, holder)
     }
 
     pub fn account_occupancy_generation(

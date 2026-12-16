@@ -51,8 +51,39 @@ impl Drop for AccountOccupancyGuard {
         let generation = self.generation;
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
-                let _ = persist.release_account_occupancy(login, generation).await;
+                release_account_until_settled(persist, login, generation).await;
             });
+        }
+    }
+}
+
+/// Release this connection's generation. `GameplayUnresolved` and a storage
+/// error are retried until the character lease settles or a newer authority
+/// makes this generation stale. A single ignored attempt is not release.
+async fn release_account_until_settled(
+    persist: super::persist::PersistenceHandle,
+    login: DevLogin,
+    generation: u64,
+) {
+    let mut delay = std::time::Duration::from_millis(200);
+    for attempt in 1..=45 {
+        match persist
+            .release_account_occupancy(login.clone(), generation)
+            .await
+        {
+            Ok(purgatory_persistence::ReleaseOccupancy::Released)
+            | Ok(purgatory_persistence::ReleaseOccupancy::Stale) => return,
+            Ok(purgatory_persistence::ReleaseOccupancy::GameplayUnresolved) | Err(_) => {
+                if attempt == 45 {
+                    eprintln!(
+                        "PURGATORY account occupancy release still blocked login={} generation={generation}",
+                        login.as_str()
+                    );
+                    return;
+                }
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(std::time::Duration::from_secs(2));
+            }
         }
     }
 }
@@ -476,6 +507,9 @@ pub(crate) async fn handle_incoming(incoming: quinn::Incoming, ctx: super::Incom
         lifecycle,
         pressure,
         channel_live,
+        account_generation: release_generation,
+        account_holder: release_generation
+            .map(|_| purgatory_persistence::stable_process_holder("channel")),
     })
     .await;
 }
@@ -581,6 +615,8 @@ struct LiveSession {
     lifecycle: Arc<ConnectionLifecycleBook>,
     pressure: Arc<NetworkPressureBook>,
     channel_live: Arc<std::sync::atomic::AtomicBool>,
+    account_generation: Option<u64>,
+    account_holder: Option<String>,
 }
 
 async fn handshake_streams(
@@ -919,6 +955,8 @@ fn spawn_lease_renewal(
     connection_id: purgatory_protocol::ConnectionId,
     authority: purgatory_persistence::LeaseAuthority,
     deadline: super::lease_clock::LocalLeaseDeadline,
+    account_generation: Option<u64>,
+    account_holder: Option<String>,
 ) -> tokio::sync::watch::Sender<bool> {
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let extend = gameplay.clone();
@@ -927,7 +965,13 @@ fn spawn_lease_renewal(
             move || {
                 let worker = worker.clone();
                 let authority = authority.clone();
-                async move { worker.renew_lease(authority).await.map_err(|_| ()) }
+                let holder = account_holder.clone();
+                async move {
+                    worker
+                        .renew_lease_fenced(authority, account_generation, holder)
+                        .await
+                        .map_err(|_| ())
+                }
             },
             deadline,
             purgatory_persistence::CHARACTER_LEASE_RENEWAL,
@@ -1101,6 +1145,8 @@ async fn serve_connection(live: LiveSession) {
         lifecycle,
         pressure,
         channel_live,
+        account_generation,
+        account_holder,
     } = live;
     // Earliest time a channel change is accepted (ADR-0081).
     let mut channel_change_after = tokio::time::Instant::now();
@@ -1277,6 +1323,8 @@ async fn serve_connection(live: LiveSession) {
                                                     id,
                                                     authority,
                                                     deadline,
+                                                    account_generation,
+                                                    account_holder.clone(),
                                                 ));
                                             }
                                             Ok(())

@@ -689,6 +689,9 @@ impl FrontendUi {
                         let status = match runtime.character_area.creation {
                             CreationState::Idle => "3–12 letters or numbers",
                             CreationState::Pending => "Creating...",
+                            CreationState::Unknown => {
+                                "Creation was not confirmed. Check the roster."
+                            }
                             CreationState::Rejected(reason) => match reason {
                                 purgatory_protocol::CharacterCreateRejection::InvalidName => {
                                     "Invalid name"

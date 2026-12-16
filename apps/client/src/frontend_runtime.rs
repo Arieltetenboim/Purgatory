@@ -77,6 +77,16 @@ pub(crate) enum CreationState {
     Idle,
     Pending,
     Rejected(CharacterCreateRejection),
+    /// The database outcome is not known. This is not a rejection.
+    Unknown,
+}
+
+/// A submitted create that the UI may dismiss without cancelling.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct OutstandingCreate {
+    epoch: u64,
+    name: String,
+    slot: u8,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -94,6 +104,8 @@ pub(crate) struct CharacterArea {
     pub(crate) mode: CharacterAreaMode,
     pub(crate) selected_slot: Option<u8>,
     pub(crate) draft: Option<CharacterCreationDraft>,
+    /// In-flight create. Survives leaving the creation screen.
+    outstanding: Option<OutstandingCreate>,
 }
 
 impl CharacterArea {
@@ -105,11 +117,16 @@ impl CharacterArea {
             mode: CharacterAreaMode::Browsing,
             selected_slot: None,
             draft: None,
+            outstanding: None,
         }
     }
 
     pub(crate) fn can_create(&self) -> bool {
-        self.creation != CreationState::Pending
+        self.outstanding.is_none()
+            && !matches!(
+                self.creation,
+                CreationState::Pending | CreationState::Unknown
+            )
             && self.draft.as_ref().is_some_and(|draft| {
                 self.mode == (CharacterAreaMode::Creating { slot: draft.slot })
                     && self.slots.get(usize::from(draft.slot)) == Some(&CharacterSlotState::Empty)
@@ -117,6 +134,7 @@ impl CharacterArea {
             })
     }
 
+    /// Leave the creation screen. An in-flight database operation stays outstanding.
     fn cancel_creation(&mut self) {
         self.mode = CharacterAreaMode::Browsing;
         self.draft = None;
@@ -163,6 +181,9 @@ pub(crate) struct FrontendRuntime {
     /// Wall deadline for the in-flight directory request (None when idle).
     channels_discover_deadline: Option<Instant>,
     pub(crate) character_area: CharacterArea,
+    /// Bumped when the authenticated account changes so a late create cannot
+    /// write the previous account's result into the new one.
+    account_epoch: u64,
     /// Equipped slot name and content id, keyed by character. Empty on the
     /// channel login path, which does not receive appearance.
     appearances: std::collections::HashMap<CharacterId, Vec<(String, u32)>>,
@@ -191,7 +212,25 @@ impl FrontendRuntime {
             discovering_channels: false,
             channels_discover_deadline: None,
             character_area: CharacterArea::new(),
+            account_epoch: 0,
             appearances: std::collections::HashMap::new(),
+        }
+    }
+
+    pub(crate) fn create_in_flight(&self) -> bool {
+        self.character_area.outstanding.is_some()
+            || self.character_area.creation == CreationState::Pending
+    }
+
+    /// Drop in-flight creation for the account that is no longer on screen.
+    pub(crate) fn retire_account_operations(&mut self) {
+        self.account_epoch = self.account_epoch.wrapping_add(1);
+        self.character_area.outstanding = None;
+        if matches!(
+            self.character_area.creation,
+            CreationState::Pending | CreationState::Unknown
+        ) {
+            self.character_area.cancel_creation();
         }
     }
 
@@ -237,6 +276,15 @@ impl FrontendRuntime {
         let pending = self.character_area.creation;
         let draft = self.character_area.draft.clone();
         let mode = self.character_area.mode;
+        let appeared = self
+            .character_area
+            .outstanding
+            .as_ref()
+            .is_some_and(|op| cards.iter().any(|card| card.name == op.name));
+        if appeared {
+            self.character_area.outstanding = None;
+        }
+        let keep_pending = keep_pending && !appeared;
         if !(keep_pending && pending == CreationState::Pending) {
             self.character_area.cancel_creation();
         }
@@ -259,6 +307,7 @@ impl FrontendRuntime {
         }
         self.character_area.selected_id = Some(id);
         self.character_area.selected_slot = Some(slot);
+        self.character_area.outstanding = None;
         self.character_area.cancel_creation();
     }
 
@@ -331,11 +380,7 @@ impl FrontendRuntime {
 
     /// Also used by diagnostic shortcuts; active transitions cannot be retargeted.
     pub(crate) fn request(&mut self, stage: FrontendStage, scene: &mut FrontendScene) {
-        if self.handoff != EnterHandoff::Idle
-            || self.character_area.creation == CreationState::Pending
-            || self.target.is_some()
-            || stage == self.stage
-        {
+        if self.handoff != EnterHandoff::Idle || self.target.is_some() || stage == self.stage {
             return;
         }
         self.target = Some(stage);
@@ -377,8 +422,15 @@ impl FrontendRuntime {
                 FrontendAction::Back | FrontendAction::CancelCreation
             ) {
                 self.character_area.cancel_creation();
-            } else if action == FrontendAction::CreateCharacter && self.character_area.can_create()
+            } else if action == FrontendAction::CreateCharacter
+                && self.character_area.can_create()
+                && let Some(draft) = self.character_area.draft.clone()
             {
+                self.character_area.outstanding = Some(OutstandingCreate {
+                    epoch: self.account_epoch,
+                    name: draft.name,
+                    slot: draft.slot,
+                });
                 self.character_area.creation = CreationState::Pending;
             }
             return;
@@ -418,6 +470,9 @@ impl FrontendRuntime {
                 return;
             }
             (FrontendStage::CharacterSelect, FrontendAction::BeginCreate(slot)) => {
+                if self.character_area.outstanding.is_some() {
+                    return;
+                }
                 if self.character_area.create_slot() == Some(slot) {
                     self.character_area.mode = CharacterAreaMode::Creating { slot };
                     self.character_area.draft = Some(CharacterCreationDraft {
@@ -487,26 +542,74 @@ impl FrontendRuntime {
     }
 
     pub(crate) fn create_result(&mut self, result: &CreateCharacterResult) {
-        if self.character_area.creation != CreationState::Pending {
+        let operation = self.character_area.outstanding.clone().or_else(|| {
+            if self.character_area.creation != CreationState::Pending {
+                return None;
+            }
+            self.character_area
+                .draft
+                .as_ref()
+                .map(|draft| OutstandingCreate {
+                    epoch: self.account_epoch,
+                    name: draft.name.clone(),
+                    slot: draft.slot,
+                })
+        });
+        let Some(operation) = operation else {
+            return;
+        };
+        if operation.epoch != self.account_epoch {
+            self.character_area.outstanding = None;
+            if self.character_area.creation == CreationState::Pending {
+                self.character_area.cancel_creation();
+            }
             return;
         }
         match result {
             CreateCharacterResult::Created { roster } => {
                 // Another session for this DEV profile may have created earlier entries.
-                // Global uniqueness plus the preserved draft identifies our accepted name.
-                let created = self.character_area.draft.as_ref().and_then(|draft| {
-                    roster
-                        .iter()
-                        .find(|entry| entry.display_name == draft.name)
-                        .map(|entry| entry.character_id)
-                });
+                // Global uniqueness plus the preserved name identifies our accepted name.
+                let created = roster
+                    .iter()
+                    .find(|entry| entry.display_name == operation.name)
+                    .map(|entry| entry.character_id);
                 self.character_area.selected_id = created;
                 self.replace_roster(roster);
+                self.character_area.outstanding = None;
                 self.character_area.cancel_creation();
             }
             CreateCharacterResult::Rejected(reason) => {
-                self.character_area.creation = CreationState::Rejected(*reason)
+                let stayed = self.character_area.creation == CreationState::Pending
+                    && self.character_area.mode
+                        == (CharacterAreaMode::Creating {
+                            slot: operation.slot,
+                        });
+                self.character_area.outstanding = None;
+                if stayed {
+                    self.character_area.creation = CreationState::Rejected(*reason);
+                } else if self.character_area.creation == CreationState::Pending {
+                    self.character_area.cancel_creation();
+                }
             }
+        }
+    }
+
+    /// The create was submitted and its outcome is not known.
+    pub(crate) fn note_creation_unknown(&mut self) {
+        let current = self
+            .character_area
+            .outstanding
+            .as_ref()
+            .is_none_or(|operation| operation.epoch == self.account_epoch);
+        if !current {
+            self.character_area.outstanding = None;
+            if self.character_area.creation == CreationState::Pending {
+                self.character_area.cancel_creation();
+            }
+            return;
+        }
+        if self.character_area.creation == CreationState::Pending {
+            self.character_area.creation = CreationState::Unknown;
         }
     }
 
@@ -1103,15 +1206,7 @@ mod pregame_tests {
             runtime.act(FrontendAction::CreateCharacter, &mut scene);
             assert_eq!(runtime.character_area.creation, CreationState::Pending);
             assert!(!runtime.character_area.can_create());
-            for action in [
-                FrontendAction::CreateCharacter,
-                FrontendAction::CancelCreation,
-                FrontendAction::Back,
-            ] {
-                runtime.act(action, &mut scene);
-            }
-            runtime.request(FrontendStage::Login, &mut scene);
-            assert_eq!(runtime.character_area.slots[0], CharacterSlotState::Empty);
+            runtime.act(FrontendAction::CreateCharacter, &mut scene);
             assert_eq!(runtime.character_area.creation, CreationState::Pending);
             runtime.create_result(&CreateCharacterResult::Rejected(reason));
             assert_eq!(runtime.character_area.draft.as_ref().unwrap().name, "Hero0");
@@ -1119,6 +1214,11 @@ mod pregame_tests {
                 runtime.character_area.mode,
                 CharacterAreaMode::Creating { slot: 0 }
             );
+            assert_eq!(
+                runtime.character_area.creation,
+                CreationState::Rejected(reason)
+            );
+            assert_eq!(runtime.character_area.slots[0], CharacterSlotState::Empty);
         }
         runtime.act(FrontendAction::CreateCharacter, &mut scene);
         runtime.create_result(&CreateCharacterResult::Created { roster: roster(1) });
@@ -1147,6 +1247,65 @@ mod pregame_tests {
                 .all(|s| *s == CharacterSlotState::Empty)
         );
         assert_eq!(runtime.character_area.selected_id, None);
+        assert_eq!(runtime.character_area.creation, CreationState::Idle);
+    }
+
+    #[test]
+    fn a_cancelled_draft_does_not_stay_pending_and_a_late_result_stays_honest() {
+        let (mut runtime, mut scene) = super::tests::at(FrontendStage::CharacterSelect);
+        runtime.act(FrontendAction::SelectCharacter(1), &mut scene);
+        runtime.act(FrontendAction::BeginCreate(1), &mut scene);
+        runtime.character_area.draft.as_mut().unwrap().name = "LateHero".into();
+        runtime.act(FrontendAction::CreateCharacter, &mut scene);
+        runtime.act(FrontendAction::CancelCreation, &mut scene);
+        assert_eq!(runtime.character_area.creation, CreationState::Idle);
+        assert_eq!(runtime.character_area.mode, CharacterAreaMode::Browsing);
+        assert!(runtime.character_area.draft.is_none());
+        assert!(!runtime.character_area.can_create());
+        runtime.act(FrontendAction::BeginCreate(1), &mut scene);
+        assert!(runtime.character_area.draft.is_none());
+        runtime.create_result(&CreateCharacterResult::Rejected(
+            CharacterCreateRejection::NameTaken,
+        ));
+        assert_eq!(runtime.character_area.creation, CreationState::Idle);
+        assert_eq!(runtime.character_area.mode, CharacterAreaMode::Browsing);
+        assert!(
+            runtime.character_area.outstanding.is_none(),
+            "outstanding {:?}",
+            runtime
+                .character_area
+                .outstanding
+                .as_ref()
+                .map(|op| &op.name)
+        );
+        assert_eq!(runtime.character_area.selected_slot, Some(1));
+        assert_eq!(runtime.character_area.create_slot(), Some(1));
+        runtime.act(FrontendAction::BeginCreate(1), &mut scene);
+        runtime.character_area.draft.as_mut().unwrap().name = "LateHero".into();
+        runtime.act(FrontendAction::CreateCharacter, &mut scene);
+        runtime.act(FrontendAction::Back, &mut scene);
+        runtime.create_result(&CreateCharacterResult::Created {
+            roster: vec![CharacterSummary {
+                character_id: CharacterId::from_raw(70),
+                display_name: "LateHero".into(),
+            }],
+        });
+        assert!(matches!(
+            runtime.character_area.slots[0],
+            CharacterSlotState::Occupied { ref name, .. } if name == "LateHero"
+        ));
+        assert_eq!(runtime.character_area.creation, CreationState::Idle);
+        runtime.act(FrontendAction::SelectCharacter(1), &mut scene);
+        runtime.act(FrontendAction::BeginCreate(1), &mut scene);
+        runtime.character_area.draft.as_mut().unwrap().name = "Other".into();
+        runtime.act(FrontendAction::CreateCharacter, &mut scene);
+        runtime.note_creation_unknown();
+        assert_eq!(runtime.character_area.creation, CreationState::Unknown);
+        assert!(!runtime.character_area.can_create());
+        let before = runtime.character_area.slots.clone();
+        runtime.retire_account_operations();
+        runtime.create_result(&CreateCharacterResult::Created { roster: roster(3) });
+        assert_eq!(runtime.character_area.slots, before);
         assert_eq!(runtime.character_area.creation, CreationState::Idle);
     }
 

@@ -351,14 +351,55 @@ impl PostgresStore {
         }
     }
 
+    pub(crate) fn continue_authenticated_occupancy(
+        &mut self,
+        login: &DevLogin,
+        credential_id: &str,
+        holder: &str,
+    ) -> Result<crate::occupancy::AcquireOccupancy, PersistError> {
+        self.ensure_connection()?;
+        let mut tx = self.client.transaction().map_err(map_sql)?;
+        match crate::occupancy::continue_authenticated_tx(&mut tx, login, credential_id, holder) {
+            Ok(result) => {
+                tx.commit().map_err(map_sql)?;
+                Ok(result)
+            }
+            Err(err) => {
+                let _ = tx.rollback();
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn adopt_gameplay_occupancy(
+        &mut self,
+        login: &DevLogin,
+        credential_id: Option<&str>,
+        holder: &str,
+    ) -> Result<crate::occupancy::AcquireOccupancy, PersistError> {
+        self.ensure_connection()?;
+        let mut tx = self.client.transaction().map_err(map_sql)?;
+        match crate::occupancy::adopt_gameplay_tx(&mut tx, login, credential_id, holder) {
+            Ok(result) => {
+                tx.commit().map_err(map_sql)?;
+                Ok(result)
+            }
+            Err(err) => {
+                let _ = tx.rollback();
+                Err(err)
+            }
+        }
+    }
+
     pub(crate) fn renew_account_occupancy(
         &mut self,
         login: &DevLogin,
         generation: u64,
+        holder: &str,
     ) -> Result<bool, PersistError> {
         self.ensure_connection()?;
         let mut tx = self.client.transaction().map_err(map_sql)?;
-        match crate::occupancy::renew_tx(&mut tx, login, generation) {
+        match crate::occupancy::renew_tx(&mut tx, login, generation, holder) {
             Ok(result) => {
                 tx.commit().map_err(map_sql)?;
                 Ok(result)
@@ -374,10 +415,11 @@ impl PostgresStore {
         &mut self,
         login: &DevLogin,
         generation: u64,
+        holder: &str,
     ) -> Result<Option<u64>, PersistError> {
         self.ensure_connection()?;
         let mut tx = self.client.transaction().map_err(map_sql)?;
-        match crate::occupancy::bump_tx(&mut tx, login, generation) {
+        match crate::occupancy::bump_tx(&mut tx, login, generation, holder) {
             Ok(result) => {
                 tx.commit().map_err(map_sql)?;
                 Ok(result)

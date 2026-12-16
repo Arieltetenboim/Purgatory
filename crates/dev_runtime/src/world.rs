@@ -216,6 +216,7 @@ pub struct WorldRuntime {
     metrics_channels: Vec<u32>,
     lobby_ready: bool,
     lobby_sessions: Option<u32>,
+    lobby_storage: Option<String>,
     config_warning: Option<String>,
     /// Bumped on start/stop/abandon/channel restart so stale probes are ignored.
     status_generation: u64,
@@ -232,6 +233,7 @@ struct StatusSnapshot {
     metrics_channels: Vec<u32>,
     lobby_ready: bool,
     lobby_sessions: Option<u32>,
+    lobby_storage: Option<String>,
 }
 
 impl Default for WorldRuntime {
@@ -291,6 +293,7 @@ impl WorldRuntime {
             metrics_channels: Vec::new(),
             lobby_ready: false,
             lobby_sessions: None,
+            lobby_storage: None,
             config_warning: warning,
             status_generation: 0,
             status_slot: None,
@@ -333,6 +336,7 @@ impl WorldRuntime {
             metrics_channels: metrics,
             lobby_ready: false,
             lobby_sessions: None,
+            lobby_storage: None,
         })));
         // Keep the stop flag clear so ensure_status_worker treats this slot as live
         // and does not replace the intentionally stale snapshot under test.
@@ -1667,11 +1671,13 @@ impl WorldRuntime {
                 self.metrics_channels.clear();
                 self.lobby_ready = false;
                 self.lobby_sessions = None;
+                self.lobby_storage = None;
                 return;
             }
             self.metrics_channels = snap.metrics_channels.clone();
             self.lobby_ready = snap.lobby_ready;
             self.lobby_sessions = snap.lobby_sessions;
+            self.lobby_storage = snap.lobby_storage.clone();
             self.next_metrics_at = Some(snap.at + LIST_INTERVAL);
             return;
         }
@@ -1767,9 +1773,14 @@ impl WorldRuntime {
                     let open = scripted_metrics || self.lobby_ready;
                     if svc.pid.is_some() && open {
                         svc.became_ready = true;
-                        svc.state = ServerState::Ready;
                         svc.session_count = self.lobby_sessions.or(Some(0));
-                        svc.detail.clear();
+                        if self.lobby_storage.as_deref() == Some("unavailable") {
+                            svc.state = ServerState::Degraded;
+                            svc.detail = "Character storage is unavailable. The process is up; roster and creation are not.".into();
+                        } else {
+                            svc.state = ServerState::Ready;
+                            svc.detail.clear();
+                        }
                     } else if svc.pid.is_some() {
                         svc.session_count = None;
                         svc.state = ServerState::Verifying;
@@ -1861,6 +1872,7 @@ impl WorldRuntime {
             metrics_channels: Vec::new(),
             lobby_ready: false,
             lobby_sessions: None,
+            lobby_storage: None,
         }));
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.status_slot = Some(std::sync::Arc::clone(&slot));
@@ -1876,7 +1888,8 @@ impl WorldRuntime {
                             metrics.push(*id);
                         }
                     }
-                    let (lobby_ready, lobby_sessions) = fetch_lobby_status(LOBBY_PORT);
+                    let (lobby_ready, lobby_sessions, lobby_storage) =
+                        fetch_lobby_status(LOBBY_PORT);
                     if let Ok(mut snap) = slot.lock() {
                         if snap.generation != generation {
                             break;
@@ -1886,6 +1899,7 @@ impl WorldRuntime {
                         snap.metrics_channels = metrics;
                         snap.lobby_ready = lobby_ready;
                         snap.lobby_sessions = lobby_sessions;
+                        snap.lobby_storage = lobby_storage;
                     } else {
                         break;
                     }
@@ -2269,12 +2283,12 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn fetch_lobby_status(port: u16) -> (bool, Option<u32>) {
+fn fetch_lobby_status(port: u16) -> (bool, Option<u32>, Option<String>) {
     use std::io::{Read, Write};
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let mut stream = match TcpStream::connect_timeout(&addr, Duration::from_millis(200)) {
         Ok(stream) => stream,
-        Err(_) => return (false, None),
+        Err(_) => return (false, None, None),
     };
     stream
         .set_read_timeout(Some(Duration::from_millis(250)))
@@ -2286,11 +2300,11 @@ fn fetch_lobby_status(port: u16) -> (bool, Option<u32>) {
         "GET /v1/status HTTP/1.1\r\nHost: {LISTEN_HOST}:{port}\r\nConnection: close\r\nAccept: application/json\r\n\r\n"
     );
     if stream.write_all(req.as_bytes()).is_err() {
-        return (false, None);
+        return (false, None, None);
     }
     let mut buf = Vec::new();
     if stream.take(16_384).read_to_end(&mut buf).is_err() {
-        return (false, None);
+        return (false, None, None);
     }
     let text = String::from_utf8_lossy(&buf);
     let Some(body) = text
@@ -2298,10 +2312,10 @@ fn fetch_lobby_status(port: u16) -> (bool, Option<u32>) {
         .map(|(_, body)| body)
         .or_else(|| text.split_once("\n\n").map(|(_, body)| body))
     else {
-        return (true, None);
+        return (true, None, None);
     };
     let Ok(json) = serde_json::from_str::<serde_json::Value>(body.trim()) else {
-        return (true, None);
+        return (true, None, None);
     };
     let sessions = json
         .get("sessions")
@@ -2311,7 +2325,11 @@ fn fetch_lobby_status(port: u16) -> (bool, Option<u32>) {
         .get("ready")
         .and_then(|value| value.as_bool())
         .unwrap_or(true);
-    (ready, sessions)
+    let storage = json
+        .get("character_storage")
+        .and_then(|value| value.as_str())
+        .map(str::to_string);
+    (ready, sessions, storage)
 }
 
 fn fetch_director_channels(port: u16) -> Result<Vec<ListedChannel>, String> {

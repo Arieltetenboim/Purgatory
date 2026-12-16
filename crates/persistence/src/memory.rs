@@ -32,8 +32,9 @@ pub(crate) struct MemoryStore {
     names: BTreeSet<String>,
     equipped: BTreeMap<u64, Vec<EquippedVisual>>,
     /// Password accounts (ADR-0079). Their logins are also in `users`.
+    /// The account occupancy book lives on this store so a password session
+    /// and a gameplay acquire share one row.
     pub(crate) accounts: crate::accounts::MemoryAccounts,
-    occupancy: crate::occupancy::OccupancyBook,
 }
 
 impl MemoryStore {
@@ -92,9 +93,52 @@ impl MemoryStore {
         }
         let idle = crate::occupancy::OCCUPANCY_IDLE.as_millis() as u64;
         let absolute = crate::occupancy::OCCUPANCY_ABSOLUTE.as_millis() as u64;
-        Ok(self.occupancy.acquire(
+        Ok(self.accounts.occupancy.acquire(
             login.as_str(),
             attempt_id,
+            credential_id,
+            holder,
+            now_ms,
+            idle,
+            absolute,
+        ))
+    }
+
+    pub(crate) fn continue_authenticated_occupancy(
+        &mut self,
+        login: &DevLogin,
+        credential_id: &str,
+        holder: &str,
+        now_ms: u64,
+    ) -> Result<crate::occupancy::AcquireOccupancy, PersistError> {
+        if !self.user_registered(login) {
+            return Ok(crate::occupancy::AcquireOccupancy::Refused(
+                crate::occupancy::OccupancyRefusal::NotContinuable,
+            ));
+        }
+        let idle = crate::occupancy::OCCUPANCY_IDLE.as_millis() as u64;
+        let absolute = crate::occupancy::OCCUPANCY_ABSOLUTE.as_millis() as u64;
+        Ok(self.accounts.occupancy.continue_authenticated(
+            login.as_str(),
+            credential_id,
+            holder,
+            now_ms,
+            idle,
+            absolute,
+        ))
+    }
+
+    pub(crate) fn adopt_gameplay_occupancy(
+        &mut self,
+        login: &DevLogin,
+        credential_id: Option<&str>,
+        holder: &str,
+        now_ms: u64,
+    ) -> Result<crate::occupancy::AcquireOccupancy, PersistError> {
+        let idle = crate::occupancy::OCCUPANCY_IDLE.as_millis() as u64;
+        let absolute = crate::occupancy::OCCUPANCY_ABSOLUTE.as_millis() as u64;
+        Ok(self.accounts.occupancy.adopt_gameplay(
+            login.as_str(),
             credential_id,
             holder,
             now_ms,
@@ -109,18 +153,30 @@ impl MemoryStore {
         generation: u64,
         now_ms: u64,
     ) -> crate::occupancy::ReleaseOccupancy {
-        self.occupancy.release(login.as_str(), generation, now_ms)
+        let credential = self.accounts.occupancy.credential(login.as_str());
+        let result = self
+            .accounts
+            .occupancy
+            .release(login.as_str(), generation, now_ms);
+        if result == crate::occupancy::ReleaseOccupancy::Released
+            && let Some(credential) = credential
+        {
+            self.accounts.revoke_session_hex(&credential);
+        }
+        result
     }
 
     pub(crate) fn renew_account_occupancy(
         &mut self,
         login: &DevLogin,
         generation: u64,
+        holder: &str,
         now_ms: u64,
     ) -> bool {
-        self.occupancy.renew(
+        self.accounts.occupancy.renew(
             login.as_str(),
             generation,
+            holder,
             now_ms,
             crate::occupancy::OCCUPANCY_IDLE.as_millis() as u64,
             crate::occupancy::OCCUPANCY_ABSOLUTE.as_millis() as u64,
@@ -131,11 +187,13 @@ impl MemoryStore {
         &mut self,
         login: &DevLogin,
         generation: u64,
+        holder: &str,
         now_ms: u64,
     ) -> Option<u64> {
-        self.occupancy.bump(
+        self.accounts.occupancy.bump(
             login.as_str(),
             generation,
+            holder,
             now_ms,
             crate::occupancy::OCCUPANCY_IDLE.as_millis() as u64,
             crate::occupancy::OCCUPANCY_ABSOLUTE.as_millis() as u64,
@@ -147,12 +205,12 @@ impl MemoryStore {
         login: &DevLogin,
         now_ms: u64,
     ) -> Option<u64> {
-        self.occupancy.generation(login.as_str(), now_ms)
+        self.accounts.occupancy.generation(login.as_str(), now_ms)
     }
 
     #[cfg(test)]
     pub(crate) fn block_gameplay_occupancy(&mut self, login: &DevLogin) {
-        self.occupancy.block_gameplay(login.as_str());
+        self.accounts.occupancy.block_gameplay(login.as_str());
     }
 
     fn require_user(&self, login: &DevLogin) -> Result<(), PersistError> {

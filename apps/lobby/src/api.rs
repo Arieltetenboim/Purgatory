@@ -335,6 +335,7 @@ async fn status(State(state): State<LobbyState>) -> Json<Value> {
             .as_ref()
             .map(CharacterFrontend::storage_label)
             .unwrap_or("unavailable"),
+        "account_login": if state.auth_keys.is_some() { "configured" } else { "unconfigured" },
         "directory": directory,
         "bind": state.endpoints.bind.to_string(),
         "public_endpoint": state.endpoints.public_endpoint,
@@ -445,10 +446,17 @@ async fn open_session(
     } else {
         attempt.clone()
     };
-    let grant = characters
-        .acquire(login.clone(), attempt, credential, dev_login)
-        .await
-        .map_err(frontend_error)?;
+    let grant = if dev_login {
+        characters
+            .acquire(login.clone(), attempt, credential, true)
+            .await
+            .map_err(frontend_error)?
+    } else {
+        characters
+            .continue_account(login.clone(), attempt)
+            .await
+            .map_err(frontend_error)?
+    };
     if crate::characters::remote_resume(&grant) {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
@@ -750,6 +758,9 @@ fn frontend_error(err: FrontendError) -> ApiError {
         },
         FrontendError::AlreadyLoggedIn => {
             ApiError::new(StatusCode::CONFLICT, "account_already_logged_in")
+        }
+        FrontendError::NotContinuable => {
+            ApiError::new(StatusCode::UNAUTHORIZED, "session_inactive")
         }
         FrontendError::Unregistered => ApiError::new(StatusCode::FORBIDDEN, "unregistered"),
         FrontendError::NotDevLogin => ApiError::new(StatusCode::FORBIDDEN, "not_development_login"),
@@ -1122,17 +1133,11 @@ mod tests {
 
         let signing =
             SigningKey::from_pkcs8_pem("dev", &SigningKey::generate_pkcs8_pem().unwrap()).unwrap();
-        let claims = SessionClaims::new(
-            7,
-            "acct.one",
-            &purgatory_auth_token::random_id_hex().unwrap(),
-            "local",
-            unix_now(),
-        )
-        .unwrap();
+        let sid = purgatory_auth_token::random_id_hex().unwrap();
+        let claims = SessionClaims::new(7, "acct.one", &sid, "local", unix_now()).unwrap();
         let token = signing.sign_session(&claims).unwrap();
         let keys = VerifyingKeys::parse_list(&signing.public_entry(), "local").unwrap();
-        let state = LobbyState::assemble(
+        let mut state = LobbyState::assemble(
             2,
             DirectorySource::Unavailable,
             crate::config::LobbyEndpoints {
@@ -1143,6 +1148,17 @@ mod tests {
             },
             Some(keys),
         );
+        let mut planted = purgatory_persistence::PersistenceService::unit_fixture();
+        let login = purgatory_common::DevLogin::parse("acct.one").unwrap();
+        planted.provision_dev_user(&login).unwrap();
+        let planted_grant = planted
+            .acquire_account_occupancy(&login, &sid, &sid, "auth:planted", false)
+            .unwrap();
+        assert!(matches!(
+            planted_grant,
+            purgatory_persistence::AcquireOccupancy::Granted(ref grant) if !grant.resumed
+        ));
+        state.install_characters(planted);
         let app = router(state.clone());
         let (status, first) = send(
             &app,
@@ -1233,7 +1249,13 @@ mod tests {
         service.provision_dev_user(&ada).unwrap();
         service.provision_dev_user(&bob).unwrap();
         service
-            .acquire_account_occupancy(&ada, "attempt-0001", "credential01", "lobby:test", true)
+            .acquire_account_occupancy(
+                &ada,
+                "attempt-0001",
+                "credential01",
+                &crate::characters::local_holder(),
+                true,
+            )
             .unwrap();
         let armed = service.create_character(&ada, "Ada").unwrap();
         service.create_character(&ada, "Bea").unwrap();

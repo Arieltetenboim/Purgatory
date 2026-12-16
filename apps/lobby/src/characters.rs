@@ -22,6 +22,8 @@ pub(crate) struct OccupancyTicket {
     pub generation: u64,
     pub resumed: bool,
     pub holder: String,
+    /// True only when this call created the row and a failed install may release it.
+    pub fresh: bool,
 }
 
 enum Job {
@@ -40,6 +42,11 @@ enum Job {
         attempt_id: String,
         credential_id: String,
         dev_login: bool,
+        reply: oneshot::Sender<Result<OccupancyTicket, FrontendError>>,
+    },
+    Continue {
+        login: String,
+        credential_id: String,
         reply: oneshot::Sender<Result<OccupancyTicket, FrontendError>>,
     },
     Release {
@@ -132,6 +139,22 @@ impl CharacterFrontend {
                 login,
                 name,
                 generation,
+                reply,
+            })
+            .map_err(|err| queue_error(&err))?;
+        rx.await.map_err(|_| FrontendError::Closed)?
+    }
+
+    pub async fn continue_account(
+        &self,
+        login: String,
+        credential_id: String,
+    ) -> Result<OccupancyTicket, FrontendError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .try_send(Job::Continue {
+                login,
+                credential_id,
                 reply,
             })
             .map_err(|err| queue_error(&err))?;
@@ -231,6 +254,21 @@ fn worker(
                     &login,
                     &name,
                     generation,
+                );
+                reply.send(result).is_ok()
+            }
+            Job::Continue {
+                login,
+                credential_id,
+                reply,
+            } => {
+                let result = continue_occupancy(
+                    &mut service,
+                    &storage,
+                    &mut failures,
+                    &mut next_try,
+                    &login,
+                    &credential_id,
                 );
                 reply.send(result).is_ok()
             }
@@ -439,7 +477,52 @@ fn create_then_roster(
 }
 
 pub(crate) fn local_holder() -> String {
-    format!("lobby:{}", std::process::id())
+    purgatory_persistence::stable_process_holder("lobby")
+}
+
+fn continue_occupancy(
+    service: &mut Option<PersistenceService>,
+    storage: &AtomicU8,
+    failures: &mut u32,
+    next_try: &mut Instant,
+    login: &str,
+    credential_id: &str,
+) -> Result<OccupancyTicket, FrontendError> {
+    let Some(store) = service.as_mut() else {
+        return Err(FrontendError::Store(PersistError::storage(
+            "character storage is unavailable",
+        )));
+    };
+    let login = DevLogin::parse(login).map_err(|_| FrontendError::Unregistered)?;
+    match store.continue_authenticated_occupancy(&login, credential_id, &local_holder()) {
+        Ok(AcquireOccupancy::Granted(grant)) => Ok(OccupancyTicket {
+            credential_id: grant.credential_id,
+            generation: grant.generation,
+            resumed: grant.resumed,
+            holder: grant.holder,
+            fresh: grant.fresh,
+        }),
+        Ok(AcquireOccupancy::Refused(OccupancyRefusal::AlreadyLoggedIn)) => {
+            Err(FrontendError::AlreadyLoggedIn)
+        }
+        Ok(AcquireOccupancy::Refused(OccupancyRefusal::GameplayUnresolved)) => {
+            Err(FrontendError::AlreadyLoggedIn)
+        }
+        Ok(AcquireOccupancy::Refused(OccupancyRefusal::NotContinuable)) => {
+            Err(FrontendError::NotContinuable)
+        }
+        Ok(AcquireOccupancy::Refused(OccupancyRefusal::Unregistered)) => {
+            Err(FrontendError::Unregistered)
+        }
+        Ok(AcquireOccupancy::Refused(_)) => Err(FrontendError::NotContinuable),
+        Err(PersistError::Storage { .. }) => {
+            lose_connection(service, storage, failures, next_try);
+            Err(FrontendError::Store(PersistError::storage(
+                "character storage is unavailable",
+            )))
+        }
+        Err(other) => Err(FrontendError::Store(other)),
+    }
 }
 
 /// A resumed grant belongs to the process that created it.
@@ -449,7 +532,7 @@ pub(crate) fn remote_resume(ticket: &OccupancyTicket) -> bool {
 
 /// A failed local install may expire only a grant this operation created.
 pub(crate) fn rollback_new_grant(ticket: &OccupancyTicket) -> bool {
-    !ticket.resumed
+    ticket.fresh
 }
 
 struct AcquireRequest<'a> {
@@ -484,6 +567,7 @@ fn acquire_occupancy(
             generation: grant.generation,
             resumed: grant.resumed,
             holder: grant.holder,
+            fresh: grant.fresh,
         }),
         Ok(AcquireOccupancy::Refused(OccupancyRefusal::AlreadyLoggedIn)) => {
             Err(FrontendError::AlreadyLoggedIn)
@@ -496,6 +580,9 @@ fn acquire_occupancy(
         }
         Ok(AcquireOccupancy::Refused(OccupancyRefusal::NotDevLogin)) => {
             Err(FrontendError::NotDevLogin)
+        }
+        Ok(AcquireOccupancy::Refused(OccupancyRefusal::NotContinuable)) => {
+            Err(FrontendError::NotContinuable)
         }
         Ok(AcquireOccupancy::Refused(OccupancyRefusal::Stale)) => Err(FrontendError::Stale),
         Err(PersistError::Storage { .. }) => {
@@ -548,7 +635,7 @@ fn bump_occupancy(
         )));
     };
     let login = DevLogin::parse(login).map_err(|_| FrontendError::Unregistered)?;
-    match store.bump_account_occupancy(&login, generation) {
+    match store.bump_account_occupancy(&login, generation, &local_holder()) {
         Ok(next) => Ok(next),
         Err(PersistError::Storage { .. }) => {
             lose_connection(service, storage, failures, next_try);
@@ -574,7 +661,7 @@ fn renew_occupancy(
         )));
     };
     let login = DevLogin::parse(login).map_err(|_| FrontendError::Unregistered)?;
-    match store.renew_account_occupancy(&login, generation) {
+    match store.renew_account_occupancy(&login, generation, &local_holder()) {
         Ok(renewed) => Ok(renewed),
         Err(PersistError::Storage { .. }) => {
             lose_connection(service, storage, failures, next_try);
@@ -602,6 +689,8 @@ pub enum FrontendError {
         character_id: u64,
     },
     AlreadyLoggedIn,
+    /// The account token does not continue a live Auth occupancy.
+    NotContinuable,
     Unregistered,
     NotDevLogin,
     Stale,
@@ -619,18 +708,21 @@ mod tests {
             generation: 3,
             resumed: true,
             holder: "lobby:other".into(),
+            fresh: false,
         };
         let local = OccupancyTicket {
             credential_id: "credential-kept".into(),
             generation: 3,
             resumed: true,
             holder: local_holder(),
+            fresh: false,
         };
         let created = OccupancyTicket {
             credential_id: "credential-new".into(),
             generation: 4,
             resumed: false,
             holder: local_holder(),
+            fresh: true,
         };
         assert!(remote_resume(&remote));
         assert!(!rollback_new_grant(&remote));
@@ -687,7 +779,12 @@ mod tests {
                     true,
                 )
                 .unwrap();
-            assert_eq!(store.bump_account_occupancy(&login, 1).unwrap(), Some(2));
+            assert_eq!(
+                store
+                    .bump_account_occupancy(&login, 1, "lobby:test")
+                    .unwrap(),
+                Some(2)
+            );
         }
         let err = create_then_roster(
             &mut service,

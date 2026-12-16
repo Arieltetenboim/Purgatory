@@ -3988,6 +3988,13 @@ PURGATORY_DATABASE_ADMIN_USER=postgres
             b"",
         )
         .unwrap();
+        fs::write(
+            dir.join("target")
+                .join("debug")
+                .join(exe_name("purgatory-lobby")),
+            b"",
+        )
+        .unwrap();
         fs::create_dir_all(dir.join("config").join("local")).unwrap();
         fs::write(
             dir.join("config").join("local").join("database.env"),

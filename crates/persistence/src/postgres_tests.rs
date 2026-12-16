@@ -4030,3 +4030,437 @@ fn occupancy_migration_keeps_preexisting_rows_and_a_resumed_grant() {
         assert_eq!(restarted.roster(&kept).unwrap().len(), 1);
     });
 }
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn runtime_role_operates_account_occupancy_and_cannot_administer() {
+    use crate::{AcquireOccupancy, OccupancyRefusal, ReleaseOccupancy};
+    with_db(|_dir, settings| {
+        let roles = postgres::provision_ephemeral_roles(settings).expect("distinct test roles");
+        PersistenceService::bootstrap_postgresql(&roles.runtime).expect("migration-role bootstrap");
+        let migration = PostgresSettings {
+            url: roles.runtime.migration_url.clone().expect("migration url"),
+            migration_url: None,
+            schema: roles.runtime.schema.clone(),
+            deployment_id: roles.runtime.deployment_id.clone(),
+        };
+        let alice = login("alice");
+        {
+            let mut admin = PersistenceService::open_postgresql(&migration).expect("migrator");
+            assert!(admin.provision_dev_user(&alice).unwrap());
+        }
+        let mut runtime = PersistenceService::open_postgresql(&PostgresSettings {
+            url: roles.runtime.url.clone(),
+            migration_url: None,
+            schema: roles.runtime.schema.clone(),
+            deployment_id: roles.runtime.deployment_id.clone(),
+        })
+        .expect("runtime connection");
+        assert!(runtime.provision_dev_user(&login("bob")).is_err());
+        assert!(
+            postgres::runtime_cannot_create_table(&PostgresSettings {
+                url: roles.runtime.url.clone(),
+                migration_url: None,
+                schema: roles.runtime.schema.clone(),
+                deployment_id: roles.runtime.deployment_id.clone(),
+            })
+            .unwrap()
+        );
+        assert!(runtime.dev_login_allowed(&alice).unwrap());
+        let AcquireOccupancy::Granted(auth) = runtime
+            .acquire_account_occupancy(
+                &alice,
+                "attempt-auth-1",
+                "credential-auth-1",
+                "auth:planted",
+                true,
+            )
+            .unwrap()
+        else {
+            panic!("acquire");
+        };
+        assert!(
+            !runtime
+                .renew_account_occupancy(&alice, auth.generation, "auth:other")
+                .unwrap()
+        );
+        assert!(
+            runtime
+                .renew_account_occupancy(&alice, auth.generation, "auth:planted")
+                .unwrap()
+        );
+        let mut content = rules();
+        content
+            .insert_item(ItemContentRule {
+                content_id: ContentId::from_raw(30_006),
+                stack_limit: 1,
+                equip_slot: Some(DurableEquipmentSlot::Weapon),
+                retired: false,
+            })
+            .unwrap();
+        runtime.set_durable_content_rules(content);
+        let created = runtime.create_character(&alice, "Ada").unwrap();
+        assert_eq!(runtime.roster(&alice).unwrap().len(), 1);
+        let placed = runtime
+            .commit_durable(&DurableCommand {
+                key: "practice-sword".into(),
+                expected_revisions: vec![(created.character_id, 1)],
+                place_new: vec![PlaceNewItem {
+                    owner: created.character_id,
+                    definition_content_id: ContentId::from_raw(30_006),
+                    quantity: 1,
+                    location: CharacterItemLocation::Inventory { slot: 0 },
+                }],
+                moves: Vec::new(),
+                retire: Vec::new(),
+                narrative: Vec::new(),
+                learned: Vec::new(),
+                reserved_uses: Vec::new(),
+            })
+            .unwrap();
+        runtime
+            .commit_durable(&DurableCommand {
+                key: "equip-practice-sword".into(),
+                expected_revisions: vec![(created.character_id, 2)],
+                place_new: Vec::new(),
+                moves: vec![MoveItem {
+                    item_instance_id: placed.minted_item_ids[0],
+                    to: LiveDestination::Character {
+                        character_id: created.character_id,
+                        location: CharacterItemLocation::Equipped {
+                            slot: DurableEquipmentSlot::Weapon,
+                        },
+                    },
+                }],
+                retire: Vec::new(),
+                narrative: Vec::new(),
+                learned: Vec::new(),
+                reserved_uses: Vec::new(),
+            })
+            .unwrap();
+        let cards = runtime.roster_cards(&alice).unwrap();
+        assert_eq!(cards[0].equipped.len(), 1);
+        claimed(&mut runtime, 1);
+        let (lease, _) = granted(runtime.admit(&alice, created.character_id).unwrap());
+        assert!(matches!(
+            runtime
+                .release_account_occupancy(&alice, auth.generation)
+                .unwrap(),
+            ReleaseOccupancy::GameplayUnresolved
+        ));
+        assert!(matches!(
+            runtime
+                .adopt_gameplay_occupancy(&alice, Some("credential-other"), "channel:dest")
+                .unwrap(),
+            AcquireOccupancy::Refused(OccupancyRefusal::AlreadyLoggedIn)
+        ));
+        assert_eq!(
+            runtime.account_occupancy_generation(&alice).unwrap(),
+            Some(auth.generation)
+        );
+        let AcquireOccupancy::Granted(channel) = runtime
+            .adopt_gameplay_occupancy(&alice, Some("credential-auth-1"), "channel:dest")
+            .unwrap()
+        else {
+            panic!("adopt");
+        };
+        assert!(channel.generation > auth.generation);
+        assert!(matches!(
+            runtime
+                .release_account_occupancy(&alice, auth.generation)
+                .unwrap(),
+            ReleaseOccupancy::Stale
+        ));
+        let mut holder = channel.holder;
+        let mut generation = channel.generation;
+        for index in 0..10 {
+            let next_holder = if index % 2 == 0 {
+                "channel:odd"
+            } else {
+                "channel:even"
+            };
+            let AcquireOccupancy::Granted(next) = runtime
+                .adopt_gameplay_occupancy(&alice, None, next_holder)
+                .unwrap()
+            else {
+                panic!("transfer {index}");
+            };
+            assert!(matches!(
+                runtime
+                    .release_account_occupancy(&alice, generation)
+                    .unwrap(),
+                ReleaseOccupancy::Stale
+            ));
+            generation = next.generation;
+            holder = next.holder;
+        }
+        assert_eq!(holder, "channel:even");
+        runtime.release_lease(&lease).unwrap();
+        assert!(matches!(
+            runtime
+                .release_account_occupancy(&alice, generation)
+                .unwrap(),
+            ReleaseOccupancy::Released
+        ));
+        let AcquireOccupancy::Granted(again) = runtime
+            .acquire_account_occupancy(
+                &alice,
+                "attempt-auth-2",
+                "credential-auth-2",
+                "auth:planted",
+                true,
+            )
+            .unwrap()
+        else {
+            panic!("relogin");
+        };
+        assert!(again.generation > generation);
+        let _ = runtime
+            .release_account_occupancy(&alice, again.generation)
+            .unwrap();
+        drop(runtime);
+        let mut restarted = PersistenceService::open_postgresql(&PostgresSettings {
+            url: roles.runtime.url.clone(),
+            migration_url: None,
+            schema: roles.runtime.schema.clone(),
+            deployment_id: roles.runtime.deployment_id.clone(),
+        })
+        .unwrap();
+        assert!(restarted.dev_login_allowed(&alice).unwrap());
+        assert_eq!(restarted.roster(&alice).unwrap().len(), 1);
+    });
+}
+
+#[test]
+#[ignore = "spawns auth and lobby against PURGATORY_TEST_DATABASE_URL; not Purgatory_dev"]
+fn auth_process_continues_into_lobby_and_a_second_login_waits_for_close() {
+    with_db(|_dir, settings| {
+        let roles = postgres::provision_ephemeral_roles(settings).expect("distinct test roles");
+        PersistenceService::bootstrap_postgresql(&roles.runtime).expect("bootstrap");
+        let root = std::env::var_os("PURGATORY_L3RA_BIN")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("CARGO_TARGET_DIR")
+                    .map(|dir| std::path::PathBuf::from(dir).join("debug"))
+            })
+            .unwrap_or_else(|| {
+                std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("../..")
+                    .join("target")
+                    .join("debug")
+            });
+        let exe = |name: &str| {
+            let file = if cfg!(windows) {
+                format!("{name}.exe")
+            } else {
+                name.to_string()
+            };
+            root.join(file)
+        };
+        let auth_bin = exe("purgatory-auth");
+        let lobby_bin = exe("purgatory-lobby");
+        assert!(
+            auth_bin.is_file() && lobby_bin.is_file(),
+            "missing {} (set PURGATORY_L3RA_BIN to the directory with purgatory-auth and purgatory-lobby)",
+            auth_bin.display()
+        );
+        let dir = std::env::temp_dir().join(format!("purgatory-l3ra-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = dir.join("auth-key.pem");
+        let _ = std::fs::remove_file(&key);
+        let generated = std::process::Command::new(&auth_bin)
+            .arg("--generate-key")
+            .arg(&key)
+            .output()
+            .expect("generate key");
+        assert!(generated.status.success(), "{generated:?}");
+        let public = String::from_utf8_lossy(&generated.stdout);
+        let public = public
+            .lines()
+            .find_map(|line| line.strip_prefix("PURGATORY_AUTH_PUBLIC_KEYS="))
+            .expect("public key")
+            .trim()
+            .to_string();
+        let auth_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let lobby_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let runtime = PostgresSettings {
+            url: roles.runtime.url.clone(),
+            migration_url: None,
+            schema: roles.runtime.schema.clone(),
+            deployment_id: roles.runtime.deployment_id.clone(),
+        };
+        let auth = KillOnDrop(
+            std::process::Command::new(&auth_bin)
+                .env("PURGATORY_AUTH_BIND", format!("127.0.0.1:{auth_port}"))
+                .env("PURGATORY_AUTH_SIGNING_KEY_FILE", &key)
+                .env("PURGATORY_AUTH_KEY_ID", "k1")
+                .env("PURGATORY_DATABASE_URL", &runtime.url)
+                .env("PURGATORY_DATABASE_SCHEMA", &runtime.schema)
+                .env("PURGATORY_DEPLOYMENT_ID", &runtime.deployment_id)
+                .env_remove("PURGATORY_DATABASE_MIGRATION_URL")
+                .env_remove("PURGATORY_DATABASE_ADMIN_URL")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn auth"),
+        );
+        let shutdown = dir.join("shutdown");
+        let _ = std::fs::remove_file(&shutdown);
+        let lobby = KillOnDrop(
+            std::process::Command::new(&lobby_bin)
+                .env("PURGATORY_LOBBY_BIND", format!("127.0.0.1:{lobby_port}"))
+                .env(
+                    "PURGATORY_LOBBY_PUBLIC_ADDR",
+                    format!("127.0.0.1:{lobby_port}"),
+                )
+                .env("PURGATORY_AUTH_PUBLIC_KEYS", &public)
+                .env("PURGATORY_DATABASE_URL", &runtime.url)
+                .env("PURGATORY_DATABASE_SCHEMA", &runtime.schema)
+                .env("PURGATORY_DEPLOYMENT_ID", &runtime.deployment_id)
+                .env("PURGATORY_SHUTDOWN_FILE", &shutdown)
+                .env_remove("PURGATORY_DATABASE_MIGRATION_URL")
+                .env_remove("PURGATORY_DATABASE_ADMIN_URL")
+                .env_remove("PURGATORY_DIRECTOR_URL")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn lobby"),
+        );
+        let http = |port: u16, method: &str, path: &str, body: &str| -> (u16, String) {
+            let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let request = format!(
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            use std::io::{Read, Write};
+            stream.write_all(request.as_bytes()).unwrap();
+            let mut response = String::new();
+            let _ = stream.read_to_string(&mut response);
+            let status = response
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("0")
+                .parse()
+                .unwrap_or(0);
+            let json = response
+                .split_once("\r\n\r\n")
+                .map(|(_, body)| body.to_string())
+                .unwrap_or_default();
+            (status, json)
+        };
+        let wait = |port: u16, path: &str| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            loop {
+                if http(port, "GET", path, "").0 == 200 {
+                    return;
+                }
+                if std::time::Instant::now() > deadline {
+                    panic!("{path} on {port} did not become ready");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        };
+        wait(auth_port, "/healthz");
+        wait(lobby_port, "/health");
+        assert_eq!(http(lobby_port, "GET", "/ready", "").0, 200);
+        let (status, ready_body) = http(lobby_port, "GET", "/v1/status", "");
+        assert_eq!(status, 200, "{ready_body}");
+        assert!(
+            ready_body.contains("\"character_storage\":\"unknown\"")
+                || ready_body.contains("\"character_storage\":\"ready\""),
+            "{ready_body}"
+        );
+        let user = format!("player{}", std::process::id() % 10_000);
+        let register = format!(r#"{{"username":"{user}","password":"correct horse battery"}}"#);
+        let (status, body) = http(auth_port, "POST", "/v1/register", &register);
+        assert_eq!(status, 201, "{body}");
+        let (status, login_body) = http(auth_port, "POST", "/v1/login", &register);
+        assert_eq!(status, 200, "{login_body}");
+        let token = login_body
+            .split("\"session_token\":\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .expect("session token")
+            .to_string();
+        let open = format!(r#"{{"kind":"account","token":"{token}"}}"#);
+        let (status, first) = http(lobby_port, "POST", "/v1/sessions", &open);
+        assert_eq!(status, 200, "{first}");
+        let (status, retried) = http(lobby_port, "POST", "/v1/sessions", &open);
+        assert_eq!(status, 200, "{retried}");
+        assert_eq!(
+            first
+                .split("\"session_id\":\"")
+                .nth(1)
+                .unwrap()
+                .split('"')
+                .next(),
+            retried
+                .split("\"session_id\":\"")
+                .nth(1)
+                .unwrap()
+                .split('"')
+                .next()
+        );
+        let session_id = first
+            .split("\"session_id\":\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap()
+            .to_string();
+        let generation = first
+            .split("\"generation\":")
+            .nth(1)
+            .unwrap()
+            .split([',', '}'])
+            .next()
+            .unwrap()
+            .trim()
+            .to_string();
+        let roster_path = format!("/v1/sessions/{session_id}/roster?generation={generation}");
+        let (status, roster) = http(lobby_port, "GET", &roster_path, "");
+        assert_eq!(status, 200, "{roster}");
+        assert!(roster.contains("\"characters\""), "{roster}");
+        let created = format!(r#"{{"generation":{generation},"name":"Ada"}}"#);
+        let create_path = format!("/v1/sessions/{session_id}/characters");
+        let (status, created_body) = http(lobby_port, "POST", &create_path, &created);
+        assert_eq!(status, 200, "{created_body}");
+        let (status, roster) = http(lobby_port, "GET", &roster_path, "");
+        assert_eq!(status, 200, "{roster}");
+        assert!(roster.contains("Ada"), "{roster}");
+        let (status, after) = http(lobby_port, "GET", "/v1/status", "");
+        assert_eq!(status, 200, "{after}");
+        assert!(after.contains("\"character_storage\":\"ready\""), "{after}");
+        let (status, second) = http(auth_port, "POST", "/v1/login", &register);
+        assert_eq!(status, 409, "{second}");
+        assert!(second.contains("account_already_logged_in"), "{second}");
+        let close_path = format!("/v1/sessions/{session_id}?generation={generation}");
+        let (status, closed) = http(lobby_port, "DELETE", &close_path, "");
+        assert_eq!(status, 204, "{closed}");
+        let (status, again) = http(auth_port, "POST", "/v1/login", &register);
+        assert_eq!(status, 200, "{again}");
+        drop(auth);
+        drop(lobby);
+    });
+}
+
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}

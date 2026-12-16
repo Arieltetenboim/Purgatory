@@ -2917,9 +2917,7 @@ impl ClientApp {
                             lobby.notice = "Character created. Select it from the roster.".into();
                         }
                     } else {
-                        self.frontend_runtime.character_area.creation = CreationState::Rejected(
-                            purgatory_protocol::CharacterCreateRejection::StorageFailure,
-                        );
+                        self.frontend_runtime.note_creation_unknown();
                         if let Some(lobby) = self.lobby.as_mut() {
                             lobby.notice =
                                 "Creation was not confirmed. Check the roster before trying again."
@@ -2927,9 +2925,7 @@ impl ClientApp {
                         }
                     }
                 } else if reconcile == Some(LobbyError::OutcomeUnknown) {
-                    self.frontend_runtime.character_area.creation = CreationState::Rejected(
-                        purgatory_protocol::CharacterCreateRejection::StorageFailure,
-                    );
+                    self.frontend_runtime.note_creation_unknown();
                     if let Some(lobby) = self.lobby.as_mut() {
                         lobby.notice =
                             "Creation was not confirmed. Check the roster before trying again."
@@ -2959,8 +2955,7 @@ impl ClientApp {
                 }
             }
             LobbyEvent::Failed { error } => {
-                let pending =
-                    self.frontend_runtime.character_area.creation == CreationState::Pending;
+                let pending = self.frontend_runtime.create_in_flight();
                 if error.ends_session() {
                     if let Some(lobby) = self.lobby.as_mut() {
                         lobby.notice = error.notice().to_string();
@@ -3025,7 +3020,9 @@ impl ClientApp {
             if let Some(crate::network::state::LoginRequest::Dev { name, .. }) =
                 self.frontend_ui.take_login_request(&self.dev_login)
             {
+                self.frontend_runtime.retire_account_operations();
                 if let Some(lobby) = self.lobby.as_mut() {
+                    lobby.abandon_create();
                     lobby.open_dev(name);
                 }
                 self.frontend_runtime.session = FrontendSession::Pending;
@@ -3041,14 +3038,6 @@ impl ClientApp {
             }
             self.frontend_runtime.disconnected(&mut self.frontend_scene);
             return;
-        }
-        if matches!(
-            action,
-            FrontendAction::Back | FrontendAction::CancelCreation
-        ) && self.frontend_runtime.character_area.creation == CreationState::Pending
-            && let Some(lobby) = self.lobby.as_mut()
-        {
-            lobby.abandon_create();
         }
         let can_create = self.frontend_runtime.character_area.can_create();
         let selected_before = self.frontend_runtime.selected_channel();
@@ -3102,6 +3091,7 @@ impl ClientApp {
             {
                 self.request_account_discover();
             } else if purgatory_common::DevLogin::parse(&self.dev_login).is_ok() {
+                self.frontend_runtime.retire_account_operations();
                 self.request_connect();
             }
             return;

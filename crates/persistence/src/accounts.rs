@@ -463,7 +463,7 @@ impl AccountStore for PostgresAccountsRef<'_> {
             let login = DevLogin::parse(&login_name)
                 .map_err(|_| PersistError::storage("stored login is not valid"))?;
             let credential = crate::occupancy::hex_id(session_id.as_slice());
-            let holder = format!("auth:{}", std::process::id());
+            let holder = crate::occupancy::stable_process_holder("auth");
             match crate::occupancy::acquire_tx(
                 tx,
                 &login,
@@ -745,7 +745,7 @@ pub struct MemoryAccounts {
     sessions: HashMap<SessionId, MemorySession>,
     refresh: HashMap<RefreshHash, MemoryRefresh>,
     consumed: HashMap<TokenId, u64>,
-    occupancy: crate::occupancy::OccupancyBook,
+    pub(crate) occupancy: crate::occupancy::OccupancyBook,
 }
 
 impl MemoryAccounts {
@@ -787,6 +787,24 @@ impl MemoryAccounts {
     #[must_use]
     pub fn consumed_token_count(&self) -> usize {
         self.consumed.len()
+    }
+
+    /// End the password session whose id is the occupancy credential.
+    pub(crate) fn revoke_session_hex(&mut self, credential: &str) {
+        if credential.len() != 32 {
+            return;
+        }
+        let mut id = [0u8; 16];
+        for (index, byte) in id.iter_mut().enumerate() {
+            let Some(parsed) = u8::from_str_radix(&credential[index * 2..index * 2 + 2], 16).ok()
+            else {
+                return;
+            };
+            *byte = parsed;
+        }
+        if let Some(session) = self.sessions.get_mut(&id) {
+            session.revoked = true;
+        }
     }
 }
 
@@ -900,7 +918,7 @@ impl AccountStore for MemoryAccounts {
             &login,
             &credential,
             &credential,
-            &format!("auth:{}", std::process::id()),
+            &crate::occupancy::stable_process_holder("auth"),
             now_ms,
             crate::occupancy::OCCUPANCY_IDLE.as_millis() as u64,
             crate::occupancy::OCCUPANCY_ABSOLUTE.as_millis() as u64,
