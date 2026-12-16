@@ -159,6 +159,49 @@ In-game channel transfers keep `channel_ticket` and the source lease. They are n
 
 This section does not implement tickets, keys, or the Enter World call.
 
+#### Admission states
+
+```text
+LobbySession
+  -> RequestAdmission (ownership check, one in flight)
+  -> DirectorReview (Lobby statement verified, no ticket yet)
+  -> TicketIssued (Director signed, destination has not committed)
+  -> Reserved (destination holds the slot until expiry or commit)
+  -> Admitted (lease committed, Lobby session retired)
+  -> LobbySession (refusal, expiry, or unknown outcome reconciled by directory and roster)
+```
+
+A Lobby session is not a gameplay lease. Population is the channel heartbeat `players` count. A reservation is a short destination hold and is not population until commit. Health probes are neither.
+
+#### Failure matrix
+
+| Case | Result | What is not done |
+|---|---|---|
+| Second character of the same account | Destination refuses. One live gameplay character per account. | No second lease |
+| Same account, two channels at once | The second admission loses. Exclusivity is account-wide, not per channel. | No concurrent gameplay sockets |
+| Two accounts, two channels | Each may hold one lease. Reservations are per destination. | Lobby sessions are not those leases |
+| Reservation expires | Destination drops the hold. Population is unchanged. | No lease, ticket cannot be replayed |
+| Ticket replay after redeem | Destination rejects the used `jti`. | No second character |
+| Destination generation moves | Ticket for the old generation is refused. | No admission on the new process |
+| Destination crash before commit | Reservation dies with the process. Player stays on the Lobby session. | No lease to recover |
+| Destination crash after commit | Existing channel recovery and ADR-0087. Lobby session is already retired on success. | Lobby does not repair the lease |
+| Director restart before sign | No ticket. Lobby session stays. A new request uses a new nonce. | No replay of an unsigned request |
+| Director restart after sign | The ticket remains valid until its own expiry if the destination still has that generation. The Lobby does not re-sign it. | No second ticket for the same attempt |
+| Welcome lost | Client retries the same `jti` until expiry. | No new ticket |
+| Outcome unknown | Client does not open a second socket. It retries the same ticket, then reads authoritative channel state. | No automatic second admission |
+| Lobby session expires or disconnects during admission | Outstanding ticket expires. A committed lease stays with the channel. | Lobby does not release a lease |
+| In-game transfer | Stays on `channel_ticket` and the source lease. | Not an admission and not the Lobby key |
+| Single Server | One directory row. Same ticket rules. Hub Single Server keeps the channel-hosted frontend until L5. | No second gameplay connection |
+| Gameplay protocol | Admission needs a new client message and a `PROTOCOL_VERSION` bump when L4 is implemented. This pass does not add that message. Protocol stays 39. | No ticket on the wire |
+
+The Lobby still does not receive the Director signing key or the administrative service token. The enrolled Lobby key signs only the admission-request statement.
+
+#### Development login and account login
+
+The Hub **Lobby** button is development login. The Lobby API already accepts an account session token on `POST /v1/sessions` with `kind: account` and does not consume that token's `jti`. The Lobby screen does not collect an account password or call the account service. Account players stay on the ordinary client, which is the path that already obtains the token. Wiring that token into this screen is possible later without a second authentication stack. It is not part of this pass.
+
+Character storage reconnects with a bounded backoff after a failed open or a lost PostgreSQL connection. A create that may have committed is not replayed. The client reads the roster before another create. `GET /v1/status` reports `character_storage` as `unknown`, `ready`, or `unavailable`. Roster routes still return `storage_unavailable` rather than an empty account.
+
 ### Rollback
 
 | When | What is true | Recovery |
