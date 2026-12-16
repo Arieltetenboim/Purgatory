@@ -34,7 +34,7 @@ pub use domain::{
     ReservedItemOutcome, ReservedItemUse,
 };
 pub use error::{CreateCharacterRejection, PersistError};
-pub use identity::{CharacterRosterEntry, MAX_ROSTER_SIZE};
+pub use identity::{CharacterFrontendCard, CharacterRosterEntry, EquippedVisual, MAX_ROSTER_SIZE};
 pub use lifecycle::{
     Admission, AutoSettledOrphan, CHANNEL_GENERATION_EXPIRY, CHANNEL_GENERATION_RENEWAL,
     CHARACTER_LEASE_EXPIRY, CHARACTER_LEASE_RENEWAL, ChannelClaim, ContinuityState,

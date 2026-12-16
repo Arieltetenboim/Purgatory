@@ -3659,3 +3659,89 @@ fn upgrade_from_dev_preserves_continuity_and_rejects_divergent_history() {
         assert!(postgres::migrate(&mut db).is_err());
     });
 }
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn roster_cards_follow_committed_equipment_and_not_another_account() {
+    with_db(|dir, settings| {
+        let mut service = open(dir, settings);
+        let mut content = rules();
+        content
+            .insert_item(ItemContentRule {
+                content_id: ContentId::from_raw(30_006),
+                stack_limit: 1,
+                equip_slot: Some(DurableEquipmentSlot::Weapon),
+                retired: false,
+            })
+            .unwrap();
+        service.set_durable_content_rules(content);
+        let alice = login("alice");
+        let bob = login("bob");
+        let armed = service.create_character(&alice, "Ada").unwrap();
+        let bare = service.create_character(&alice, "Bea").unwrap();
+        let placed = service
+            .commit_durable(&DurableCommand {
+                key: "practice-sword".into(),
+                expected_revisions: vec![(armed.character_id, 1)],
+                place_new: vec![PlaceNewItem {
+                    owner: armed.character_id,
+                    definition_content_id: ContentId::from_raw(30_006),
+                    quantity: 1,
+                    location: CharacterItemLocation::Inventory { slot: 0 },
+                }],
+                moves: Vec::new(),
+                retire: Vec::new(),
+                narrative: Vec::new(),
+                learned: Vec::new(),
+                reserved_uses: Vec::new(),
+            })
+            .unwrap();
+        let item = placed.minted_item_ids[0];
+        service
+            .commit_durable(&DurableCommand {
+                key: "equip-practice-sword".into(),
+                expected_revisions: vec![(armed.character_id, 2)],
+                place_new: Vec::new(),
+                moves: vec![MoveItem {
+                    item_instance_id: item,
+                    to: LiveDestination::Character {
+                        character_id: armed.character_id,
+                        location: CharacterItemLocation::Equipped {
+                            slot: DurableEquipmentSlot::Weapon,
+                        },
+                    },
+                }],
+                retire: Vec::new(),
+                narrative: Vec::new(),
+                learned: Vec::new(),
+                reserved_uses: Vec::new(),
+            })
+            .unwrap();
+        let cards = service.roster_cards(&alice).unwrap();
+        assert_eq!(cards[0].character_id, armed.character_id);
+        assert_eq!(cards[0].equipped.len(), 1);
+        assert_eq!(cards[0].equipped[0].content_id, ContentId::from_raw(30_006));
+        assert_eq!(cards[1].character_id, bare.character_id);
+        assert!(cards[1].equipped.is_empty());
+        assert!(service.roster_cards(&bob).unwrap().is_empty());
+        service
+            .commit_durable(&DurableCommand {
+                key: "unequip-practice-sword".into(),
+                expected_revisions: vec![(armed.character_id, 3)],
+                place_new: Vec::new(),
+                moves: vec![MoveItem {
+                    item_instance_id: item,
+                    to: LiveDestination::Character {
+                        character_id: armed.character_id,
+                        location: CharacterItemLocation::Inventory { slot: 0 },
+                    },
+                }],
+                retire: Vec::new(),
+                narrative: Vec::new(),
+                learned: Vec::new(),
+                reserved_uses: Vec::new(),
+            })
+            .unwrap();
+        assert!(service.roster_cards(&alice).unwrap()[0].equipped.is_empty());
+    });
+}

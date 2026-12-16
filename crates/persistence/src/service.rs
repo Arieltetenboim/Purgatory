@@ -1,12 +1,13 @@
-use purgatory_common::{CharacterId, DevLogin, ItemInstanceId};
+use purgatory_common::{CharacterId, ContentId, DevLogin, ItemInstanceId};
 
 use crate::accounts::{AccountStore, SessionTokenAdmission, TokenAdmission};
 use crate::character::{PersistentCharacter, PersistentCharacterSnapshot, SnapshotSaveOutcome};
+use crate::domain::DurableEquipmentSlot;
 use crate::domain::{
     CharacterNarrativeState, DurableCommand, DurableCommandResult, DurableContentRules, ItemRecord,
 };
 use crate::error::PersistError;
-use crate::identity::CharacterRosterEntry;
+use crate::identity::{CharacterFrontendCard, CharacterRosterEntry};
 #[cfg(test)]
 use crate::lifecycle::LeaseBarrier;
 use crate::lifecycle::{
@@ -665,6 +666,33 @@ impl PersistenceService {
         }
     }
 
+    /// Roster plus equipped content identities. One read. No item instance ids.
+    pub fn roster_cards(
+        &mut self,
+        login: &DevLogin,
+    ) -> Result<Vec<CharacterFrontendCard>, PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => store.roster_cards(login),
+            Backend::Fixture(store) => store.roster_cards(login),
+        }
+    }
+
+    /// Records appearance on the in-memory fixture. PostgreSQL refuses this
+    /// and keeps using committed equipment rows.
+    pub fn note_fixture_equipped(
+        &mut self,
+        id: CharacterId,
+        slot: DurableEquipmentSlot,
+        content_id: ContentId,
+    ) -> Result<(), PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(_) => Err(PersistError::storage(
+                "equipped appearance is read from committed item rows",
+            )),
+            Backend::Fixture(store) => store.note_equipped(id, slot, content_id),
+        }
+    }
+
     pub fn create_character(
         &mut self,
         login: &DevLogin,
@@ -833,5 +861,38 @@ mod tests {
             .collect();
         assert!(names.is_empty(), "unit fixture wrote {names:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fixture_roster_cards_keep_one_character_equipped() {
+        let mut service = fixture();
+        let alice = DevLogin::parse("alice").unwrap();
+        let bob = DevLogin::parse("bob").unwrap();
+        service.provision_dev_user(&alice).unwrap();
+        assert!(service.roster_cards(&alice).unwrap().is_empty());
+        let armed = service.create_character(&alice, "Ada").unwrap();
+        let bare = service.create_character(&alice, "Bea").unwrap();
+        let sword = ContentId::from_raw(30_006);
+        service
+            .note_fixture_equipped(
+                armed.character_id,
+                crate::domain::DurableEquipmentSlot::Weapon,
+                sword,
+            )
+            .unwrap();
+        let cards = service.roster_cards(&alice).unwrap();
+        assert_eq!(cards.len(), 2);
+        assert_eq!(cards[0].roster_position, 0);
+        assert_eq!(cards[0].equipped.len(), 1);
+        assert_eq!(cards[0].equipped[0].content_id, sword);
+        assert!(cards[1].equipped.is_empty());
+        assert_eq!(cards[1].character_id, bare.character_id);
+        service.provision_dev_user(&bob).unwrap();
+        assert!(service.roster_cards(&bob).unwrap().is_empty());
+        assert!(
+            service
+                .roster_cards(&DevLogin::parse("zed").unwrap())
+                .is_err()
+        );
     }
 }

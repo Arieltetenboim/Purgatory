@@ -1163,6 +1163,13 @@ impl PostgresStore {
         roster(&mut self.client, login)
     }
 
+    pub(crate) fn roster_cards(
+        &mut self,
+        login: &DevLogin,
+    ) -> Result<Vec<crate::identity::CharacterFrontendCard>, PersistError> {
+        roster_cards(&mut self.client, login)
+    }
+
     pub(crate) fn owns(&mut self, login: &DevLogin, id: CharacterId) -> Result<bool, PersistError> {
         owns(&mut self.client, login, id)
     }
@@ -3023,6 +3030,74 @@ fn roster(
         });
     }
     Ok(roster)
+}
+
+fn roster_cards(
+    client: &mut Client,
+    login: &DevLogin,
+) -> Result<Vec<crate::identity::CharacterFrontendCard>, PersistError> {
+    if !user_registered(client, login)? {
+        return Err(PersistError::CreateRejected(
+            crate::error::CreateCharacterRejection::Unregistered,
+        ));
+    }
+    let rows = client
+        .query(
+            "SELECT c.character_id, c.display_name, c.roster_position,
+                    i.equipment_slot, i.definition_content_id
+             FROM characters c
+             LEFT JOIN item_instances i
+               ON i.owner_character_id = c.character_id
+              AND i.state = 'live'
+              AND i.location_kind = 'equipped'
+             WHERE c.owner_login = $1
+             ORDER BY c.roster_position, i.equipment_slot",
+            &[&login.as_str()],
+        )
+        .map_err(map_sql)?;
+    let mut cards = Vec::new();
+    for row in rows {
+        let bytes: Vec<u8> = row.get(0);
+        let name: String = row.get(1);
+        let position: i32 = row.get(2);
+        let equipment_slot: Option<String> = row.get(3);
+        let definition: Option<i32> = row.get(4);
+        let character_id = CharacterId::from_raw(id_from_bytes(&bytes)?);
+        let display_name = purgatory_common::CharacterName::parse(&name)
+            .map_err(|_| PersistError::integrity(db_path(), "stored character name is invalid"))?;
+        let roster_position = u8::try_from(position)
+            .map_err(|_| PersistError::integrity(db_path(), "roster position is invalid"))?;
+        if cards
+            .last()
+            .is_none_or(|card: &crate::identity::CharacterFrontendCard| {
+                card.character_id != character_id
+            })
+        {
+            cards.push(crate::identity::CharacterFrontendCard {
+                character_id,
+                display_name,
+                roster_position,
+                equipped: Vec::new(),
+            });
+        }
+        let (Some(slot_name), Some(content)) = (equipment_slot, definition) else {
+            continue;
+        };
+        let Some(slot) = DurableEquipmentSlot::parse(&slot_name) else {
+            continue;
+        };
+        let content_id = u32::try_from(content)
+            .map_err(|_| PersistError::integrity(db_path(), "item content id is negative"))?;
+        let card = cards.last_mut().expect("card");
+        if card.equipped.iter().any(|visual| visual.slot == slot) {
+            continue;
+        }
+        card.equipped.push(crate::identity::EquippedVisual {
+            slot,
+            content_id: ContentId::from_raw(content_id),
+        });
+    }
+    Ok(cards)
 }
 
 fn owns(client: &mut Client, login: &DevLogin, id: CharacterId) -> Result<bool, PersistError> {

@@ -5,12 +5,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use purgatory_common::{CharacterId, CharacterName, DevLogin};
+use purgatory_common::{CharacterId, CharacterName, ContentId, DevLogin};
 
 use crate::character::{PersistentCharacter, PersistentCharacterSnapshot, SnapshotSaveOutcome};
 use crate::domain::CharacterNarrativeState;
+use crate::domain::DurableEquipmentSlot;
 use crate::error::{CreateCharacterRejection, PersistError};
-use crate::identity::{CharacterRosterEntry, MAX_ROSTER_SIZE};
+use crate::identity::{
+    CharacterFrontendCard, CharacterRosterEntry, EquippedVisual, MAX_ROSTER_SIZE,
+};
 use crate::lifecycle::OwnedRestore;
 
 #[derive(Clone)]
@@ -27,6 +30,7 @@ pub(crate) struct MemoryStore {
     rosters: BTreeMap<String, Vec<CharacterId>>,
     characters: BTreeMap<u64, FixtureCharacter>,
     names: BTreeSet<String>,
+    equipped: BTreeMap<u64, Vec<EquippedVisual>>,
     /// Password accounts (ADR-0079). Their logins are also in `users`.
     pub(crate) accounts: crate::accounts::MemoryAccounts,
 }
@@ -187,6 +191,48 @@ impl MemoryStore {
             .rosters
             .get(login.as_str())
             .and_then(|roster| roster.first().copied()))
+    }
+
+    pub(crate) fn roster_cards(
+        &self,
+        login: &DevLogin,
+    ) -> Result<Vec<CharacterFrontendCard>, PersistError> {
+        self.require_user(login)?;
+        let Some(ids) = self.rosters.get(login.as_str()) else {
+            return Ok(Vec::new());
+        };
+        Ok(ids
+            .iter()
+            .enumerate()
+            .map(|(position, id)| {
+                let entry = &self.characters.get(&id.raw()).expect("roster id").entry;
+                CharacterFrontendCard {
+                    character_id: entry.character_id,
+                    display_name: entry.display_name.clone(),
+                    roster_position: u8::try_from(position).unwrap_or(u8::MAX),
+                    equipped: self.equipped.get(&id.raw()).cloned().unwrap_or_default(),
+                }
+            })
+            .collect())
+    }
+
+    /// Fixture-only appearance. PostgreSQL reads committed item rows instead.
+    pub(crate) fn note_equipped(
+        &mut self,
+        id: CharacterId,
+        slot: DurableEquipmentSlot,
+        content_id: ContentId,
+    ) -> Result<(), PersistError> {
+        if !self.characters.contains_key(&id.raw()) {
+            return Err(PersistError::storage("fixture character is missing"));
+        }
+        let visuals = self.equipped.entry(id.raw()).or_default();
+        if let Some(existing) = visuals.iter_mut().find(|visual| visual.slot == slot) {
+            existing.content_id = content_id;
+        } else {
+            visuals.push(EquippedVisual { slot, content_id });
+        }
+        Ok(())
     }
 
     pub(crate) fn roster(
