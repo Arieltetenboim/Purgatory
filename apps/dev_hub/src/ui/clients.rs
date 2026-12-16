@@ -75,6 +75,17 @@ fn clients_overview(ui: &mut egui::Ui, snap: &HubSnapshot) -> Option<HubCommand>
             ],
         );
         ui.add_space(4.0);
+        if snap.multiplayer_test_mode {
+            ui.colored_label(
+                theme::warning(),
+                "Multiplayer Test Mode — four local clients, each with its own account. Server exclusivity is unchanged.",
+            );
+        } else {
+            ui.colored_label(
+                theme::muted(),
+                "Ordinary launch: one game client on this machine.",
+            );
+        }
         ui.colored_label(
             theme::muted(),
             "Channel and character columns appear only when the Hub has reliable membership data. Process existence alone does not mean gameplay admission.",
@@ -115,6 +126,21 @@ fn launch_controls(ui: &mut egui::Ui, snap: &HubSnapshot) -> Option<HubCommand> 
                 .clicked()
             {
                 cmd = Some(HubCommand::RequestLobbyFrontend);
+            }
+            let test_label = if snap.multiplayer_test_mode {
+                "Test Mode On"
+            } else {
+                "Test Mode"
+            };
+            if compact_action(ui, true, btn_ghost(test_label), 120.0)
+                .on_hover_text(
+                    "Development-only. Allows four Hub client slots. Shipping builds ignore this. Each client still needs a distinct account.",
+                )
+                .clicked()
+            {
+                cmd = Some(HubCommand::SetMultiplayerTest {
+                    enabled: !snap.multiplayer_test_mode,
+                });
             }
             if compact_action(ui, snap.can_stop_clients, btn_destructive("Stop All"), 96.0)
                 .on_hover_text("Stop all tracked clients and clear the launch queue.")
@@ -183,7 +209,14 @@ fn active_clients(ui: &mut egui::Ui, snap: &HubSnapshot) -> Option<HubCommand> {
                             );
                         });
                         row.cell(|ui| {
-                            status_badge(ui, "Running", theme::success());
+                            let color = if client.state == "Running" {
+                                theme::success()
+                            } else if client.state == "Failed" {
+                                theme::warning()
+                            } else {
+                                theme::muted()
+                            };
+                            status_badge(ui, &client.state, color);
                         });
                         row.cell(|ui| {
                             ui.add(egui::Label::new(client.origin.as_str()).truncate());

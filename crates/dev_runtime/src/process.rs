@@ -39,6 +39,8 @@ pub struct TrackedProcess {
     pub exe_path: PathBuf,
     /// Stable Hub client label (`Client N`). Zero when unused (server/tracked).
     pub slot: u32,
+    /// The process has exited. A test slot may still be shown until it is reused.
+    pub stopped: bool,
 }
 
 impl ProcessOrigin {

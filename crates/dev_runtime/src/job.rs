@@ -103,6 +103,10 @@ pub enum HubCommand {
     RequestClients {
         count: u32,
     },
+    /// Development-only. Four local clients, each with its own test slot.
+    SetMultiplayerTest {
+        enabled: bool,
+    },
     /// One client that stops at Lobby character select. Not the playable login.
     RequestLobbyFrontend,
     /// Stop one Hub-tracked local client by PID.

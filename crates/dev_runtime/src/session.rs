@@ -83,6 +83,8 @@ pub struct HubSession<B: ProcessBackend, H: HealthSource> {
     load_log: FileTail,
     clients: Vec<TrackedProcess>,
     pending_clients: u32,
+    multiplayer_test: bool,
+    multiplayer_grant: Option<String>,
     pending_lobby_client: bool,
     lobby_client_launch: bool,
     pending_animation_lab: bool,
@@ -138,6 +140,8 @@ pub struct HubClientView {
     pub pid: u32,
     pub origin: ProcessOrigin,
     pub exe_path: String,
+    /// `Running`, `Stopped`, or `Failed`. Starting clients are the queue, not a row.
+    pub state: String,
 }
 
 pub struct HubSnapshot {
@@ -213,6 +217,8 @@ pub struct HubSnapshot {
     pub world_capacity: u32,
     pub world_config_locked: bool,
     pub world_services: Vec<WorldServiceView>,
+    /// Developer Hub exception. Ordinary launches stay single-instance.
+    pub multiplayer_test_mode: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -288,6 +294,34 @@ impl LiveHubSession {
     }
 }
 
+/// How many clients this request may queue.
+/// Ordinary mode is one machine-wide client. Test mode is four slots.
+pub(crate) fn accepted_client_launches(test_mode: bool, occupied: u32, requested: u32) -> u32 {
+    let requested = requested.clamp(1, 4);
+    if !test_mode {
+        if occupied > 0 { 0 } else { 1 }
+    } else {
+        let room = 4u32.saturating_sub(occupied.min(4));
+        requested.min(room)
+    }
+}
+
+fn new_multiplayer_grant() -> String {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let mut hasher = DefaultHasher::new();
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0)
+        .hash(&mut hasher);
+    std::process::id().hash(&mut hasher);
+    let first = hasher.finish();
+    first.wrapping_mul(0x9E37_79B9_7F4A_7C15).hash(&mut hasher);
+    format!("{first:016x}{:016x}", hasher.finish())
+}
+
 impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
     pub fn new(
         paths: WorkspacePaths,
@@ -346,6 +380,8 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             load_log,
             clients: Vec::new(),
             pending_clients: 0,
+            multiplayer_test: false,
+            multiplayer_grant: None,
             pending_lobby_client: false,
             lobby_client_launch: false,
             pending_animation_lab: false,
@@ -437,6 +473,7 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             HubCommand::OpenLoadLogs => self.request_open_load_logs(),
             HubCommand::OpenLastReport => self.request_open_last_report(),
             HubCommand::RequestClients { count } => self.request_clients(count, now),
+            HubCommand::SetMultiplayerTest { enabled } => self.set_multiplayer_test(enabled),
             HubCommand::RequestLobbyFrontend => self.request_lobby_frontend(now),
             HubCommand::StopClient { pid } => self.request_stop_client(pid),
             HubCommand::StopClients => self.request_stop_clients(),
@@ -707,6 +744,11 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
                     index: tracked.slot,
                     pid: tracked.pid,
                     origin: tracked.origin,
+                    state: if tracked.stopped {
+                        "Stopped".to_string()
+                    } else {
+                        "Running".to_string()
+                    },
                     exe_path: tracked.exe_path.display().to_string(),
                 })
                 .collect(),
@@ -724,6 +766,7 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             world_capacity: self.world.config().capacity,
             world_config_locked: self.world.config_locked(),
             world_services: self.world.views(),
+            multiplayer_test_mode: self.multiplayer_test,
         }
     }
 
@@ -1507,16 +1550,43 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
         CommandOutcome::Accepted
     }
 
+    fn client_still_alive(&mut self, client: &TrackedProcess) -> bool {
+        if client.stopped {
+            return false;
+        }
+        match client.origin {
+            ProcessOrigin::Spawned => self.backend.is_alive(client.pid),
+            ProcessOrigin::Adopted => {
+                let prefix = self.paths.target_prefix();
+                self.backend
+                    .discover_workspace(CLIENT_STEM, &prefix)
+                    .iter()
+                    .any(|found| {
+                        found.pid == client.pid
+                            && exe_paths_match(&found.exe_path, &client.exe_path)
+                    })
+            }
+        }
+    }
+
     fn prune_clients(&mut self) {
-        self.clients.retain(|c| match c.origin {
-            ProcessOrigin::Spawned => self.backend.is_alive(c.pid),
-            ProcessOrigin::Adopted => self
-                .backend
-                .discover_workspace(CLIENT_STEM, &self.paths.target_prefix())
-                .iter()
-                .any(|d| d.pid == c.pid && exe_paths_match(&d.exe_path, &c.exe_path)),
-        });
-        let live = self.clients.len();
+        let mut closed = 0usize;
+        let existing = std::mem::take(&mut self.clients);
+        let mut next = Vec::with_capacity(existing.len());
+        for mut client in existing {
+            if self.client_still_alive(&client) {
+                next.push(client);
+            } else if self.multiplayer_test {
+                client.stopped = true;
+                closed += 1;
+                next.push(client);
+            } else {
+                closed += 1;
+            }
+        }
+        self.clients = next;
+        let live = self.clients.iter().filter(|client| !client.stopped).count();
+        let _ = closed;
         if live < self.last_client_live {
             let dropped = self.last_client_live - live;
             if dropped == 1 {
@@ -1528,8 +1598,28 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
         self.last_client_live = live;
     }
 
+    fn take_test_slot(&mut self) -> Option<u32> {
+        for slot in 1..=4 {
+            let candidates: Vec<(u32, bool)> = self
+                .clients
+                .iter()
+                .filter(|client| client.slot == slot)
+                .map(|client| (client.pid, client.stopped))
+                .collect();
+            let busy = candidates
+                .iter()
+                .any(|(pid, stopped)| !stopped && self.backend.is_alive(*pid));
+            if !busy {
+                self.clients
+                    .retain(|client| !(client.slot == slot && client.stopped));
+                return Some(slot);
+            }
+        }
+        None
+    }
+
     fn client_exe_locked_or_running(&mut self) -> bool {
-        if !self.clients.is_empty() {
+        if self.clients.iter().any(|client| !client.stopped) {
             return true;
         }
         if !self
@@ -1553,12 +1643,62 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
         exe_appears_locked(&self.paths.animation_lab_exe())
     }
 
+    fn set_multiplayer_test(&mut self, enabled: bool) -> CommandOutcome {
+        self.multiplayer_test = enabled;
+        if enabled {
+            if self.multiplayer_grant.is_none() {
+                self.multiplayer_grant = Some(new_multiplayer_grant());
+            }
+            self.log_hub(
+                "Multiplayer Test Mode ON. Four local client slots. Each client still needs its own account. This is not a server-side bypass.",
+            );
+        } else {
+            self.multiplayer_grant = None;
+            self.log_hub(
+                "Multiplayer Test Mode OFF. The next launch uses the ordinary one-client machine lock.",
+            );
+        }
+        CommandOutcome::Accepted
+    }
+
+    fn occupied_client_slots(&mut self) -> u32 {
+        let rows: Vec<(u32, bool)> = self
+            .clients
+            .iter()
+            .map(|client| (client.pid, client.stopped))
+            .collect();
+        let live = rows
+            .iter()
+            .filter(|(pid, stopped)| !stopped && self.backend.is_alive(*pid))
+            .count() as u32;
+        live.saturating_add(self.pending_clients)
+    }
+
     fn request_clients(&mut self, count: u32, now: Instant) -> CommandOutcome {
         if self.cargo_path.is_none() {
             self.log_hub("cargo is not on PATH");
             return CommandOutcome::Ignored;
         }
-        let count = count.clamp(1, 3);
+        let accepted =
+            accepted_client_launches(self.multiplayer_test, self.occupied_client_slots(), count);
+        if accepted == 0 {
+            if self.multiplayer_test {
+                self.log_hub(
+                    "Multiplayer Test Mode refused the launch. Four client slots are already in use.",
+                );
+            } else {
+                self.log_hub(
+                    "Ordinary launch keeps one client on this machine. Turn on Multiplayer Test Mode for more.",
+                );
+            }
+            return CommandOutcome::Ignored;
+        }
+        if accepted < count {
+            self.log_hub(&format!(
+                "Multiplayer Test Mode queued {accepted} of {count}. The maximum is four slots."
+            ));
+        }
+        let count = accepted;
         self.pending_clients = self.pending_clients.saturating_add(count);
         self.log_hub(&format!(
             "Client request +{count} (queued={})",
@@ -1765,11 +1905,33 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             self.log_hub("Client executable missing");
             return false;
         }
-        self.client_serial = self.client_serial.saturating_add(1);
-        let n = self.client_serial;
+        let n = if self.multiplayer_test {
+            let Some(slot) = self.take_test_slot() else {
+                self.log_hub(
+                    "Multiplayer Test Mode refused the launch. Four client slots are already in use.",
+                );
+                return false;
+            };
+            slot
+        } else {
+            self.client_serial = self.client_serial.saturating_add(1);
+            self.client_serial
+        };
         let log_name = Self::client_log_name(n);
         let mut env = self.client_launch_env();
         env.push(("PURGATORY_CLIENT_SLOT".to_string(), n.to_string()));
+        if self.multiplayer_test {
+            let grant = self
+                .multiplayer_grant
+                .get_or_insert_with(new_multiplayer_grant);
+            env.push((
+                "PURGATORY_MULTIPLAYER_TEST_GRANT".to_string(),
+                grant.clone(),
+            ));
+            self.log_hub(&format!(
+                "Multiplayer Test Mode launching slot {n}. The grant is not written to the log."
+            ));
+        }
         if self.lobby_client_launch {
             self.lobby_client_launch = false;
             env.push((
@@ -1800,6 +1962,7 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
                     origin: ProcessOrigin::Spawned,
                     exe_path: exe.clone(),
                     slot: n,
+                    stopped: false,
                 });
                 self.last_client_live = self.clients.len();
                 self.log_hub(&format!(
@@ -1884,6 +2047,7 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
                 origin: ProcessOrigin::Adopted,
                 exe_path: d.exe_path.clone(),
                 slot,
+                stopped: false,
             });
             self.log_hub(&format!("Adopted client {slot} pid {}", d.pid));
         }
@@ -2984,6 +3148,7 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
                     origin: ProcessOrigin::Spawned,
                     exe_path: exe.clone(),
                     slot: 0,
+                    stopped: false,
                 });
                 self.seen_alive = true;
                 self.connection = CheckStatus::Unknown;
@@ -3541,6 +3706,7 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             origin: ProcessOrigin::Adopted,
             exe_path: found.exe_path.clone(),
             slot: 0,
+            stopped: false,
         });
         // Do not set seen_alive here. A scan hit can vanish or be a reused PID
         // before the first lifecycle tick; that is Stopped, not unexpected exit.
@@ -3939,6 +4105,19 @@ fn exe_appears_locked(path: &std::path::Path) -> bool {
 mod tests {
     use super::*;
     use crate::backend::FakeProcessBackend;
+
+    #[test]
+    fn multiplayer_test_mode_is_four_slots_and_ordinary_launch_is_one() {
+        assert_eq!(accepted_client_launches(false, 0, 3), 1);
+        assert_eq!(accepted_client_launches(false, 1, 1), 0);
+        assert_eq!(accepted_client_launches(true, 0, 4), 4);
+        assert_eq!(accepted_client_launches(true, 3, 4), 1);
+        assert_eq!(accepted_client_launches(true, 4, 1), 0);
+        let grant = new_multiplayer_grant();
+        assert!(grant.len() >= 32);
+        assert!(grant.bytes().all(|byte| byte.is_ascii_alphanumeric()));
+    }
+
     use crate::config::ACTIVITY_LOG_CAP;
     use crate::health::FakeHealthSource;
     use crate::paths::exe_name;
