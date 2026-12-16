@@ -146,3 +146,7 @@ One-slot deltas: equip **10**, unequip **2**. ContentId (8 bytes) dominates occu
 ## Phase 8D presentation bridge cost (not a capacity claim)
 
 Per visible player: Humanoid v0 `copy_bind` + `evaluate` O(16). Pose buffers allocated on AOI enter and reused. `BoneTarget` → `BoneIndex` is bound once per `CharacterPresentationSet`, not per frame. Sync copies a small `Vec` of Copy presentation states. Local S2 debug evaluate is still separate this slice. See [`PHASE_8D_REPORT.md`](PHASE_8D_REPORT.md).
+
+## Phase 13 character presentation CPU (not GPU acceptance)
+
+Release measurement of the production presentation path, 200 simulated characters, 182 visible, 5 geometry batches, 2166 planned draw calls. CPU preparation p50 about 11.7 ms and p99 about 12.2 ms. No GPU submission was timed. Draw calls stay high because each equipment texture is its own run. A later pass should measure texture batching, texture arrays or atlases, reusable geometry, and native GPU time. This is not a renderer redesign and not a frame-time acceptance.

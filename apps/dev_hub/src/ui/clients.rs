@@ -108,6 +108,14 @@ fn launch_controls(ui: &mut egui::Ui, snap: &HubSnapshot) -> Option<HubCommand> 
                 cmd = Some(HubCommand::RequestClients { count: 3 });
             }
             ui.separator();
+            if compact_action(ui, snap.can_request_clients, btn_ghost("Lobby"), 72.0)
+                .on_hover_text(
+                    "Launch the Lobby character screen. It shows roster equipment and stops before Enter World. Ordinary +1 remains the playable channel login.",
+                )
+                .clicked()
+            {
+                cmd = Some(HubCommand::RequestLobbyFrontend);
+            }
             if compact_action(ui, snap.can_stop_clients, btn_destructive("Stop All"), 96.0)
                 .on_hover_text("Stop all tracked clients and clear the launch queue.")
                 .clicked()
@@ -131,10 +139,7 @@ fn compact_action(
     width: f32,
 ) -> egui::Response {
     let height = theme::BTN_MIN_H.max(30.0);
-    ui.add_enabled(
-        enabled,
-        button.min_size(egui::vec2(width, height)),
-    )
+    ui.add_enabled(enabled, button.min_size(egui::vec2(width, height)))
 }
 
 fn active_clients(ui: &mut egui::Ui, snap: &HubSnapshot) -> Option<HubCommand> {
@@ -163,7 +168,8 @@ fn active_clients(ui: &mut egui::Ui, snap: &HubSnapshot) -> Option<HubCommand> {
                         row.cell(|ui| {
                             ui.add(
                                 egui::Label::new(
-                                    egui::RichText::new(format!("Client {}", client.index)).strong(),
+                                    egui::RichText::new(format!("Client {}", client.index))
+                                        .strong(),
                                 )
                                 .truncate(),
                             );
@@ -205,17 +211,20 @@ fn active_clients(ui: &mut egui::Ui, snap: &HubSnapshot) -> Option<HubCommand> {
 }
 
 fn header(ui: &mut egui::Ui, title: &str) {
-    ui.add(
-        egui::Label::new(egui::RichText::new(title).strong().color(theme::muted())).truncate(),
-    );
+    ui.add(egui::Label::new(egui::RichText::new(title).strong().color(theme::muted())).truncate());
 }
 
 fn ellipsized_path(ui: &mut egui::Ui, path: &str) {
     let response = ui
         .add(
-            egui::Label::new(egui::RichText::new(path).small().color(theme::muted()).monospace())
-                .truncate()
-                .sense(egui::Sense::click()),
+            egui::Label::new(
+                egui::RichText::new(path)
+                    .small()
+                    .color(theme::muted())
+                    .monospace(),
+            )
+            .truncate()
+            .sense(egui::Sense::click()),
         )
         .on_hover_text(path);
     if response.clicked() {

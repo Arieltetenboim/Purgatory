@@ -316,6 +316,7 @@ struct ClientApp {
     smooth_skin_texture: crate::renderer::SpriteTextureId,
     smooth_sleeve_texture: crate::renderer::SpriteTextureId,
     frontend_base_preview: crate::character_presentation::FrontendCharacterPreview,
+    lobby: Option<crate::lobby_browse::LobbyBrowse>,
     #[cfg(feature = "dev-diagnostics")]
     debug: Option<DebugOverlay>,
     frontend_ui: FrontendUi,
@@ -756,6 +757,7 @@ impl ClientApp {
             frontend_scene: crate::frontend_scene::FrontendScene::new(),
             frontend_scene_texture,
             frontend_base_preview: crate::character_presentation::FrontendCharacterPreview::new(),
+            lobby: crate::lobby_browse::LobbyBrowse::from_env(),
             character_visual_pack,
             diagnostic_arm_texture,
             neutral_arm_texture,
@@ -2785,11 +2787,161 @@ impl ClientApp {
         }
     }
 
+    fn sync_roster_preview(&mut self) {
+        use crate::character_presentation::{EquipmentView, equipment_view_from_pairs};
+        use crate::frontend_runtime::CharacterSlotState;
+        for (index, slot) in self
+            .frontend_runtime
+            .character_area
+            .slots
+            .iter()
+            .enumerate()
+        {
+            let view = match slot {
+                CharacterSlotState::Occupied { character_id, .. } => {
+                    equipment_view_from_pairs(self.frontend_runtime.appearance_pairs(*character_id))
+                }
+                CharacterSlotState::Empty => EquipmentView::empty_present(),
+            };
+            self.frontend_base_preview.set_roster_equipment(index, view);
+        }
+    }
+
+    fn poll_lobby(&mut self) {
+        use crate::frontend_runtime::CreationState;
+        use crate::lobby_browse::LobbyEvent;
+        let Some(event) = self.lobby.as_mut().and_then(|lobby| lobby.poll()) else {
+            return;
+        };
+        match event {
+            LobbyEvent::Directory(directory) => {
+                if let Some(lobby) = self.lobby.as_mut() {
+                    lobby.note_open();
+                    lobby.notice = "Choose a channel. This does not join it.".into();
+                }
+                self.frontend_runtime
+                    .account_directory_ready(directory, &mut self.frontend_scene);
+            }
+            LobbyEvent::Roster { channel, cards } => {
+                self.frontend_runtime
+                    .show_lobby_roster(&cards, channel, &mut self.frontend_scene);
+                if let Some(lobby) = self.lobby.as_mut() {
+                    lobby.notice =
+                        "Roster loaded from the Lobby. Enter World is not connected.".into();
+                }
+            }
+            LobbyEvent::Failed { message } => {
+                let expired = message.contains("expired") || message.contains("Sign in again");
+                if self.frontend_runtime.character_area.creation == CreationState::Pending {
+                    let reason = if message.contains("already used") {
+                        purgatory_protocol::CharacterCreateRejection::NameTaken
+                    } else if message.contains("three characters") {
+                        purgatory_protocol::CharacterCreateRejection::RosterFull
+                    } else if message.contains("not allowed") {
+                        purgatory_protocol::CharacterCreateRejection::InvalidName
+                    } else if message.contains("not registered") {
+                        purgatory_protocol::CharacterCreateRejection::Unregistered
+                    } else {
+                        purgatory_protocol::CharacterCreateRejection::StorageFailure
+                    };
+                    self.frontend_runtime.create_result(
+                        &purgatory_protocol::CreateCharacterResult::Rejected(reason),
+                    );
+                }
+                if expired {
+                    self.frontend_runtime.disconnected(&mut self.frontend_scene);
+                }
+                if let Some(lobby) = self.lobby.as_mut() {
+                    lobby.notice = message;
+                }
+            }
+            LobbyEvent::Closed => {}
+        }
+    }
+
+    fn lobby_frontend_action(&mut self, action: crate::frontend_runtime::FrontendAction) {
+        use crate::frontend_runtime::{CreationState, FrontendAction, FrontendSession};
+        if action == FrontendAction::EnterWorld {
+            if let Some(lobby) = self.lobby.as_mut() {
+                lobby.hold_enter_world();
+            }
+            return;
+        }
+        if action == FrontendAction::ContinueFromLogin
+            && self.frontend_runtime.session != FrontendSession::Ready
+        {
+            if self
+                .frontend_ui
+                .account_discover_request(&self.dev_login)
+                .is_some()
+            {
+                if let Some(lobby) = self.lobby.as_mut() {
+                    lobby.notice = "Account login stays on the ordinary client. This Lobby screen uses development login.".into();
+                }
+                return;
+            }
+            if let Some(crate::network::state::LoginRequest::Dev { name, .. }) =
+                self.frontend_ui.take_login_request(&self.dev_login)
+            {
+                if let Some(lobby) = self.lobby.as_mut() {
+                    lobby.open_dev(name);
+                }
+                self.frontend_runtime.session = FrontendSession::Pending;
+            }
+            return;
+        }
+        if action == FrontendAction::Back
+            && self.frontend_runtime.visible_stage()
+                == Some(crate::frontend_runtime::FrontendStage::ChannelSelect)
+        {
+            if let Some(lobby) = self.lobby.as_mut() {
+                lobby.close();
+            }
+            self.frontend_runtime.disconnected(&mut self.frontend_scene);
+            return;
+        }
+        let can_create = self.frontend_runtime.character_area.can_create();
+        let selected_before = self.frontend_runtime.selected_channel();
+        self.frontend_runtime.act(action, &mut self.frontend_scene);
+        if let FrontendAction::SelectChannel(channel) = action
+            && self.frontend_runtime.selected_channel() == Some(channel)
+            && selected_before != Some(channel)
+            && let Some(lobby) = self.lobby.as_mut()
+        {
+            lobby.roster(channel);
+        }
+        if action == FrontendAction::RetryChannels
+            && let Some(lobby) = self.lobby.as_mut()
+        {
+            lobby.refresh_directory();
+        }
+        if action == FrontendAction::CreateCharacter
+            && can_create
+            && self.frontend_runtime.character_area.creation == CreationState::Pending
+        {
+            let name = self
+                .frontend_runtime
+                .character_area
+                .draft
+                .as_ref()
+                .map(|draft| draft.name.clone())
+                .unwrap_or_default();
+            let channel = self.frontend_runtime.selected_channel().unwrap_or(1);
+            if let Some(lobby) = self.lobby.as_mut() {
+                lobby.create(channel, name);
+            }
+        }
+    }
+
     fn frontend_action(&mut self, action: crate::frontend_runtime::FrontendAction) {
         if self.frontend_runtime.handoff != crate::frontend_runtime::EnterHandoff::Idle {
             return;
         }
         use crate::frontend_runtime::{CreationState, FrontendAction, FrontendSession};
+        if self.lobby.is_some() {
+            self.lobby_frontend_action(action);
+            return;
+        }
         if action == FrontendAction::ContinueFromLogin
             && self.frontend_runtime.session != FrontendSession::Ready
         {
@@ -4241,7 +4393,14 @@ impl ClientApp {
                 .advance(frame_dt, &mut self.frontend_scene);
         }
         if let Some(character_id) = self.frontend_runtime.advance_handoff(frame_dt) {
-            if let Some(channel) = self.frontend_runtime.selected_channel() {
+            if self.lobby.is_some() {
+                if let Some(lobby) = self.lobby.as_mut() {
+                    lobby.hold_enter_world();
+                }
+                self.frontend_runtime.enter_rejected(
+                    purgatory_protocol::CharacterEnterRejection::GameplayEnterFailure,
+                );
+            } else if let Some(channel) = self.frontend_runtime.selected_channel() {
                 let sent = self.network.as_ref().is_some_and(|net| {
                     net.try_send(NetworkCommand::EnterCharacter {
                         attempt_id: self.lifecycle.view().active_attempt,
@@ -4334,6 +4493,7 @@ impl ClientApp {
                 self.map_fade.kind()
             );
         }
+        self.poll_lobby();
         self.poll_escape_request();
         self.poll_bubble_click_request();
         self.poll_interact_request();
@@ -4344,6 +4504,7 @@ impl ClientApp {
         #[cfg(not(feature = "dev-diagnostics"))]
         let overlay_open = false;
         let on_connection = self.lifecycle.screen() == ClientScreen::Connection;
+        self.sync_roster_preview();
         self.frontend_base_preview.advance(
             on_connection && crate::frontend_ui::has_character_preview(&self.frontend_runtime),
             &self.registry,
@@ -5147,7 +5308,12 @@ impl ClientApp {
                 FrontendView {
                     runtime: &self.frontend_runtime,
                     login: &self.dev_login,
-                    status: self.lifecycle.view().frontend_status(),
+                    status: self
+                        .lobby
+                        .as_ref()
+                        .map(|lobby| lobby.notice.as_str())
+                        .filter(|notice| !notice.is_empty())
+                        .unwrap_or_else(|| self.lifecycle.view().frontend_status()),
                     client_version: purgatory_common::version(),
                     server_version: purgatory_common::version(),
                 },

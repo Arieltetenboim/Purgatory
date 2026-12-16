@@ -163,6 +163,16 @@ pub(crate) struct FrontendRuntime {
     /// Wall deadline for the in-flight directory request (None when idle).
     channels_discover_deadline: Option<Instant>,
     pub(crate) character_area: CharacterArea,
+    /// Equipped slot name and content id, keyed by character. Empty on the
+    /// channel login path, which does not receive appearance.
+    appearances: std::collections::HashMap<CharacterId, Vec<(String, u32)>>,
+}
+
+pub(crate) struct LobbyCard {
+    pub(crate) character_id: CharacterId,
+    pub(crate) name: String,
+    pub(crate) roster_position: u8,
+    pub(crate) equipped: Vec<(String, u32)>,
 }
 
 impl FrontendRuntime {
@@ -180,7 +190,48 @@ impl FrontendRuntime {
             discovering_channels: false,
             channels_discover_deadline: None,
             character_area: CharacterArea::new(),
+            appearances: std::collections::HashMap::new(),
         }
+    }
+
+    pub(crate) fn appearance_pairs(&self, id: CharacterId) -> &[(String, u32)] {
+        self.appearances.get(&id).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    pub(crate) fn show_lobby_roster(
+        &mut self,
+        cards: &[LobbyCard],
+        channel: u32,
+        scene: &mut FrontendScene,
+    ) {
+        self.session = FrontendSession::Ready;
+        self.account_channel = Some(channel);
+        self.selected_channel = Some(channel);
+        self.character_area.slots = std::array::from_fn(|_| CharacterSlotState::Empty);
+        self.appearances.clear();
+        for card in cards {
+            let index = usize::from(card.roster_position);
+            if index >= self.character_area.slots.len() {
+                continue;
+            }
+            self.character_area.slots[index] = CharacterSlotState::Occupied {
+                character_id: card.character_id,
+                name: card.name.clone(),
+            };
+            self.appearances
+                .insert(card.character_id, card.equipped.clone());
+        }
+        self.character_area.selected_id = self
+            .character_area
+            .selected_id
+            .filter(|id| self.appearances.contains_key(id));
+        self.character_area.selected_slot = self.character_area.selected_id.and_then(|id| {
+            self.character_area.slots.iter().position(|slot| {
+                matches!(slot, CharacterSlotState::Occupied { character_id, .. } if *character_id == id)
+            }).map(|index| index as u8)
+        });
+        self.character_area.cancel_creation();
+        self.request(FrontendStage::CharacterSelect, scene);
     }
 
     /// Start (or restart) a bounded channel-directory wait. Returns false when a
@@ -225,14 +276,11 @@ impl FrontendRuntime {
         let Some(directory) = self.login_directory.as_ref() else {
             return self.account_channel == Some(channel);
         };
-        if directory.availability
-            == purgatory_protocol::ChannelDirectoryAvailability::Unavailable
-        {
+        if directory.availability == purgatory_protocol::ChannelDirectoryAvailability::Unavailable {
             return false;
         }
         directory.channels.iter().any(|row| {
-            row.id == channel
-                && row.status == purgatory_protocol::ChannelDirectoryRowStatus::Up
+            row.id == channel && row.status == purgatory_protocol::ChannelDirectoryRowStatus::Up
         })
     }
 
@@ -316,8 +364,7 @@ impl FrontendRuntime {
             {
                 self.selected_channel = Some(channel);
                 // Already connected to this channel (dev / prior connect): advance.
-                if self.account_channel == Some(channel) && self.session == FrontendSession::Ready
-                {
+                if self.account_channel == Some(channel) && self.session == FrontendSession::Ready {
                     FrontendStage::CharacterSelect
                 } else {
                     // App reconnects to the selected channel before character select.
@@ -368,6 +415,7 @@ impl FrontendRuntime {
         if self.character_area.selected_slot.is_none() {
             self.character_area.selected_id = None;
         }
+        self.appearances.clear();
     }
 
     pub(crate) fn session_ready(
@@ -516,6 +564,7 @@ impl FrontendRuntime {
         self.selected_channel = None;
         self.account_channel = None;
         self.login_directory = None;
+        self.appearances.clear();
         self.finish_channel_discovery();
         self.target = Some(FrontendStage::Login);
         scene.request(FrontendSceneStop::Login);
@@ -1142,11 +1191,65 @@ mod account_channel_tests {
         runtime.session = FrontendSession::Ready;
         runtime.act(FrontendAction::SelectChannel(2), &mut scene);
         assert_eq!(runtime.selected_channel(), Some(2));
-        assert_eq!(runtime.target, None, "must wait for reconnect, not fake advance");
+        assert_eq!(
+            runtime.target, None,
+            "must wait for reconnect, not fake advance"
+        );
         assert_eq!(runtime.visible_stage(), Some(FrontendStage::ChannelSelect));
         runtime.act(FrontendAction::SelectChannel(1), &mut scene);
         assert_eq!(runtime.selected_channel(), Some(1));
         assert_eq!(runtime.target, Some(FrontendStage::CharacterSelect));
+    }
+
+    #[test]
+    fn lobby_roster_keeps_equipment_on_the_character_id() {
+        let (mut runtime, mut scene) = super::tests::at(FrontendStage::ChannelSelect);
+        let ada = CharacterId::from_raw(11);
+        let bea = CharacterId::from_raw(12);
+        runtime.show_lobby_roster(
+            &[
+                LobbyCard {
+                    character_id: ada,
+                    name: "Ada".into(),
+                    roster_position: 0,
+                    equipped: vec![("weapon".into(), 30_006)],
+                },
+                LobbyCard {
+                    character_id: bea,
+                    name: "Bea".into(),
+                    roster_position: 2,
+                    equipped: Vec::new(),
+                },
+            ],
+            2,
+            &mut scene,
+        );
+        assert_eq!(
+            runtime.appearance_pairs(ada),
+            &[("weapon".to_string(), 30_006)]
+        );
+        assert!(runtime.appearance_pairs(bea).is_empty());
+        assert!(matches!(
+            runtime.character_area.slots[1],
+            CharacterSlotState::Empty
+        ));
+        runtime.show_lobby_roster(
+            &[LobbyCard {
+                character_id: bea,
+                name: "Bea".into(),
+                roster_position: 0,
+                equipped: Vec::new(),
+            }],
+            2,
+            &mut scene,
+        );
+        assert!(runtime.appearance_pairs(ada).is_empty());
+        assert!(matches!(
+            runtime.character_area.slots[0],
+            CharacterSlotState::Occupied { character_id, .. } if character_id == bea
+        ));
+        runtime.disconnected(&mut scene);
+        assert!(runtime.appearance_pairs(bea).is_empty());
     }
 
     #[test]

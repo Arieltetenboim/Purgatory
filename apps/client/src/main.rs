@@ -25,6 +25,7 @@ mod interp;
 #[cfg(feature = "dev-diagnostics")]
 mod jitter_forensics;
 mod lifecycle;
+mod lobby_browse;
 mod local_presentation;
 mod map_fade;
 mod map_presentation;

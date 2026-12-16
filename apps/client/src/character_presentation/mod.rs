@@ -55,11 +55,11 @@ pub(crate) use debug_visual::{presentation_production_draw, submit_character_dra
 pub(crate) use full_body::FullBodyAppearance;
 pub(crate) use full_body::register_assets as register_full_body_assets;
 pub(crate) use oneshot_table::PresentationOneShotTable;
+pub(crate) use preview::equipment_view_from_pairs;
 pub(crate) use skeleton_input::skeleton_root;
 #[cfg(test)]
 pub(crate) use skeleton_input::{CHARACTER_COLLISION_FOOT_OVERLAP, SOLE_GROUND_ALIGN_TOLERANCE};
 pub(crate) use smooth_arm::{register_smooth_skin_texture, register_smooth_sleeve_texture};
-#[cfg(test)]
 pub(crate) use state::EquipmentView;
 pub(crate) use state::{Facing, PresentationActivity, PresentationView, immunity_flash_visible};
 #[cfg(any(test, feature = "dev-diagnostics"))]

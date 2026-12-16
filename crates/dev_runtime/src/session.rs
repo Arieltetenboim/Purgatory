@@ -33,7 +33,7 @@ use crate::validation::{
     read_pointer_dir, read_run_summary, rv_stamp, validation_argv,
 };
 use crate::world::{
-    DIRECTOR_PORT, WorldLaunchContext, WorldRuntime, WorldServiceKey, WorldServiceView,
+    DIRECTOR_PORT, LOBBY_PORT, WorldLaunchContext, WorldRuntime, WorldServiceKey, WorldServiceView,
     WorldTopology,
 };
 
@@ -83,6 +83,8 @@ pub struct HubSession<B: ProcessBackend, H: HealthSource> {
     load_log: FileTail,
     clients: Vec<TrackedProcess>,
     pending_clients: u32,
+    pending_lobby_client: bool,
+    lobby_client_launch: bool,
     pending_animation_lab: bool,
     client_serial: u32,
     client_stagger_until: Instant,
@@ -344,6 +346,8 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             load_log,
             clients: Vec::new(),
             pending_clients: 0,
+            pending_lobby_client: false,
+            lobby_client_launch: false,
             pending_animation_lab: false,
             client_serial: 0,
             client_stagger_until: now,
@@ -433,6 +437,7 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             HubCommand::OpenLoadLogs => self.request_open_load_logs(),
             HubCommand::OpenLastReport => self.request_open_last_report(),
             HubCommand::RequestClients { count } => self.request_clients(count, now),
+            HubCommand::RequestLobbyFrontend => self.request_lobby_frontend(now),
             HubCommand::StopClient { pid } => self.request_stop_client(pid),
             HubCommand::StopClients => self.request_stop_clients(),
             HubCommand::QualityGate => self.request_quality_gate(),
@@ -1586,6 +1591,66 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
         CommandOutcome::Accepted
     }
 
+    fn request_lobby_frontend(&mut self, now: Instant) -> CommandOutcome {
+        if self.cargo_path.is_none() {
+            self.log_hub("cargo is not on PATH");
+            return CommandOutcome::Ignored;
+        }
+        self.pending_lobby_client = true;
+        self.log_hub(
+            "Lobby character select queued. This client talks to the Lobby and does not join a gameplay channel. Ordinary +1 remains the playable login.",
+        );
+        self.drain_lobby_client(now, false);
+        CommandOutcome::Accepted
+    }
+
+    /// Launch the Lobby inspection client without waiting for a gameplay server.
+    fn drain_lobby_client(&mut self, now: Instant, skip_rebuild: bool) {
+        if !self.pending_lobby_client {
+            return;
+        }
+        if self
+            .build
+            .as_ref()
+            .is_some_and(|build| build.reason == BuildReason::OpenClient)
+        {
+            return;
+        }
+        let locked = self.client_exe_locked_or_running();
+        if !skip_rebuild && !locked {
+            if self.build.is_some() {
+                return;
+            }
+            if let Some(cargo) = self.cargo_path.clone() {
+                let id = self.alloc_job();
+                self.set_running(id, JobOp::Build);
+                if self.start_build(cargo, &[CLIENT_PACKAGE], BuildReason::OpenClient, id, now) {
+                    self.log_hub("Lobby character select waits for a fresh client build");
+                    return;
+                }
+                self.clear_job();
+            }
+        }
+        if !self.paths.client_exe().is_file() {
+            self.pending_lobby_client = false;
+            self.log_hub("Lobby character select FAILED: client executable missing");
+            return;
+        }
+        if locked {
+            self.log_hub(
+                "WARNING: client already running; launching the existing exe for Lobby select. Stop clients first to pick up a new build.",
+            );
+        }
+        self.lobby_client_launch = true;
+        if self.start_one_client() {
+            self.pending_lobby_client = false;
+        } else {
+            self.lobby_client_launch = false;
+            self.pending_lobby_client = false;
+            self.log_hub("Lobby character select FAILED");
+        }
+    }
+
     fn drain_client_queue(&mut self, now: Instant) {
         self.drain_client_queue_inner(now, false);
     }
@@ -1705,6 +1770,16 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
         let log_name = Self::client_log_name(n);
         let mut env = self.client_launch_env();
         env.push(("PURGATORY_CLIENT_SLOT".to_string(), n.to_string()));
+        if self.lobby_client_launch {
+            self.lobby_client_launch = false;
+            env.push((
+                "PURGATORY_LOBBY_URL".to_string(),
+                format!("http://{LISTEN_HOST}:{LOBBY_PORT}"),
+            ));
+            self.log_hub(
+                "Launched Lobby character select. Equipped appearance comes from the Lobby roster. The ordinary +1 client remains the playable channel login and does not show that equipment.",
+            );
+        }
         let spec = SpawnSpec {
             program: exe.clone(),
             args: Vec::new(),
@@ -3059,8 +3134,10 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
                             "Client build failed; launching existing exe (Stop clients first to rebuild)",
                         );
                         self.drain_client_queue_inner(now, true);
+                        self.drain_lobby_client(now, true);
                     } else {
                         self.log_hub("Client build failed; queued clients not launched");
+                        self.pending_lobby_client = false;
                     }
                 }
                 BuildReason::Rebuild => {
@@ -3100,6 +3177,7 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             BuildReason::OpenClient => {
                 self.clear_job();
                 self.drain_client_queue_inner(now, true);
+                self.drain_lobby_client(now, true);
             }
             BuildReason::OpenAnimationLab => {
                 self.clear_job();

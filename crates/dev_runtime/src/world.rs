@@ -1325,8 +1325,13 @@ impl WorldRuntime {
             "PURGATORY_SHUTDOWN_FILE".into(),
             slash(&shutdown_file(ctx, "lobby")),
         ));
-        // The public channel list needs no Director service token.
-        env.retain(|(key, _)| key != "PURGATORY_DIRECTOR_SERVICE_TOKEN");
+        // The public channel list needs no Director credential. The signing key
+        // and service token stay on the Director process.
+        env.retain(|(key, _)| {
+            key != "PURGATORY_DIRECTOR_SERVICE_TOKEN"
+                && key != "PURGATORY_DIRECTOR_SIGNING_KEY_FILE"
+                && key != "PURGATORY_DIRECTOR_SIGNING_KEY"
+        });
         let spec = SpawnSpec {
             program: ctx.lobby_exe.clone(),
             args: Vec::new(),
@@ -2477,6 +2482,67 @@ mod tests {
             .expect("channel 1");
         assert_eq!(channel.population, None);
         assert_ne!(lobby.endpoint, channel.endpoint);
+    }
+
+    #[test]
+    fn lobby_spawn_strips_director_credentials() {
+        let dir =
+            std::env::temp_dir().join(format!("purgatory-lobby-spawn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("purgatory-lobby.exe");
+        std::fs::write(&exe, b"x").unwrap();
+        let mut world = WorldRuntime::default();
+        let ctx = WorldLaunchContext {
+            root: dir.clone(),
+            log_dir: dir.clone(),
+            server_exe: dir.join("server.exe"),
+            director_exe: dir.join("director.exe"),
+            lobby_exe: exe,
+            auth_exe: dir.join("auth.exe"),
+            env: vec![
+                (
+                    "PURGATORY_DIRECTOR_SERVICE_TOKEN".into(),
+                    "secret-token".into(),
+                ),
+                (
+                    "PURGATORY_DIRECTOR_SIGNING_KEY_FILE".into(),
+                    "C:/secret.pem".into(),
+                ),
+                (
+                    "PURGATORY_DATABASE_URL".into(),
+                    "postgres://lobby@127.0.0.1/disposable".into(),
+                ),
+            ],
+            auth_configured: false,
+        };
+        let mut backend = crate::backend::FakeProcessBackend::new();
+        let incoming = crate::log_buffer::IncomingLog::new();
+        world.spawn_lobby(&mut backend, &incoming, &ctx).unwrap();
+        let (_, env, removed) = backend.captured_env.last().unwrap();
+        assert!(
+            env.iter()
+                .all(|(key, _)| key != "PURGATORY_DIRECTOR_SERVICE_TOKEN")
+        );
+        assert!(
+            env.iter()
+                .all(|(key, _)| key != "PURGATORY_DIRECTOR_SIGNING_KEY_FILE")
+        );
+        assert!(env.iter().any(|(key, _)| key == "PURGATORY_DATABASE_URL"));
+        assert!(env.iter().any(|(key, _)| key == "PURGATORY_LOBBY_BIND"));
+        assert!(
+            removed
+                .iter()
+                .any(|key| key == "PURGATORY_DATABASE_ADMIN_URL")
+        );
+        let mut missing = ctx;
+        missing.lobby_exe = dir.join("missing-lobby.exe");
+        assert!(
+            world
+                .spawn_lobby(&mut backend, &incoming, &missing)
+                .is_err()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

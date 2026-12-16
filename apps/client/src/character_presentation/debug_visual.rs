@@ -135,7 +135,7 @@ pub fn presentation_debug_quads_with_headwear(
     )
 }
 
-fn load_presentation_assets() -> Option<(AssetRuntime, CharacterVisualPack)> {
+pub(crate) fn load_presentation_assets() -> Option<(AssetRuntime, CharacterVisualPack)> {
     let mut assets = AssetRuntime::new();
     if crate::headwear_proof::register_assets(&mut assets).is_err() {
         return None;
