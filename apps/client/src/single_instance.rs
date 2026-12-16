@@ -1,9 +1,10 @@
-//! One ordinary game client per machine session.
+//! One ordinary game client per machine.
 //!
-//! The lock is an operating-system mutex (Windows) or an equivalent
-//! process-lifetime lock. It is not a process-name scan. The operating
-//! system releases it when the process exits, including an unexpected
-//! termination. There is no environment bypass.
+//! On Windows the mutex is in the global namespace, so it covers every
+//! desktop session on this machine, every executable path, and both the
+//! debug and shipping binaries. The operating system releases it when the
+//! process exits, including an unexpected termination. There is no
+//! environment bypass.
 
 use single_instance::SingleInstance;
 use winit::application::ApplicationHandler;
@@ -11,7 +12,7 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::window::{Window, WindowId};
 
-const LOCK_NAME: &str = "Purgatory.GameClient";
+const LOCK_NAME: &str = r"Global\Purgatory.GameClient";
 const ALREADY_RUNNING: &str = "PURGATORY is already running.";
 
 /// `true` when this process holds the single-instance lock.
@@ -75,7 +76,7 @@ mod tests {
 
     #[test]
     fn a_second_lock_sees_the_first() {
-        let name = format!("Purgatory.GameClient.Test.{}", std::process::id());
+        let name = format!(r"Global\Purgatory.GameClient.Test.{}", std::process::id());
         let first = SingleInstance::new(&name).unwrap();
         let second = SingleInstance::new(&name).unwrap();
         assert!(first.is_single());

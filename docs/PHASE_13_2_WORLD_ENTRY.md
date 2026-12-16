@@ -74,7 +74,7 @@ Launch
 
 A player may sit in the Lobby with zero gameplay connections and zero gameplay slots. Choosing a channel records intent on the Lobby session. It does not reserve a slot. Capacity is checked again at admission. A full or down channel leaves the Lobby session usable. Directory failure is not an empty world: an empty registered list and an unreachable Director are different answers.
 
-Returning to character selection settles or releases the gameplay character and keeps the same account occupancy. It does not grant a second authenticated login. A transport reconnect of the same attempt resumes that occupancy. A different login attempt is refused while the row is live.
+Returning to character selection settles or releases the gameplay character and keeps a Lobby-held account occupancy. It does not grant a second authenticated login. A same-attempt retry resumes that occupancy and does not replace its holder. A different login attempt is refused while the row is live. A development gameplay Hello creates the row and releases that generation when its connection ends, unless a character lease is still unresolved. A session-token Hello and a channel ticket continue the existing row and do not release it.
 
 Keep these identities distinct:
 
@@ -143,9 +143,9 @@ Authentication
 
 Canonical identity is `dev_users.login`. The account session is one `account_occupancy` row: credential, attempt, generation, holder process, phase, and expiry. Acquisition is one database transaction and does not span a network call. A live row plus a different attempt returns already-logged-in. The same attempt resumes. Logout expires that generation only. A newer generation is kept. Idle expiry is 15 minutes and the absolute cap is 12 hours, the same bounds as a Lobby frontend session. An unresolved or unexpired character lease blocks both a new grant and release of the occupancy. Account expiry does not settle or bypass that lease.
 
-The ordinary Windows client also takes one process-lifetime machine lock (`single-instance`, name `Purgatory.GameClient`). A second launch does not become a second playable client. That lock is not account enforcement. There is no Hub bypass. Concurrent login tests use protocol or HTTP clients, not two ordinary game windows.
+The ordinary Windows client takes one process-lifetime lock in the global mutex namespace (`Global\Purgatory.GameClient`). It covers every desktop session on the machine, every executable path, and both the debug and shipping binaries. A second launch does not become a second playable client. The operating system releases the lock when the process exits. That lock is not account enforcement. There is no Hub bypass. Concurrent login tests use protocol or HTTP clients, not two ordinary game windows.
 
-L4 integration, not implemented: admission keeps the existing occupancy when the Lobby connection closes. The destination channel must not create a second occupancy for that login. Gameplay Hello still does not read or write `account_occupancy`. A second legacy Hello is still the existing character-lease rule (`AlreadyConnected` / occupied), not an account-session rejection on the wire.
+A development gameplay Hello acquires `account_occupancy` on the persistence worker and releases that generation when the connection ends. Release is refused while a character lease is unresolved or unexpired, so a crash does not free the account for a new login. A session-token Hello admits the existing credential and does not take a second row. A channel ticket does not take or release a row. The readiness probe does not. `AlreadyConnected` with detail `account` is the existing wire code; the client shows "This account is already logged in." L4 admission still must not create a second occupancy or release-and-reacquire across a channel move.
 
 ### L4 failure matrix
 

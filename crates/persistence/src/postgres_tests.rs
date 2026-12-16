@@ -3909,3 +3909,124 @@ fn account_acquisition_fails_closed_when_postgres_is_unreachable() {
         "{text}"
     );
 }
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn occupancy_migration_keeps_preexisting_rows_and_a_resumed_grant() {
+    use crate::{AcquireOccupancy, OccupancyRefusal};
+
+    with_db(|_dir, settings| {
+        let mut client = postgres::connect_url(&settings.url).unwrap();
+        postgres::prepare_schema(&mut client, &settings.schema, true).unwrap();
+        postgres::migrate_until(&mut client, 8).unwrap();
+        client
+            .batch_execute(
+                "INSERT INTO dev_users (login) VALUES ('kept'), ('busy');
+                 INSERT INTO characters (
+                    character_id, owner_login, display_name, name_key, roster_position,
+                    persistence_revision, restore_revision, restore_map_authored, restore_point_id
+                 ) VALUES
+                    (decode('0000000000000001','hex'), 'kept', 'Kept', 'kept', 0, 1, 1, 'map.town', 'spawn'),
+                    (decode('0000000000000003','hex'), 'busy', 'Busy', 'busy', 0, 1, 1, 'map.town', 'spawn');
+                 INSERT INTO item_instances (
+                    item_instance_id, definition_content_id, quantity, state,
+                    owner_character_id, location_kind, equipment_slot
+                 ) VALUES (
+                    decode('0000000000000002','hex'), 30001, 1, 'live',
+                    decode('0000000000000001','hex'), 'equipped', 'weapon'
+                 );
+                 INSERT INTO character_leases (
+                    owner_login, character_id, generation, expires_at, continuity, holder_process_id
+                 ) VALUES
+                    ('kept', decode('0000000000000001','hex'), 1, clock_timestamp() - interval '1 hour', 'settled', NULL),
+                    ('busy', decode('0000000000000003','hex'), 4, clock_timestamp() + interval '1 hour', 'live', 'channel:1');",
+            )
+            .unwrap();
+        postgres::migrate(&mut client).unwrap();
+        let weapons: i64 = client
+            .query_one(
+                "SELECT count(*)::bigint FROM item_instances WHERE equipment_slot = 'weapon'",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(weapons, 1);
+        client
+            .execute(
+                "INSERT INTO durable_meta (key, value) VALUES
+                    ('next_character_id', '100'),
+                    ('next_item_instance_id', '100'),
+                    ('deployment_id', $1),
+                    ('cutover', 'fresh')",
+                &[&settings.deployment_id],
+            )
+            .unwrap();
+        drop(client);
+
+        let mut first = PersistenceService::open_postgresql(settings).unwrap();
+        let mut second = PersistenceService::open_postgresql(settings).unwrap();
+        let kept = login("kept");
+        let busy = login("busy");
+        let roster = first.roster(&kept).unwrap();
+        assert_eq!(roster.len(), 1);
+        assert_eq!(roster[0].display_name.as_str(), "Kept");
+        let grant = first
+            .acquire_account_occupancy(&kept, "attempt-kept-01", "credential-kept", "lobby:a", true)
+            .unwrap();
+        let AcquireOccupancy::Granted(grant) = grant else {
+            panic!("grant");
+        };
+        assert!(!grant.resumed);
+        let resumed = second
+            .acquire_account_occupancy(
+                &kept,
+                "attempt-kept-01",
+                "other-credential",
+                "lobby:b",
+                true,
+            )
+            .unwrap();
+        let AcquireOccupancy::Granted(resumed) = resumed else {
+            panic!("resume");
+        };
+        assert!(resumed.resumed);
+        assert_eq!(resumed.holder, "lobby:a");
+        assert_eq!(resumed.credential_id, "credential-kept");
+        assert_eq!(
+            first.account_occupancy_generation(&kept).unwrap(),
+            Some(resumed.generation)
+        );
+        assert!(matches!(
+            second
+                .acquire_account_occupancy(
+                    &kept,
+                    "attempt-kept-02",
+                    "credential-new",
+                    "lobby:b",
+                    true,
+                )
+                .unwrap(),
+            AcquireOccupancy::Refused(OccupancyRefusal::AlreadyLoggedIn)
+        ));
+        assert!(matches!(
+            first
+                .acquire_account_occupancy(
+                    &busy,
+                    "attempt-busy-01",
+                    "credential-busy",
+                    "lobby:a",
+                    true,
+                )
+                .unwrap(),
+            AcquireOccupancy::Refused(OccupancyRefusal::GameplayUnresolved)
+        ));
+        drop(first);
+        drop(second);
+        let mut restarted = PersistenceService::open_postgresql(settings).unwrap();
+        assert_eq!(
+            restarted.account_occupancy_generation(&kept).unwrap(),
+            Some(grant.generation)
+        );
+        assert_eq!(restarted.roster(&kept).unwrap().len(), 1);
+    });
+}

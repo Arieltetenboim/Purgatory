@@ -445,14 +445,23 @@ async fn open_session(
     } else {
         attempt.clone()
     };
-    let (credential, generation) = characters
+    let grant = characters
         .acquire(login.clone(), attempt, credential, dev_login)
         .await
         .map_err(frontend_error)?;
-    let opened = {
+    if crate::characters::remote_resume(&grant) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "account_already_logged_in",
+        ));
+    }
+    let generation = grant.generation;
+    let created_here = crate::characters::rollback_new_grant(&grant);
+    let credential_id = grant.credential_id;
+    let mut opened = {
         let mut table = state.sessions.lock().unwrap_or_else(|err| err.into_inner());
         table.install_granted(
-            credential,
+            credential_id.clone(),
             generation,
             login.clone(),
             kind,
@@ -460,7 +469,22 @@ async fn open_session(
             auth_exp,
         )
     };
-    if matches!(opened, Err(OpenError::Cap)) {
+    // A new durable grant can meet a memory row left after the previous
+    // occupancy expired. That row is no longer authority. Replace it. A
+    // resumed grant is left untouched.
+    if matches!(opened, Err(OpenError::AlreadyLoggedIn)) && created_here {
+        let mut table = state.sessions.lock().unwrap_or_else(|err| err.into_inner());
+        table.retire_login(&login);
+        opened = table.install_granted(
+            credential_id,
+            generation,
+            login.clone(),
+            kind,
+            account_id,
+            auth_exp,
+        );
+    }
+    if opened.is_err() && created_here {
         let _ = characters.release(login, generation).await;
     }
     match opened {
@@ -518,7 +542,7 @@ async fn set_intent(
     Json(body): Json<IntentRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let login = live_login(&state, &id, body.generation)?;
-    touch_occupancy(&state, login, body.generation).await?;
+    touch_occupancy(&state, &id, login, body.generation).await?;
     let mut table = state.sessions.lock().unwrap_or_else(|err| err.into_inner());
     let session = table
         .set_intent(&id, body.generation, body.channel)
@@ -608,7 +632,7 @@ async fn session_roster(
 ) -> Result<Json<Value>, ApiError> {
     let generation = required_generation(uri.query())?;
     let login = live_login(&state, &id, generation)?;
-    touch_occupancy(&state, login.clone(), generation).await?;
+    touch_occupancy(&state, &id, login.clone(), generation).await?;
     let cards = ask_roster(&state, login).await?;
     Ok(Json(roster_json(&cards)))
 }
@@ -619,7 +643,7 @@ async fn create_character(
     Json(body): Json<CreateCharacterRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let login = live_login(&state, &id, body.generation)?;
-    touch_occupancy(&state, login.clone(), body.generation).await?;
+    touch_occupancy(&state, &id, login.clone(), body.generation).await?;
     let Some(characters) = state.characters.clone() else {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -644,6 +668,7 @@ async fn create_character(
 
 async fn touch_occupancy(
     state: &LobbyState,
+    id: &str,
     login: String,
     generation: u64,
 ) -> Result<(), ApiError> {
@@ -657,6 +682,8 @@ async fn touch_occupancy(
     {
         Ok(())
     } else {
+        let mut table = state.sessions.lock().unwrap_or_else(|err| err.into_inner());
+        table.retire(id);
         Err(ApiError::new(StatusCode::CONFLICT, "stale_session"))
     }
 }

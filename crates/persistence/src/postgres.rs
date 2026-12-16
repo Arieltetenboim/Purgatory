@@ -1492,6 +1492,23 @@ pub(crate) fn prepare_schema(
     Ok(())
 }
 
+#[cfg(test)]
+pub(crate) fn migrate_until(client: &mut Client, last_version: i32) -> Result<(), PersistError> {
+    let mut tx = client.transaction().map_err(map_sql)?;
+    for (version, body) in MIGRATIONS {
+        if *version > last_version {
+            break;
+        }
+        tx.batch_execute(body).map_err(map_sql)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, body) VALUES ($1, $2)",
+            &[version, body],
+        )
+        .map_err(map_sql)?;
+    }
+    tx.commit().map_err(map_sql)
+}
+
 pub(crate) fn migrate(client: &mut Client) -> Result<(), PersistError> {
     let present: bool = client
         .query_one("SELECT to_regclass('schema_migrations') IS NOT NULL", &[])

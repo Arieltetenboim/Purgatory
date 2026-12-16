@@ -38,6 +38,25 @@ enum ControlReadError {
 /// One decoded control frame, or the read error that ended or skipped it.
 type ControlFrame = Result<ClientControl, ControlReadError>;
 
+struct AccountOccupancyGuard {
+    persist: super::persist::PersistenceHandle,
+    login: DevLogin,
+    generation: u64,
+}
+
+impl Drop for AccountOccupancyGuard {
+    fn drop(&mut self) {
+        let persist = self.persist.clone();
+        let login = self.login.clone();
+        let generation = self.generation;
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let _ = persist.release_account_occupancy(login, generation).await;
+            });
+        }
+    }
+}
+
 /// Capacity of the control-frame channel between the reader task and the
 /// connection loop. Read-ahead is this plus the one frame the reader holds
 /// while it waits in `send`: at most two control frames. Past that the reader
@@ -206,6 +225,7 @@ pub(crate) async fn handle_incoming(incoming: quinn::Incoming, ctx: super::Incom
         account_id,
         session_id,
         arrival,
+        release_generation,
     } = match identity {
         Ok(identity) => identity,
         Err(super::auth::Refusal::Reject(reason)) => {
@@ -235,6 +255,13 @@ pub(crate) async fn handle_incoming(incoming: quinn::Incoming, ctx: super::Incom
             return;
         }
     };
+    let _occupancy_guard = release_generation.and_then(|generation| {
+        persist.clone().map(|handle| AccountOccupancyGuard {
+            persist: handle,
+            login: login.clone(),
+            generation,
+        })
+    });
     let connection_id = ids.allocate();
     println!("handshake identity connection_id={connection_id} method={method}");
 

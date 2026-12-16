@@ -3,7 +3,7 @@
 # the existing PostgreSQL data directory or port 5432.
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('start', 'status', 'stop')]
+    [ValidateSet('start', 'status', 'stop', 'down', 'up')]
     [string]$Action
 )
 
@@ -46,7 +46,7 @@ function Read-State {
     foreach ($line in Get-Content -LiteralPath $StatePath) {
         $parts = $line -split '=', 2
         if ($parts.Count -eq 2) {
-            $state[$parts[0]] = $parts[1]
+            $state[$parts[0].Trim()] = $parts[1].Trim()
         }
     }
     return $state
@@ -89,6 +89,43 @@ if ($Action -eq 'status') {
     exit 0
 }
 
+function Get-PostmasterPid([string]$data) {
+    $pidFile = Join-Path $data 'postmaster.pid'
+    if (-not (Test-Path -LiteralPath $pidFile)) {
+        return 0
+    }
+    $line = Get-Content -LiteralPath $pidFile -TotalCount 1
+    $value = 0
+    [void][int]::TryParse(([string]$line).Trim(), [ref]$value)
+    return $value
+}
+
+function Test-ProcessAlive([int]$procId) {
+    if ($procId -le 0) {
+        return $false
+    }
+    return $null -ne (Get-Process -Id $procId -ErrorAction SilentlyContinue)
+}
+
+function Invoke-BoundedPgCtl([string]$arguments, [int]$timeoutMs) {
+    $info = New-Object System.Diagnostics.ProcessStartInfo
+    $info.FileName = Join-Path $Bin 'pg_ctl.exe'
+    $info.Arguments = $arguments
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $info
+    [void]$proc.Start()
+    $null = $proc.BeginOutputReadLine()
+    $null = $proc.BeginErrorReadLine()
+    if (-not $proc.WaitForExit($timeoutMs)) {
+        return $false
+    }
+    return ($proc.ExitCode -eq 0)
+}
+
 if ($Action -eq 'stop') {
     $state = Read-State
     if ($null -eq $state) {
@@ -104,12 +141,111 @@ if ($Action -eq 'stop') {
     if ($mark -ne $MarkerText) {
         Fail 'cluster marker does not match this helper'
     }
-    $stopOut = Join-Path $env:TEMP 'purgatory-l3-pg-stop.out'
-    $stopErr = Join-Path $env:TEMP 'purgatory-l3-pg-stop.err'
-    Start-Process -FilePath (Join-Path $Bin 'pg_ctl.exe') -ArgumentList @('stop', '-D', $state['data'], '-m', 'fast', '-w') -Wait -WindowStyle Hidden -RedirectStandardOutput $stopOut -RedirectStandardError $stopErr | Out-Null
+    $owned = Get-PostmasterPid $state['data']
+    $stopped = Invoke-BoundedPgCtl ("stop -D `"" + $state['data'] + "`" -m fast -w") 20000
+    $alive = Test-ProcessAlive $owned
+    & (Join-Path $Bin 'pg_isready.exe') -h 127.0.0.1 -p ([int]$state['port']) -q | Out-Null
+    $accepting = ($LASTEXITCODE -eq 0)
+    if ($alive -or $accepting -or -not $stopped) {
+        Write-Output 'state=stop-timeout'
+        Write-Output ("postmaster_pid=" + $owned)
+        Write-Output ("postmaster_alive=" + $alive)
+        Write-Output ("accepting=" + $accepting)
+        exit 1
+    }
     Remove-Item -LiteralPath $state['data'] -Recurse -Force
     Remove-Item -LiteralPath $StatePath -Force
     Write-Output 'state=removed'
+    Write-Output ("postmaster_pid=" + $owned)
+    exit 0
+}
+
+if ($Action -eq 'down' -or $Action -eq 'up') {
+    $state = Read-State
+    if ($null -eq $state) {
+        Fail 'no isolated cluster is recorded'
+    }
+    Assert-Safe $state['database'] ([int]$state['port']) $state['data']
+    $marker = Join-Path $state['data'] $MarkerName
+    if (-not (Test-Path -LiteralPath $marker)) {
+        Fail 'refusing to control a data directory this helper did not mark'
+    }
+    $mark = (Get-Content -LiteralPath $marker -Raw).Trim()
+    if ($mark -ne $MarkerText) {
+        Fail 'cluster marker does not match this helper'
+    }
+    if ($Action -eq 'down') {
+        $owned = Get-PostmasterPid $state['data']
+        $stopped = Invoke-BoundedPgCtl ("stop -D `"" + $state['data'] + "`" -m fast -w") 20000
+        $alive = Test-ProcessAlive $owned
+        & (Join-Path $Bin 'pg_isready.exe') -h 127.0.0.1 -p ([int]$state['port']) -q | Out-Null
+        $accepting = ($LASTEXITCODE -eq 0)
+        if ($alive -or $accepting -or -not $stopped) {
+            Write-Output 'state=stop-timeout'
+            Write-Output ("postmaster_pid=" + $owned)
+            Write-Output ("postmaster_alive=" + $alive)
+            exit 1
+        }
+        Write-Output 'state=down'
+        Write-Output ("postmaster_pid=" + $owned)
+        Write-Output ("data=" + $state['data'])
+        exit 0
+    }
+    $port = [int]$state['port']
+    $data = $state['data']
+    $log = Join-Path $data 'server.log'
+    $start = New-Object System.Diagnostics.ProcessStartInfo
+    $start.FileName = Join-Path $Bin 'pg_ctl.exe'
+    $start.Arguments = "start -D `"$data`" -l `"$log`" -W -o `"-p $port -h 127.0.0.1`""
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $launcher = New-Object System.Diagnostics.Process
+    $launcher.StartInfo = $start
+    [void]$launcher.Start()
+    $null = $launcher.BeginOutputReadLine()
+    $null = $launcher.BeginErrorReadLine()
+    $ready = $false
+    $deadline = (Get-Date).AddSeconds(30)
+    while ((Get-Date) -lt $deadline) {
+        & (Join-Path $Bin 'pg_isready.exe') -h 127.0.0.1 -p $port -q | Out-Null
+        if ($LASTEXITCODE -eq 0) {
+            $ready = $true
+            break
+        }
+        Start-Sleep -Milliseconds 200
+    }
+    if (-not $ready) {
+        Fail 'the isolated server did not accept connections again'
+    }
+    $urlPath = Join-Path $data 'connection.url'
+    $url = (Get-Content -LiteralPath $urlPath -Raw).Trim()
+    $userAndSecret = $url.Substring('postgres://'.Length).Split('@')[0]
+    $secret = $userAndSecret.Substring($userAndSecret.IndexOf(':') + 1)
+    $env:PGPASSWORD = $secret
+    $probe = & (Join-Path $Bin 'psql.exe') -h 127.0.0.1 -p $port -U $DbUser -d $Database -tAc "SELECT current_database() || '|' || inet_server_port();"
+    Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
+    if ($LASTEXITCODE -ne 0) {
+        Fail 'identity probe failed after restart'
+    }
+    $fields = ($probe | Out-String).Trim() -split '\|'
+    if ($fields.Count -lt 2 -or $fields[0] -ne $Database -or [int]$fields[1] -ne $port) {
+        Fail 'cluster identity did not match after restart'
+    }
+    $postmaster = Get-PostmasterPid $data
+    [System.IO.File]::WriteAllLines($StatePath, [string[]]@(
+        "data=$data",
+        "port=$port",
+        "database=$Database",
+        "user=$DbUser",
+        "postmaster_pid=$postmaster"
+    ))
+    Write-Output 'state=running'
+    Write-Output "port=$port"
+    Write-Output ("postmaster_pid=" + $postmaster)
+    Write-Output ("current_database=" + $fields[0])
+    Write-Output ("server_port=" + $fields[1])
     exit 0
 }
 
@@ -156,6 +292,10 @@ try {
         throw 'initdb failed'
     }
     Set-Content -LiteralPath (Join-Path $data $MarkerName) -Value $MarkerText -Encoding Ascii
+    Add-Content -LiteralPath (Join-Path $data 'postgresql.conf') -Value @"
+port = $port
+listen_addresses = '127.0.0.1'
+"@ -Encoding Ascii
     $log = Join-Path $data 'server.log'
     # pg_ctl -W does not return on this machine once the server is up, and
     # PowerShell 5.1 splits -ArgumentList on spaces. Start it and do not wait.
@@ -164,7 +304,13 @@ try {
     $start.Arguments = "start -D `"$data`" -l `"$log`" -W -o `"-p $port -h 127.0.0.1`""
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
-    [void][System.Diagnostics.Process]::Start($start)
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $launcher = New-Object System.Diagnostics.Process
+    $launcher.StartInfo = $start
+    [void]$launcher.Start()
+    $null = $launcher.BeginOutputReadLine()
+    $null = $launcher.BeginErrorReadLine()
     $ready = $false
     $deadline = (Get-Date).AddSeconds(30)
     while ((Get-Date) -lt $deadline) {
@@ -193,11 +339,13 @@ try {
     }
     $url = "postgres://${DbUser}:${secret}@127.0.0.1:${port}/${Database}"
     Set-Content -LiteralPath (Join-Path $data 'connection.url') -Value $url -NoNewline -Encoding Ascii
+    $postmaster = Get-PostmasterPid $data
     @(
         "data=$data",
         "port=$port",
         "database=$Database",
-        "user=$DbUser"
+        "user=$DbUser",
+        "postmaster_pid=$postmaster"
     ) | Set-Content -LiteralPath $StatePath -Encoding Ascii
     Write-Output 'state=running'
     Write-Output "port=$port"
@@ -206,16 +354,25 @@ try {
     Write-Output ("url_file=" + (Join-Path $data 'connection.url'))
     Write-Output "current_database=$($fields[0])"
     Write-Output "server_port=$($fields[1])"
+    Write-Output "postmaster_pid=$postmaster"
 } catch {
     $message = $_.Exception.Message
     if ($secret -and $message.Contains($secret)) {
         $message = $message.Replace($secret, '[redacted]')
     }
     Write-Output "isolated_postgres: $message"
+    & (Join-Path $Bin 'pg_isready.exe') -h 127.0.0.1 -p $port -q | Out-Null
+    if ($LASTEXITCODE -eq 0) {
+        Write-Output 'cluster left running because it is accepting connections'
+        exit 1
+    }
     if (Test-Path -LiteralPath $data) {
-        $abortOut = Join-Path $env:TEMP 'purgatory-l3-pg-abort.out'
-        $abortErr = Join-Path $env:TEMP 'purgatory-l3-pg-abort.err'
-        Start-Process -FilePath (Join-Path $Bin 'pg_ctl.exe') -ArgumentList @('stop', '-D', $data, '-m', 'immediate', '-w') -Wait -WindowStyle Hidden -RedirectStandardOutput $abortOut -RedirectStandardError $abortErr | Out-Null
+        $owned = Get-PostmasterPid $data
+        $null = Invoke-BoundedPgCtl ("stop -D `"" + $data + "`" -m immediate -w") 20000
+        if (Test-ProcessAlive $owned) {
+            Write-Output 'cluster left in place because its postmaster is still running'
+            exit 1
+        }
         Remove-Item -LiteralPath $data -Recurse -Force
     }
     exit 1

@@ -62,6 +62,10 @@ pub(crate) struct Identity {
     pub session_id: String,
     /// A channel ticket's moved lease, taken over at `EnterCharacter`.
     pub arrival: Option<Arrival>,
+    /// Set only when this Hello created the occupancy row. Disconnect releases
+    /// that generation. A session token and a channel ticket continue a row
+    /// another process already holds, so they leave this empty.
+    pub release_generation: Option<u64>,
 }
 
 /// The lease a channel ticket moved to this channel.
@@ -120,6 +124,46 @@ fn parse_hex16(text: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
+fn account_occupied() -> Refusal {
+    Refusal::Reject(DisconnectReason::new(
+        DisconnectReasonCode::AlreadyConnected,
+        "account",
+    ))
+}
+
+async fn acquire_legacy_occupancy(
+    worker: &PersistenceHandle,
+    login: &DevLogin,
+) -> Result<u64, Refusal> {
+    let attempt = purgatory_auth_token::random_id_hex()
+        .map_err(|_| Refusal::StorageUnavailable("attempt id".into()))?;
+    let holder = format!("channel:{}", std::process::id());
+    match worker
+        .acquire_account_occupancy(login.clone(), attempt.clone(), attempt, holder, true)
+        .await
+    {
+        Ok(purgatory_persistence::AcquireOccupancy::Granted(grant)) if !grant.resumed => {
+            Ok(grant.generation)
+        }
+        Ok(purgatory_persistence::AcquireOccupancy::Granted(_)) => Err(account_occupied()),
+        Ok(purgatory_persistence::AcquireOccupancy::Refused(
+            purgatory_persistence::OccupancyRefusal::AlreadyLoggedIn
+            | purgatory_persistence::OccupancyRefusal::GameplayUnresolved,
+        )) => Err(account_occupied()),
+        Ok(purgatory_persistence::AcquireOccupancy::Refused(
+            purgatory_persistence::OccupancyRefusal::Unregistered,
+        )) => Err(Refusal::Reject(DisconnectReason::new(
+            DisconnectReasonCode::UnknownUser,
+            "dev_login",
+        ))),
+        Ok(purgatory_persistence::AcquireOccupancy::Refused(
+            purgatory_persistence::OccupancyRefusal::NotDevLogin,
+        )) => Err(unauthenticated("dev_login")),
+        Ok(purgatory_persistence::AcquireOccupancy::Refused(_)) => Err(account_occupied()),
+        Err(err) => Err(Refusal::StorageUnavailable(err.to_string())),
+    }
+}
+
 /// Decide who `hello` is. `hello` already passed `validate_hello`.
 pub(crate) async fn resolve(
     hello: &Hello,
@@ -163,6 +207,7 @@ pub(crate) async fn resolve(
                     account_id: claims.sub,
                     session_id: claims.sid,
                     arrival: None,
+                    release_generation: None,
                 }),
                 Ok(refused) => Err(unauthenticated(refused.as_str())),
                 Err(err) => Err(Refusal::StorageUnavailable(err.to_string())),
@@ -225,6 +270,7 @@ pub(crate) async fn resolve(
                     character_id: purgatory_common::CharacterId::from_raw(claims.chr),
                     generation: claims.generation,
                 }),
+                release_generation: None,
             })
         }
         HelloCredential::DevLogin(text) => {
@@ -245,7 +291,7 @@ pub(crate) async fn resolve(
                     "dev_login",
                 )));
             }
-            if let Some(worker) = persist.filter(|_| !readiness_probe) {
+            let release_generation = if let Some(worker) = persist.filter(|_| !readiness_probe) {
                 match worker.dev_login_allowed(login.clone()).await {
                     Ok(true) => {}
                     Ok(false) => {
@@ -256,7 +302,10 @@ pub(crate) async fn resolve(
                     }
                     Err(err) => return Err(Refusal::StorageUnavailable(err.to_string())),
                 }
-            }
+                Some(acquire_legacy_occupancy(worker, &login).await?)
+            } else {
+                None
+            };
             Ok(Identity {
                 login,
                 readiness_probe,
@@ -268,6 +317,7 @@ pub(crate) async fn resolve(
                 account_id: 0,
                 session_id: String::new(),
                 arrival: None,
+                release_generation,
             })
         }
     }

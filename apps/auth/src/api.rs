@@ -1479,6 +1479,15 @@ mod tests {
         // is not locked out by someone else's failures.
         let (status, body, _) = h.login_from([10, 0, 9, 1], "alice", PASSWORD).await;
         assert_eq!(status, StatusCode::OK, "{body}");
+        let refresh = body["refresh_token"].as_str().unwrap();
+        let (status, _) = h
+            .call(
+                "POST",
+                "/v1/logout",
+                &serde_json::json!({"refresh_token": refresh}).to_string(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
         h.advance(CLIENT_LOCK.lock_secs);
         let (status, _, _) = h.login_from([10, 0, 0, 1], "alice", PASSWORD).await;
         assert_eq!(status, StatusCode::OK, "the lock ends");
@@ -1935,7 +1944,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn session_tokens_expire_cannot_be_replayed_and_a_new_login_supersedes() {
+    async fn session_tokens_expire_cannot_be_replayed_and_a_second_login_is_refused() {
         let h = harness();
         h.register("alice", PASSWORD).await;
         let (_, first) = h.login("alice", PASSWORD).await;
@@ -1947,11 +1956,21 @@ mod tests {
         let index = tampered.len() / 2;
         tampered[index] = if tampered[index] == b'A' { b'B' } else { b'A' };
         assert!(h.admit(std::str::from_utf8(&tampered).unwrap()).is_err());
-        // A second login supersedes the first session.
-        let (_, second) = h.login("alice", PASSWORD).await;
+        let (status, denied) = h
+            .call(
+                "POST",
+                "/v1/login",
+                &serde_json::json!({"username":"alice","password":PASSWORD}).to_string(),
+            )
+            .await;
+        assert_eq!(
+            (status, denied["error"].as_str()),
+            (StatusCode::CONFLICT, Some("account_already_logged_in"))
+        );
         let old_refresh = serde_json::json!({"refresh_token": first["refresh_token"]}).to_string();
-        let (status, _) = h.call("POST", "/v1/refresh", &old_refresh).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = h.call("POST", "/v1/logout", &old_refresh).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (_, second) = h.login("alice", PASSWORD).await;
         let fresh = second["session_token"].as_str().unwrap().to_string();
         h.advance(SESSION_TOKEN_TTL_SECS + 31);
         assert_eq!(h.admit(&fresh), Err(TokenError::Expired));

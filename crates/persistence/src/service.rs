@@ -155,6 +155,7 @@ impl PersistenceService {
                 login,
                 attempt_id,
                 credential_id,
+                holder,
                 dev_login,
                 occupancy_now_ms(),
             ),
@@ -198,6 +199,14 @@ impl PersistenceService {
                 Ok(store.bump_account_occupancy(login, generation, occupancy_now_ms()))
             }
         }
+    }
+
+    /// Refresh the live row during gameplay. An expired row stays expired.
+    pub fn touch_account_occupancy(&mut self, login: &DevLogin) -> Result<bool, PersistError> {
+        let Some(generation) = self.account_occupancy_generation(login)? else {
+            return Ok(false);
+        };
+        self.renew_account_occupancy(login, generation)
     }
 
     pub fn account_occupancy_generation(

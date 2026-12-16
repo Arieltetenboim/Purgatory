@@ -4390,6 +4390,17 @@ impl ClientApp {
 
     fn exit_application(&mut self, event_loop: &ActiveEventLoop) {
         println!("PURGATORY client closing");
+        if let Some(lobby) = self.lobby.as_mut() {
+            lobby.close();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2_000);
+            while std::time::Instant::now() < deadline {
+                match lobby.poll() {
+                    Some(crate::lobby_browse::LobbyEvent::Closed) => break,
+                    Some(_) => {}
+                    None => std::thread::sleep(std::time::Duration::from_millis(10)),
+                }
+            }
+        }
         if let Some(network) = &self.network {
             let _ = network.try_send(NetworkCommand::Shutdown);
         }

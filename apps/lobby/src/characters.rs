@@ -17,6 +17,13 @@ use purgatory_persistence::{
 };
 use tokio::sync::oneshot;
 
+pub(crate) struct OccupancyTicket {
+    pub credential_id: String,
+    pub generation: u64,
+    pub resumed: bool,
+    pub holder: String,
+}
+
 enum Job {
     Roster {
         login: String,
@@ -33,7 +40,7 @@ enum Job {
         attempt_id: String,
         credential_id: String,
         dev_login: bool,
-        reply: oneshot::Sender<Result<(String, u64), FrontendError>>,
+        reply: oneshot::Sender<Result<OccupancyTicket, FrontendError>>,
     },
     Release {
         login: String,
@@ -137,7 +144,7 @@ impl CharacterFrontend {
         attempt_id: String,
         credential_id: String,
         dev_login: bool,
-    ) -> Result<(String, u64), FrontendError> {
+    ) -> Result<OccupancyTicket, FrontendError> {
         let (reply, rx) = oneshot::channel();
         self.tx
             .try_send(Job::Acquire {
@@ -431,8 +438,18 @@ fn create_then_roster(
     }
 }
 
-fn holder() -> String {
+pub(crate) fn local_holder() -> String {
     format!("lobby:{}", std::process::id())
+}
+
+/// A resumed grant belongs to the process that created it.
+pub(crate) fn remote_resume(ticket: &OccupancyTicket) -> bool {
+    ticket.resumed && ticket.holder != local_holder()
+}
+
+/// A failed local install may expire only a grant this operation created.
+pub(crate) fn rollback_new_grant(ticket: &OccupancyTicket) -> bool {
+    !ticket.resumed
 }
 
 struct AcquireRequest<'a> {
@@ -448,7 +465,7 @@ fn acquire_occupancy(
     failures: &mut u32,
     next_try: &mut Instant,
     request: AcquireRequest<'_>,
-) -> Result<(String, u64), FrontendError> {
+) -> Result<OccupancyTicket, FrontendError> {
     let Some(store) = service.as_mut() else {
         return Err(FrontendError::Store(PersistError::storage(
             "character storage is unavailable",
@@ -459,10 +476,15 @@ fn acquire_occupancy(
         &login,
         request.attempt_id,
         request.credential_id,
-        &holder(),
+        &local_holder(),
         request.dev_login,
     ) {
-        Ok(AcquireOccupancy::Granted(grant)) => Ok((grant.credential_id, grant.generation)),
+        Ok(AcquireOccupancy::Granted(grant)) => Ok(OccupancyTicket {
+            credential_id: grant.credential_id,
+            generation: grant.generation,
+            resumed: grant.resumed,
+            holder: grant.holder,
+        }),
         Ok(AcquireOccupancy::Refused(OccupancyRefusal::AlreadyLoggedIn)) => {
             Err(FrontendError::AlreadyLoggedIn)
         }
@@ -589,6 +611,34 @@ pub enum FrontendError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_resumed_grant_from_another_process_is_not_rolled_back() {
+        let remote = OccupancyTicket {
+            credential_id: "credential-kept".into(),
+            generation: 3,
+            resumed: true,
+            holder: "lobby:other".into(),
+        };
+        let local = OccupancyTicket {
+            credential_id: "credential-kept".into(),
+            generation: 3,
+            resumed: true,
+            holder: local_holder(),
+        };
+        let created = OccupancyTicket {
+            credential_id: "credential-new".into(),
+            generation: 4,
+            resumed: false,
+            holder: local_holder(),
+        };
+        assert!(remote_resume(&remote));
+        assert!(!rollback_new_grant(&remote));
+        assert!(!remote_resume(&local));
+        assert!(!rollback_new_grant(&local));
+        assert!(!remote_resume(&created));
+        assert!(rollback_new_grant(&created));
+    }
 
     #[test]
     fn retry_backoff_is_bounded() {

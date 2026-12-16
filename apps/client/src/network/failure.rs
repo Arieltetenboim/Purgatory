@@ -1,6 +1,6 @@
 //! Semantic network failure categories. No Quinn/rustls types.
 
-use purgatory_protocol::DisconnectReasonCode;
+use purgatory_protocol::{DisconnectReason, DisconnectReasonCode};
 
 /// Unified diagnostic category. Wire codes and local failures map here.
 /// Local-only variants are never serialized on the wire.
@@ -69,6 +69,14 @@ impl NetworkFailureKind {
             DisconnectReasonCode::PreGameTimeout => Self::PreGameTimeout,
             DisconnectReasonCode::TransferFailed => Self::TransferFailed,
         }
+    }
+
+    #[must_use]
+    pub fn from_disconnect(reason: &DisconnectReason) -> Self {
+        if reason.code == DisconnectReasonCode::AlreadyConnected && reason.detail == "account" {
+            return Self::AccountAlreadyLoggedIn;
+        }
+        Self::from_wire(reason.code)
     }
 
     #[must_use]
@@ -232,6 +240,20 @@ mod tests {
         );
         assert_eq!(
             NetworkFailureKind::from_wire(DisconnectReasonCode::AlreadyConnected),
+            NetworkFailureKind::AlreadyConnected
+        );
+        assert_eq!(
+            NetworkFailureKind::from_disconnect(&DisconnectReason::new(
+                DisconnectReasonCode::AlreadyConnected,
+                "account"
+            )),
+            NetworkFailureKind::AccountAlreadyLoggedIn
+        );
+        assert_eq!(
+            NetworkFailureKind::from_disconnect(&DisconnectReason::new(
+                DisconnectReasonCode::AlreadyConnected,
+                "superseded"
+            )),
             NetworkFailureKind::AlreadyConnected
         );
     }

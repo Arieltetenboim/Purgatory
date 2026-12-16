@@ -542,7 +542,7 @@ impl NetworkView {
             NetworkEvent::Rejected {
                 attempt_id, reason, ..
             } => {
-                let kind = NetworkFailureKind::from_wire(reason.code);
+                let kind = NetworkFailureKind::from_disconnect(&reason);
                 self.state = ConnectionState::Rejected;
                 self.set_failure(kind, FailureOrigin::Wire);
                 self.clear_session_local();

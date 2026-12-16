@@ -25,6 +25,8 @@ pub struct OccupancyGrant {
     pub credential_id: String,
     pub generation: u64,
     pub resumed: bool,
+    /// Process that created the row. A resume does not replace it.
+    pub holder: String,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -63,6 +65,7 @@ struct Row {
     generation: u64,
     credential_id: String,
     attempt_id: String,
+    holder: String,
     created_ms: u64,
     expires_ms: u64,
 }
@@ -83,11 +86,13 @@ impl OccupancyBook {
         self.gameplay.remove(login);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn acquire(
         &mut self,
         login: &str,
         attempt_id: &str,
         credential_id: &str,
+        holder: &str,
         now_ms: u64,
         idle_ms: u64,
         absolute_ms: u64,
@@ -99,10 +104,20 @@ impl OccupancyBook {
             && row.expires_ms > now_ms
         {
             if row.attempt_id == attempt_id {
+                let credential_id = row.credential_id.clone();
+                let generation = row.generation;
+                let holder = row.holder.clone();
+                let created_ms = row.created_ms;
+                if let Some(row) = self.rows.get_mut(login) {
+                    row.expires_ms = now_ms
+                        .saturating_add(idle_ms)
+                        .min(created_ms.saturating_add(absolute_ms));
+                }
                 return AcquireOccupancy::Granted(OccupancyGrant {
-                    credential_id: row.credential_id.clone(),
-                    generation: row.generation,
+                    credential_id,
+                    generation,
                     resumed: true,
+                    holder,
                 });
             }
             return AcquireOccupancy::Refused(OccupancyRefusal::AlreadyLoggedIn);
@@ -121,6 +136,7 @@ impl OccupancyBook {
                 generation,
                 credential_id: credential_id.to_string(),
                 attempt_id: attempt_id.to_string(),
+                holder: holder.to_string(),
                 created_ms: now_ms,
                 expires_ms,
             },
@@ -129,6 +145,7 @@ impl OccupancyBook {
             credential_id: credential_id.to_string(),
             generation,
             resumed: false,
+            holder: holder.to_string(),
         })
     }
 
@@ -283,7 +300,8 @@ pub(crate) fn acquire_tx(
     }
     let current = tx
         .query_opt(
-            "SELECT generation, credential_id, attempt_id, expires_at > clock_timestamp()
+            "SELECT generation, credential_id, attempt_id, holder_process_id,
+                    expires_at > clock_timestamp()
              FROM account_occupancy WHERE owner_login = $1 FOR UPDATE",
             &[&login.as_str()],
         )
@@ -292,7 +310,8 @@ pub(crate) fn acquire_tx(
         let generation: i64 = row.get(0);
         let stored_credential: String = row.get(1);
         let stored_attempt: String = row.get(2);
-        let live: bool = row.get(3);
+        let stored_holder: String = row.get(3);
+        let live: bool = row.get(4);
         if live {
             if stored_attempt == attempt_id {
                 tx.execute(
@@ -308,6 +327,7 @@ pub(crate) fn acquire_tx(
                     credential_id: stored_credential,
                     generation: u64::try_from(generation).unwrap_or(u64::MAX),
                     resumed: true,
+                    holder: stored_holder,
                 }));
             }
             return Ok(AcquireOccupancy::Refused(OccupancyRefusal::AlreadyLoggedIn));
@@ -334,6 +354,7 @@ pub(crate) fn acquire_tx(
             credential_id: credential_id.to_string(),
             generation: u64::try_from(next).unwrap_or(u64::MAX),
             resumed: false,
+            holder: holder.to_string(),
         }));
     }
     tx.execute(
@@ -355,6 +376,7 @@ pub(crate) fn acquire_tx(
         credential_id: credential_id.to_string(),
         generation: 1,
         resumed: false,
+        holder: holder.to_string(),
     }))
 }
 
@@ -489,6 +511,7 @@ mod tests {
             "dev.one",
             "attempt-a-0001",
             "session-a-0001",
+            "lobby:a",
             0,
             1_000,
             10_000,
@@ -501,6 +524,7 @@ mod tests {
             "dev.one",
             "attempt-b-0002",
             "session-b-0002",
+            "lobby:b",
             10,
             1_000,
             10_000,
@@ -513,6 +537,7 @@ mod tests {
             "dev.two",
             "attempt-c-0003",
             "session-c-0003",
+            "lobby:a",
             10,
             1_000,
             10_000,
@@ -522,6 +547,7 @@ mod tests {
             "dev.one",
             "attempt-a-0001",
             "ignored-session",
+            "lobby:b",
             20,
             1_000,
             10_000,
@@ -531,6 +557,7 @@ mod tests {
         };
         assert!(resumed.resumed);
         assert_eq!(resumed.credential_id, "session-a-0001");
+        assert_eq!(resumed.holder, "lobby:a");
         assert_eq!(
             book.release("dev.one", first.generation.saturating_sub(1), 20),
             ReleaseOccupancy::Stale
@@ -544,6 +571,7 @@ mod tests {
             "dev.one",
             "attempt-d-0004",
             "session-d-0004",
+            "lobby:a",
             30,
             1_000,
             10_000,
@@ -566,6 +594,7 @@ mod tests {
             "dev.one",
             "attempt-a-0001",
             "session-a-0001",
+            "lobby:a",
             0,
             100,
             10_000,
@@ -574,6 +603,7 @@ mod tests {
             "dev.one",
             "attempt-b-0002",
             "session-b-0002",
+            "lobby:a",
             100,
             100,
             10_000,
@@ -585,6 +615,7 @@ mod tests {
                 "dev.two",
                 "attempt-c-0003",
                 "session-c-0003",
+                "lobby:a",
                 120,
                 100,
                 10_000
@@ -593,6 +624,7 @@ mod tests {
                 credential_id: "session-c-0003".into(),
                 generation: 1,
                 resumed: false,
+                holder: "lobby:a".into(),
             })
         );
         assert_eq!(
@@ -600,6 +632,7 @@ mod tests {
                 "dev.one",
                 "attempt-d-0004",
                 "session-d-0004",
+                "lobby:b",
                 120,
                 100,
                 10_000

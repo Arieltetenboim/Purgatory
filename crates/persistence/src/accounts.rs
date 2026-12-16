@@ -680,12 +680,13 @@ impl AccountStore for PostgresAccountsRef<'_> {
                     &[&login],
                 )
                 .map_err(map_sql)?;
-            if let Some(occupancy) = occupancy {
-                let stored: String = occupancy.get(0);
-                let live: bool = occupancy.get(1);
-                if !live || stored != credential {
-                    return Ok(TokenAdmission::SessionInactive);
-                }
+            let Some(occupancy) = occupancy else {
+                return Ok(TokenAdmission::SessionInactive);
+            };
+            let stored: String = occupancy.get(0);
+            let live: bool = occupancy.get(1);
+            if !live || stored != credential {
+                return Ok(TokenAdmission::SessionInactive);
             }
             let inserted = tx
                 .execute(
@@ -899,6 +900,7 @@ impl AccountStore for MemoryAccounts {
             &login,
             &credential,
             &credential,
+            &format!("auth:{}", std::process::id()),
             now_ms,
             crate::occupancy::OCCUPANCY_IDLE.as_millis() as u64,
             crate::occupancy::OCCUPANCY_ABSOLUTE.as_millis() as u64,
@@ -1037,9 +1039,9 @@ impl AccountStore for MemoryAccounts {
             &credential,
             now.saturating_mul(1000),
         ) {
+            crate::occupancy::OccupancyAdmit::Current => {}
             crate::occupancy::OccupancyAdmit::Absent
-            | crate::occupancy::OccupancyAdmit::Current => {}
-            crate::occupancy::OccupancyAdmit::Rejected => {
+            | crate::occupancy::OccupancyAdmit::Rejected => {
                 return Ok(TokenAdmission::SessionInactive);
             }
         }
@@ -1341,7 +1343,7 @@ mod tests {
         let login = contract::login("bob");
         store.block_gameplay_occupancy(&login);
         let outcome = store
-            .acquire_account_occupancy(&login, "attempt-0001", "credential01", true, 1)
+            .acquire_account_occupancy(&login, "attempt-0001", "credential01", "test", true, 1)
             .unwrap();
         assert!(matches!(
             outcome,
@@ -1363,7 +1365,7 @@ mod tests {
         store
             .open_session(account_id, [6; 16], [66; 32], contract::NOW)
             .unwrap();
-        for (index, now) in [(1u8, contract::NOW), (2, contract::NOW + 2000)] {
+        for (index, now) in [(1u8, contract::NOW), (2, contract::NOW + 800)] {
             let request = SessionTokenAdmission {
                 account_id,
                 login: contract::login("carol"),

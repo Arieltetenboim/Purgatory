@@ -111,6 +111,16 @@ impl SessionTable {
             && session.auth_exp_unix.is_none_or(|exp| now_unix <= exp)
     }
 
+    pub fn retire(&mut self, id: &str) {
+        self.sessions.remove(id);
+    }
+
+    /// Drop every local row for `login`. Used when a new durable grant cannot
+    /// be installed because an older memory row for that login is still here.
+    pub fn retire_login(&mut self, login: &str) {
+        self.sessions.retain(|_, session| session.login != login);
+    }
+
     /// Drop one session when that session itself has expired.
     ///
     /// Ordinary requests use this instead of scanning the table. A session
@@ -247,8 +257,11 @@ impl SessionTable {
     }
 
     fn install(&mut self, session: FrontendSession) -> Result<FrontendSession, OpenError> {
-        if let Some(existing) = self.sessions.get(&session.id) {
+        if let Some(existing) = self.sessions.get_mut(&session.id) {
             if existing.login == session.login {
+                if session.generation > existing.generation {
+                    existing.generation = session.generation;
+                }
                 return Ok(existing.clone());
             }
             return Err(OpenError::Cap);
@@ -595,6 +608,35 @@ mod tests {
         assert_ne!(opened.id, abandoned.id);
         assert!(table.get(&abandoned.id).is_none());
         assert_eq!(table.len(), 1);
+    }
+
+    #[test]
+    fn a_stale_local_row_can_be_replaced_by_a_new_grant() {
+        let mut table = dev_table(8);
+        let stale = table.open_dev("dev.same", true).unwrap();
+        let replaced = table.install_granted(
+            "credential-new".into(),
+            stale.generation + 1,
+            "dev.same".into(),
+            SessionKind::Dev,
+            0,
+            None,
+        );
+        assert!(matches!(replaced, Err(OpenError::AlreadyLoggedIn)));
+        table.retire_login("dev.same");
+        let installed = table
+            .install_granted(
+                "credential-new".into(),
+                stale.generation + 1,
+                "dev.same".into(),
+                SessionKind::Dev,
+                0,
+                None,
+            )
+            .unwrap();
+        assert!(table.get(&stale.id).is_none());
+        assert_eq!(installed.id, "credential-new");
+        assert_eq!(installed.generation, stale.generation + 1);
     }
 
     #[test]

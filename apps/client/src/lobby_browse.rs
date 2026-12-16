@@ -56,6 +56,7 @@ pub(crate) enum LobbyError {
     OutcomeUnknown,
     WorkerClosed,
     AccountAlreadyLoggedIn,
+    AttemptUnavailable,
     Unreachable,
     Other,
 }
@@ -90,6 +91,7 @@ impl LobbyError {
             }
             Self::WorkerClosed => "The character service stopped. Reopen the Lobby.",
             Self::AccountAlreadyLoggedIn => "This account is already logged in.",
+            Self::AttemptUnavailable => "Could not start a login attempt. Try again.",
             Self::Unreachable => {
                 "The Lobby is not reachable. Start it from the Hub before Lobby select."
             }
@@ -396,36 +398,41 @@ fn worker(host: String, port: u16, jobs: Receiver<Job>, replies: Sender<Reply>) 
             Job::OpenDev { epoch, id, login } => {
                 session = None;
                 let attempt = match &pending_attempt {
-                    Some((name, attempt)) if name == &login => attempt.clone(),
-                    _ => {
-                        let attempt = fresh_attempt();
-                        pending_attempt = Some((login.clone(), attempt.clone()));
-                        attempt
-                    }
+                    Some((name, attempt)) if name == &login => Ok(attempt.clone()),
+                    _ => match fresh_attempt() {
+                        Ok(attempt) => {
+                            pending_attempt = Some((login.clone(), attempt.clone()));
+                            Ok(attempt)
+                        }
+                        Err(error) => Err(error),
+                    },
                 };
-                match open_dev(&host, port, &login, &attempt) {
-                    Ok(opened) => {
-                        let generation = opened.generation;
-                        let session_id = opened.id.clone();
-                        match directory(&host, port, &session_id, generation) {
-                            Err(error) if error.ends_session() => {
-                                failed(epoch, LANE_DIRECTORY, id, error)
-                            }
-                            listed => {
-                                pending_attempt = None;
-                                session = Some(opened);
-                                Reply {
-                                    epoch,
-                                    lane: LANE_DIRECTORY,
-                                    id,
-                                    event: LobbyEvent::SignedIn {
-                                        directory: listed.ok(),
-                                    },
+                match attempt {
+                    Err(error) => failed(epoch, LANE_DIRECTORY, id, error),
+                    Ok(attempt) => match open_dev(&host, port, &login, &attempt) {
+                        Ok(opened) => {
+                            let generation = opened.generation;
+                            let session_id = opened.id.clone();
+                            match directory(&host, port, &session_id, generation) {
+                                Err(error) if error.ends_session() => {
+                                    failed(epoch, LANE_DIRECTORY, id, error)
+                                }
+                                listed => {
+                                    pending_attempt = None;
+                                    session = Some(opened);
+                                    Reply {
+                                        epoch,
+                                        lane: LANE_DIRECTORY,
+                                        id,
+                                        event: LobbyEvent::SignedIn {
+                                            directory: listed.ok(),
+                                        },
+                                    }
                                 }
                             }
                         }
-                    }
-                    Err(error) => failed(epoch, LANE_DIRECTORY, id, error),
+                        Err(error) => failed(epoch, LANE_DIRECTORY, id, error),
+                    },
                 }
             }
             Job::Directory { epoch, id } => directory_job(&host, port, epoch, id, session.as_ref()),
@@ -786,18 +793,10 @@ pub(crate) fn select_created_character(from_create: bool, newcomers: &[u64]) -> 
     }
 }
 
-fn fresh_attempt() -> String {
+fn fresh_attempt() -> Result<String, LobbyError> {
     let mut bytes = [0u8; 16];
-    if getrandom::getrandom(&mut bytes).is_err() {
-        let ticks = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_nanos())
-            .unwrap_or(0);
-        for (index, byte) in bytes.iter_mut().enumerate() {
-            *byte = (ticks >> ((index % 8) * 8)) as u8 ^ (index as u8).wrapping_mul(17);
-        }
-    }
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    getrandom::getrandom(&mut bytes).map_err(|_| LobbyError::AttemptUnavailable)?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 fn error_code(json: &serde_json::Value) -> LobbyError {

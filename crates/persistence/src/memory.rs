@@ -73,6 +73,7 @@ impl MemoryStore {
         login: &DevLogin,
         attempt_id: &str,
         credential_id: &str,
+        holder: &str,
         dev_login: bool,
         now_ms: u64,
     ) -> Result<crate::occupancy::AcquireOccupancy, PersistError> {
@@ -95,6 +96,7 @@ impl MemoryStore {
             login.as_str(),
             attempt_id,
             credential_id,
+            holder,
             now_ms,
             idle,
             absolute,

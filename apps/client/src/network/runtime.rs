@@ -1740,7 +1740,7 @@ async fn live_loop(
                         connection.close(reason.code.as_u8().into(), reason.code.as_str().as_bytes());
                         return Err(NetworkEvent::Disconnected {
                             attempt_id,
-                            kind: NetworkFailureKind::from_wire(reason.code),
+                            kind: NetworkFailureKind::from_disconnect(&reason),
                         });
                     }
                     Ok(ServerControl::CreateCharacterResult(result)) => {

@@ -91,30 +91,8 @@ fn spawn_lobby(port: u16, director: Option<&str>, shutdown: &std::path::Path) ->
     ChildGuard(command.spawn().expect("spawn lobby"))
 }
 
-fn serve_json(body: &'static str) -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    thread::spawn(move || {
-        for _ in 0..4 {
-            let Ok((mut sock, _)) = listener.accept() else {
-                break;
-            };
-            let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
-            let mut buf = [0u8; 2048];
-            let _ = sock.read(&mut buf);
-            let header = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                body.len()
-            );
-            let _ = sock.write_all(header.as_bytes());
-            let _ = sock.write_all(body.as_bytes());
-        }
-    });
-    port
-}
-
 #[test]
-fn lobby_process_covers_two_sessions_directory_and_restart() {
+fn lobby_process_refuses_a_session_without_storage_and_restarts() {
     let dir = std::env::temp_dir().join(format!("purgatory-lobby-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let shutdown = dir.join("shutdown");
@@ -129,84 +107,17 @@ fn lobby_process_covers_two_sessions_directory_and_restart() {
         "/v1/sessions",
         Some(r#"{"kind":"dev","login":"dev.one"}"#),
     );
-    assert_eq!(status, 200, "{first}");
-    let early_id = json_string(&first, "session_id");
-    let early_generation = json_string(&first, "generation");
-    let (status, roster) = http(
-        port,
-        "GET",
-        &format!("/v1/sessions/{early_id}/roster?generation={early_generation}"),
-        None,
-    );
-    assert_eq!(status, 503, "{roster}");
-    assert!(roster.contains("storage_unavailable"), "{roster}");
-    assert!(!roster.contains("\"characters\""), "{roster}");
+    assert_eq!(status, 503, "{first}");
+    assert!(first.contains("storage_unavailable"), "{first}");
+    assert!(!first.contains("session_id"), "{first}");
     let (status, second) = http(
         port,
         "POST",
         "/v1/sessions",
-        Some(r#"{"kind":"dev","login":"dev.two"}"#),
+        Some(r#"{"kind":"dev","login":"dev.one"}"#),
     );
-    assert_eq!(status, 200, "{second}");
-    assert_ne!(first, second);
-    let (status, full) = http(
-        port,
-        "POST",
-        "/v1/sessions",
-        Some(r#"{"kind":"dev","login":"dev.three"}"#),
-    );
-    assert_eq!(status, 503, "{full}");
-
-    let id = json_string(&first, "session_id");
-    let generation = json_string(&first, "generation");
-    let other = json_string(&second, "session_id");
-    let (status, directory) = http(
-        port,
-        "GET",
-        &format!("/v1/sessions/{id}/directory?generation={generation}"),
-        None,
-    );
-    assert_eq!(status, 200, "{directory}");
-    assert!(directory.contains("unavailable"), "{directory}");
-    let (status, intent) = http(
-        port,
-        "POST",
-        &format!("/v1/sessions/{id}/intent"),
-        Some(&format!(r#"{{"generation":{generation},"channel":1}}"#)),
-    );
-    assert_eq!(status, 200, "{intent}");
-    let (status, other_intent) = http(
-        port,
-        "POST",
-        &format!("/v1/sessions/{other}/intent"),
-        Some(r#"{"generation":1,"channel":2}"#),
-    );
-    assert_eq!(status, 200, "{other_intent}");
-    let (status, stale) = http(
-        port,
-        "POST",
-        &format!("/v1/sessions/{id}/intent"),
-        Some(r#"{"generation":99,"channel":1}"#),
-    );
-    assert_eq!(status, 409, "{stale}");
-
-    assert_eq!(
-        http(
-            port,
-            "DELETE",
-            &format!("/v1/sessions/{other}?generation=1"),
-            None
-        )
-        .0,
-        204
-    );
-    let (status, reopened) = http(
-        port,
-        "POST",
-        "/v1/sessions",
-        Some(r#"{"kind":"dev","login":"dev.three"}"#),
-    );
-    assert_eq!(status, 200, "{reopened}");
+    assert_eq!(status, 503, "{second}");
+    assert_eq!(http(port, "GET", "/ready", None).0, 200);
 
     std::fs::write(&shutdown, b"stop").unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -220,78 +131,12 @@ fn lobby_process_covers_two_sessions_directory_and_restart() {
     let port = free_port();
     let _restarted = spawn_lobby(port, None, &shutdown);
     wait_health(port);
-    let (status, _) = http(
-        port,
-        "GET",
-        &format!("/v1/sessions/{id}/directory?generation={generation}"),
-        None,
-    );
-    assert_eq!(status, 404);
-
-    let empty_port = serve_json(r#"{"channels":[]}"#);
-    let port = free_port();
-    let _empty = spawn_lobby(
-        port,
-        Some(&format!("http://127.0.0.1:{empty_port}")),
-        &dir.join("shutdown-empty"),
-    );
-    wait_health(port);
+    assert_eq!(http(port, "GET", "/ready", None).0, 200);
     let (status, opened) = http(
         port,
         "POST",
         "/v1/sessions",
         Some(r#"{"kind":"dev","login":"dev.one"}"#),
     );
-    assert_eq!(status, 200, "{opened}");
-    let (status, directory) = http(
-        port,
-        "GET",
-        &format!(
-            "/v1/sessions/{}/directory?generation=1",
-            json_string(&opened, "session_id")
-        ),
-        None,
-    );
-    assert_eq!(status, 200, "{directory}");
-    assert!(directory.contains("empty"), "{directory}");
-
-    let full_body = r#"{"channels":[{"id":1,"name":"Channel 1","address":"127.0.0.1:5001","server_name":"channel-1","players":1,"capacity":1,"status":"full"}]}"#;
-    let full_port = serve_json(full_body);
-    let port = free_port();
-    let _full = spawn_lobby(
-        port,
-        Some(&format!("http://127.0.0.1:{full_port}")),
-        &dir.join("shutdown-full"),
-    );
-    wait_health(port);
-    let (status, opened) = http(
-        port,
-        "POST",
-        "/v1/sessions",
-        Some(r#"{"kind":"dev","login":"dev.one"}"#),
-    );
-    assert_eq!(status, 200, "{opened}");
-    let (status, directory) = http(
-        port,
-        "GET",
-        &format!(
-            "/v1/sessions/{}/directory?generation=1",
-            json_string(&opened, "session_id")
-        ),
-        None,
-    );
-    assert_eq!(status, 200, "{directory}");
-    assert!(directory.contains("\"full\""), "{directory}");
-    assert!(directory.contains("\"players\":1"), "{directory}");
-}
-
-fn json_string(body: &str, key: &str) -> String {
-    let needle = format!("\"{key}\":");
-    let rest = body.split(&needle).nth(1).unwrap_or("");
-    let rest = rest.trim_start();
-    if let Some(stripped) = rest.strip_prefix('"') {
-        stripped.split('"').next().unwrap_or("").to_string()
-    } else {
-        rest.split([',', '}']).next().unwrap_or("").to_string()
-    }
+    assert_eq!(status, 503, "{opened}");
 }

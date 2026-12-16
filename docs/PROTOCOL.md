@@ -422,7 +422,7 @@ Peer disappearance without a close frame is detected via the explicit `IDLE_TIME
 | MalformedMessage | reject/close; server stays up; healthy peers unaffected |
 | UnexpectedMessage | reject/close (known message in illegal lifecycle state). A Dev* control message to a server built without its `dev-commands` feature is refused without an answer and does not close the connection (ADR-0085) |
 | ServerShutdown | controlled close code when possible; frontend `Server shutting down` |
-| AlreadyConnected | reject new session; existing Character session stays; frontend `Already connected`. Exception: a same-process reconnect that supersedes the old session sends `Disconnect(AlreadyConnected, "superseded")` to the old connection and lets the new one in (`PHASE_12B_LIFECYCLE.md`). Account occupancy is not a gameplay disconnect code. Hello does not acquire `account_occupancy` |
+| AlreadyConnected | reject new session; existing Character session stays; frontend `Already connected`. Exception: a same-process reconnect that supersedes the old session sends `Disconnect(AlreadyConnected, "superseded")` to the old connection and lets the new one in (`PHASE_12B_LIFECYCLE.md`). Detail `account` is the same code: a second development Hello was refused because `account_occupancy` is already held. The client shows "This account is already logged in." for that detail. No new disconnect discriminant. |
 | ClientRequestedDisconnect | clean close + frontend `Disconnected` (not a failure) |
 | LocalShutdown | local teardown; not a failure; no "connection lost" |
 | InternalNetworkError | log + local teardown + frontend `Connection lost` |

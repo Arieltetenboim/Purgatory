@@ -64,6 +64,24 @@ enum PersistCmd {
             Result<purgatory_persistence::accounts::TokenAdmission, PersistError>,
         >,
     },
+    /// Legacy development Hello takes the account occupancy row.
+    AcquireAccountOccupancy {
+        login: DevLogin,
+        attempt_id: String,
+        credential_id: String,
+        holder: String,
+        dev_login: bool,
+        reply: tokio::sync::oneshot::Sender<
+            Result<purgatory_persistence::AcquireOccupancy, PersistError>,
+        >,
+    },
+    ReleaseAccountOccupancy {
+        login: DevLogin,
+        generation: u64,
+        reply: tokio::sync::oneshot::Sender<
+            Result<purgatory_persistence::ReleaseOccupancy, PersistError>,
+        >,
+    },
     #[cfg(test)]
     AccountsForTest {
         body: AccountsBody,
@@ -808,6 +826,29 @@ fn run_worker(
             } => {
                 let _ = reply.send(service.admit_session_token(&request, now));
             }
+            PersistCmd::AcquireAccountOccupancy {
+                login,
+                attempt_id,
+                credential_id,
+                holder,
+                dev_login,
+                reply,
+            } => {
+                let _ = reply.send(service.acquire_account_occupancy(
+                    &login,
+                    &attempt_id,
+                    &credential_id,
+                    &holder,
+                    dev_login,
+                ));
+            }
+            PersistCmd::ReleaseAccountOccupancy {
+                login,
+                generation,
+                reply,
+            } => {
+                let _ = reply.send(service.release_account_occupancy(&login, generation));
+            }
             #[cfg(test)]
             PersistCmd::AccountsForTest { body, reply } => {
                 let _ = service.with_accounts(|accounts| {
@@ -914,7 +955,11 @@ fn run_worker(
                 let _ = reply.send(service.supersede(&authority));
             }
             PersistCmd::RenewLease { authority, reply } => {
-                let _ = reply.send(service.renew_lease(&authority));
+                let renewed = service.renew_lease(&authority);
+                if renewed.is_ok() {
+                    let _ = service.touch_account_occupancy(&authority.login);
+                }
+                let _ = reply.send(renewed);
             }
             PersistCmd::ReleaseLease { authority, reply } => {
                 #[cfg(test)]
@@ -1059,6 +1104,46 @@ impl PersistenceHandle {
             .send(PersistCmd::AdmitSessionToken {
                 request,
                 now,
+                reply,
+            })
+            .await
+            .map_err(|_| worker_closed())?;
+        rx.await.map_err(|_| worker_closed())?
+    }
+
+    pub async fn acquire_account_occupancy(
+        &self,
+        login: DevLogin,
+        attempt_id: String,
+        credential_id: String,
+        holder: String,
+        dev_login: bool,
+    ) -> Result<purgatory_persistence::AcquireOccupancy, PersistError> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(PersistCmd::AcquireAccountOccupancy {
+                login,
+                attempt_id,
+                credential_id,
+                holder,
+                dev_login,
+                reply,
+            })
+            .await
+            .map_err(|_| worker_closed())?;
+        rx.await.map_err(|_| worker_closed())?
+    }
+
+    pub async fn release_account_occupancy(
+        &self,
+        login: DevLogin,
+        generation: u64,
+    ) -> Result<purgatory_persistence::ReleaseOccupancy, PersistError> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(PersistCmd::ReleaseAccountOccupancy {
+                login,
+                generation,
                 reply,
             })
             .await
