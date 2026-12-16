@@ -10,7 +10,7 @@ The root [`PHASE`](../PHASE) file is the exact gameplay-phase marker. Parallel t
 - **Phase 12 — Character Continuity: formally closed for engineering development**
 - **Phase 13 — Player Experience & Character Systems Foundation: active on DEV; integrated foundation acceptance and character-system design/implementation open** ([entry](PHASE_13_ENTRY.md), [#145](https://github.com/Arieltetenboim/Purgatory/issues/145))
 - **Root `PHASE`: `13`** (13A–13G and F1–F4 integrated via #159; acceptance still open; character systems not yet implemented as this phase's extension)
-- **Version:** `13.1.0` (root [`VERSION`](../VERSION)). `13.0.0` remains the Phase 13 DEV baseline, not Phase 13 completion. PROD `master` remains `12.0.0` until a later owner cut. See [`PHASE_13_PLAYER_EXPERIENCE.md`](PHASE_13_PLAYER_EXPERIENCE.md) and [`VERSIONING.md`](VERSIONING.md).
+- **Version:** `13.1.1` (root [`VERSION`](../VERSION)). `13.0.0` remains the Phase 13 DEV baseline, not Phase 13 completion. PROD `master` remains `12.0.0` until a later owner cut. See [`PHASE_13_PLAYER_EXPERIENCE.md`](PHASE_13_PLAYER_EXPERIENCE.md) and [`VERSIONING.md`](VERSIONING.md).
 - **FORGE M:** M4 implementation merged; #75 remains open for manual two-Monster visual/runtime acceptance evidence before final M4/M5 closeout
 - **Character Lab:** current Hub-launched Template V1 / visual-pack authoring path is integrated
 - **Character presentation:** smooth arm + full-body V1 owner-art path on `DEV`; Animation Lab editor **`0.4.3`** (independent of root `VERSION`)
@@ -197,7 +197,7 @@ Officially opened 2026-12-13 under owner instruction. Build a usable normal-play
 | Existing gameplay stabilization | Reproduce and resolve or explicitly defer #146–#149 and other in-scope acceptance defects | #146–#149/#154 fixed on `phase13/continue-from-dev`; native confirm still open |
 | Character systems (slice IDs pending design) | Attributes, derived values/modifiers, defense/attack formulas, equipment effects, skills/points and minimum authoritative UI/persistence integration | design in progress; implementation pending |
 | Exit | Native verification, character-system behavior proofs, relevant integration checks and owner approval | open |
-| 13.2 world entry (proposed) | Lobby separated from the gameplay channel (ADR-0089). L0–L2 and shared character presentation are the authorized pass. L3–L7 are not started. Human-facing `13.2.0` waits for owner acceptance of the full migration. Design: [`PHASE_13_2_WORLD_ENTRY.md`](PHASE_13_2_WORLD_ENTRY.md). | design accepted; `VERSION` stays `13.1.0` |
+| 13.2 world entry (proposed) | Lobby separated from the gameplay channel (ADR-0089). L0–L2 and shared character presentation are the authorized pass. L3–L7 are not started. Human-facing `13.2.0` waits for owner acceptance of the full migration. Design: [`PHASE_13_2_WORLD_ENTRY.md`](PHASE_13_2_WORLD_ENTRY.md). | design accepted; `VERSION` stays `13.1.1` |
 
 The original 13A–13G and F1–F4 foundation was merged into `DEV` by [#159](https://github.com/Arieltetenboim/Purgatory/pull/159) at `0b9d08f`. [Branch evidence](PHASE_13_PLAYER_EXPERIENCE.md) is historical implementation evidence, not current acceptance. **Owner visual acceptance remains pending**. New slice IDs and implementation order must follow the approved character-system design; no automatic 13H or phase promotion. The historical master execution plan used Phase 13 for a scalability harness; that numbering is superseded.
 
