@@ -25,6 +25,7 @@ Scoped workflows: [`.cursor/skills/`](.cursor/skills/) (`purgatory-implement`, `
 - `docs/CONTENT_PIPELINE.md` — content authoring boundary
 - `docs/MMO_OVERHAUL_PROGRESS.md` — MMO overhaul status and open questions; plan in `docs/PURGATORY_MMO_OVERHAUL_PLAN.md`, review in `docs/PURGATORY_REVIEW_2026-12-11.md`
 - `docs/PERSISTENCE_AND_AUTHORING_CONTRACT.md` — saving rules for authored content and durable gameplay state
+- `docs/MULTIPLAYER_ENGINEERING_STANDARDS.md` — multiplayer ownership, failure, and verification expectations from Phase 12 and Phase 13
 - `docs/DIAGNOSTICS_ARCHITECTURE.md` — client debug/diagnostics split (D-track)
 - root `PHASE` — current phase marker
 - root `VERSION` / `docs/VERSIONING.md` — human-facing version and DEV/PROD branch policy

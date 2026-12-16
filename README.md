@@ -193,6 +193,7 @@ Select a local quality gate by topic. For example, run `./scripts/check.ps1 char
 | [`docs/PROJECT_ENGINEERING_NOTES.md`](docs/PROJECT_ENGINEERING_NOTES.md) | Engineering context, manual observations, rejected hypotheses, tool constraints and deferred polish |
 | [`docs/QUALITY.md`](docs/QUALITY.md) | Repository quality, ownership and refactoring policy |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | System architecture |
+| [`docs/MULTIPLAYER_ENGINEERING_STANDARDS.md`](docs/MULTIPLAYER_ENGINEERING_STANDARDS.md) | Multiplayer ownership, failure, and verification expectations |
 | [`docs/DECISIONS.md`](docs/DECISIONS.md) | Architecture Decision Records (ADRs) and frozen decisions |
 | [`docs/PROTOCOL.md`](docs/PROTOCOL.md) | Network protocol contract |
 | [`docs/TEST_GATES.md`](docs/TEST_GATES.md) | Validation and test gates |
