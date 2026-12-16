@@ -172,7 +172,7 @@ enum PersistCmd {
         authority: purgatory_persistence::LeaseAuthority,
         account_generation: Option<u64>,
         account_holder: Option<String>,
-        reply: tokio::sync::oneshot::Sender<Result<(), PersistError>>,
+        reply: tokio::sync::oneshot::Sender<Result<AccountRenewal, PersistError>>,
     },
     ReleaseLease {
         authority: purgatory_persistence::LeaseAuthority,
@@ -581,8 +581,41 @@ pub enum ScriptedLinkCall {
         >,
     },
     Renew {
-        reply: tokio::sync::oneshot::Sender<Result<(), PersistError>>,
+        reply: tokio::sync::oneshot::Sender<Result<AccountRenewal, PersistError>>,
     },
+}
+
+/// How a character-lease renewal left the account occupancy that shares it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AccountRenewal {
+    /// Lease renewed and occupancy matches, or this renewal had no account fence.
+    Continued,
+    /// Lease renewed. The occupancy write failed and may be retried.
+    OccupancyStorage,
+    /// Generation, holder, expiry, or credential no longer belongs to this connection.
+    AccountLost,
+}
+
+/// Consecutive storage failures tolerated before gameplay stops.
+pub(crate) const ACCOUNT_STORAGE_RENEW_LIMIT: u32 = 3;
+
+/// `true` while the connection may keep playing. A single storage failure does
+/// not stop it. A fenced refusal does. The streak resets after a clean renewal.
+pub(crate) fn renewal_keeps_gameplay(
+    outcome: &Result<AccountRenewal, PersistError>,
+    streak: &mut u32,
+) -> bool {
+    match outcome {
+        Ok(AccountRenewal::Continued) => {
+            *streak = 0;
+            true
+        }
+        Ok(AccountRenewal::OccupancyStorage) => {
+            *streak = streak.saturating_add(1);
+            *streak < ACCOUNT_STORAGE_RENEW_LIMIT
+        }
+        Ok(AccountRenewal::AccountLost) | Err(_) => false,
+    }
 }
 
 #[cfg(test)]
@@ -984,12 +1017,41 @@ fn run_worker(
                 reply,
             } => {
                 let renewed = service.renew_lease(&authority);
-                if renewed.is_ok()
-                    && let (Some(generation), Some(holder)) = (account_generation, account_holder)
-                {
-                    let _ = service.touch_account_occupancy(&authority.login, generation, &holder);
-                }
-                let _ = reply.send(renewed);
+                let outcome = match renewed {
+                    Err(err) => Err(err),
+                    Ok(()) => {
+                        let account = match (account_generation, account_holder.as_deref()) {
+                            (Some(generation), Some(holder)) => {
+                                match service.touch_account_occupancy(
+                                    &authority.login,
+                                    generation,
+                                    holder,
+                                ) {
+                                    Ok(purgatory_persistence::RenewOccupancy::Renewed) => {
+                                        AccountRenewal::Continued
+                                    }
+                                    Ok(reason) => {
+                                        eprintln!(
+                                            "PURGATORY account occupancy renewal refused login={} generation={generation} reason={reason:?}",
+                                            authority.login.as_str()
+                                        );
+                                        AccountRenewal::AccountLost
+                                    }
+                                    Err(err) => {
+                                        eprintln!(
+                                            "PURGATORY account occupancy renewal storage failure login={} generation={generation}: {err}",
+                                            authority.login.as_str()
+                                        );
+                                        AccountRenewal::OccupancyStorage
+                                    }
+                                }
+                            }
+                            _ => AccountRenewal::Continued,
+                        };
+                        Ok(account)
+                    }
+                };
+                let _ = reply.send(outcome);
             }
             PersistCmd::ReleaseLease { authority, reply } => {
                 #[cfg(test)]
@@ -1742,7 +1804,10 @@ impl PersistenceHandle {
         &self,
         authority: purgatory_persistence::LeaseAuthority,
     ) -> Result<(), PersistError> {
-        self.renew_lease_fenced(authority, None, None).await
+        match self.renew_lease_fenced(authority, None, None).await? {
+            AccountRenewal::Continued | AccountRenewal::OccupancyStorage => Ok(()),
+            AccountRenewal::AccountLost => Err(PersistError::LeaseLost),
+        }
     }
 
     pub async fn renew_lease_fenced(
@@ -1750,7 +1815,7 @@ impl PersistenceHandle {
         authority: purgatory_persistence::LeaseAuthority,
         account_generation: Option<u64>,
         account_holder: Option<String>,
-    ) -> Result<(), PersistError> {
+    ) -> Result<AccountRenewal, PersistError> {
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.tx
             .send(PersistCmd::RenewLease {
@@ -2960,5 +3025,37 @@ mod frontend_worker_tests {
             }
             other => panic!("expected drained shutdown, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn occupancy_storage_failure_is_bounded_and_a_fence_stops_immediately() {
+        let mut streak = 0;
+        assert!(super::renewal_keeps_gameplay(
+            &Ok(super::AccountRenewal::OccupancyStorage),
+            &mut streak
+        ));
+        assert!(super::renewal_keeps_gameplay(
+            &Ok(super::AccountRenewal::OccupancyStorage),
+            &mut streak
+        ));
+        assert!(!super::renewal_keeps_gameplay(
+            &Ok(super::AccountRenewal::OccupancyStorage),
+            &mut streak
+        ));
+        assert_eq!(streak, super::ACCOUNT_STORAGE_RENEW_LIMIT);
+        streak = 2;
+        assert!(super::renewal_keeps_gameplay(
+            &Ok(super::AccountRenewal::Continued),
+            &mut streak
+        ));
+        assert_eq!(streak, 0);
+        assert!(!super::renewal_keeps_gameplay(
+            &Ok(super::AccountRenewal::AccountLost),
+            &mut streak
+        ));
+        assert!(!super::renewal_keeps_gameplay(
+            &Err(PersistError::storage("temporary")),
+            &mut streak
+        ));
     }
 }

@@ -960,17 +960,22 @@ fn spawn_lease_renewal(
 ) -> tokio::sync::watch::Sender<bool> {
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let extend = gameplay.clone();
+    let occupancy_storage_failures = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
     tokio::spawn(async move {
         let stop = super::lease_clock::supervise_renewal(
             move || {
                 let worker = worker.clone();
                 let authority = authority.clone();
                 let holder = account_holder.clone();
+                let streak = occupancy_storage_failures.clone();
                 async move {
-                    worker
+                    let outcome = worker
                         .renew_lease_fenced(authority, account_generation, holder)
-                        .await
-                        .map_err(|_| ())
+                        .await;
+                    let mut current = streak.load(std::sync::atomic::Ordering::Relaxed);
+                    let keep = super::persist::renewal_keeps_gameplay(&outcome, &mut current);
+                    streak.store(current, std::sync::atomic::Ordering::Relaxed);
+                    if keep { Ok(()) } else { Err(()) }
                 }
             },
             deadline,

@@ -706,7 +706,7 @@ mod tests {
                 Renew::Renewed | Renew::Lost => match calls.recv_link().await {
                     ScriptedLinkCall::Renew { reply } => {
                         let answer = if matches!(renew, Renew::Renewed) {
-                            Ok(())
+                            Ok(crate::network::persist::AccountRenewal::Continued)
                         } else {
                             Err(purgatory_persistence::PersistError::LeaseLost)
                         };
