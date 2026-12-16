@@ -2073,6 +2073,15 @@ mod tests {
                     "another network is not locked: {body}"
                 );
                 h.advance(CLIENT_LOCK.lock_secs);
+                let (status, denied) = h.login("alice", PASSWORD).await;
+                assert_eq!(
+                    (status, denied["error"].as_str()),
+                    (StatusCode::CONFLICT, Some("account_already_logged_in")),
+                    "{denied}"
+                );
+                let old = serde_json::json!({"refresh_token": body["refresh_token"]}).to_string();
+                let (status, _) = h.call("POST", "/v1/logout", &old).await;
+                assert_eq!(status, StatusCode::NO_CONTENT);
                 let (status, login) = h.login("alice", PASSWORD).await;
                 assert_eq!(status, StatusCode::OK, "{login}");
                 let token = login["session_token"].as_str().unwrap().to_string();
