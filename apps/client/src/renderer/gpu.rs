@@ -528,118 +528,114 @@ fn slice_exceeds_batch(mesh: &MeshSplice) -> bool {
         || mesh.vertices.len() > usize::from(u16::MAX)
 }
 
-struct BatchWriter {
-    vertices: Vec<Vertex>,
-    indices: Vec<u16>,
-    runs: Vec<DrawRun>,
+/// One batch written directly into the frame buffers. Indices stay local
+/// `u16`s; `base_vertex` addresses this batch inside the shared vertex buffer.
+struct OpenBatch {
+    index_base: u32,
     cursor: u32,
     mesh_vertices: usize,
     mesh_indices: usize,
     quads: usize,
+    base_vertex: i32,
 }
 
-impl BatchWriter {
-    fn new() -> Self {
+impl OpenBatch {
+    fn fresh(vertex_base: usize, index_base: u32) -> Self {
         Self {
-            vertices: Vec::new(),
-            indices: Vec::new(),
-            runs: Vec::new(),
+            index_base,
             cursor: 0,
             mesh_vertices: 0,
             mesh_indices: 0,
             quads: 0,
+            base_vertex: i32::try_from(vertex_base).unwrap_or(i32::MAX),
         }
     }
 
     fn is_empty(&self) -> bool {
-        self.vertices.is_empty()
+        self.mesh_vertices == 0 && self.quads == 0
     }
 
     fn fits_quad(&self) -> bool {
         self.quads < MAX_QUADS
-            && self.vertices.len() + 4 <= usize::from(u16::MAX)
+            && self.mesh_vertices + 4 <= usize::from(u16::MAX)
             && self.mesh_vertices + 4 <= MAX_MESH_VERTICES
     }
 
     fn fits_mesh(&self, mesh: &MeshSplice) -> bool {
         let verts = mesh.vertices.len();
         let indices = mesh.indices.len();
-        self.vertices.len() + verts <= usize::from(u16::MAX)
+        self.mesh_vertices + verts <= usize::from(u16::MAX)
             && self.mesh_vertices + verts <= MAX_MESH_VERTICES
             && self.mesh_indices + indices <= MAX_MESH_INDICES
     }
+}
 
-    fn push_quad(&mut self, quad: &DrawQuad) {
-        let base = self.vertices.len();
-        self.vertices.extend_from_slice(&quad_vertices(*quad));
-        push_quad_indices(&mut self.indices, base);
-        push_run(
-            &mut self.runs,
-            quad.sprite_texture_id(),
-            &mut self.cursor,
-            6,
-        );
-        self.mesh_vertices += 4;
-        self.quads += 1;
+fn push_frame_run(
+    runs: &mut Vec<DrawRun>,
+    batch: &OpenBatch,
+    texture: Option<SpriteTextureId>,
+    count: u32,
+) {
+    if count == 0 {
+        return;
     }
-
-    fn push_mesh(&mut self, mesh: &MeshSplice) {
-        let base = self.vertices.len();
-        let base_u16 = u16::try_from(base).unwrap_or(u16::MAX);
-        for vertex in &mesh.vertices {
-            self.vertices.push(Vertex {
-                position: vertex.position,
-                color: vertex.color,
-                uv: vertex.uv,
-                textured: 1.0,
-            });
-        }
-        for index in &mesh.indices {
-            let local = base_u16.saturating_add(*index);
-            self.indices.push(local);
-        }
-        push_run(
-            &mut self.runs,
-            Some(mesh.texture),
-            &mut self.cursor,
-            mesh.indices.len() as u32,
-        );
-        self.mesh_vertices += mesh.vertices.len();
-        self.mesh_indices += mesh.indices.len();
+    let first_index = batch.index_base.saturating_add(batch.cursor);
+    if let Some(prev) = runs.last_mut()
+        && prev.texture == texture
+        && prev.base_vertex == batch.base_vertex
+        && prev.first_index.saturating_add(prev.index_count) == first_index
+    {
+        prev.index_count = prev.index_count.saturating_add(count);
+    } else {
+        runs.push(DrawRun {
+            texture,
+            first_index,
+            index_count: count,
+            base_vertex: batch.base_vertex,
+        });
     }
 }
 
-fn finish_batches(batches: Vec<BatchWriter>) -> (Vec<Vertex>, Vec<u16>, Vec<DrawRun>) {
-    let mut vertices = Vec::new();
-    let mut indices = Vec::new();
-    let mut runs: Vec<DrawRun> = Vec::new();
-    for batch in batches {
-        let base_vertex = i32::try_from(vertices.len()).unwrap_or(i32::MAX);
-        let index_base = u32::try_from(indices.len()).unwrap_or(u32::MAX);
-        vertices.extend(batch.vertices);
-        indices.extend(batch.indices);
-        for run in batch.runs {
-            let first_index = index_base.saturating_add(run.first_index);
-            let merged = runs.last_mut().is_some_and(|prev| {
-                prev.texture == run.texture
-                    && prev.base_vertex == base_vertex
-                    && prev.first_index.saturating_add(prev.index_count) == first_index
-            });
-            if merged {
-                if let Some(prev) = runs.last_mut() {
-                    prev.index_count = prev.index_count.saturating_add(run.index_count);
-                }
-            } else {
-                runs.push(DrawRun {
-                    texture: run.texture,
-                    first_index,
-                    index_count: run.index_count,
-                    base_vertex,
-                });
-            }
-        }
+fn write_quad(
+    vertices: &mut Vec<Vertex>,
+    indices: &mut Vec<u16>,
+    runs: &mut Vec<DrawRun>,
+    batch: &mut OpenBatch,
+    quad: &DrawQuad,
+) {
+    let local = batch.mesh_vertices;
+    vertices.extend_from_slice(&quad_vertices(*quad));
+    push_quad_indices(indices, local);
+    push_frame_run(runs, batch, quad.sprite_texture_id(), 6);
+    batch.cursor = batch.cursor.saturating_add(6);
+    batch.mesh_vertices += 4;
+    batch.quads += 1;
+}
+
+fn write_mesh(
+    vertices: &mut Vec<Vertex>,
+    indices: &mut Vec<u16>,
+    runs: &mut Vec<DrawRun>,
+    batch: &mut OpenBatch,
+    mesh: &MeshSplice,
+) {
+    let local = u16::try_from(batch.mesh_vertices).unwrap_or(u16::MAX);
+    for vertex in &mesh.vertices {
+        vertices.push(Vertex {
+            position: vertex.position,
+            color: vertex.color,
+            uv: vertex.uv,
+            textured: 1.0,
+        });
     }
-    (vertices, indices, runs)
+    let index_count = mesh.indices.len() as u32;
+    for index in &mesh.indices {
+        indices.push(local.saturating_add(*index));
+    }
+    push_frame_run(runs, batch, Some(mesh.texture), index_count);
+    batch.cursor = batch.cursor.saturating_add(index_count);
+    batch.mesh_vertices += mesh.vertices.len();
+    batch.mesh_indices += mesh.indices.len();
 }
 
 /// Admit character groups in order.
@@ -700,39 +696,65 @@ fn pack_groups(quads: &[DrawQuad], groups: &[&[MeshSplice]]) -> PackedWorld {
             batches: u32::from(quad_count > 0),
         };
     }
-    admitted.sort_by_key(|mesh| mesh.before_quad);
-    let mut batches: Vec<BatchWriter> = Vec::new();
-    let mut batch = BatchWriter::new();
+    if admitted
+        .windows(2)
+        .any(|pair| pair[0].before_quad > pair[1].before_quad)
+    {
+        admitted.sort_by_key(|mesh| mesh.before_quad);
+    }
+    let quad_vertices_n = quad_count.saturating_mul(4);
+    let mut vertices = Vec::with_capacity(frame_vertices.saturating_add(quad_vertices_n));
+    let mut indices =
+        Vec::with_capacity(frame_indices.saturating_add(quad_count.saturating_mul(6)));
+    let mut runs = Vec::new();
+    let mut batch = OpenBatch::fresh(0, 0);
+    let mut batch_count = 0u32;
     let mut quad_cursor = 0usize;
-    let seal = |batch: &mut BatchWriter, batches: &mut Vec<BatchWriter>| {
+    let seal = |batch: &mut OpenBatch,
+                vertices: &Vec<Vertex>,
+                indices: &Vec<u16>,
+                batch_count: &mut u32| {
         if !batch.is_empty() {
-            batches.push(std::mem::replace(batch, BatchWriter::new()));
+            *batch_count = batch_count.saturating_add(1);
+            *batch = OpenBatch::fresh(vertices.len(), indices.len() as u32);
         }
     };
     for mesh in &admitted {
         let before = mesh.before_quad.min(quad_count);
         while quad_cursor < before {
             if !batch.fits_quad() {
-                seal(&mut batch, &mut batches);
+                seal(&mut batch, &vertices, &indices, &mut batch_count);
             }
-            batch.push_quad(&quads[quad_cursor]);
+            write_quad(
+                &mut vertices,
+                &mut indices,
+                &mut runs,
+                &mut batch,
+                &quads[quad_cursor],
+            );
             quad_cursor += 1;
         }
         if !batch.fits_mesh(mesh) {
-            seal(&mut batch, &mut batches);
+            seal(&mut batch, &vertices, &indices, &mut batch_count);
         }
-        batch.push_mesh(mesh);
+        write_mesh(&mut vertices, &mut indices, &mut runs, &mut batch, mesh);
     }
     while quad_cursor < quad_count {
         if !batch.fits_quad() {
-            seal(&mut batch, &mut batches);
+            seal(&mut batch, &vertices, &indices, &mut batch_count);
         }
-        batch.push_quad(&quads[quad_cursor]);
+        write_quad(
+            &mut vertices,
+            &mut indices,
+            &mut runs,
+            &mut batch,
+            &quads[quad_cursor],
+        );
         quad_cursor += 1;
     }
-    seal(&mut batch, &mut batches);
-    let batch_count = batches.len() as u32;
-    let (vertices, indices, runs) = finish_batches(batches);
+    if !batch.is_empty() {
+        batch_count = batch_count.saturating_add(1);
+    }
     PackedWorld {
         vertices,
         indices,
@@ -787,30 +809,6 @@ pub(crate) fn pack_world_stats(quads: &[DrawQuad], mesh: Option<&MeshSplice>) ->
 fn push_quad_indices(indices: &mut Vec<u16>, base: usize) {
     let base = base as u16;
     indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
-}
-
-fn push_run(
-    runs: &mut Vec<DrawRun>,
-    texture: Option<SpriteTextureId>,
-    cursor: &mut u32,
-    count: u32,
-) {
-    if count == 0 {
-        return;
-    }
-    if let Some(run) = runs.last_mut()
-        && run.texture == texture
-    {
-        run.index_count += count;
-    } else {
-        runs.push(DrawRun {
-            texture,
-            first_index: *cursor,
-            index_count: count,
-            base_vertex: 0,
-        });
-    }
-    *cursor += count;
 }
 
 #[repr(C)]
