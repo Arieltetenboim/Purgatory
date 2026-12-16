@@ -143,6 +143,7 @@ enum PersistCmd {
     Admit {
         login: DevLogin,
         character_id: purgatory_common::CharacterId,
+        occupancy: Option<purgatory_persistence::OccupancyBind>,
         reply: tokio::sync::oneshot::Sender<
             Result<purgatory_persistence::SessionAdmission, PersistError>,
         >,
@@ -152,12 +153,14 @@ enum PersistCmd {
         character_id: purgatory_common::CharacterId,
         generation: u64,
         channel: i64,
+        occupancy: Option<purgatory_persistence::OccupancyBind>,
         reply: tokio::sync::oneshot::Sender<
             Result<purgatory_persistence::TransferAdmission, PersistError>,
         >,
     },
     Supersede {
         authority: purgatory_persistence::LeaseAuthority,
+        occupancy: Option<purgatory_persistence::OccupancyBind>,
         reply: tokio::sync::oneshot::Sender<
             Result<
                 (
@@ -984,6 +987,7 @@ fn run_worker(
             PersistCmd::Admit {
                 login,
                 character_id,
+                occupancy,
                 reply,
             } => {
                 #[cfg(test)]
@@ -991,10 +995,10 @@ fn run_worker(
                 #[cfg(test)]
                 let result = match scripted {
                     Some(admission) => Ok(admission),
-                    None => service.admit(&login, character_id),
+                    None => service.admit_bound(&login, character_id, occupancy.as_ref()),
                 };
                 #[cfg(not(test))]
-                let result = service.admit(&login, character_id);
+                let result = service.admit_bound(&login, character_id, occupancy.as_ref());
                 let _ = reply.send(result);
             }
             PersistCmd::AdmitTransfer {
@@ -1002,13 +1006,23 @@ fn run_worker(
                 character_id,
                 generation,
                 channel,
+                occupancy,
                 reply,
             } => {
-                let _ =
-                    reply.send(service.admit_transfer(&login, character_id, generation, channel));
+                let _ = reply.send(service.admit_transfer_bound(
+                    &login,
+                    character_id,
+                    generation,
+                    channel,
+                    occupancy.as_ref(),
+                ));
             }
-            PersistCmd::Supersede { authority, reply } => {
-                let _ = reply.send(service.supersede(&authority));
+            PersistCmd::Supersede {
+                authority,
+                occupancy,
+                reply,
+            } => {
+                let _ = reply.send(service.supersede_bound(&authority, occupancy.as_ref()));
             }
             PersistCmd::RenewLease {
                 authority,
@@ -1624,16 +1638,18 @@ impl PersistenceHandle {
             .store(max.max(1), Ordering::SeqCst);
     }
 
-    pub async fn admit(
+    pub async fn admit_bound(
         &self,
         login: DevLogin,
         character_id: purgatory_common::CharacterId,
+        occupancy: Option<purgatory_persistence::OccupancyBind>,
     ) -> Result<purgatory_persistence::SessionAdmission, PersistError> {
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.tx
             .send(PersistCmd::Admit {
                 login,
                 character_id,
+                occupancy,
                 reply,
             })
             .await
@@ -1760,9 +1776,10 @@ impl PersistenceHandle {
         hold
     }
 
-    pub async fn supersede(
+    pub async fn supersede_bound(
         &self,
         authority: purgatory_persistence::LeaseAuthority,
+        occupancy: Option<purgatory_persistence::OccupancyBind>,
     ) -> Result<
         (
             purgatory_persistence::LeaseAuthority,
@@ -1772,19 +1789,24 @@ impl PersistenceHandle {
     > {
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.tx
-            .send(PersistCmd::Supersede { authority, reply })
+            .send(PersistCmd::Supersede {
+                authority,
+                occupancy,
+                reply,
+            })
             .await
             .map_err(|_| worker_closed())?;
         rx.await.map_err(|_| worker_closed())?
     }
 
     /// Take over a lease the World Director moved to this channel (ADR-0083).
-    pub async fn admit_transfer(
+    pub async fn admit_transfer_bound(
         &self,
         login: DevLogin,
         character_id: purgatory_common::CharacterId,
         generation: u64,
         channel: i64,
+        occupancy: Option<purgatory_persistence::OccupancyBind>,
     ) -> Result<purgatory_persistence::TransferAdmission, PersistError> {
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.tx
@@ -1793,6 +1815,7 @@ impl PersistenceHandle {
                 character_id,
                 generation,
                 channel,
+                occupancy,
                 reply,
             })
             .await

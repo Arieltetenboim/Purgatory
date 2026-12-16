@@ -442,8 +442,19 @@ impl PersistenceService {
         login: &DevLogin,
         character_id: CharacterId,
     ) -> Result<SessionAdmission, PersistError> {
+        self.admit_bound(login, character_id, None)
+    }
+
+    /// Admit gameplay and store the World Session that authorized it.
+    /// `None` records no binding, so later orphan recovery cannot release the account.
+    pub fn admit_bound(
+        &mut self,
+        login: &DevLogin,
+        character_id: CharacterId,
+        bind: Option<&crate::OccupancyBind>,
+    ) -> Result<SessionAdmission, PersistError> {
         match &mut self.backend {
-            Backend::Postgres(store) => Ok(match store.admit(login, character_id)? {
+            Backend::Postgres(store) => Ok(match store.admit_bound(login, character_id, bind)? {
                 Admission::Granted { authority, restore } => SessionAdmission::Granted {
                     authority: Some(authority),
                     restore,
@@ -466,8 +477,16 @@ impl PersistenceService {
         &mut self,
         authority: &LeaseAuthority,
     ) -> Result<(LeaseAuthority, OwnedRestore), PersistError> {
+        self.supersede_bound(authority, None)
+    }
+
+    pub fn supersede_bound(
+        &mut self,
+        authority: &LeaseAuthority,
+        bind: Option<&crate::OccupancyBind>,
+    ) -> Result<(LeaseAuthority, OwnedRestore), PersistError> {
         match &mut self.backend {
-            Backend::Postgres(store) => store.supersede(authority),
+            Backend::Postgres(store) => store.supersede_bound(authority, bind),
             Backend::Fixture(_) => Err(fixture_has_no_durable_store("character leases")),
         }
     }
@@ -488,9 +507,20 @@ impl PersistenceService {
         generation: u64,
         channel: i64,
     ) -> Result<TransferAdmission, PersistError> {
+        self.admit_transfer_bound(login, character_id, generation, channel, None)
+    }
+
+    pub fn admit_transfer_bound(
+        &mut self,
+        login: &DevLogin,
+        character_id: CharacterId,
+        generation: u64,
+        channel: i64,
+        bind: Option<&crate::OccupancyBind>,
+    ) -> Result<TransferAdmission, PersistError> {
         match &mut self.backend {
             Backend::Postgres(store) => {
-                store.admit_transfer(login, character_id, generation, channel)
+                store.admit_transfer_bound(login, character_id, generation, channel, bind)
             }
             Backend::Fixture(_) => Err(fixture_has_no_durable_store("character leases")),
         }
@@ -637,6 +667,28 @@ impl PersistenceService {
     pub fn set_lease_barrier(&mut self, barrier: LeaseBarrier) {
         if let Backend::Postgres(store) = &mut self.backend {
             store.set_lease_barrier(barrier);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn set_recovery_barrier(&mut self, barrier: LeaseBarrier) {
+        if let Backend::Postgres(store) = &mut self.backend {
+            store.set_recovery_barrier(barrier);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn fail_next_recovery_commit(&mut self) {
+        if let Backend::Postgres(store) = &mut self.backend {
+            store.fail_next_recovery_commit();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn backend_pid(&mut self) -> Result<i32, PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => store.backend_pid(),
+            Backend::Fixture(_) => Err(fixture_has_no_durable_store("backend pid")),
         }
     }
 

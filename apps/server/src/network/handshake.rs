@@ -713,6 +713,7 @@ async fn activate_owned_character(
     channel_live: &std::sync::atomic::AtomicBool,
     sessions: &Arc<std::sync::Mutex<super::session::SessionTable>>,
     arrival: Option<(u64, i64)>,
+    occupancy: Option<purgatory_persistence::OccupancyBind>,
 ) -> Result<
     (
         ReplicationDrain,
@@ -742,7 +743,13 @@ async fn activate_owned_character(
         Some((generation, channel)) => {
             use purgatory_persistence::{TransferAdmission, TransferRefusal};
             match worker
-                .admit_transfer(login.clone(), character_id, generation, channel)
+                .admit_transfer_bound(
+                    login.clone(),
+                    character_id,
+                    generation,
+                    channel,
+                    occupancy.clone(),
+                )
                 .await
                 .map_err(|_| R::StorageFailure)?
             {
@@ -763,7 +770,7 @@ async fn activate_owned_character(
             }
         }
         None => worker
-            .admit(login.clone(), character_id)
+            .admit_bound(login.clone(), character_id, occupancy.clone())
             .await
             .map_err(|_| R::StorageFailure)?,
     };
@@ -824,7 +831,7 @@ async fn activate_owned_character(
                 return Err(R::Occupied);
             }
             let supersede_sent = tokio::time::Instant::now();
-            match worker.supersede(old).await {
+            match worker.supersede_bound(old, occupancy.clone()).await {
                 Ok((authority, owned)) => {
                     let deadline = super::lease_clock::LocalLeaseDeadline::from_request(
                         supersede_sent,
@@ -1308,6 +1315,15 @@ async fn serve_connection(live: LiveSession) {
                                         &channel_live,
                                         lease.table(),
                                         ticket,
+                                        match (account_generation, account_holder.clone()) {
+                                            (Some(generation), Some(holder)) => {
+                                                Some(purgatory_persistence::OccupancyBind {
+                                                    generation,
+                                                    holder,
+                                                })
+                                            }
+                                            _ => None,
+                                        },
                                     )
                                     .await
                                     {
@@ -2727,6 +2743,7 @@ mod admission_race {
             &channel_live,
             &sessions,
             None,
+            None,
         ));
         let mut outcome = None;
         for _ in 0..100 {
@@ -2836,6 +2853,7 @@ mod admission_race {
             0,
             &channel_live,
             &sessions,
+            None,
             None,
         ));
         let mut outcome = None;
@@ -3109,6 +3127,7 @@ mod admission_race {
             &channel_live,
             &sessions,
             None,
+            None,
         ));
 
         // Poll until the owner has frozen the old session and the task has
@@ -3237,6 +3256,7 @@ mod admission_race {
             0,
             &channel_live,
             sessions,
+            None,
             None,
         ));
         let (life_rx, input_rx) = queues;

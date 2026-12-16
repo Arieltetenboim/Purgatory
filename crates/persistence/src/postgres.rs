@@ -50,6 +50,10 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (9, include_str!("../migrations/0009_account_occupancy.sql")),
     (10, include_str!("../migrations/0010_account_liveness.sql")),
     (11, include_str!("../migrations/0011_credential_kind.sql")),
+    (
+        12,
+        include_str!("../migrations/0012_gameplay_authority.sql"),
+    ),
 ];
 const IMPORT_LOCK_KEY: i64 = 0x120A_0001;
 /// Reserved readiness login. It is not inserted into `dev_users` and it is not
@@ -248,6 +252,10 @@ pub(crate) struct PostgresStore {
     lease_barrier: Option<LeaseBarrier>,
     /// Disposable-schema test hook: next character snapshot write fails closed.
     fail_next_snapshot_save: bool,
+    #[cfg(test)]
+    fail_recovery_commit: bool,
+    #[cfg(test)]
+    recovery_barrier: Option<LeaseBarrier>,
     /// Disposable-schema test hook: next cooldown replace fails closed.
     fail_next_cooldown_replace: bool,
 }
@@ -827,6 +835,48 @@ impl PostgresStore {
         Ok(())
     }
 
+    fn take_recovery_pause(&mut self) -> Option<LeaseBarrier> {
+        #[cfg(test)]
+        {
+            self.recovery_barrier.take()
+        }
+        #[cfg(not(test))]
+        {
+            None
+        }
+    }
+
+    fn take_recovery_failure(&mut self) -> bool {
+        #[cfg(test)]
+        {
+            let failed = self.fail_recovery_commit;
+            self.fail_recovery_commit = false;
+            failed
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_recovery_commit(&mut self) {
+        self.fail_recovery_commit = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_recovery_barrier(&mut self, barrier: LeaseBarrier) {
+        self.recovery_barrier = Some(barrier);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn backend_pid(&mut self) -> Result<i32, PersistError> {
+        self.client
+            .query_one("SELECT pg_backend_pid()", &[])
+            .map(|row| row.get(0))
+            .map_err(map_sql)
+    }
+
     fn take_barrier(&mut self) -> Option<LeaseBarrier> {
         #[cfg(test)]
         {
@@ -851,10 +901,11 @@ impl PostgresStore {
         self.crash_recovery_token = token.into();
     }
 
-    pub(crate) fn admit(
+    pub(crate) fn admit_bound(
         &mut self,
         login: &DevLogin,
         character_id: CharacterId,
+        bind: Option<&crate::OccupancyBind>,
     ) -> Result<Admission, PersistError> {
         let process_id = self.process_id.clone();
         for _ in 0..2 {
@@ -869,6 +920,9 @@ impl PostgresStore {
                 &mut barrier,
             ) {
                 Ok(admission) => {
+                    if matches!(admission, Admission::Granted { .. }) {
+                        crate::occupancy::write_gameplay_binding(&mut tx, login, bind)?;
+                    }
                     tx.commit().map_err(|err| ambiguous_commit(map_sql(err)))?;
                     return Ok(admission);
                 }
@@ -887,9 +941,10 @@ impl PostgresStore {
         ))
     }
 
-    pub(crate) fn supersede(
+    pub(crate) fn supersede_bound(
         &mut self,
         authority: &LeaseAuthority,
+        bind: Option<&crate::OccupancyBind>,
     ) -> Result<(LeaseAuthority, OwnedRestore), PersistError> {
         let process_id = self.process_id.clone();
         let mut barrier = self.take_barrier();
@@ -902,6 +957,7 @@ impl PostgresStore {
             &mut barrier,
         ) {
             Ok(next) => {
+                crate::occupancy::write_gameplay_binding(&mut tx, &authority.login, bind)?;
                 tx.commit().map_err(map_sql)?;
                 Ok(next)
             }
@@ -1043,12 +1099,13 @@ impl PostgresStore {
     }
 
     /// Target channel admission of a moved lease (ADR-0083).
-    pub(crate) fn admit_transfer(
+    pub(crate) fn admit_transfer_bound(
         &mut self,
         login: &DevLogin,
         character_id: CharacterId,
         generation: u64,
         channel: i64,
+        bind: Option<&crate::OccupancyBind>,
     ) -> Result<lifecycle::TransferAdmission, PersistError> {
         self.ensure_connection()?;
         let mut barrier = self.take_barrier();
@@ -1063,6 +1120,7 @@ impl PostgresStore {
             &mut barrier,
         ) {
             Ok(admission @ lifecycle::TransferAdmission::Granted { .. }) => {
+                crate::occupancy::write_gameplay_binding(&mut tx, login, bind)?;
                 tx.commit().map_err(|err| ambiguous_commit(map_sql(err)))?;
                 Ok(admission)
             }
@@ -1120,9 +1178,12 @@ impl PostgresStore {
     ) -> Result<ChannelClaim, PersistError> {
         let mut barrier = self.take_barrier();
         let process_id = self.process_id.clone();
+        let recovery_pause = self.take_recovery_pause();
+        let recovery_fail = self.take_recovery_failure();
         let mut tx = self.client.transaction().map_err(map_sql)?;
         match lifecycle::claim_channel(&mut tx, channel_id, retire_limit, &mut barrier) {
             Ok(claim) => {
+                let mut released = 0u64;
                 let settled = if matches!(claim, ChannelClaim::Claimed { .. }) {
                     // ADR-0087: channel generation expiry is proven by claim;
                     // per-character generation CAS fences writers. Settle only
@@ -1132,21 +1193,28 @@ impl PostgresStore {
                         channel_id,
                         &process_id,
                     )?;
-                    let released = crate::occupancy::release_abandoned_channel_accounts(
-                        &mut tx,
-                        channel_id,
-                        &process_id,
-                    )?;
-                    if released > 0 {
-                        eprintln!(
-                            "PURGATORY account occupancy released abandoned={released} channel={channel_id}"
-                        );
+                    released =
+                        crate::occupancy::release_bound_abandoned_occupancy(&mut tx, channel_id)?;
+                    if let Some(barrier) = recovery_pause {
+                        let _ = barrier.entered.send(());
+                        let _ = barrier.release.recv();
+                    }
+                    if recovery_fail {
+                        let _ = tx.rollback();
+                        return Err(PersistError::storage(
+                            "injected recovery interruption before commit",
+                        ));
                     }
                     settled
                 } else {
                     Vec::new()
                 };
                 tx.commit().map_err(map_sql)?;
+                if released > 0 {
+                    eprintln!(
+                        "PURGATORY account occupancy released abandoned={released} channel={channel_id}"
+                    );
+                }
                 if let ChannelClaim::Claimed { generation, .. } = claim {
                     self.channels.insert(channel_id, generation);
                     self.holder_channel = Some(channel_id);
@@ -1196,6 +1264,8 @@ impl PostgresStore {
         channel_id: i64,
         generation: u64,
     ) -> Result<(), PersistError> {
+        let recovery_pause = self.take_recovery_pause();
+        let recovery_fail = self.take_recovery_failure();
         let mut tx = self.client.transaction().map_err(map_sql)?;
         match lifecycle::renew_channel(&mut tx, channel_id, generation) {
             Ok(()) => {
@@ -1207,11 +1277,18 @@ impl PostgresStore {
                     channel_id,
                     &process_id,
                 )?;
-                let released = crate::occupancy::release_abandoned_channel_accounts(
-                    &mut tx,
-                    channel_id,
-                    &process_id,
-                )?;
+                let released =
+                    crate::occupancy::release_bound_abandoned_occupancy(&mut tx, channel_id)?;
+                if let Some(barrier) = recovery_pause {
+                    let _ = barrier.entered.send(());
+                    let _ = barrier.release.recv();
+                }
+                if recovery_fail {
+                    let _ = tx.rollback();
+                    return Err(PersistError::storage(
+                        "injected recovery interruption before commit",
+                    ));
+                }
                 tx.commit().map_err(map_sql)?;
                 self.channels.insert(channel_id, generation);
                 if !settled.is_empty() {
@@ -1797,6 +1874,10 @@ fn store_from_client(client: Client, settings: &PostgresSettings) -> PostgresSto
         #[cfg(test)]
         lease_barrier: None,
         fail_next_snapshot_save: false,
+        #[cfg(test)]
+        fail_recovery_commit: false,
+        #[cfg(test)]
+        recovery_barrier: None,
         fail_next_cooldown_replace: false,
     }
 }

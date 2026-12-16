@@ -817,8 +817,7 @@ impl MemoryAccounts {
                 disabled: false,
             },
         );
-        self.by_login
-            .insert(login.as_str().to_string(), account_id);
+        self.by_login.insert(login.as_str().to_string(), account_id);
         account_id
     }
 
@@ -988,10 +987,8 @@ impl AccountStore for MemoryAccounts {
             }
             crate::AcquireOccupancy::Granted(grant) => {
                 if grant.fresh {
-                    self.occupancy.set_kind(
-                        &login,
-                        crate::occupancy::CredentialKind::PasswordSession,
-                    );
+                    self.occupancy
+                        .set_kind(&login, crate::occupancy::CredentialKind::PasswordSession);
                 }
             }
         }

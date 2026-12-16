@@ -90,6 +90,15 @@ pub enum RenewOccupancy {
     CredentialInconsistent,
 }
 
+/// The World Session a gameplay admission must match before it is stored
+/// on the character lease. The holder is the occupancy holder, not the
+/// gameplay `holder_process_id`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OccupancyBind {
+    pub generation: u64,
+    pub holder: String,
+}
+
 /// Stored classification of an account occupancy credential.
 ///
 /// Kind comes from registration: an `accounts` row is a password session, and
@@ -1452,38 +1461,146 @@ pub(crate) fn resume_frontend_tx(
 }
 
 /// Release account rows left by a retired channel process after that channel's
-/// character lease is settled. Does not touch a live or recovering lease, and
-/// does not touch a holder that is not this channel's previous process.
-pub(crate) fn release_abandoned_channel_accounts(
+/// Copy the locked World Session onto the lease, or clear a binding when
+/// this admission has no World Session. A mismatch rolls the caller back.
+pub(crate) fn write_gameplay_binding(
+    tx: &mut Transaction<'_>,
+    login: &DevLogin,
+    bind: Option<&OccupancyBind>,
+) -> Result<(), PersistError> {
+    let Some(bind) = bind else {
+        tx.execute(
+            "UPDATE character_leases
+             SET authority_credential_id = NULL,
+                 authority_occupancy_generation = NULL,
+                 authority_holder = NULL
+             WHERE owner_login = $1",
+            &[&login.as_str()],
+        )
+        .map_err(map_sql_pub)?;
+        return Ok(());
+    };
+    let expected = i64::try_from(bind.generation).unwrap_or(i64::MAX);
+    // The lease lock is already held by admit, transfer admission, or supersede.
+    let row = tx
+        .query_opt(
+            "SELECT credential_id, generation, holder_process_id, credential_kind
+             FROM account_occupancy
+             WHERE owner_login = $1
+             FOR UPDATE",
+            &[&login.as_str()],
+        )
+        .map_err(map_sql_pub)?;
+    let Some(row) = row else {
+        return Err(PersistError::storage(
+            "gameplay authority does not match the world session",
+        ));
+    };
+    let credential: String = row.get(0);
+    let generation: i64 = row.get(1);
+    let holder: String = row.get(2);
+    let kind = CredentialKind::parse(&row.get::<_, String>(3))?;
+    if generation != expected || holder != bind.holder {
+        return Err(PersistError::storage(
+            "gameplay authority does not match the world session",
+        ));
+    }
+    if kind == CredentialKind::PasswordSession
+        && !matches!(
+            password_credential_state(tx, login, &credential)?,
+            PasswordCredentialState::Live
+        )
+    {
+        return Err(PersistError::storage(
+            "password credential cannot authorize gameplay",
+        ));
+    }
+    let updated = tx
+        .execute(
+            "UPDATE character_leases
+             SET authority_credential_id = $2,
+                 authority_occupancy_generation = $3,
+                 authority_holder = $4
+             WHERE owner_login = $1",
+            &[&login.as_str(), &credential, &generation, &holder],
+        )
+        .map_err(map_sql_pub)?;
+    if updated != 1 {
+        return Err(PersistError::storage(
+            "gameplay authority has no character lease",
+        ));
+    }
+    Ok(())
+}
+
+/// Release the World Session captured on a settled, expired lease.
+///
+/// Lock order is the character lease (by login), then its occupancy row.
+/// A null binding is skipped. A newer occupancy generation, holder, or
+/// credential does not match and is not released. The binding is cleared
+/// only after that matching occupancy is released.
+pub(crate) fn release_bound_abandoned_occupancy(
     tx: &mut Transaction<'_>,
     channel_id: i64,
-    claiming_process: &str,
 ) -> Result<u64, PersistError> {
     let rows = tx
         .query(
-            "SELECT o.owner_login, o.generation
-             FROM character_leases l
-             JOIN account_occupancy o ON o.owner_login = l.owner_login
-             WHERE l.holder_channel = $1
-               AND l.continuity = 'settled'
-               AND l.expires_at <= clock_timestamp()
-               AND o.holder_process_id LIKE 'channel:%'
-               AND o.holder_process_id <> $2
-             FOR UPDATE OF l",
-            &[&channel_id, &claiming_process],
+            "SELECT owner_login, authority_credential_id, authority_occupancy_generation,
+                    authority_holder
+             FROM character_leases
+             WHERE holder_channel = $1
+               AND continuity = 'settled'
+               AND expires_at <= clock_timestamp()
+               AND authority_credential_id IS NOT NULL
+             ORDER BY owner_login
+             FOR UPDATE",
+            &[&channel_id],
         )
         .map_err(map_sql_pub)?;
     let mut released = 0u64;
     for row in rows {
-        let login = DevLogin::parse(row.get(0))
+        let login = DevLogin::parse(row.get::<_, String>(0).as_str())
             .map_err(|_| PersistError::storage("abandoned account login is invalid"))?;
-        let generation: i64 = row.get(1);
-        let generation = u64::try_from(generation).unwrap_or(u64::MAX);
-        if !lease_blocks(tx, &login)?
-            && release_tx(tx, &login, generation)? == ReleaseOccupancy::Released
+        let credential: String = row.get(1);
+        let generation: i64 = row.get(2);
+        let holder: String = row.get(3);
+        let occupancy = tx
+            .query_opt(
+                "SELECT credential_id, generation, holder_process_id
+                 FROM account_occupancy
+                 WHERE owner_login = $1
+                 FOR UPDATE",
+                &[&login.as_str()],
+            )
+            .map_err(map_sql_pub)?;
+        let Some(occupancy) = occupancy else {
+            continue;
+        };
+        let stored_credential: String = occupancy.get(0);
+        let stored_generation: i64 = occupancy.get(1);
+        let stored_holder: String = occupancy.get(2);
+        if stored_credential != credential
+            || stored_generation != generation
+            || stored_holder != holder
         {
-            released = released.saturating_add(1);
+            continue;
         }
+        let generation_u = u64::try_from(generation).unwrap_or(u64::MAX);
+        if lease_blocks(tx, &login)?
+            || release_tx(tx, &login, generation_u)? != ReleaseOccupancy::Released
+        {
+            continue;
+        }
+        tx.execute(
+            "UPDATE character_leases
+             SET authority_credential_id = NULL,
+                 authority_occupancy_generation = NULL,
+                 authority_holder = NULL
+             WHERE owner_login = $1",
+            &[&login.as_str()],
+        )
+        .map_err(map_sql_pub)?;
+        released = released.saturating_add(1);
     }
     Ok(released)
 }

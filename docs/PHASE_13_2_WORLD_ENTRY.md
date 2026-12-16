@@ -1,6 +1,6 @@
 # Phase 13.2 — World entry and channel separation
 
-**Status: L0–L3 roster and creation are implemented on `phase13/continue-from-dev`. L4 is design only. L5–L7 are not started. Root `VERSION` stays `13.1.1`. `PHASE` stays `13`. Gameplay `PROTOCOL_VERSION` stays 39. Lobby `LOBBY_API_VERSION` stays 2. Migration `0011_credential_kind.sql` stores whether an occupancy credential is `development` or `password_session`. It does not start L4.**
+**Status: L0–L3 roster and creation are implemented on `phase13/continue-from-dev`. L4 is design only. L5–L7 are not started. Root `VERSION` stays `13.1.1`. `PHASE` stays `13`. Gameplay `PROTOCOL_VERSION` stays 39. Lobby `LOBBY_API_VERSION` stays 2. Migration `0011_credential_kind.sql` stores whether an occupancy credential is `development` or `password_session`. Migration `0012_gameplay_authority.sql` stores the World Session that admitted a character. Neither starts L4.**
 
 This document is the Phase 13.2 design. ADR-0089 is the decision. L5–L7 are not authorization to continue.
 
@@ -74,7 +74,7 @@ Launch
 
 A player may sit in the Lobby with zero gameplay connections and zero gameplay slots. Choosing a channel records intent on the Lobby session. It does not reserve a slot. Capacity is checked again at admission. A full or down channel leaves the Lobby session usable. Directory failure is not an empty world: an empty registered list and an unreachable Director are different answers.
 
-Frontend silence and the 12-hour browsing cap are separate from gameplay authority. A liveness note extends only the 45-second recovery deadline (`OCCUPANCY_DISCONNECT_RECOVERY`). It does not refresh the 15-minute activity idle. Gameplay renewal does not apply the 12-hour cap. Returning to the frontend starts a new browsing window and a new occupancy generation. A crashed channel process is not the only release path: the successor that claims the channel, and later renewals of that generation, release an abandoned `channel:` occupancy only after that login's lease on the channel is settled and expired. Detail: [ADR-0089](DECISIONS.md) and [`MULTIPLAYER_ENGINEERING_STANDARDS.md`](MULTIPLAYER_ENGINEERING_STANDARDS.md).
+Frontend silence and the 12-hour browsing cap are separate from gameplay authority. A liveness note extends only the 45-second recovery deadline (`OCCUPANCY_DISCONNECT_RECOVERY`). It does not refresh the 15-minute activity idle. Gameplay renewal does not apply the 12-hour cap. Returning to the frontend starts a new browsing window and a new occupancy generation. A crashed channel process is not the only release path. The successor that claims the channel, and later renewals of that generation, settle an expired orphan (ADR-0087) and release only the World Session recorded on that lease. A null binding is not released. The occupancy then ages out on its own deadline or ends by explicit logout. Detail: [ADR-0089](DECISIONS.md) and [`MULTIPLAYER_ENGINEERING_STANDARDS.md`](MULTIPLAYER_ENGINEERING_STANDARDS.md).
 
 Returning to character selection settles or releases the gameplay character and keeps a Lobby-held account occupancy. It does not grant a second authenticated login. A same-attempt retry resumes that occupancy and does not replace its holder. A different login attempt is refused while the row is live. A development gameplay Hello creates the row and releases that generation when its connection ends, unless a character lease is still unresolved. A session-token Hello and a channel ticket adopt the existing row. The destination connection owns the new generation and releases it on logout. The source generation cannot release the account after that adoption.
 
@@ -294,4 +294,47 @@ More channel processes, each with its own simulation, remain the scale unit (ADR
 - Client cancel or timeout: the session stays until explicit disconnect, reconnect, or expiry of the idle bound.
 - Director down: directory status `unavailable`. Sessions stay. Gameplay already in a channel is unchanged (ADR-0082).
 - Lobby down: channel gameplay continues. New browsing waits until the Lobby is back. The legacy channel frontend still admits until L6.
-- Channel restart: Lobby sessions remain. Players on that channel follow existing lease and ADR-0087 rules.
+- Channel restart: Lobby sessions remain. Players on that channel follow existing lease and ADR-0087 rules. An abandoned gameplay authority is released only when its stored World Session still matches. A null binding is not a match.
+
+## Gameplay authority binding
+
+Migration `0012_gameplay_authority.sql` adds `authority_credential_id`, `authority_occupancy_generation`, and `authority_holder` to `character_leases`. Capacity, transfer identity, and admission-result columns are not in this migration. Those wait for a later migration.
+
+The binding is the occupancy credential, occupancy generation, and occupancy holder copied under a row lock at gameplay admission. `holder_process_id` stays the gameplay writer. The two strings are not compared. Lease generation and occupancy generation are not required to be equal.
+
+Current admission paths write it in the same transaction as the lease change: development and password Hello admission, destination transfer admission, and reconnect supersede. A password credential must be a live session of that account. A mismatch refuses the transition. An admission with no World Session clears the columns so a stale binding cannot survive.
+
+Lock order for recovery is the character lease, then that login's occupancy. The channel generation lock is already held by the claim or renewal. The character row is not locked. Acquire and continuation already lock the lease before the occupancy. `move_lease` is unchanged.
+
+Settlement of an ADR-0087 orphan and release of the matching occupancy commit together. A failure before commit leaves both as they were. The binding is cleared only after that release. A binding that does not match is left until the next admission overwrites it. Repeating recovery after a successful release finds null columns and changes nothing.
+
+A null binding, including every row from before this migration, never authorizes an account release. Those occupancies end by their idle, absolute, or liveness deadline, or by an explicit logout of that generation. They are not swept.
+
+Clean logout still releases that generation and revokes only that account's password session. Return to character selection bumps the occupancy generation and keeps the session. A channel transfer keeps the session; the destination admission replaces the binding. Connection loss with an unresolved lease waits. An expired live or recovering lease held by another process can be settled and, when the binding still matches, that occupancy ends.
+
+## Compatibility still in place
+
+| Source | Consumer | Why it remains | Replacement | Remove when | Milestone | Check |
+|---|---|---|---|---|---|---|
+| `acquire_legacy_occupancy` | channel Hello before the Lobby cutover | the playable channel frontend is still the default client path | Lobby session continuation | the client no longer logs in through the channel | L6 | existing Hello tests |
+| `adopt_account` before character admission | session-token Hello and channel ticket | admission still adopts the World Session before the lease write | adoption inside the admission transaction | Wave 2 changes that order | Wave 2 | not this wave |
+| null `authority_*` columns | leases written before `0012`, and admissions with no World Session | a missing binding is not proof of which session to release | occupancy deadline or explicit logout; the next admission overwrites it | no remaining null gameplay bindings need automatic release | until those rows age out | B18 |
+| unsigned Hub multiplayer grant | development client feature | it is not server authorization and L3R-B is separate | signed Hub grant | L3R-B | L3R-B | unchanged |
+| `PURGATORY_AUTH_CHANNELS` | local auth when no Director list is configured | the documented fallback | keep | not scheduled | keep | existing auth tests |
+| `cfg(test)` lease and recovery hooks | persistence tests | they do not ship | keep | not scheduled | keep | postgres tests |
+| `consumed_session_tokens` | one-use channel tickets | replay protection stays | Wave 2 must not weaken it when it adds admission-result recovery | not removed | keep | existing ticket tests |
+| `auto_settle_orphaned_channel_leases` | channel claim and renewal | ADR-0087 settlement is still required | the occupancy sweep that followed it is gone; binding release follows settlement | settlement stays | keep | B4, B8, B10 |
+
+## Recorded for later waves
+
+These are not implemented here.
+
+Wave 2 lost Welcome: a password channel ticket is checked by `admit_session_token` and `consumed_session_tokens` before gameplay admission. A legitimate retry of an admission result must not be rejected by that one-use check. A consumed ticket must not authorize another gameplay writer or replace an unrelated client.
+
+Wave 2 destination restart: a restarted destination may consume a still-valid reservation only when the new process proves it holds the current channel generation, the reservation is for the same World Session and character, and capacity stays correct. Test the old and new process at the same time.
+
+Wave 2 reservation consumption: a destination that already counted its own reservation must not reject itself because free capacity is zero. Count that consumption separately from a new reservation.
+
+Wave 3 Director recovery: one accepted heartbeat is not enough. Require the current channel generation, a successful registration or reconciliation, membership and capacity reconciliation, and stable communication. The starting recommendation is three consecutive successful heartbeats plus that reconciliation. A connection that flickers must not keep resetting the sustained-outage deadline.
+
+L4.1 automatic failover: "settled or expired" is not sufficient. Expiry alone does not authorize gameplay recovery. Require the previous authority to be fenced, settlement to be finished, no unresolved character lease, a valid World Session continuation, and destination capacity. Failover must not depend on a World Session that an earlier recovery step already revoked. Abandoned-session retirement and recoverable continuation have to be designed before L4.1. The Wave 1 release of a matching abandoned binding is the retirement path that later failover must not treat as a live session.
