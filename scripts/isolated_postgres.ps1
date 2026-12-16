@@ -104,7 +104,9 @@ if ($Action -eq 'stop') {
     if ($mark -ne $MarkerText) {
         Fail 'cluster marker does not match this helper'
     }
-    & (Join-Path $Bin 'pg_ctl.exe') stop -D $state['data'] -m fast -w | Out-Null
+    $stopOut = Join-Path $env:TEMP 'purgatory-l3-pg-stop.out'
+    $stopErr = Join-Path $env:TEMP 'purgatory-l3-pg-stop.err'
+    Start-Process -FilePath (Join-Path $Bin 'pg_ctl.exe') -ArgumentList @('stop', '-D', $state['data'], '-m', 'fast', '-w') -Wait -WindowStyle Hidden -RedirectStandardOutput $stopOut -RedirectStandardError $stopErr | Out-Null
     Remove-Item -LiteralPath $state['data'] -Recurse -Force
     Remove-Item -LiteralPath $StatePath -Force
     Write-Output 'state=removed'
@@ -155,18 +157,23 @@ try {
     }
     Set-Content -LiteralPath (Join-Path $data $MarkerName) -Value $MarkerText -Encoding Ascii
     $log = Join-Path $data 'server.log'
-    # -W returns immediately. On this machine pg_ctl -w can keep waiting after
-    # the server is already accepting connections, so readiness is the port.
-    & (Join-Path $Bin 'pg_ctl.exe') start -D $data -l $log -W -o "-p $port -h 127.0.0.1" | Out-Null
+    # pg_ctl -W does not return on this machine once the server is up, and
+    # PowerShell 5.1 splits -ArgumentList on spaces. Start it and do not wait.
+    $start = New-Object System.Diagnostics.ProcessStartInfo
+    $start.FileName = Join-Path $Bin 'pg_ctl.exe'
+    $start.Arguments = "start -D `"$data`" -l `"$log`" -W -o `"-p $port -h 127.0.0.1`""
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    [void][System.Diagnostics.Process]::Start($start)
     $ready = $false
     $deadline = (Get-Date).AddSeconds(30)
     while ((Get-Date) -lt $deadline) {
-        if (Test-PortFree $port) {
-            Start-Sleep -Milliseconds 200
-        } else {
+        & (Join-Path $Bin 'pg_isready.exe') -h 127.0.0.1 -p $port -q | Out-Null
+        if ($LASTEXITCODE -eq 0) {
             $ready = $true
             break
         }
+        Start-Sleep -Milliseconds 200
     }
     if (-not $ready) {
         throw 'the temporary server did not accept connections'
@@ -206,7 +213,9 @@ try {
     }
     Write-Output "isolated_postgres: $message"
     if (Test-Path -LiteralPath $data) {
-        & (Join-Path $Bin 'pg_ctl.exe') stop -D $data -m immediate -w | Out-Null
+        $abortOut = Join-Path $env:TEMP 'purgatory-l3-pg-abort.out'
+        $abortErr = Join-Path $env:TEMP 'purgatory-l3-pg-abort.err'
+        Start-Process -FilePath (Join-Path $Bin 'pg_ctl.exe') -ArgumentList @('stop', '-D', $data, '-m', 'immediate', '-w') -Wait -WindowStyle Hidden -RedirectStandardOutput $abortOut -RedirectStandardError $abortErr | Out-Null
         Remove-Item -LiteralPath $data -Recurse -Force
     }
     exit 1

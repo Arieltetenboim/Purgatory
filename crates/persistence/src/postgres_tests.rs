@@ -2945,7 +2945,7 @@ fn account_contract_holds_on_postgresql() {
             .iter()
             .map(|row| row.get::<_, Option<String>>(0).unwrap_or_default())
             .collect();
-        assert_eq!(revoked, ["refresh_reuse", "superseded", "logout", ""]);
+        assert_eq!(revoked, ["refresh_reuse", "logout", ""]);
         let stored: Vec<u8> = client
             .query_one("SELECT token_hash FROM refresh_tokens LIMIT 1", &[])
             .unwrap()
@@ -3756,7 +3756,156 @@ fn prepare_isolated_lobby_schema() {
         PostgresSettings::for_tests(url, "p12a_lobby".to_string()).expect("disposable schema");
     PersistenceService::bootstrap_postgresql(&settings).expect("bootstrap");
     let mut service = PersistenceService::open_postgresql(&settings).expect("open");
-    let login = DevLogin::parse("dev.l3").expect("login");
-    service.provision_dev_user(&login).expect("provision");
-    assert!(service.user_registered(&login).expect("registered"));
+    for name in ["dev.l3", "dev.l3b"] {
+        let login = DevLogin::parse(name).expect("login");
+        service.provision_dev_user(&login).expect("provision");
+        assert!(service.user_registered(&login).expect("registered"));
+    }
+}
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn one_login_has_one_postgres_occupancy_across_connections() {
+    use crate::{AcquireOccupancy, OccupancyRefusal, ReleaseOccupancy};
+
+    with_db(|dir, settings| {
+        let mut first = open(dir, settings);
+        let mut second = PersistenceService::open_postgresql(settings).unwrap();
+        let alice = login("alice");
+        let bob = login("bob");
+        let granted = first
+            .acquire_account_occupancy(
+                &alice,
+                "attempt-alice-1",
+                "credential-alice-1",
+                "auth:1",
+                true,
+            )
+            .unwrap();
+        let AcquireOccupancy::Granted(grant) = granted else {
+            panic!("first grant");
+        };
+        assert_eq!(grant.generation, 1);
+        assert!(!grant.resumed);
+        let duplicate = second
+            .acquire_account_occupancy(
+                &alice,
+                "attempt-alice-2",
+                "credential-alice-2",
+                "auth:2",
+                true,
+            )
+            .unwrap();
+        assert!(matches!(
+            duplicate,
+            AcquireOccupancy::Refused(OccupancyRefusal::AlreadyLoggedIn)
+        ));
+        let resumed = second
+            .acquire_account_occupancy(
+                &alice,
+                "attempt-alice-1",
+                "credential-alice-1",
+                "auth:2",
+                true,
+            )
+            .unwrap();
+        assert!(matches!(
+            resumed,
+            AcquireOccupancy::Granted(again) if again.resumed && again.generation == 1
+        ));
+        let other_account = second
+            .acquire_account_occupancy(
+                &bob,
+                "attempt-bob-0001",
+                "credential-bob-001",
+                "auth:2",
+                true,
+            )
+            .unwrap();
+        assert!(matches!(other_account, AcquireOccupancy::Granted(_)));
+        assert!(matches!(
+            first.release_account_occupancy(&alice, 0).unwrap(),
+            ReleaseOccupancy::Stale
+        ));
+        assert!(matches!(
+            first.release_account_occupancy(&alice, 1).unwrap(),
+            ReleaseOccupancy::Released
+        ));
+        let next = second
+            .acquire_account_occupancy(
+                &alice,
+                "attempt-alice-3",
+                "credential-alice-3",
+                "auth:2",
+                true,
+            )
+            .unwrap();
+        let AcquireOccupancy::Granted(next) = next else {
+            panic!("regrant");
+        };
+        assert!(next.generation > 1);
+        assert!(matches!(
+            first.release_account_occupancy(&alice, 1).unwrap(),
+            ReleaseOccupancy::Stale
+        ));
+        assert_eq!(
+            second.account_occupancy_generation(&alice).unwrap(),
+            Some(next.generation)
+        );
+        let carol = login("carol");
+        assert!(matches!(
+            first
+                .acquire_account_occupancy(
+                    &carol,
+                    "attempt-carol-1",
+                    "credential-carol1",
+                    "auth:1",
+                    true,
+                )
+                .unwrap(),
+            AcquireOccupancy::Refused(OccupancyRefusal::Unregistered)
+        ));
+        let zed = login("zed");
+        let created = first.create_character(&zed, "Zed").unwrap();
+        let admission = first.admit(&zed, created.character_id).unwrap();
+        assert!(matches!(admission, SessionAdmission::Granted { .. }));
+        assert!(matches!(
+            second
+                .acquire_account_occupancy(
+                    &zed,
+                    "attempt-zed-0001",
+                    "credential-zed-01",
+                    "auth:2",
+                    true,
+                )
+                .unwrap(),
+            AcquireOccupancy::Refused(OccupancyRefusal::GameplayUnresolved)
+        ));
+    });
+}
+
+#[test]
+#[ignore = "requires no live database; a closed port must not grant occupancy"]
+fn account_acquisition_fails_closed_when_postgres_is_unreachable() {
+    let settings = PostgresSettings::for_tests(
+        "postgres://purgatory_l3:not-a-secret@127.0.0.1:1/purgatory_l3_isolated".to_string(),
+        format!("p12a_down_{}", std::process::id()),
+    )
+    .expect("closed-port settings");
+    let opened = PersistenceService::open_postgresql(&settings);
+    let Err(err) = opened else {
+        panic!("a closed port must not open");
+    };
+    let text = err.to_string();
+    assert!(
+        !text.contains("not-a-secret"),
+        "connection failure must not echo a secret"
+    );
+    assert!(
+        text.to_ascii_lowercase().contains("connect")
+            || text.to_ascii_lowercase().contains("storage")
+            || text.to_ascii_lowercase().contains("postgres")
+            || text.to_ascii_lowercase().contains("os"),
+        "{text}"
+    );
 }

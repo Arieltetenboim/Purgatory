@@ -2887,9 +2887,12 @@ impl ClientApp {
                     .filter(|card| !before.contains(&card.character_id.raw()))
                     .map(|card| card.character_id)
                     .collect();
-                if from_create || reconcile == Some(LobbyError::OutcomeUnknown) {
-                    if newcomers.len() == 1 {
-                        self.frontend_runtime.character_area.selected_id = Some(newcomers[0]);
+                let newcomer_ids: Vec<u64> = newcomers.iter().map(|id| id.raw()).collect();
+                if from_create {
+                    if crate::lobby_browse::select_created_character(true, &newcomer_ids).is_some()
+                    {
+                        let created = newcomers[0];
+                        self.frontend_runtime.character_area.selected_id = Some(created);
                         self.frontend_runtime.character_area.selected_slot = self
                             .frontend_runtime
                             .character_area
@@ -2901,7 +2904,7 @@ impl ClientApp {
                                     crate::frontend_runtime::CharacterSlotState::Occupied {
                                         character_id,
                                         ..
-                                    } if *character_id == newcomers[0]
+                                    } if *character_id == created
                                 )
                             })
                             .map(|index| index as u8);
@@ -2922,6 +2925,15 @@ impl ClientApp {
                                 "Creation was not confirmed. Check the roster before trying again."
                                     .into();
                         }
+                    }
+                } else if reconcile == Some(LobbyError::OutcomeUnknown) {
+                    self.frontend_runtime.character_area.creation = CreationState::Rejected(
+                        purgatory_protocol::CharacterCreateRejection::StorageFailure,
+                    );
+                    if let Some(lobby) = self.lobby.as_mut() {
+                        lobby.notice =
+                            "Creation was not confirmed. Check the roster before trying again."
+                                .into();
                     }
                 } else if let Some(lobby) = self.lobby.as_mut() {
                     lobby.notice =

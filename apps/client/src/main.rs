@@ -38,6 +38,7 @@ mod practice_sword;
 mod prediction;
 mod renderer;
 mod replica;
+mod single_instance;
 mod skeleton_debug;
 mod speech_bubble;
 mod ui_controls;
@@ -52,6 +53,9 @@ mod ui_v2;
 use tracing_subscriber::EnvFilter;
 
 fn main() {
+    if !single_instance::acquire_game_client() {
+        return;
+    }
     init_tracing();
     let _ = (
         purgatory_common::version(),

@@ -33,6 +33,7 @@ pub(crate) struct MemoryStore {
     equipped: BTreeMap<u64, Vec<EquippedVisual>>,
     /// Password accounts (ADR-0079). Their logins are also in `users`.
     pub(crate) accounts: crate::accounts::MemoryAccounts,
+    occupancy: crate::occupancy::OccupancyBook,
 }
 
 impl MemoryStore {
@@ -65,6 +66,91 @@ impl MemoryStore {
 
     pub(crate) fn user_registered(&self, login: &DevLogin) -> bool {
         self.users.contains(login.as_str())
+    }
+
+    pub(crate) fn acquire_account_occupancy(
+        &mut self,
+        login: &DevLogin,
+        attempt_id: &str,
+        credential_id: &str,
+        dev_login: bool,
+        now_ms: u64,
+    ) -> Result<crate::occupancy::AcquireOccupancy, PersistError> {
+        use crate::occupancy::{AcquireOccupancy, OccupancyRefusal};
+        if !self.user_registered(login) {
+            // The fixture is not the production writer. PostgreSQL refuses
+            // an unknown name. Tests open sessions by a verified name.
+            if login.as_str() != crate::postgres::DEVELOPMENT_PROBE_LOGIN {
+                self.provision_dev_user(login)?;
+            } else {
+                return Ok(AcquireOccupancy::Refused(OccupancyRefusal::Unregistered));
+            }
+        }
+        if dev_login && self.accounts.is_account(login) {
+            return Ok(AcquireOccupancy::Refused(OccupancyRefusal::NotDevLogin));
+        }
+        let idle = crate::occupancy::OCCUPANCY_IDLE.as_millis() as u64;
+        let absolute = crate::occupancy::OCCUPANCY_ABSOLUTE.as_millis() as u64;
+        Ok(self.occupancy.acquire(
+            login.as_str(),
+            attempt_id,
+            credential_id,
+            now_ms,
+            idle,
+            absolute,
+        ))
+    }
+
+    pub(crate) fn release_account_occupancy(
+        &mut self,
+        login: &DevLogin,
+        generation: u64,
+        now_ms: u64,
+    ) -> crate::occupancy::ReleaseOccupancy {
+        self.occupancy.release(login.as_str(), generation, now_ms)
+    }
+
+    pub(crate) fn renew_account_occupancy(
+        &mut self,
+        login: &DevLogin,
+        generation: u64,
+        now_ms: u64,
+    ) -> bool {
+        self.occupancy.renew(
+            login.as_str(),
+            generation,
+            now_ms,
+            crate::occupancy::OCCUPANCY_IDLE.as_millis() as u64,
+            crate::occupancy::OCCUPANCY_ABSOLUTE.as_millis() as u64,
+        )
+    }
+
+    pub(crate) fn bump_account_occupancy(
+        &mut self,
+        login: &DevLogin,
+        generation: u64,
+        now_ms: u64,
+    ) -> Option<u64> {
+        self.occupancy.bump(
+            login.as_str(),
+            generation,
+            now_ms,
+            crate::occupancy::OCCUPANCY_IDLE.as_millis() as u64,
+            crate::occupancy::OCCUPANCY_ABSOLUTE.as_millis() as u64,
+        )
+    }
+
+    pub(crate) fn account_occupancy_generation(
+        &self,
+        login: &DevLogin,
+        now_ms: u64,
+    ) -> Option<u64> {
+        self.occupancy.generation(login.as_str(), now_ms)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn block_gameplay_occupancy(&mut self, login: &DevLogin) {
+        self.occupancy.block_gameplay(login.as_str());
     }
 
     fn require_user(&self, login: &DevLogin) -> Result<(), PersistError> {

@@ -946,12 +946,22 @@ async fn login_attempt(
     let session_id: SessionId = random_bytes()?;
     let secret: [u8; 32] = random_bytes()?;
     let refresh_hash = refresh_hash_of_secret(&secret);
-    if let Err(err) = state
+    let opened = match state
         .with_store(move |store| store.open_session(account_id, session_id, refresh_hash, now))
         .await
     {
+        Ok(opened) => opened,
+        Err(err) => {
+            forget_attempt(&state).await;
+            return Err(err);
+        }
+    };
+    if opened == purgatory_persistence::accounts::OpenSessionOutcome::AlreadyLoggedIn {
         forget_attempt(&state).await;
-        return Err(err);
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "account_already_logged_in",
+        ));
     }
     let token = session_token(&state, account_id, &login, &session_id, now)?;
     tracing::info!(target: "purgatory_auth", account_id, "login");

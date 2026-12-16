@@ -9,7 +9,10 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use purgatory_auth_token::{TokenError, VerifyingKeys, random_id_hex, unix_now};
+#[cfg(test)]
+use purgatory_auth_token::random_id_hex;
+use purgatory_auth_token::unix_now;
+#[cfg(test)]
 use purgatory_common::DevLogin;
 use purgatory_world_link::{ChannelList, ChannelStatus};
 use serde::Serialize;
@@ -23,10 +26,9 @@ pub const IDLE_TIMEOUT_MS: u64 = 15 * 60 * 1000;
 pub const ABSOLUTE_TIMEOUT_MS: u64 = 12 * 60 * 60 * 1000;
 /// One shared sweep. Not one timer per session.
 pub const CLEANUP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
-/// Resource ceiling for one login. This is not a one-session product rule.
-/// Two or more Lobby sessions per account remain allowed. One active gameplay
-/// character per account is unchanged and is not enforced here.
-pub const MAX_SESSIONS_PER_IDENTITY: u32 = 8;
+/// One authenticated Lobby session per login. The durable occupancy row is
+/// the cross-process authority. This ceiling is the in-process backstop.
+pub const MAX_SESSIONS_PER_IDENTITY: u32 = 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -63,11 +65,11 @@ pub struct SessionTable {
 #[derive(Debug)]
 pub enum OpenError {
     Cap,
-    IdentityCap,
+    AlreadyLoggedIn,
+    #[cfg_attr(not(test), allow(dead_code))]
     DevDisabled,
+    #[cfg_attr(not(test), allow(dead_code))]
     BadLogin,
-    AuthUnavailable,
-    Rejected(TokenError),
 }
 
 #[derive(Debug)]
@@ -172,6 +174,7 @@ impl SessionTable {
         self.sessions.len() as u32
     }
 
+    #[cfg(test)]
     pub fn open_dev(&mut self, login: &str, enabled: bool) -> Result<FrontendSession, OpenError> {
         if !enabled {
             return Err(OpenError::DevDisabled);
@@ -180,27 +183,7 @@ impl SessionTable {
         self.insert(login.as_str(), SessionKind::Dev, 0, None)
     }
 
-    pub fn open_account(
-        &mut self,
-        token: &str,
-        keys: Option<&VerifyingKeys>,
-    ) -> Result<FrontendSession, OpenError> {
-        let Some(keys) = keys else {
-            return Err(OpenError::AuthUnavailable);
-        };
-        let claims = keys
-            .verify_session(token.as_bytes(), unix_now())
-            .map_err(OpenError::Rejected)?;
-        // Verification does not consume `jti`. Admission is a later channel step.
-        // `exp` is stored so later requests cannot outlive the credential.
-        self.insert(
-            &claims.login,
-            SessionKind::Account,
-            claims.sub,
-            Some(claims.exp),
-        )
-    }
-
+    #[cfg(test)]
     fn insert(
         &mut self,
         login: &str,
@@ -220,7 +203,7 @@ impl SessionTable {
             .filter(|session| session.login == login)
             .count() as u32;
         if same_login >= MAX_SESSIONS_PER_IDENTITY {
-            return Err(OpenError::IdentityCap);
+            return Err(OpenError::AlreadyLoggedIn);
         }
         let id = random_id_hex().map_err(|_| OpenError::Cap)?;
         let now = self.monotonic_ms();
@@ -239,6 +222,71 @@ impl SessionTable {
         Ok(session)
     }
 
+    /// Install a session the durable occupancy grant already authorized.
+    pub fn install_granted(
+        &mut self,
+        id: String,
+        generation: u64,
+        login: String,
+        kind: SessionKind,
+        account_id: u64,
+        auth_exp_unix: Option<u64>,
+    ) -> Result<FrontendSession, OpenError> {
+        let now = self.monotonic_ms();
+        self.install(FrontendSession {
+            id,
+            generation,
+            login,
+            kind,
+            account_id,
+            intent_channel: None,
+            created_ms: now,
+            active_ms: now,
+            auth_exp_unix,
+        })
+    }
+
+    fn install(&mut self, session: FrontendSession) -> Result<FrontendSession, OpenError> {
+        if let Some(existing) = self.sessions.get(&session.id) {
+            if existing.login == session.login {
+                return Ok(existing.clone());
+            }
+            return Err(OpenError::Cap);
+        }
+        if self.sessions.len() as u32 >= self.cap {
+            self.expire(unix_now());
+        }
+        if self.sessions.len() as u32 >= self.cap {
+            return Err(OpenError::Cap);
+        }
+        let same_login = self
+            .sessions
+            .values()
+            .filter(|other| other.login == session.login)
+            .count();
+        if same_login >= MAX_SESSIONS_PER_IDENTITY as usize {
+            return Err(OpenError::AlreadyLoggedIn);
+        }
+        self.sessions.insert(session.id.clone(), session.clone());
+        Ok(session)
+    }
+
+    pub fn note_generation(
+        &mut self,
+        id: &str,
+        generation: u64,
+        next: u64,
+    ) -> Result<FrontendSession, SessionError> {
+        let now = self.monotonic_ms();
+        let session = self.sessions.get_mut(id).ok_or(SessionError::Missing)?;
+        if session.generation != generation {
+            return Err(SessionError::Stale);
+        }
+        session.generation = next;
+        session.active_ms = now;
+        Ok(session.clone())
+    }
+
     #[cfg(test)]
     pub fn get(&self, id: &str) -> Option<&FrontendSession> {
         self.sessions.get(id)
@@ -252,6 +300,7 @@ impl SessionTable {
         }
     }
 
+    #[cfg(test)]
     pub fn reconnect(
         &mut self,
         id: &str,
@@ -549,21 +598,15 @@ mod tests {
     }
 
     #[test]
-    fn one_login_may_hold_several_sessions_until_the_identity_ceiling() {
+    fn one_login_holds_one_session() {
         let mut table = dev_table(64);
-        let mut first = String::new();
-        for index in 0..MAX_SESSIONS_PER_IDENTITY {
-            let session = table.open_dev("dev.same", true).unwrap();
-            if index == 0 {
-                first = session.id;
-            }
-        }
+        let first = table.open_dev("dev.same", true).unwrap();
         assert!(matches!(
             table.open_dev("dev.same", true),
-            Err(OpenError::IdentityCap)
+            Err(OpenError::AlreadyLoggedIn)
         ));
         assert!(table.open_dev("dev.other", true).is_ok());
-        table.close(&first, 1).unwrap();
+        table.close(&first.id, first.generation).unwrap();
         assert!(table.open_dev("dev.same", true).is_ok());
         assert_eq!(table.sweeps(), 0);
     }

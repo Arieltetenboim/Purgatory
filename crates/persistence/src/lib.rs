@@ -14,6 +14,7 @@ mod identity;
 mod lifecycle;
 mod local_config;
 mod memory;
+mod occupancy;
 mod postgres;
 mod service;
 
@@ -45,6 +46,10 @@ pub use lifecycle::{
 pub use local_config::{
     LocalDatabaseConfig, LocalDatabaseConfigError, RELATIVE_PATH as LOCAL_DATABASE_FILE,
     redact_connection_text,
+};
+pub use occupancy::{
+    AcquireOccupancy, OCCUPANCY_ABSOLUTE, OCCUPANCY_IDLE, OccupancyBook, OccupancyGrant,
+    OccupancyRefusal, ReleaseOccupancy, hex_id,
 };
 pub use postgres::{PostgresSettings, drop_test_schema};
 pub use service::{PersistenceService, SessionAdmission};

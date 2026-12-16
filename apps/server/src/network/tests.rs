@@ -4992,24 +4992,6 @@ impl TokenFixture {
             .await
     }
 
-    async fn new_session(
-        &self,
-        persist: &super::persist::PersistenceHandle,
-        account_id: u64,
-        seed: u8,
-    ) -> String {
-        let now = purgatory_auth_token::unix_now();
-        persist
-            .accounts_for_test(move |accounts| {
-                let session = [seed; 16];
-                accounts
-                    .open_session(account_id, session, [seed; 32], now)
-                    .unwrap();
-                purgatory_auth_token::hex(&session)
-            })
-            .await
-    }
-
     fn token(&self, account_id: u64, login: &str, session: &str, issued_at: u64) -> Vec<u8> {
         self.token_for(TOKEN_AUDIENCE, account_id, login, session, issued_at)
     }
@@ -5169,7 +5151,7 @@ async fn tampered_expired_foreign_and_unknown_account_tokens_are_refused() {
 }
 
 #[tokio::test]
-async fn a_newer_login_supersedes_the_older_session_token() {
+async fn a_second_login_does_not_supersede_the_live_session_token() {
     let fixture = TokenFixture::new();
     let (server, _sim) =
         spawn_token_server(NetworkAbuseConfig::DEV, Some(fixture.keys.clone())).await;
@@ -5177,11 +5159,18 @@ async fn a_newer_login_supersedes_the_older_session_token() {
     let (account_id, old_session) = fixture.account(&persist, "acct.three").await;
     let now = purgatory_auth_token::unix_now();
     let old = fixture.token(account_id, "acct.three", &old_session, now);
-    let new_session = fixture.new_session(&persist, account_id, 0x5A).await;
-    let new = fixture.token(account_id, "acct.three", &new_session, now);
-    let (_c, _s, _r, reply) = hello_with(&server, HelloCredential::SessionToken(old)).await;
-    expect_unauthenticated(&reply, "session_inactive");
-    let (client, _s, _r, reply) = hello_with(&server, HelloCredential::SessionToken(new)).await;
+    let refused = persist
+        .accounts_for_test(move |accounts| {
+            accounts
+                .open_session(account_id, [0x5A; 16], [0x5A; 32], now)
+                .unwrap()
+        })
+        .await;
+    assert_eq!(
+        refused,
+        purgatory_persistence::accounts::OpenSessionOutcome::AlreadyLoggedIn
+    );
+    let (client, _s, _r, reply) = hello_with(&server, HelloCredential::SessionToken(old)).await;
     assert!(
         matches!(reply, ServerControl::FrontendSessionReady(_)),
         "{reply:?}"

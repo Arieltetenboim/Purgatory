@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 
 use purgatory_common::DevLogin;
 use purgatory_persistence::{
-    CharacterFrontendCard, CreateCharacterRejection, PersistError, PersistenceService,
+    AcquireOccupancy, CharacterFrontendCard, CreateCharacterRejection, OccupancyRefusal,
+    PersistError, PersistenceService, ReleaseOccupancy,
 };
 use tokio::sync::oneshot;
 
@@ -24,7 +25,30 @@ enum Job {
     Create {
         login: String,
         name: String,
+        generation: Option<u64>,
         reply: oneshot::Sender<Result<Vec<CharacterFrontendCard>, FrontendError>>,
+    },
+    Acquire {
+        login: String,
+        attempt_id: String,
+        credential_id: String,
+        dev_login: bool,
+        reply: oneshot::Sender<Result<(String, u64), FrontendError>>,
+    },
+    Release {
+        login: String,
+        generation: u64,
+        reply: oneshot::Sender<Result<ReleaseOccupancy, FrontendError>>,
+    },
+    Renew {
+        login: String,
+        generation: u64,
+        reply: oneshot::Sender<Result<bool, FrontendError>>,
+    },
+    Bump {
+        login: String,
+        generation: u64,
+        reply: oneshot::Sender<Result<Option<u64>, FrontendError>>,
     },
 }
 
@@ -93,10 +117,76 @@ impl CharacterFrontend {
         &self,
         login: String,
         name: String,
+        generation: Option<u64>,
     ) -> Result<Vec<CharacterFrontendCard>, FrontendError> {
         let (reply, rx) = oneshot::channel();
         self.tx
-            .try_send(Job::Create { login, name, reply })
+            .try_send(Job::Create {
+                login,
+                name,
+                generation,
+                reply,
+            })
+            .map_err(|err| queue_error(&err))?;
+        rx.await.map_err(|_| FrontendError::Closed)?
+    }
+
+    pub async fn acquire(
+        &self,
+        login: String,
+        attempt_id: String,
+        credential_id: String,
+        dev_login: bool,
+    ) -> Result<(String, u64), FrontendError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .try_send(Job::Acquire {
+                login,
+                attempt_id,
+                credential_id,
+                dev_login,
+                reply,
+            })
+            .map_err(|err| queue_error(&err))?;
+        rx.await.map_err(|_| FrontendError::Closed)?
+    }
+
+    pub async fn release(
+        &self,
+        login: String,
+        generation: u64,
+    ) -> Result<ReleaseOccupancy, FrontendError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .try_send(Job::Release {
+                login,
+                generation,
+                reply,
+            })
+            .map_err(|err| queue_error(&err))?;
+        rx.await.map_err(|_| FrontendError::Closed)?
+    }
+
+    pub async fn bump(&self, login: String, generation: u64) -> Result<Option<u64>, FrontendError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .try_send(Job::Bump {
+                login,
+                generation,
+                reply,
+            })
+            .map_err(|err| queue_error(&err))?;
+        rx.await.map_err(|_| FrontendError::Closed)?
+    }
+
+    pub async fn renew(&self, login: String, generation: u64) -> Result<bool, FrontendError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .try_send(Job::Renew {
+                login,
+                generation,
+                reply,
+            })
             .map_err(|err| queue_error(&err))?;
         rx.await.map_err(|_| FrontendError::Closed)?
     }
@@ -114,23 +204,95 @@ fn worker(
         if discover {
             ensure_open(&mut service, &storage, &mut failures, &mut next_try);
         }
-        let result = match &job {
-            Job::Roster { login, .. } => {
-                read_roster(&mut service, &storage, &mut failures, &mut next_try, login)
+        let delivered = match job {
+            Job::Roster { login, reply } => {
+                let result =
+                    read_roster(&mut service, &storage, &mut failures, &mut next_try, &login);
+                reply.send(result).is_ok()
             }
-            Job::Create { login, name, .. } => create_then_roster(
-                &mut service,
-                &storage,
-                &mut failures,
-                &mut next_try,
+            Job::Create {
                 login,
                 name,
-            ),
-        };
-        // A cancelled HTTP handler drops only this oneshot. The worker stays up
-        // for every other session. Shutdown is the job channel closing.
-        let delivered = match job {
-            Job::Roster { reply, .. } | Job::Create { reply, .. } => reply.send(result).is_ok(),
+                generation,
+                reply,
+            } => {
+                let result = create_then_roster(
+                    &mut service,
+                    &storage,
+                    &mut failures,
+                    &mut next_try,
+                    &login,
+                    &name,
+                    generation,
+                );
+                reply.send(result).is_ok()
+            }
+            Job::Acquire {
+                login,
+                attempt_id,
+                credential_id,
+                dev_login,
+                reply,
+            } => {
+                let result = acquire_occupancy(
+                    &mut service,
+                    &storage,
+                    &mut failures,
+                    &mut next_try,
+                    AcquireRequest {
+                        login: &login,
+                        attempt_id: &attempt_id,
+                        credential_id: &credential_id,
+                        dev_login,
+                    },
+                );
+                reply.send(result).is_ok()
+            }
+            Job::Release {
+                login,
+                generation,
+                reply,
+            } => {
+                let result = release_occupancy(
+                    &mut service,
+                    &storage,
+                    &mut failures,
+                    &mut next_try,
+                    &login,
+                    generation,
+                );
+                reply.send(result).is_ok()
+            }
+            Job::Bump {
+                login,
+                generation,
+                reply,
+            } => {
+                let result = bump_occupancy(
+                    &mut service,
+                    &storage,
+                    &mut failures,
+                    &mut next_try,
+                    &login,
+                    generation,
+                );
+                reply.send(result).is_ok()
+            }
+            Job::Renew {
+                login,
+                generation,
+                reply,
+            } => {
+                let result = renew_occupancy(
+                    &mut service,
+                    &storage,
+                    &mut failures,
+                    &mut next_try,
+                    &login,
+                    generation,
+                );
+                reply.send(result).is_ok()
+            }
         };
         if !delivered {
             tracing::debug!(
@@ -224,6 +386,7 @@ fn create_then_roster(
     next_try: &mut Instant,
     login: &str,
     name: &str,
+    generation: Option<u64>,
 ) -> Result<Vec<CharacterFrontendCard>, FrontendError> {
     let Some(store) = service.as_mut() else {
         return Err(FrontendError::Store(PersistError::storage(
@@ -235,6 +398,19 @@ fn create_then_roster(
             CreateCharacterRejection::Unregistered,
         ))
     })?;
+    if let Some(generation) = generation {
+        match store.account_occupancy_generation(&login) {
+            Ok(Some(current)) if current == generation => {}
+            Ok(_) => return Err(FrontendError::Stale),
+            Err(PersistError::Storage { .. }) => {
+                lose_connection(service, storage, failures, next_try);
+                return Err(FrontendError::Store(PersistError::storage(
+                    "character storage is unavailable",
+                )));
+            }
+            Err(other) => return Err(FrontendError::Store(other)),
+        }
+    }
     match store.create_character(&login, name) {
         Ok(created) => match store.roster_cards(&login) {
             Ok(cards) => Ok(cards),
@@ -255,6 +431,139 @@ fn create_then_roster(
     }
 }
 
+fn holder() -> String {
+    format!("lobby:{}", std::process::id())
+}
+
+struct AcquireRequest<'a> {
+    login: &'a str,
+    attempt_id: &'a str,
+    credential_id: &'a str,
+    dev_login: bool,
+}
+
+fn acquire_occupancy(
+    service: &mut Option<PersistenceService>,
+    storage: &AtomicU8,
+    failures: &mut u32,
+    next_try: &mut Instant,
+    request: AcquireRequest<'_>,
+) -> Result<(String, u64), FrontendError> {
+    let Some(store) = service.as_mut() else {
+        return Err(FrontendError::Store(PersistError::storage(
+            "character storage is unavailable",
+        )));
+    };
+    let login = DevLogin::parse(request.login).map_err(|_| FrontendError::Unregistered)?;
+    match store.acquire_account_occupancy(
+        &login,
+        request.attempt_id,
+        request.credential_id,
+        &holder(),
+        request.dev_login,
+    ) {
+        Ok(AcquireOccupancy::Granted(grant)) => Ok((grant.credential_id, grant.generation)),
+        Ok(AcquireOccupancy::Refused(OccupancyRefusal::AlreadyLoggedIn)) => {
+            Err(FrontendError::AlreadyLoggedIn)
+        }
+        Ok(AcquireOccupancy::Refused(OccupancyRefusal::GameplayUnresolved)) => {
+            Err(FrontendError::AlreadyLoggedIn)
+        }
+        Ok(AcquireOccupancy::Refused(OccupancyRefusal::Unregistered)) => {
+            Err(FrontendError::Unregistered)
+        }
+        Ok(AcquireOccupancy::Refused(OccupancyRefusal::NotDevLogin)) => {
+            Err(FrontendError::NotDevLogin)
+        }
+        Ok(AcquireOccupancy::Refused(OccupancyRefusal::Stale)) => Err(FrontendError::Stale),
+        Err(PersistError::Storage { .. }) => {
+            lose_connection(service, storage, failures, next_try);
+            Err(FrontendError::Store(PersistError::storage(
+                "character storage is unavailable",
+            )))
+        }
+        Err(other) => Err(FrontendError::Store(other)),
+    }
+}
+
+fn release_occupancy(
+    service: &mut Option<PersistenceService>,
+    storage: &AtomicU8,
+    failures: &mut u32,
+    next_try: &mut Instant,
+    login: &str,
+    generation: u64,
+) -> Result<ReleaseOccupancy, FrontendError> {
+    let Some(store) = service.as_mut() else {
+        return Err(FrontendError::Store(PersistError::storage(
+            "character storage is unavailable",
+        )));
+    };
+    let login = DevLogin::parse(login).map_err(|_| FrontendError::Unregistered)?;
+    match store.release_account_occupancy(&login, generation) {
+        Ok(result) => Ok(result),
+        Err(PersistError::Storage { .. }) => {
+            lose_connection(service, storage, failures, next_try);
+            Err(FrontendError::Store(PersistError::storage(
+                "character storage is unavailable",
+            )))
+        }
+        Err(other) => Err(FrontendError::Store(other)),
+    }
+}
+
+fn bump_occupancy(
+    service: &mut Option<PersistenceService>,
+    storage: &AtomicU8,
+    failures: &mut u32,
+    next_try: &mut Instant,
+    login: &str,
+    generation: u64,
+) -> Result<Option<u64>, FrontendError> {
+    let Some(store) = service.as_mut() else {
+        return Err(FrontendError::Store(PersistError::storage(
+            "character storage is unavailable",
+        )));
+    };
+    let login = DevLogin::parse(login).map_err(|_| FrontendError::Unregistered)?;
+    match store.bump_account_occupancy(&login, generation) {
+        Ok(next) => Ok(next),
+        Err(PersistError::Storage { .. }) => {
+            lose_connection(service, storage, failures, next_try);
+            Err(FrontendError::Store(PersistError::storage(
+                "character storage is unavailable",
+            )))
+        }
+        Err(other) => Err(FrontendError::Store(other)),
+    }
+}
+
+fn renew_occupancy(
+    service: &mut Option<PersistenceService>,
+    storage: &AtomicU8,
+    failures: &mut u32,
+    next_try: &mut Instant,
+    login: &str,
+    generation: u64,
+) -> Result<bool, FrontendError> {
+    let Some(store) = service.as_mut() else {
+        return Err(FrontendError::Store(PersistError::storage(
+            "character storage is unavailable",
+        )));
+    };
+    let login = DevLogin::parse(login).map_err(|_| FrontendError::Unregistered)?;
+    match store.renew_account_occupancy(&login, generation) {
+        Ok(renewed) => Ok(renewed),
+        Err(PersistError::Storage { .. }) => {
+            lose_connection(service, storage, failures, next_try);
+            Err(FrontendError::Store(PersistError::storage(
+                "character storage is unavailable",
+            )))
+        }
+        Err(other) => Err(FrontendError::Store(other)),
+    }
+}
+
 fn retry_delay(failures: u32) -> Duration {
     let shift = failures.saturating_sub(1).min(7);
     Duration::from_millis(250u64.saturating_mul(1 << shift)).min(Duration::from_secs(30))
@@ -270,6 +579,10 @@ pub enum FrontendError {
     Committed {
         character_id: u64,
     },
+    AlreadyLoggedIn,
+    Unregistered,
+    NotDevLogin,
+    Stale,
     Store(PersistError),
 }
 
@@ -296,6 +609,7 @@ mod tests {
             &mut Instant::now(),
             "ada",
             "Ada",
+            None,
         )
         .unwrap_err();
         assert!(matches!(
@@ -303,6 +617,80 @@ mod tests {
             FrontendError::Store(PersistError::Storage { .. })
         ));
         assert!(service.is_none());
+    }
+
+    #[test]
+    fn a_retired_generation_does_not_create_a_character() {
+        use purgatory_common::DevLogin;
+
+        let mut service = Some(PersistenceService::unit_fixture());
+        let login = DevLogin::parse("dev.ada").unwrap();
+        {
+            let store = service.as_mut().unwrap();
+            store.provision_dev_user(&login).unwrap();
+            store
+                .acquire_account_occupancy(
+                    &login,
+                    "attempt-0001",
+                    "credential01",
+                    "lobby:test",
+                    true,
+                )
+                .unwrap();
+            assert_eq!(store.bump_account_occupancy(&login, 1).unwrap(), Some(2));
+        }
+        let err = create_then_roster(
+            &mut service,
+            &AtomicU8::new(STORAGE_READY),
+            &mut 0,
+            &mut Instant::now(),
+            "dev.ada",
+            "Ada",
+            Some(1),
+        )
+        .unwrap_err();
+        assert!(matches!(err, FrontendError::Stale));
+        assert!(
+            service
+                .as_mut()
+                .unwrap()
+                .roster_cards(&login)
+                .unwrap()
+                .is_empty()
+        );
+        create_then_roster(
+            &mut service,
+            &AtomicU8::new(STORAGE_READY),
+            &mut 0,
+            &mut Instant::now(),
+            "dev.ada",
+            "Ada",
+            Some(2),
+        )
+        .unwrap();
+        let again = create_then_roster(
+            &mut service,
+            &AtomicU8::new(STORAGE_READY),
+            &mut 0,
+            &mut Instant::now(),
+            "dev.ada",
+            "Ada",
+            Some(2),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            again,
+            FrontendError::Store(PersistError::CreateRejected(_))
+        ));
+        assert_eq!(
+            service
+                .as_mut()
+                .unwrap()
+                .roster_cards(&login)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -328,6 +716,7 @@ mod tests {
         tx.send(Job::Create {
             login: "dev.ada".into(),
             name: "Ada".into(),
+            generation: None,
             reply: gone,
         })
         .unwrap();

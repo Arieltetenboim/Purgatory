@@ -47,6 +47,7 @@ const MIGRATIONS: &[(i32, &str)] = &[
     ),
     (7, include_str!("../migrations/0007_accounts.sql")),
     (8, include_str!("../migrations/0008_channel_leases.sql")),
+    (9, include_str!("../migrations/0009_account_occupancy.sql")),
 ];
 const IMPORT_LOCK_KEY: i64 = 0x120A_0001;
 /// Reserved readiness login. It is not inserted into `dev_users` and it is not
@@ -300,6 +301,110 @@ impl PostgresStore {
             .map_err(map_sql)?
             .get(0);
         Ok(allowed)
+    }
+
+    pub(crate) fn acquire_account_occupancy(
+        &mut self,
+        login: &DevLogin,
+        attempt_id: &str,
+        credential_id: &str,
+        holder: &str,
+        dev_login: bool,
+    ) -> Result<crate::occupancy::AcquireOccupancy, PersistError> {
+        self.ensure_connection()?;
+        let mut tx = self.client.transaction().map_err(map_sql)?;
+        match crate::occupancy::acquire_tx(
+            &mut tx,
+            login,
+            attempt_id,
+            credential_id,
+            holder,
+            dev_login,
+        ) {
+            Ok(result) => {
+                tx.commit().map_err(map_sql)?;
+                Ok(result)
+            }
+            Err(err) => {
+                let _ = tx.rollback();
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn release_account_occupancy(
+        &mut self,
+        login: &DevLogin,
+        generation: u64,
+    ) -> Result<crate::occupancy::ReleaseOccupancy, PersistError> {
+        self.ensure_connection()?;
+        let mut tx = self.client.transaction().map_err(map_sql)?;
+        match crate::occupancy::release_tx(&mut tx, login, generation) {
+            Ok(result) => {
+                tx.commit().map_err(map_sql)?;
+                Ok(result)
+            }
+            Err(err) => {
+                let _ = tx.rollback();
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn renew_account_occupancy(
+        &mut self,
+        login: &DevLogin,
+        generation: u64,
+    ) -> Result<bool, PersistError> {
+        self.ensure_connection()?;
+        let mut tx = self.client.transaction().map_err(map_sql)?;
+        match crate::occupancy::renew_tx(&mut tx, login, generation) {
+            Ok(result) => {
+                tx.commit().map_err(map_sql)?;
+                Ok(result)
+            }
+            Err(err) => {
+                let _ = tx.rollback();
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn bump_account_occupancy(
+        &mut self,
+        login: &DevLogin,
+        generation: u64,
+    ) -> Result<Option<u64>, PersistError> {
+        self.ensure_connection()?;
+        let mut tx = self.client.transaction().map_err(map_sql)?;
+        match crate::occupancy::bump_tx(&mut tx, login, generation) {
+            Ok(result) => {
+                tx.commit().map_err(map_sql)?;
+                Ok(result)
+            }
+            Err(err) => {
+                let _ = tx.rollback();
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn account_occupancy_generation(
+        &mut self,
+        login: &DevLogin,
+    ) -> Result<Option<u64>, PersistError> {
+        self.ensure_connection()?;
+        let mut tx = self.client.transaction().map_err(map_sql)?;
+        match crate::occupancy::generation_tx(&mut tx, login) {
+            Ok(result) => {
+                tx.rollback().map_err(map_sql)?;
+                Ok(result)
+            }
+            Err(err) => {
+                let _ = tx.rollback();
+                Err(err)
+            }
+        }
     }
 
     pub(crate) fn read_item(
@@ -1349,6 +1454,7 @@ pub(crate) fn grant_runtime(
          GRANT UPDATE (revoked_at, revoke_reason) ON {schema_sql}.account_sessions TO {user_sql};
          GRANT UPDATE (used_at) ON {schema_sql}.refresh_tokens TO {user_sql};
          GRANT SELECT, INSERT, DELETE ON {schema_sql}.consumed_session_tokens TO {user_sql};
+         GRANT SELECT, INSERT, UPDATE, DELETE ON {schema_sql}.account_occupancy TO {user_sql};
          GRANT EXECUTE ON FUNCTION {schema_sql}.register_account(text, text, bigint) TO {user_sql};"
     );
     client.batch_execute(&sql).map_err(map_sql)

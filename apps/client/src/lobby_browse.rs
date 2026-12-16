@@ -55,6 +55,7 @@ pub(crate) enum LobbyError {
     RosterInvalid,
     OutcomeUnknown,
     WorkerClosed,
+    AccountAlreadyLoggedIn,
     Unreachable,
     Other,
 }
@@ -88,6 +89,7 @@ impl LobbyError {
                 "Character creation did not confirm. The roster will be checked once."
             }
             Self::WorkerClosed => "The character service stopped. Reopen the Lobby.",
+            Self::AccountAlreadyLoggedIn => "This account is already logged in.",
             Self::Unreachable => {
                 "The Lobby is not reachable. Start it from the Hub before Lobby select."
             }
@@ -388,11 +390,20 @@ fn failed(epoch: u64, lane: u8, id: u64, error: LobbyError) -> Reply {
 
 fn worker(host: String, port: u16, jobs: Receiver<Job>, replies: Sender<Reply>) {
     let mut session: Option<OpenSession> = None;
+    let mut pending_attempt: Option<(String, String)> = None;
     while let Ok(job) = jobs.recv() {
         let reply = match job {
             Job::OpenDev { epoch, id, login } => {
                 session = None;
-                match open_dev(&host, port, &login) {
+                let attempt = match &pending_attempt {
+                    Some((name, attempt)) if name == &login => attempt.clone(),
+                    _ => {
+                        let attempt = fresh_attempt();
+                        pending_attempt = Some((login.clone(), attempt.clone()));
+                        attempt
+                    }
+                };
+                match open_dev(&host, port, &login, &attempt) {
                     Ok(opened) => {
                         let generation = opened.generation;
                         let session_id = opened.id.clone();
@@ -401,6 +412,7 @@ fn worker(host: String, port: u16, jobs: Receiver<Job>, replies: Sender<Reply>) 
                                 failed(epoch, LANE_DIRECTORY, id, error)
                             }
                             listed => {
+                                pending_attempt = None;
                                 session = Some(opened);
                                 Reply {
                                     epoch,
@@ -544,8 +556,8 @@ fn roster_job(
     }
 }
 
-fn open_dev(host: &str, port: u16, login: &str) -> Result<OpenSession, LobbyError> {
-    let body = serde_json::json!({"kind": "dev", "login": login}).to_string();
+fn open_dev(host: &str, port: u16, login: &str, attempt: &str) -> Result<OpenSession, LobbyError> {
+    let body = serde_json::json!({"kind": "dev", "login": login, "attempt": attempt}).to_string();
     let (status, text) = http(host, port, "POST", "/v1/sessions", Some(&body))
         .map_err(|_| LobbyError::Unreachable)?;
     let json = serde_json::from_str::<serde_json::Value>(&text).unwrap_or_default();
@@ -763,10 +775,36 @@ fn parse_roster(status: u16, text: &str) -> Result<Vec<LobbyCard>, LobbyError> {
     Ok(cards)
 }
 
+/// A confirmed create response may name its new character. A roster that
+/// merely contains one new id does not prove an uncertain mutation.
+#[must_use]
+pub(crate) fn select_created_character(from_create: bool, newcomers: &[u64]) -> Option<u64> {
+    if from_create && newcomers.len() == 1 {
+        Some(newcomers[0])
+    } else {
+        None
+    }
+}
+
+fn fresh_attempt() -> String {
+    let mut bytes = [0u8; 16];
+    if getrandom::getrandom(&mut bytes).is_err() {
+        let ticks = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0);
+        for (index, byte) in bytes.iter_mut().enumerate() {
+            *byte = (ticks >> ((index % 8) * 8)) as u8 ^ (index as u8).wrapping_mul(17);
+        }
+    }
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 fn error_code(json: &serde_json::Value) -> LobbyError {
     match json["error"].as_str() {
         Some("storage_unavailable") | Some("storage_busy") => LobbyError::StorageUnavailable,
         Some("worker_closed") => LobbyError::WorkerClosed,
+        Some("account_already_logged_in") => LobbyError::AccountAlreadyLoggedIn,
         Some("session_expired") => LobbyError::SessionExpired,
         Some("stale_session") => LobbyError::StaleSession,
         Some("unregistered") => LobbyError::Unregistered,
@@ -865,6 +903,13 @@ mod tests {
             LobbyError::WorkerClosed.follow_create(false),
             CreateFollowup::Stop
         );
+    }
+
+    #[test]
+    fn an_uncertain_roster_does_not_prove_which_character_was_created() {
+        assert_eq!(select_created_character(true, &[9]), Some(9));
+        assert_eq!(select_created_character(false, &[9]), None);
+        assert_eq!(select_created_character(true, &[9, 10]), None);
     }
 
     #[test]

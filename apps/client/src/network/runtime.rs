@@ -2104,7 +2104,13 @@ async fn resolve_target(
             let signed = super::auth_client::sign_in(&auth, trust, username, password, *register)
                 .await
                 .map_err(|failure| match failure {
-                    AuthFailure::Rejected(code) => (NetworkFailureKind::LoginRejected, code),
+                    AuthFailure::Rejected(code) => {
+                        if code == "account_already_logged_in" {
+                            (NetworkFailureKind::AccountAlreadyLoggedIn, code)
+                        } else {
+                            (NetworkFailureKind::LoginRejected, code)
+                        }
+                    }
                     AuthFailure::Unavailable(why) => (NetworkFailureKind::AuthUnavailable, why),
                     AuthFailure::Untrusted => (
                         NetworkFailureKind::TlsNotConfigured,
@@ -2223,6 +2229,9 @@ async fn discover_account_directory(
     let signed = super::auth_client::sign_in(&auth, trust, username, password, register)
         .await
         .map_err(|failure| match failure {
+            AuthFailure::Rejected(code) if code == "account_already_logged_in" => {
+                (NetworkFailureKind::AccountAlreadyLoggedIn, code)
+            }
             AuthFailure::Rejected(code) => (NetworkFailureKind::LoginRejected, code),
             AuthFailure::Unavailable(why) => (NetworkFailureKind::AuthUnavailable, why),
             AuthFailure::Untrusted => (

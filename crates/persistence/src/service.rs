@@ -52,6 +52,13 @@ fn missing_database_url() -> PersistError {
     )
 }
 
+fn occupancy_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
 fn fixture_has_no_durable_store(what: &str) -> PersistError {
     PersistError::migration(
         "<postgresql>",
@@ -132,6 +139,79 @@ impl PersistenceService {
 
     /// A development login (no password) may enter only when the name is a
     /// development user and not a password account (ADR-0079).
+    pub fn acquire_account_occupancy(
+        &mut self,
+        login: &DevLogin,
+        attempt_id: &str,
+        credential_id: &str,
+        holder: &str,
+        dev_login: bool,
+    ) -> Result<crate::AcquireOccupancy, PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => {
+                store.acquire_account_occupancy(login, attempt_id, credential_id, holder, dev_login)
+            }
+            Backend::Fixture(store) => store.acquire_account_occupancy(
+                login,
+                attempt_id,
+                credential_id,
+                dev_login,
+                occupancy_now_ms(),
+            ),
+        }
+    }
+
+    pub fn release_account_occupancy(
+        &mut self,
+        login: &DevLogin,
+        generation: u64,
+    ) -> Result<crate::ReleaseOccupancy, PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => store.release_account_occupancy(login, generation),
+            Backend::Fixture(store) => {
+                Ok(store.release_account_occupancy(login, generation, occupancy_now_ms()))
+            }
+        }
+    }
+
+    pub fn renew_account_occupancy(
+        &mut self,
+        login: &DevLogin,
+        generation: u64,
+    ) -> Result<bool, PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => store.renew_account_occupancy(login, generation),
+            Backend::Fixture(store) => {
+                Ok(store.renew_account_occupancy(login, generation, occupancy_now_ms()))
+            }
+        }
+    }
+
+    pub fn bump_account_occupancy(
+        &mut self,
+        login: &DevLogin,
+        generation: u64,
+    ) -> Result<Option<u64>, PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => store.bump_account_occupancy(login, generation),
+            Backend::Fixture(store) => {
+                Ok(store.bump_account_occupancy(login, generation, occupancy_now_ms()))
+            }
+        }
+    }
+
+    pub fn account_occupancy_generation(
+        &mut self,
+        login: &DevLogin,
+    ) -> Result<Option<u64>, PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => store.account_occupancy_generation(login),
+            Backend::Fixture(store) => {
+                Ok(store.account_occupancy_generation(login, occupancy_now_ms()))
+            }
+        }
+    }
+
     pub fn dev_login_allowed(&mut self, login: &DevLogin) -> Result<bool, PersistError> {
         if login.as_str() == crate::postgres::DEVELOPMENT_PROBE_LOGIN {
             return Ok(false);

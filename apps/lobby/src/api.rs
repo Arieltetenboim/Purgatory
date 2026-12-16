@@ -22,7 +22,9 @@ use serde_json::{Value, json};
 
 use crate::characters::{CharacterFrontend, FrontendError};
 use crate::config::LobbyEndpoints;
-use crate::sessions::{DirectoryBody, OpenError, SessionError, SessionTable, directory_body};
+use crate::sessions::{
+    DirectoryBody, OpenError, SessionError, SessionKind, SessionTable, directory_body,
+};
 use purgatory_persistence::{CharacterFrontendCard, CreateCharacterRejection, PersistError};
 
 /// Lobby HTTP contract. Independent of `PROTOCOL_VERSION`.
@@ -121,7 +123,18 @@ impl LobbyState {
             directory,
             sessions: Arc::new(std::sync::Mutex::new(SessionTable::new(session_cap))),
             auth_keys,
-            characters: None,
+            characters: {
+                #[cfg(test)]
+                {
+                    Some(CharacterFrontend::spawn(
+                        purgatory_persistence::PersistenceService::unit_fixture(),
+                    ))
+                }
+                #[cfg(not(test))]
+                {
+                    None
+                }
+            },
             directory_cache: Arc::new(tokio::sync::Mutex::new(DirectoryCache {
                 stored: None,
                 inflight: false,
@@ -333,8 +346,16 @@ async fn status(State(state): State<LobbyState>) -> Json<Value> {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum OpenRequest {
-    Dev { login: String },
-    Account { token: String },
+    Dev {
+        login: String,
+        #[serde(default)]
+        attempt: String,
+    },
+    Account {
+        token: String,
+        #[serde(default)]
+        attempt: String,
+    },
 }
 
 #[derive(Deserialize)]
@@ -347,15 +368,101 @@ fn dev_login_enabled() -> bool {
     cfg!(feature = "dev-login")
 }
 
+fn usable_attempt(attempt: &str) -> Result<String, ApiError> {
+    if attempt.is_empty() {
+        return purgatory_auth_token::random_id_hex()
+            .map_err(|_| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "session_cap"));
+    }
+    let ok = (8..=128).contains(&attempt.len())
+        && attempt
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_');
+    if ok {
+        Ok(attempt.to_string())
+    } else {
+        Err(ApiError::new(StatusCode::BAD_REQUEST, "bad_login"))
+    }
+}
+
 async fn open_session(
     State(state): State<LobbyState>,
     Json(body): Json<OpenRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    let mut table = state.sessions.lock().unwrap_or_else(|err| err.into_inner());
-    let opened = match body {
-        OpenRequest::Dev { login } => table.open_dev(&login, dev_login_enabled()),
-        OpenRequest::Account { token } => table.open_account(&token, state.auth_keys.as_ref()),
+    // Credentials are checked before any occupancy row is written.
+    let (login, kind, account_id, auth_exp, attempt, dev_login) = match body {
+        OpenRequest::Dev { login, attempt } => {
+            if !dev_login_enabled() {
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "development_login_disabled",
+                ));
+            }
+            let parsed = purgatory_common::DevLogin::parse(&login)
+                .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "bad_login"))?;
+            (
+                parsed.as_str().to_string(),
+                SessionKind::Dev,
+                0,
+                None,
+                usable_attempt(&attempt)?,
+                true,
+            )
+        }
+        OpenRequest::Account { token, attempt } => {
+            let Some(keys) = state.auth_keys.as_ref() else {
+                return Err(ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "auth_unavailable",
+                ));
+            };
+            let claims = keys
+                .verify_session(token.as_bytes(), purgatory_auth_token::unix_now())
+                .map_err(|err| ApiError::new(StatusCode::UNAUTHORIZED, err.as_str()))?;
+            let attempt = if attempt.is_empty() {
+                claims.sid.clone()
+            } else {
+                usable_attempt(&attempt)?
+            };
+            (
+                claims.login,
+                SessionKind::Account,
+                claims.sub,
+                Some(claims.exp),
+                attempt,
+                false,
+            )
+        }
     };
+    let Some(characters) = state.characters.clone() else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "storage_unavailable",
+        ));
+    };
+    let credential = if dev_login {
+        purgatory_auth_token::random_id_hex()
+            .map_err(|_| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "session_cap"))?
+    } else {
+        attempt.clone()
+    };
+    let (credential, generation) = characters
+        .acquire(login.clone(), attempt, credential, dev_login)
+        .await
+        .map_err(frontend_error)?;
+    let opened = {
+        let mut table = state.sessions.lock().unwrap_or_else(|err| err.into_inner());
+        table.install_granted(
+            credential,
+            generation,
+            login.clone(),
+            kind,
+            account_id,
+            auth_exp,
+        )
+    };
+    if matches!(opened, Err(OpenError::Cap)) {
+        let _ = characters.release(login, generation).await;
+    }
     match opened {
         Ok(session) => Ok(Json(json!({
             "lobby_api": LOBBY_API_VERSION,
@@ -369,20 +476,15 @@ async fn open_session(
             StatusCode::SERVICE_UNAVAILABLE,
             "session_cap",
         )),
-        Err(OpenError::IdentityCap) => Err(ApiError::new(
-            StatusCode::TOO_MANY_REQUESTS,
-            "identity_session_cap",
+        Err(OpenError::AlreadyLoggedIn) => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "account_already_logged_in",
         )),
         Err(OpenError::DevDisabled) => Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "development_login_disabled",
         )),
         Err(OpenError::BadLogin) => Err(ApiError::new(StatusCode::BAD_REQUEST, "bad_login")),
-        Err(OpenError::AuthUnavailable) => Err(ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "auth_unavailable",
-        )),
-        Err(OpenError::Rejected(err)) => Err(ApiError::new(StatusCode::UNAUTHORIZED, err.as_str())),
     }
 }
 
@@ -415,6 +517,8 @@ async fn set_intent(
     Path(id): Path<String>,
     Json(body): Json<IntentRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    let login = live_login(&state, &id, body.generation)?;
+    touch_occupancy(&state, login, body.generation).await?;
     let mut table = state.sessions.lock().unwrap_or_else(|err| err.into_inner());
     let session = table
         .set_intent(&id, body.generation, body.channel)
@@ -432,8 +536,24 @@ async fn reconnect_session(
     uri: Uri,
 ) -> Result<Json<Value>, ApiError> {
     let generation = required_generation(uri.query())?;
+    let login = live_login(&state, &id, generation)?;
+    let Some(characters) = state.characters.clone() else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "storage_unavailable",
+        ));
+    };
+    let Some(next) = characters
+        .bump(login, generation)
+        .await
+        .map_err(frontend_error)?
+    else {
+        return Err(ApiError::new(StatusCode::CONFLICT, "stale_session"));
+    };
     let mut table = state.sessions.lock().unwrap_or_else(|err| err.into_inner());
-    let session = table.reconnect(&id, generation).map_err(session_error)?;
+    let session = table
+        .note_generation(&id, generation, next)
+        .map_err(session_error)?;
     Ok(Json(json!({
         "session_id": session.id,
         "generation": session.generation,
@@ -447,6 +567,29 @@ async fn close_session(
     uri: Uri,
 ) -> Result<StatusCode, ApiError> {
     let generation = required_generation(uri.query())?;
+    let login = live_login(&state, &id, generation)?;
+    let Some(characters) = state.characters.clone() else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "storage_unavailable",
+        ));
+    };
+    match characters
+        .release(login, generation)
+        .await
+        .map_err(frontend_error)?
+    {
+        purgatory_persistence::ReleaseOccupancy::Released => {}
+        purgatory_persistence::ReleaseOccupancy::Stale => {
+            return Err(ApiError::new(StatusCode::CONFLICT, "stale_session"));
+        }
+        purgatory_persistence::ReleaseOccupancy::GameplayUnresolved => {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "account_already_logged_in",
+            ));
+        }
+    }
     let mut table = state.sessions.lock().unwrap_or_else(|err| err.into_inner());
     table.close(&id, generation).map_err(session_error)?;
     Ok(StatusCode::NO_CONTENT)
@@ -465,6 +608,7 @@ async fn session_roster(
 ) -> Result<Json<Value>, ApiError> {
     let generation = required_generation(uri.query())?;
     let login = live_login(&state, &id, generation)?;
+    touch_occupancy(&state, login.clone(), generation).await?;
     let cards = ask_roster(&state, login).await?;
     Ok(Json(roster_json(&cards)))
 }
@@ -475,6 +619,7 @@ async fn create_character(
     Json(body): Json<CreateCharacterRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let login = live_login(&state, &id, body.generation)?;
+    touch_occupancy(&state, login.clone(), body.generation).await?;
     let Some(characters) = state.characters.clone() else {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -483,7 +628,10 @@ async fn create_character(
     };
     // Cancelling this handler drops the oneshot receiver. The character worker
     // treats that as a missed reply and keeps serving other sessions.
-    match characters.create(login, body.name).await {
+    match characters
+        .create(login, body.name, Some(body.generation))
+        .await
+    {
         Ok(cards) => Ok(Json(roster_json(&cards))),
         Err(FrontendError::Committed { character_id }) => Ok(Json(json!({
             "lobby_api": LOBBY_API_VERSION,
@@ -491,6 +639,25 @@ async fn create_character(
             "error": "roster_refresh_failed",
         }))),
         Err(err) => Err(frontend_error(err)),
+    }
+}
+
+async fn touch_occupancy(
+    state: &LobbyState,
+    login: String,
+    generation: u64,
+) -> Result<(), ApiError> {
+    let Some(characters) = state.characters.clone() else {
+        return Ok(());
+    };
+    if characters
+        .renew(login, generation)
+        .await
+        .map_err(frontend_error)?
+    {
+        Ok(())
+    } else {
+        Err(ApiError::new(StatusCode::CONFLICT, "stale_session"))
     }
 }
 
@@ -554,6 +721,12 @@ fn frontend_error(err: FrontendError) -> ApiError {
                 ApiError::new(StatusCode::FORBIDDEN, "unregistered")
             }
         },
+        FrontendError::AlreadyLoggedIn => {
+            ApiError::new(StatusCode::CONFLICT, "account_already_logged_in")
+        }
+        FrontendError::Unregistered => ApiError::new(StatusCode::FORBIDDEN, "unregistered"),
+        FrontendError::NotDevLogin => ApiError::new(StatusCode::FORBIDDEN, "not_development_login"),
+        FrontendError::Stale => ApiError::new(StatusCode::CONFLICT, "stale_session"),
         FrontendError::Store(_) => {
             ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable")
         }
@@ -917,7 +1090,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_account_token_can_open_two_sessions_and_the_cap_holds() {
+    async fn one_account_token_cannot_open_a_second_session() {
         use purgatory_auth_token::{SessionClaims, SigningKey, unix_now};
 
         let signing =
@@ -958,16 +1131,33 @@ mod tests {
             &app,
             "POST",
             "/v1/sessions",
+            Some(json!({"kind":"account","token": token, "attempt": "other-attempt-01"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{second}");
+        assert_eq!(second["error"], "account_already_logged_in");
+        let (status, resumed) = send(
+            &app,
+            "POST",
+            "/v1/sessions",
             Some(json!({"kind":"account","token": token})),
         )
         .await;
-        assert_eq!(status, StatusCode::OK, "{second}");
-        assert_ne!(first["session_id"], second["session_id"]);
-        let (status, capped) = send(
+        assert_eq!(status, StatusCode::OK, "{resumed}");
+        assert_eq!(first["session_id"], resumed["session_id"]);
+        let (status, other) = send(
             &app,
             "POST",
             "/v1/sessions",
             Some(json!({"kind":"dev","login":"dev.third"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{other}");
+        let (status, capped) = send(
+            &app,
+            "POST",
+            "/v1/sessions",
+            Some(json!({"kind":"dev","login":"dev.fourth"})),
         )
         .await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{capped}");
@@ -1003,6 +1193,8 @@ mod tests {
             opened["session_id"].as_str().unwrap(),
             opened["generation"].as_u64().unwrap()
         );
+        state.characters = None;
+        let app = router(state.clone());
         let (status, missing) = send(&app, "GET", &path, None).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{missing}");
         assert_eq!(missing["error"], "storage_unavailable");
@@ -1013,6 +1205,9 @@ mod tests {
         let bob = DevLogin::parse("dev.bob").unwrap();
         service.provision_dev_user(&ada).unwrap();
         service.provision_dev_user(&bob).unwrap();
+        service
+            .acquire_account_occupancy(&ada, "attempt-0001", "credential01", "lobby:test", true)
+            .unwrap();
         let armed = service.create_character(&ada, "Ada").unwrap();
         service.create_character(&ada, "Bea").unwrap();
         service

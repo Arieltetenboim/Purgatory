@@ -74,7 +74,7 @@ Launch
 
 A player may sit in the Lobby with zero gameplay connections and zero gameplay slots. Choosing a channel records intent on the Lobby session. It does not reserve a slot. Capacity is checked again at admission. A full or down channel leaves the Lobby session usable. Directory failure is not an empty world: an empty registered list and an unreachable Director are different answers.
 
-Returning to character selection opens a Lobby session again. A transport reconnect reuses a still-valid session credential. It does not ask for the password again while that credential verifies.
+Returning to character selection settles or releases the gameplay character and keeps the same account occupancy. It does not grant a second authenticated login. A transport reconnect of the same attempt resumes that occupancy. A different login attempt is refused while the row is live.
 
 Keep these identities distinct:
 
@@ -124,7 +124,28 @@ Ownership is the account's character, checked before a ticket exists. Destinatio
 
 Lost Welcome: the client retries the same ticket until it expires. If the channel already committed, it returns the existing admission for that `jti` and does not create a second lease. Unknown outcome (timeout with no Welcome and no refusal) is the same retry. It is not a new ticket and not a second gameplay connection. After Welcome, the Lobby connection closes. A Lobby restart drops in-memory sessions and does not drop a channel lease. A channel restart invalidates tickets bound to the old generation; a committed lease follows the existing channel recovery, not a Lobby rollback.
 
-Bounded overlap: the client may hold the Lobby HTTP session and one gameplay connection only while Welcome is outstanding. After Welcome, one gameplay connection remains. Return to character selection is an explicit leave of the channel lease, then a new Lobby session if the old one expired. It is not a second world socket.
+Bounded overlap: the client may hold the Lobby HTTP session and one gameplay connection only while Welcome is outstanding. That overlap is one account occupancy, not two logins. After Welcome, one gameplay connection remains and the occupancy stays held. Return to character selection is an explicit leave of the channel lease. The account occupancy stays until logout, when the lease is settled and the current generation is released. It is not a second world socket.
+
+## Account occupancy
+
+```text
+Authentication
+→ ExclusiveAccountSession
+→ Lobby
+→ Character selection
+→ Admission pending          (L4, not implemented)
+→ Gameplay
+→ Channel transfer           (preserves the occupancy; changes gameplay authority)
+→ Character selection
+→ Logout
+→ Released
+```
+
+Canonical identity is `dev_users.login`. The account session is one `account_occupancy` row: credential, attempt, generation, holder process, phase, and expiry. Acquisition is one database transaction and does not span a network call. A live row plus a different attempt returns already-logged-in. The same attempt resumes. Logout expires that generation only. A newer generation is kept. Idle expiry is 15 minutes and the absolute cap is 12 hours, the same bounds as a Lobby frontend session. An unresolved or unexpired character lease blocks both a new grant and release of the occupancy. Account expiry does not settle or bypass that lease.
+
+The ordinary Windows client also takes one process-lifetime machine lock (`single-instance`, name `Purgatory.GameClient`). A second launch does not become a second playable client. That lock is not account enforcement. There is no Hub bypass. Concurrent login tests use protocol or HTTP clients, not two ordinary game windows.
+
+L4 integration, not implemented: admission keeps the existing occupancy when the Lobby connection closes. The destination channel must not create a second occupancy for that login. Gameplay Hello still does not read or write `account_occupancy`. A second legacy Hello is still the existing character-lease rule (`AlreadyConnected` / occupied), not an account-session rejection on the wire.
 
 ### L4 failure matrix
 
@@ -139,7 +160,7 @@ Bounded overlap: the client may hold the Lobby HTTP session and one gameplay con
 | Capacity lost before commit | Reservation expires, no lease | Population unchanged |
 | Welcome lost after commit | Same `jti` returns the existing admission | No duplicate character |
 | Timeout, outcome unknown | Retry the same ticket until expiry | No new ticket, no second socket |
-| Lobby process restarts | In-memory sessions gone | Channel leases unchanged |
+| Lobby process restarts | In-memory presentation is gone; the occupancy row remains until logout or its deadline | Channel leases unchanged; a second login is refused |
 | Channel process restarts | Old-generation tickets die | Committed lease uses channel recovery |
 | Player returns to character selection | Channel lease released by the channel | Lobby does not keep gameplay authority |
 

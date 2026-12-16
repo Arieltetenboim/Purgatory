@@ -25,6 +25,8 @@ pub enum NetworkFailureKind {
     TransferFailed,
     /// The account service refused the name and password (local, ADR-0079).
     LoginRejected,
+    /// A second authenticated session was refused. Not a wire code.
+    AccountAlreadyLoggedIn,
     /// The account service could not be reached or answered unexpectedly.
     AuthUnavailable,
     /// No trusted certificate is configured for this server (ADR-0080).
@@ -100,6 +102,7 @@ impl NetworkFailureKind {
             | Self::TransferFailed => FailureOrigin::Wire,
             Self::ConnectFailed
             | Self::LoginRejected
+            | Self::AccountAlreadyLoggedIn
             | Self::AuthUnavailable
             | Self::TlsNotConfigured
             | Self::TransportLost
@@ -133,6 +136,7 @@ impl NetworkFailureKind {
             | Self::UnknownUser
             | Self::Unauthenticated
             | Self::LoginRejected
+            | Self::AccountAlreadyLoggedIn
             | Self::TlsNotConfigured
             | Self::ClientRequestedDisconnect
             | Self::LocalShutdown => false,
@@ -165,6 +169,7 @@ impl NetworkFailureKind {
             Self::PreGameTimeout => "Timed out at character select",
             Self::TransferFailed => "Channel change failed; log in again",
             Self::LoginRejected => "Login refused",
+            Self::AccountAlreadyLoggedIn => "This account is already logged in.",
             Self::AuthUnavailable => "Account service unavailable",
             Self::TlsNotConfigured => "Server certificate not trusted",
             Self::ClientRequestedDisconnect | Self::LocalShutdown => "Disconnected",
@@ -189,6 +194,7 @@ impl NetworkFailureKind {
             Self::PreGameTimeout => "PreGameTimeout",
             Self::TransferFailed => "TransferFailed",
             Self::LoginRejected => "LoginRejected",
+            Self::AccountAlreadyLoggedIn => "AccountAlreadyLoggedIn",
             Self::AuthUnavailable => "AuthUnavailable",
             Self::TlsNotConfigured => "TlsNotConfigured",
             Self::ClientRequestedDisconnect => "ClientRequestedDisconnect",
