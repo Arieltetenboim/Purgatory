@@ -24,6 +24,8 @@ const MAX_CHANNEL_ID: u32 = 99;
 pub const IDLE_TIMEOUT_MS: u64 = 15 * 60 * 1000;
 /// A session cannot outlive this even when the player keeps sending intents.
 pub const ABSOLUTE_TIMEOUT_MS: u64 = 12 * 60 * 60 * 1000;
+/// Unexpected frontend silence. Heartbeats do not refresh [`IDLE_TIMEOUT_MS`].
+pub const DISCONNECT_RECOVERY_MS: u64 = 45_000;
 /// One shared sweep. Not one timer per session.
 pub const CLEANUP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 /// One authenticated Lobby session per login. The durable occupancy row is
@@ -47,6 +49,7 @@ pub struct FrontendSession {
     pub intent_channel: Option<u32>,
     created_ms: u64,
     active_ms: u64,
+    liveness_ms: u64,
     /// Account token `exp` in unix seconds. `None` for DEV sessions.
     auth_exp_unix: Option<u64>,
 }
@@ -108,6 +111,7 @@ impl SessionTable {
     fn live(session: &FrontendSession, now_ms: u64, now_unix: u64) -> bool {
         now_ms.saturating_sub(session.active_ms) < IDLE_TIMEOUT_MS
             && now_ms.saturating_sub(session.created_ms) < ABSOLUTE_TIMEOUT_MS
+            && now_ms.saturating_sub(session.liveness_ms) < DISCONNECT_RECOVERY_MS
             && session.auth_exp_unix.is_none_or(|exp| now_unix <= exp)
     }
 
@@ -226,6 +230,7 @@ impl SessionTable {
             intent_channel: None,
             created_ms: now,
             active_ms: now,
+            liveness_ms: now,
             auth_exp_unix,
         };
         self.sessions.insert(id, session.clone());
@@ -252,6 +257,7 @@ impl SessionTable {
             intent_channel: None,
             created_ms: now,
             active_ms: now,
+            liveness_ms: now,
             auth_exp_unix,
         })
     }
@@ -297,6 +303,7 @@ impl SessionTable {
         }
         session.generation = next;
         session.active_ms = now;
+        session.liveness_ms = now;
         Ok(session.clone())
     }
 
@@ -329,7 +336,36 @@ impl SessionTable {
         }
         session.generation = session.generation.saturating_add(1);
         session.active_ms = now;
+        session.liveness_ms = now;
         Ok(session.clone())
+    }
+
+    /// Transport heartbeat. Does not refresh idle or the browsing cap.
+    /// A late heartbeat cannot bring a retired session back.
+    pub fn note_liveness(
+        &mut self,
+        id: &str,
+        generation: u64,
+    ) -> Result<FrontendSession, SessionError> {
+        if self.drop_if_expired(id, unix_now()) {
+            return Err(SessionError::Expired);
+        }
+        let now = self.monotonic_ms();
+        let session = self.sessions.get_mut(id).ok_or(SessionError::Missing)?;
+        if session.generation != generation {
+            return Err(SessionError::Stale);
+        }
+        session.liveness_ms = now;
+        Ok(session.clone())
+    }
+
+    /// Test stand-in for heartbeats that happened before a clock jump.
+    #[cfg(test)]
+    pub fn mark_heartbeat(&mut self, id: &str) {
+        let now = self.monotonic_ms();
+        if let Some(session) = self.sessions.get_mut(id) {
+            session.liveness_ms = now;
+        }
     }
 
     pub fn set_intent(
@@ -351,6 +387,7 @@ impl SessionTable {
         }
         session.intent_channel = Some(channel);
         session.active_ms = now;
+        session.liveness_ms = now;
         Ok(session.clone())
     }
 
@@ -511,6 +548,7 @@ mod tests {
         let mut table = dev_table(1);
         let session = table.open_dev("dev.local", true).unwrap();
         table.set_clock_ms(IDLE_TIMEOUT_MS - 1);
+        table.mark_heartbeat(&session.id);
         table.expire(0);
         assert_eq!(table.len(), 1);
         table.set_clock_ms(IDLE_TIMEOUT_MS);
@@ -528,6 +566,7 @@ mod tests {
         let mut table = dev_table(1);
         let session = table.open_dev("dev.local", true).unwrap();
         table.set_clock_ms(IDLE_TIMEOUT_MS - 1);
+        table.mark_heartbeat(&session.id);
         table.expire(0);
         assert!(table.require(&session.id, session.generation).is_ok());
         table.set_clock_ms(IDLE_TIMEOUT_MS);
@@ -543,10 +582,12 @@ mod tests {
         let mut table = dev_table(1);
         let session = table.open_dev("dev.local", true).unwrap();
         table.set_clock_ms(IDLE_TIMEOUT_MS - 1);
+        table.mark_heartbeat(&session.id);
         table
             .set_intent(&session.id, session.generation, 1)
             .unwrap();
         table.set_clock_ms(IDLE_TIMEOUT_MS + IDLE_TIMEOUT_MS - 2);
+        table.mark_heartbeat(&session.id);
         table.expire(0);
         assert_eq!(table.len(), 1);
         table.set_clock_ms(ABSOLUTE_TIMEOUT_MS);
@@ -587,6 +628,7 @@ mod tests {
         let mut table = dev_table(1);
         let session = table.open_dev("dev.local", true).unwrap();
         table.set_clock_ms(IDLE_TIMEOUT_MS - 1);
+        table.mark_heartbeat(&session.id);
         let bumped = table.reconnect(&session.id, session.generation).unwrap();
         table.expire(0);
         assert_eq!(
@@ -668,6 +710,7 @@ mod tests {
         let kept = table.open_dev("dev.kept", true).unwrap();
         let abandoned = table.open_dev("dev.abandoned", true).unwrap();
         table.set_clock_ms(IDLE_TIMEOUT_MS - 1);
+        table.mark_heartbeat(&kept.id);
         table
             .set_intent(&kept.id, kept.generation, 1)
             .expect("intent refreshes only the named session");
@@ -725,5 +768,36 @@ mod tests {
         ));
         table.close(&session.id, bumped.generation).unwrap();
         assert!(table.get(&other.id).is_some());
+    }
+
+    #[test]
+    fn silence_ends_the_session_at_the_recovery_window_without_ending_idle() {
+        let mut table = dev_table(1);
+        let session = table.open_dev("dev.local", true).unwrap();
+        table.set_clock_ms(DISCONNECT_RECOVERY_MS - 1);
+        assert!(table.note_liveness(&session.id, session.generation).is_ok());
+        table.set_clock_ms(DISCONNECT_RECOVERY_MS - 1 + DISCONNECT_RECOVERY_MS);
+        table.expire(0);
+        assert_eq!(table.len(), 0);
+        assert!(table.open_dev("dev.other", true).is_ok());
+        assert!(matches!(
+            table.note_liveness(&session.id, session.generation),
+            Err(SessionError::Expired) | Err(SessionError::Missing)
+        ));
+    }
+
+    #[test]
+    fn a_heartbeat_does_not_extend_idle() {
+        let mut table = dev_table(1);
+        let session = table.open_dev("dev.local", true).unwrap();
+        table.set_clock_ms(IDLE_TIMEOUT_MS - 1);
+        table.mark_heartbeat(&session.id);
+        table
+            .note_liveness(&session.id, session.generation)
+            .unwrap();
+        table.set_clock_ms(IDLE_TIMEOUT_MS);
+        table.mark_heartbeat(&session.id);
+        table.expire(0);
+        assert_eq!(table.len(), 0);
     }
 }

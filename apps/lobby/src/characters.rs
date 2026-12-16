@@ -59,6 +59,11 @@ enum Job {
         generation: u64,
         reply: oneshot::Sender<Result<bool, FrontendError>>,
     },
+    Liveness {
+        login: String,
+        generation: u64,
+        reply: oneshot::Sender<Result<bool, FrontendError>>,
+    },
     Bump {
         login: String,
         generation: u64,
@@ -209,6 +214,22 @@ impl CharacterFrontend {
         rx.await.map_err(|_| FrontendError::Closed)?
     }
 
+    pub async fn note_liveness(
+        &self,
+        login: String,
+        generation: u64,
+    ) -> Result<bool, FrontendError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .try_send(Job::Liveness {
+                login,
+                generation,
+                reply,
+            })
+            .map_err(|err| queue_error(&err))?;
+        rx.await.map_err(|_| FrontendError::Closed)?
+    }
+
     pub async fn renew(&self, login: String, generation: u64) -> Result<bool, FrontendError> {
         let (reply, rx) = oneshot::channel();
         self.tx
@@ -314,6 +335,21 @@ fn worker(
                 reply,
             } => {
                 let result = bump_occupancy(
+                    &mut service,
+                    &storage,
+                    &mut failures,
+                    &mut next_try,
+                    &login,
+                    generation,
+                );
+                reply.send(result).is_ok()
+            }
+            Job::Liveness {
+                login,
+                generation,
+                reply,
+            } => {
+                let result = note_liveness(
                     &mut service,
                     &storage,
                     &mut failures,
@@ -647,6 +683,33 @@ fn bump_occupancy(
     }
 }
 
+fn note_liveness(
+    service: &mut Option<PersistenceService>,
+    storage: &AtomicU8,
+    failures: &mut u32,
+    next_try: &mut Instant,
+    login: &str,
+    generation: u64,
+) -> Result<bool, FrontendError> {
+    let Some(store) = service.as_mut() else {
+        return Err(FrontendError::Store(PersistError::storage(
+            "character storage is unavailable",
+        )));
+    };
+    let login = DevLogin::parse(login).map_err(|_| FrontendError::Unregistered)?;
+    match store.note_account_liveness(&login, generation, &local_holder()) {
+        Ok(purgatory_persistence::LivenessNote::Noted) => Ok(true),
+        Ok(purgatory_persistence::LivenessNote::Stale) => Ok(false),
+        Err(PersistError::Storage { .. }) => {
+            lose_connection(service, storage, failures, next_try);
+            Err(FrontendError::Store(PersistError::storage(
+                "character storage is unavailable",
+            )))
+        }
+        Err(other) => Err(FrontendError::Store(other)),
+    }
+}
+
 fn renew_occupancy(
     service: &mut Option<PersistenceService>,
     storage: &AtomicU8,
@@ -662,7 +725,7 @@ fn renew_occupancy(
     };
     let login = DevLogin::parse(login).map_err(|_| FrontendError::Unregistered)?;
     match store.renew_account_occupancy(&login, generation, &local_holder()) {
-        Ok(renewed) => Ok(renewed),
+        Ok(renewed) => Ok(renewed.extended()),
         Err(PersistError::Storage { .. }) => {
             lose_connection(service, storage, failures, next_try);
             Err(FrontendError::Store(PersistError::storage(

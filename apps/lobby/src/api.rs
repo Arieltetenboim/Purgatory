@@ -306,6 +306,10 @@ pub fn router(state: LobbyState) -> Router {
         .route("/v1/status", get(status))
         .route("/v1/sessions", post(open_session))
         .route("/v1/sessions/{id}", axum::routing::delete(close_session))
+        .route(
+            "/v1/sessions/{id}/liveness",
+            axum::routing::post(session_liveness),
+        )
         .route("/v1/sessions/{id}/directory", get(session_directory))
         .route("/v1/sessions/{id}/intent", post(set_intent))
         .route("/v1/sessions/{id}/roster", get(session_roster))
@@ -590,6 +594,39 @@ async fn reconnect_session(
         "session_id": session.id,
         "generation": session.generation,
         "login": session.login,
+    })))
+}
+
+async fn session_liveness(
+    State(state): State<LobbyState>,
+    Path(id): Path<String>,
+    uri: Uri,
+) -> Result<Json<Value>, ApiError> {
+    let generation = required_generation(uri.query())?;
+    let login = {
+        let mut table = state.sessions.lock().unwrap_or_else(|err| err.into_inner());
+        let session = table
+            .note_liveness(&id, generation)
+            .map_err(session_error)?;
+        session.login.clone()
+    };
+    if let Some(characters) = state.characters.clone() {
+        match characters
+            .note_liveness(login, generation)
+            .await
+            .map_err(frontend_error)?
+        {
+            true => {}
+            false => {
+                let mut table = state.sessions.lock().unwrap_or_else(|err| err.into_inner());
+                table.retire(&id);
+                return Err(ApiError::new(StatusCode::CONFLICT, "stale_session"));
+            }
+        }
+    }
+    Ok(Json(json!({
+        "lobby_api": LOBBY_API_VERSION,
+        "liveness": "ok",
     })))
 }
 
