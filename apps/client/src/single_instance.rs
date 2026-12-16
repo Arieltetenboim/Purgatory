@@ -18,7 +18,20 @@ const ALREADY_RUNNING: &str = "PURGATORY is already running.";
 /// `true` when this process holds the single-instance lock.
 /// A second ordinary launch shows a message and returns `false`.
 pub(crate) fn acquire_game_client() -> bool {
-    let guard = match SingleInstance::new(LOCK_NAME) {
+    #[cfg(feature = "dev-multiplayer-test")]
+    if let Some(slot) = accepted_test_slot() {
+        // Fixed text so a shipping build can be checked for this path.
+        eprintln!("PURGATORY multiplayer test mode slot {slot}");
+        return hold_lock(
+            &format!(r"Global\Purgatory.GameClient.TestSlot.{slot}"),
+            false,
+        );
+    }
+    hold_lock(LOCK_NAME, true)
+}
+
+fn hold_lock(name: &str, tell_the_user: bool) -> bool {
+    let guard = match SingleInstance::new(name) {
         Ok(guard) => guard,
         Err(err) => {
             eprintln!("PURGATORY could not take its single-instance lock: {err}");
@@ -29,8 +42,27 @@ pub(crate) fn acquire_game_client() -> bool {
         Box::leak(Box::new(guard));
         return true;
     }
-    show_already_running();
+    if tell_the_user {
+        show_already_running();
+    } else {
+        eprintln!("{ALREADY_RUNNING}");
+    }
     false
+}
+
+/// Hub test launches only. Absent unless this development feature is compiled,
+/// and absent unless the Hub passed a slot and a launch grant.
+#[cfg(feature = "dev-multiplayer-test")]
+fn accepted_test_slot() -> Option<u32> {
+    let grant = std::env::var("PURGATORY_MULTIPLAYER_TEST_GRANT").ok()?;
+    if grant.len() < 32 || !grant.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let slot = std::env::var("PURGATORY_CLIENT_SLOT")
+        .ok()?
+        .parse::<u32>()
+        .ok()?;
+    (1..=4).contains(&slot).then_some(slot)
 }
 
 fn show_already_running() {

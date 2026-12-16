@@ -38,6 +38,7 @@ MARKERS = {
     ],
     "purgatory-client": [
         (b"server certificate verification is skipped", False),
+        (b"PURGATORY multiplayer test mode slot", False),
         # Symbol: the rustls verifier that accepts any certificate.
         (b"DevOnlySkipServerVerification", True),
     ],

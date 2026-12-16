@@ -13,7 +13,7 @@ name = "purgatory-client"
 path = "src/main.rs"
 
 [features]
-default = ["dev-diagnostics", "dev-login", "dev-insecure-tls"]
+default = ["dev-diagnostics", "dev-login", "dev-insecure-tls", "dev-multiplayer-test"]
 # In-window egui Debug overlay, DebugCommand, impairment UI,
 # jitter isolation, DiagnosticsFrame assembly, and privileged proof surfaces.
 # Shipping: `cargo build -p purgatory-client --release --no-default-features`
@@ -25,6 +25,8 @@ dev-login = []
 # verification toward loopback addresses only. A shipping build verifies
 # every connection or refuses it.
 dev-insecure-tls = []
+# Hub Multiplayer Test Mode only. A shipping build cannot take a test slot.
+dev-multiplayer-test = []
 
 [dependencies]
 glyphon = "=0.12.0"

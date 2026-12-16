@@ -393,7 +393,16 @@ fn failed(epoch: u64, lane: u8, id: u64, error: LobbyError) -> Reply {
 fn worker(host: String, port: u16, jobs: Receiver<Job>, replies: Sender<Reply>) {
     let mut session: Option<OpenSession> = None;
     let mut pending_attempt: Option<(String, String)> = None;
-    while let Ok(job) = jobs.recv() {
+    let mut last_liveness = std::time::Instant::now();
+    loop {
+        let job = match jobs.recv_timeout(std::time::Duration::from_secs(15)) {
+            Ok(job) => job,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                pulse_lobby_liveness(&host, port, &mut session, &mut last_liveness);
+                continue;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        };
         let reply = match job {
             Job::OpenDev { epoch, id, login } => {
                 session = None;
@@ -474,6 +483,30 @@ fn worker(host: String, port: u16, jobs: Receiver<Job>, replies: Sender<Reply>) 
         if replies.send(reply).is_err() {
             break;
         }
+    }
+}
+
+fn pulse_lobby_liveness(
+    host: &str,
+    port: u16,
+    session: &mut Option<OpenSession>,
+    last: &mut std::time::Instant,
+) {
+    let Some(open) = session.as_ref() else {
+        return;
+    };
+    if open.id.is_empty() || last.elapsed() < std::time::Duration::from_secs(15) {
+        return;
+    }
+    let path = format!(
+        "/v1/sessions/{}/liveness?generation={}",
+        open.id, open.generation
+    );
+    *last = std::time::Instant::now();
+    if let Ok((status, _)) = http(host, port, "POST", &path, Some("{}"))
+        && (status == 409 || status == 401)
+    {
+        *session = None;
     }
 }
 
