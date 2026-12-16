@@ -215,12 +215,47 @@ impl PersistenceService {
         login: &DevLogin,
         generation: u64,
         holder: &str,
-    ) -> Result<bool, PersistError> {
+    ) -> Result<crate::occupancy::RenewOccupancy, PersistError> {
         match &mut self.backend {
             Backend::Postgres(store) => store.renew_account_occupancy(login, generation, holder),
             Backend::Fixture(store) => {
                 Ok(store.renew_account_occupancy(login, generation, holder, occupancy_now_ms()))
             }
+        }
+    }
+
+    pub fn note_account_liveness(
+        &mut self,
+        login: &DevLogin,
+        generation: u64,
+        holder: &str,
+    ) -> Result<crate::occupancy::LivenessNote, PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => store.note_account_liveness(login, generation, holder),
+            Backend::Fixture(store) => {
+                Ok(store.note_account_liveness(login, generation, holder, occupancy_now_ms()))
+            }
+        }
+    }
+
+    pub fn resume_frontend_occupancy(
+        &mut self,
+        login: &DevLogin,
+        generation: u64,
+        holder: &str,
+        next_holder: &str,
+    ) -> Result<Result<u64, crate::occupancy::OccupancyRefusal>, PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => {
+                store.resume_frontend_occupancy(login, generation, holder, next_holder)
+            }
+            Backend::Fixture(store) => Ok(store.resume_frontend_occupancy(
+                login,
+                generation,
+                holder,
+                next_holder,
+                occupancy_now_ms(),
+            )),
         }
     }
 
@@ -247,7 +282,7 @@ impl PersistenceService {
         login: &DevLogin,
         generation: u64,
         holder: &str,
-    ) -> Result<bool, PersistError> {
+    ) -> Result<crate::occupancy::RenewOccupancy, PersistError> {
         self.renew_account_occupancy(login, generation, holder)
     }
 

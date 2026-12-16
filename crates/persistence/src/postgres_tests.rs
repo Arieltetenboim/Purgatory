@@ -4083,11 +4083,13 @@ fn runtime_role_operates_account_occupancy_and_cannot_administer() {
             !runtime
                 .renew_account_occupancy(&alice, auth.generation, "auth:other")
                 .unwrap()
+                .extended()
         );
         assert!(
             runtime
                 .renew_account_occupancy(&alice, auth.generation, "auth:planted")
                 .unwrap()
+                .extended()
         );
         let mut content = rules();
         content
@@ -4453,6 +4455,340 @@ fn auth_process_continues_into_lobby_and_a_second_login_waits_for_close() {
         assert_eq!(status, 200, "{again}");
         drop(auth);
         drop(lobby);
+    });
+}
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn a_channel_claim_releases_abandoned_occupancy_only_after_settlement() {
+    use crate::{AcquireOccupancy, OccupancyRefusal};
+    with_db(|dir, settings| {
+        let mut crashed = open(dir, settings);
+        let mut successor = open(dir, settings);
+        let generation = claimed(&mut crashed, 1);
+        let alice = login("alice");
+        let entry = crashed.create_character(&alice, "Alpha").unwrap();
+        let held = crashed
+            .acquire_account_occupancy(
+                &alice,
+                "attempt-crash-01",
+                "credential-crash",
+                "channel:crashed-holder-01",
+                true,
+            )
+            .unwrap();
+        let AcquireOccupancy::Granted(grant) = held else {
+            panic!("occupancy grant: {held:?}");
+        };
+        let adopted = crashed
+            .adopt_gameplay_occupancy(&alice, None, "channel:crashed-holder-01")
+            .unwrap();
+        assert!(
+            matches!(adopted, AcquireOccupancy::Granted(_)),
+            "{adopted:?}"
+        );
+        let (lease, _) = granted(crashed.admit(&alice, entry.character_id).unwrap());
+        crashed.release_channel(1, generation).unwrap();
+        // The lease is still live. A new claim must not free the account.
+        let early = successor.claim_channel(1, None).unwrap();
+        assert!(matches!(early, crate::ChannelClaim::Claimed { .. }));
+        assert_eq!(
+            successor.account_occupancy_generation(&alice).unwrap(),
+            Some(grant.generation)
+        );
+        assert!(matches!(
+            successor
+                .acquire_account_occupancy(
+                    &alice,
+                    "attempt-crash-02",
+                    "credential-next-2",
+                    "auth:other",
+                    true,
+                )
+                .unwrap(),
+            AcquireOccupancy::Refused(OccupancyRefusal::GameplayUnresolved)
+        ));
+        crashed.release_lease(&lease).unwrap();
+        // The successor already holds the new generation. Renewal finishes
+        // the account once the lease is settled, without a second claim.
+        let live = match early {
+            crate::ChannelClaim::Claimed { generation, .. } => generation,
+            other => panic!("expected claim, got {other:?}"),
+        };
+        successor.renew_channel(1, live).unwrap();
+        assert_eq!(
+            successor.account_occupancy_generation(&alice).unwrap(),
+            None
+        );
+        let again = successor
+            .acquire_account_occupancy(
+                &alice,
+                "attempt-crash-03",
+                "credential-next-3",
+                "auth:fresh",
+                true,
+            )
+            .unwrap();
+        assert!(
+            matches!(again, AcquireOccupancy::Granted(ref next) if next.generation > grant.generation),
+            "{again:?}"
+        );
+    });
+}
+
+fn rewind_occupancy(settings: &PostgresSettings, login: &str, assignment: &str) {
+    let mut client = postgres::connect_url(&settings.url).unwrap();
+    client
+        .batch_execute(&format!(
+            "SET search_path TO {}; UPDATE account_occupancy SET {assignment} WHERE owner_login = '{login}'",
+            settings.schema
+        ))
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn gameplay_renewal_survives_the_browsing_cap_and_a_stale_generation_does_not() {
+    use crate::{AcquireOccupancy, OccupancyRefusal, RenewOccupancy};
+
+    with_db(|dir, settings| {
+        let mut channel = open(dir, settings);
+        claimed(&mut channel, 1);
+        let alice = login("alice");
+        let entry = channel.create_character(&alice, "Alpha").unwrap();
+        let bob = login("bob");
+        let revoked = channel
+            .acquire_account_occupancy(
+                &bob,
+                "attempt-bob-hex",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "auth:bob-hex",
+                true,
+            )
+            .unwrap();
+        let AcquireOccupancy::Granted(revoked) = revoked else {
+            panic!("hex grant: {revoked:?}");
+        };
+        assert_eq!(
+            channel
+                .renew_account_occupancy(&bob, revoked.generation, "auth:bob-hex")
+                .unwrap(),
+            RenewOccupancy::CredentialRevoked
+        );
+        channel
+            .release_account_occupancy(&bob, revoked.generation)
+            .unwrap();
+        let held = channel
+            .acquire_account_occupancy(
+                &alice,
+                "attempt-play-02",
+                "credential-play",
+                "channel:play-holder-01",
+                true,
+            )
+            .unwrap();
+        let AcquireOccupancy::Granted(grant) = held else {
+            panic!("dev grant: {held:?}");
+        };
+        assert_eq!(
+            channel
+                .renew_account_occupancy(&alice, 0, "channel:play-holder-01")
+                .unwrap(),
+            RenewOccupancy::StaleGeneration
+        );
+        assert_eq!(
+            channel
+                .renew_account_occupancy(&alice, grant.generation, "channel:someone-else")
+                .unwrap(),
+            RenewOccupancy::WrongHolder
+        );
+        assert_eq!(
+            channel
+                .renew_account_occupancy(&login("zed"), 1, "channel:play-holder-01")
+                .unwrap(),
+            RenewOccupancy::Missing
+        );
+        let adopted = channel
+            .adopt_gameplay_occupancy(&alice, None, "channel:play-holder-01")
+            .unwrap();
+        let AcquireOccupancy::Granted(adopted) = adopted else {
+            panic!("adopt: {adopted:?}");
+        };
+        let (_lease, _) = granted(channel.admit(&alice, entry.character_id).unwrap());
+        assert_eq!(
+            channel
+                .note_account_liveness(&alice, adopted.generation, "channel:play-holder-01")
+                .unwrap(),
+            crate::LivenessNote::Stale
+        );
+        assert_eq!(
+            channel.account_occupancy_generation(&alice).unwrap(),
+            Some(adopted.generation)
+        );
+        rewind_occupancy(
+            settings,
+            "alice",
+            "created_at = clock_timestamp() - interval '13 hours'",
+        );
+        assert_eq!(
+            channel
+                .renew_account_occupancy(&alice, adopted.generation, "channel:play-holder-01")
+                .unwrap(),
+            RenewOccupancy::Renewed
+        );
+        assert!(matches!(
+            channel
+                .acquire_account_occupancy(
+                    &alice,
+                    "attempt-play-03",
+                    "credential-other",
+                    "auth:other",
+                    true,
+                )
+                .unwrap(),
+            AcquireOccupancy::Refused(OccupancyRefusal::GameplayUnresolved)
+        ));
+        channel.release_lease(&_lease).unwrap();
+        let resumed = channel
+            .resume_frontend_occupancy(
+                &alice,
+                adopted.generation,
+                "channel:play-holder-01",
+                "lobby:return-01",
+            )
+            .unwrap()
+            .expect("return to the frontend");
+        assert!(resumed > adopted.generation);
+        assert_eq!(
+            channel
+                .renew_account_occupancy(&alice, resumed, "lobby:return-01")
+                .unwrap(),
+            RenewOccupancy::Renewed
+        );
+        rewind_occupancy(
+            settings,
+            "alice",
+            "created_at = clock_timestamp() - interval '13 hours'",
+        );
+        assert_eq!(
+            channel
+                .renew_account_occupancy(&alice, resumed, "lobby:return-01")
+                .unwrap(),
+            RenewOccupancy::Expired
+        );
+        let fresh = channel
+            .acquire_account_occupancy(
+                &alice,
+                "attempt-play-04",
+                "credential-fresh",
+                "auth:fresh",
+                true,
+            )
+            .unwrap();
+        assert!(
+            matches!(fresh, AcquireOccupancy::Granted(ref next) if next.generation > resumed),
+            "{fresh:?}"
+        );
+    });
+}
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn frontend_silence_expires_after_the_recovery_window() {
+    use crate::{AcquireOccupancy, LivenessNote, ReleaseOccupancy};
+    use std::time::{Duration, Instant};
+
+    with_db(|dir, settings| {
+        let mut lobby = open(dir, settings);
+        let alice = login("alice");
+        let held = lobby
+            .acquire_account_occupancy(
+                &alice,
+                "attempt-live-01",
+                "credential-live",
+                "lobby:live-01",
+                true,
+            )
+            .unwrap();
+        let AcquireOccupancy::Granted(grant) = held else {
+            panic!("grant: {held:?}");
+        };
+        assert_eq!(
+            lobby
+                .note_account_liveness(&alice, grant.generation, "lobby:live-01")
+                .unwrap(),
+            LivenessNote::Noted
+        );
+        let started = Instant::now();
+        std::thread::sleep(Duration::from_secs(46));
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_secs(45) && elapsed < Duration::from_secs(70),
+            "recovery wait was {elapsed:?}"
+        );
+        assert_eq!(
+            lobby
+                .note_account_liveness(&alice, grant.generation, "lobby:live-01")
+                .unwrap(),
+            LivenessNote::Stale
+        );
+        assert!(matches!(
+            lobby
+                .release_account_occupancy(&alice, grant.generation)
+                .unwrap(),
+            ReleaseOccupancy::Stale | ReleaseOccupancy::Released
+        ));
+        let next = lobby
+            .acquire_account_occupancy(
+                &alice,
+                "attempt-live-02",
+                "credential-next",
+                "auth:next",
+                true,
+            )
+            .unwrap();
+        assert!(
+            matches!(next, AcquireOccupancy::Granted(ref grant) if grant.generation > 1),
+            "{next:?}"
+        );
+    });
+}
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn postgres_restart_still_releases_the_same_generation() {
+    use crate::ReleaseOccupancy;
+
+    with_db(|dir, settings| {
+        let mut before = open(dir, settings);
+        let alice = login("alice");
+        let crate::AcquireOccupancy::Granted(grant) = before
+            .acquire_account_occupancy(
+                &alice,
+                "attempt-restart-1",
+                "credential-restart",
+                "auth:restart",
+                true,
+            )
+            .unwrap()
+        else {
+            panic!("grant");
+        };
+        let data = std::env::var("PURGATORY_TEST_PG_DATA").expect("disposable data directory");
+        let ctl = std::env::var("PURGATORY_TEST_PG_CTL").expect("pg_ctl for the disposable server");
+        let status = std::process::Command::new(ctl)
+            .args(["-D", &data, "-w", "restart"])
+            .status()
+            .expect("restart postgresql");
+        assert!(status.success(), "postgresql restart failed");
+        let mut after = open(dir, settings);
+        assert!(matches!(
+            after
+                .release_account_occupancy(&alice, grant.generation)
+                .unwrap(),
+            ReleaseOccupancy::Released
+        ));
+        assert_eq!(after.account_occupancy_generation(&alice).unwrap(), None);
     });
 }
 

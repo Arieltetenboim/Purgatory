@@ -48,6 +48,7 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (7, include_str!("../migrations/0007_accounts.sql")),
     (8, include_str!("../migrations/0008_channel_leases.sql")),
     (9, include_str!("../migrations/0009_account_occupancy.sql")),
+    (10, include_str!("../migrations/0010_account_liveness.sql")),
 ];
 const IMPORT_LOCK_KEY: i64 = 0x120A_0001;
 /// Reserved readiness login. It is not inserted into `dev_users` and it is not
@@ -396,10 +397,52 @@ impl PostgresStore {
         login: &DevLogin,
         generation: u64,
         holder: &str,
-    ) -> Result<bool, PersistError> {
+    ) -> Result<crate::occupancy::RenewOccupancy, PersistError> {
         self.ensure_connection()?;
         let mut tx = self.client.transaction().map_err(map_sql)?;
         match crate::occupancy::renew_tx(&mut tx, login, generation, holder) {
+            Ok(result) => {
+                tx.commit().map_err(map_sql)?;
+                Ok(result)
+            }
+            Err(err) => {
+                let _ = tx.rollback();
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn note_account_liveness(
+        &mut self,
+        login: &DevLogin,
+        generation: u64,
+        holder: &str,
+    ) -> Result<crate::occupancy::LivenessNote, PersistError> {
+        self.ensure_connection()?;
+        let mut tx = self.client.transaction().map_err(map_sql)?;
+        match crate::occupancy::note_liveness_tx(&mut tx, login, generation, holder) {
+            Ok(result) => {
+                tx.commit().map_err(map_sql)?;
+                Ok(result)
+            }
+            Err(err) => {
+                let _ = tx.rollback();
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn resume_frontend_occupancy(
+        &mut self,
+        login: &DevLogin,
+        generation: u64,
+        holder: &str,
+        next_holder: &str,
+    ) -> Result<Result<u64, crate::occupancy::OccupancyRefusal>, PersistError> {
+        self.ensure_connection()?;
+        let mut tx = self.client.transaction().map_err(map_sql)?;
+        match crate::occupancy::resume_frontend_tx(&mut tx, login, generation, holder, next_holder)
+        {
             Ok(result) => {
                 tx.commit().map_err(map_sql)?;
                 Ok(result)
@@ -1083,11 +1126,22 @@ impl PostgresStore {
                     // ADR-0087: channel generation expiry is proven by claim;
                     // per-character generation CAS fences writers. Settle only
                     // expired orphans for this holder_channel.
-                    lifecycle::auto_settle_orphaned_channel_leases(
+                    let settled = lifecycle::auto_settle_orphaned_channel_leases(
                         &mut tx,
                         channel_id,
                         &process_id,
-                    )?
+                    )?;
+                    let released = crate::occupancy::release_abandoned_channel_accounts(
+                        &mut tx,
+                        channel_id,
+                        &process_id,
+                    )?;
+                    if released > 0 {
+                        eprintln!(
+                            "PURGATORY account occupancy released abandoned={released} channel={channel_id}"
+                        );
+                    }
+                    settled
                 } else {
                     Vec::new()
                 };
@@ -1144,8 +1198,38 @@ impl PostgresStore {
         let mut tx = self.client.transaction().map_err(map_sql)?;
         match lifecycle::renew_channel(&mut tx, channel_id, generation) {
             Ok(()) => {
+                let process_id = self.process_id.clone();
+                // The claimed generation finishes orphans that expire after
+                // startup. Unexpired leases stay unresolved (ADR-0087).
+                let settled = lifecycle::auto_settle_orphaned_channel_leases(
+                    &mut tx,
+                    channel_id,
+                    &process_id,
+                )?;
+                let released = crate::occupancy::release_abandoned_channel_accounts(
+                    &mut tx,
+                    channel_id,
+                    &process_id,
+                )?;
                 tx.commit().map_err(map_sql)?;
                 self.channels.insert(channel_id, generation);
+                if !settled.is_empty() {
+                    let ids: Vec<String> = settled
+                        .iter()
+                        .map(|row| row.character_id.raw().to_string())
+                        .collect();
+                    eprintln!(
+                        "PURGATORY continuity auto-settled orphans={} channel={} character_ids=[{}] (ADR-0087)",
+                        settled.len(),
+                        channel_id,
+                        ids.join(",")
+                    );
+                }
+                if released > 0 {
+                    eprintln!(
+                        "PURGATORY account occupancy released abandoned={released} channel={channel_id}"
+                    );
+                }
                 Ok(())
             }
             Err(err) => {

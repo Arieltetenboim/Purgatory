@@ -14,11 +14,15 @@ use purgatory_common::DevLogin;
 use crate::error::PersistError;
 use crate::postgres::map_sql_pub;
 
-/// Same bound as the Lobby idle timeout. A crashed browser does not keep the
-/// account longer than an idle frontend session.
+/// Same bound as the Lobby idle timeout. Meaningful frontend activity extends
+/// this. A liveness heartbeat does not.
 pub const OCCUPANCY_IDLE: Duration = Duration::from_secs(15 * 60);
-/// Same bound as the Lobby absolute timeout.
+/// Browsing cap, counted from the frontend grant. Gameplay renewal does not
+/// apply it. Returning from gameplay starts a new browsing window.
 pub const OCCUPANCY_ABSOLUTE: Duration = Duration::from_secs(12 * 60 * 60);
+/// How long an authenticated frontend may be unreachable before another login
+/// can take the account. Healthy clients refresh this without extending idle.
+pub const OCCUPANCY_DISCONNECT_RECOVERY: Duration = Duration::from_secs(45);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OccupancyGrant {
@@ -66,6 +70,34 @@ pub enum ReleaseOccupancy {
     GameplayUnresolved,
 }
 
+/// Why a gameplay or frontend renewal did or did not extend the row.
+/// Storage failures stay on `PersistError` and are not one of these.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RenewOccupancy {
+    Renewed,
+    Missing,
+    StaleGeneration,
+    WrongHolder,
+    /// The row is present but its deadline has passed, or gameplay has no live lease.
+    Expired,
+    /// The password session for this credential is revoked.
+    CredentialRevoked,
+}
+
+impl RenewOccupancy {
+    pub fn extended(self) -> bool {
+        matches!(self, Self::Renewed)
+    }
+}
+
+/// Frontend liveness. It does not extend activity idle or the browsing cap.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LivenessNote {
+    Noted,
+    /// Late, stale, or not a frontend row. Not a renewed session.
+    Stale,
+}
+
 #[derive(Clone, Debug)]
 struct Row {
     generation: u64,
@@ -74,6 +106,9 @@ struct Row {
     holder: String,
     created_ms: u64,
     expires_ms: u64,
+    liveness_ms: u64,
+    /// Gameplay renewal ignores the browsing cap.
+    phase_gameplay: bool,
 }
 
 /// In-memory book for the unit fixture. PostgreSQL is the durable writer.
@@ -107,17 +142,27 @@ impl OccupancyBook {
             return AcquireOccupancy::Refused(OccupancyRefusal::GameplayUnresolved);
         }
         if let Some(row) = self.rows.get(login)
-            && row.expires_ms > now_ms
+            && row_blocks_login(row, now_ms, absolute_ms)
         {
             if row.attempt_id == attempt_id {
                 let credential_id = row.credential_id.clone();
                 let generation = row.generation;
                 let holder = row.holder.clone();
                 let created_ms = row.created_ms;
+                let gameplay = row.phase_gameplay;
                 if let Some(row) = self.rows.get_mut(login) {
-                    row.expires_ms = now_ms
-                        .saturating_add(idle_ms)
-                        .min(created_ms.saturating_add(absolute_ms));
+                    row.expires_ms = if gameplay {
+                        now_ms.saturating_add(idle_ms)
+                    } else {
+                        now_ms
+                            .saturating_add(idle_ms)
+                            .min(created_ms.saturating_add(absolute_ms))
+                    };
+                    row.liveness_ms = if gameplay {
+                        row.expires_ms
+                    } else {
+                        now_ms.saturating_add(recovery_ms())
+                    };
                 }
                 return AcquireOccupancy::Granted(OccupancyGrant {
                     credential_id,
@@ -128,6 +173,17 @@ impl OccupancyBook {
                 });
             }
             return AcquireOccupancy::Refused(OccupancyRefusal::AlreadyLoggedIn);
+        }
+        if self
+            .rows
+            .get(login)
+            .is_some_and(|row| row.attempt_id == attempt_id)
+        {
+            if let Some(row) = self.rows.get_mut(login) {
+                row.expires_ms = now_ms;
+                row.liveness_ms = now_ms;
+            }
+            return AcquireOccupancy::Refused(OccupancyRefusal::Stale);
         }
         let generation = self
             .rows
@@ -146,6 +202,8 @@ impl OccupancyBook {
                 holder: holder.to_string(),
                 created_ms: now_ms,
                 expires_ms,
+                liveness_ms: now_ms.saturating_add(recovery_ms()),
+                phase_gameplay: false,
             },
         );
         AcquireOccupancy::Granted(OccupancyGrant {
@@ -187,6 +245,13 @@ impl OccupancyBook {
                 OccupancyRefusal::NotContinuable
             });
         }
+        if !row.phase_gameplay && row.liveness_ms <= now_ms && live {
+            if let Some(row) = self.rows.get_mut(login) {
+                row.expires_ms = now_ms;
+                row.liveness_ms = now_ms;
+            }
+            return AcquireOccupancy::Refused(OccupancyRefusal::NotContinuable);
+        }
         if !live && !within_absolute {
             return AcquireOccupancy::Refused(OccupancyRefusal::NotContinuable);
         }
@@ -198,6 +263,7 @@ impl OccupancyBook {
                 row.expires_ms = now_ms
                     .saturating_add(idle_ms)
                     .min(created_ms.saturating_add(absolute_ms));
+                row.liveness_ms = now_ms.saturating_add(recovery_ms());
             }
             return AcquireOccupancy::Granted(OccupancyGrant {
                 credential_id,
@@ -219,6 +285,7 @@ impl OccupancyBook {
             row.expires_ms = now_ms
                 .saturating_add(idle_ms)
                 .min(created_ms.saturating_add(absolute_ms));
+            row.liveness_ms = now_ms.saturating_add(recovery_ms());
         }
         AcquireOccupancy::Granted(OccupancyGrant {
             credential_id,
@@ -242,7 +309,7 @@ impl OccupancyBook {
         holder: &str,
         now_ms: u64,
         idle_ms: u64,
-        absolute_ms: u64,
+        _absolute_ms: u64,
     ) -> AcquireOccupancy {
         let Some(row) = self.rows.get(login) else {
             return AcquireOccupancy::Refused(OccupancyRefusal::NotContinuable);
@@ -254,13 +321,12 @@ impl OccupancyBook {
             return AcquireOccupancy::Refused(OccupancyRefusal::AlreadyLoggedIn);
         }
         if row.holder == holder {
-            let created_ms = row.created_ms;
             let generation = row.generation;
             let credential_id = row.credential_id.clone();
             if let Some(row) = self.rows.get_mut(login) {
-                row.expires_ms = now_ms
-                    .saturating_add(idle_ms)
-                    .min(created_ms.saturating_add(absolute_ms));
+                row.phase_gameplay = true;
+                row.expires_ms = now_ms.saturating_add(idle_ms);
+                row.liveness_ms = row.expires_ms;
             }
             return AcquireOccupancy::Granted(OccupancyGrant {
                 credential_id,
@@ -277,14 +343,13 @@ impl OccupancyBook {
             return AcquireOccupancy::Refused(OccupancyRefusal::AlreadyLoggedIn);
         }
         let generation = row.generation.saturating_add(1);
-        let created_ms = row.created_ms;
         let credential_id = row.credential_id.clone();
         if let Some(row) = self.rows.get_mut(login) {
             row.generation = generation;
             row.holder = holder.to_string();
-            row.expires_ms = now_ms
-                .saturating_add(idle_ms)
-                .min(created_ms.saturating_add(absolute_ms));
+            row.phase_gameplay = true;
+            row.expires_ms = now_ms.saturating_add(idle_ms);
+            row.liveness_ms = row.expires_ms;
         }
         AcquireOccupancy::Granted(OccupancyGrant {
             credential_id,
@@ -293,6 +358,68 @@ impl OccupancyBook {
             holder: holder.to_string(),
             fresh: false,
         })
+    }
+
+    /// Leave gameplay for character selection. The browsing cap starts now.
+    /// The credential stays. The generation increases so the channel holder
+    /// cannot release this row.
+    pub fn resume_frontend(
+        &mut self,
+        login: &str,
+        generation: u64,
+        holder: &str,
+        next_holder: &str,
+        now_ms: u64,
+        idle_ms: u64,
+    ) -> Result<u64, OccupancyRefusal> {
+        if self.gameplay.get(login).copied().unwrap_or(false) {
+            return Err(OccupancyRefusal::GameplayUnresolved);
+        }
+        let Some(row) = self.rows.get(login) else {
+            return Err(OccupancyRefusal::NotContinuable);
+        };
+        if row.generation != generation {
+            return Err(OccupancyRefusal::Stale);
+        }
+        if row.holder != holder {
+            return Err(OccupancyRefusal::AlreadyLoggedIn);
+        }
+        let next = generation.saturating_add(1);
+        if let Some(row) = self.rows.get_mut(login) {
+            row.generation = next;
+            row.holder = next_holder.to_string();
+            row.phase_gameplay = false;
+            row.created_ms = now_ms;
+            row.expires_ms = now_ms.saturating_add(idle_ms);
+            row.liveness_ms = now_ms.saturating_add(recovery_ms());
+        }
+        Ok(next)
+    }
+
+    pub fn note_liveness(
+        &mut self,
+        login: &str,
+        generation: u64,
+        holder: &str,
+        now_ms: u64,
+        absolute_ms: u64,
+    ) -> LivenessNote {
+        let Some(row) = self.rows.get(login) else {
+            return LivenessNote::Stale;
+        };
+        if row.phase_gameplay
+            || row.generation != generation
+            || row.holder != holder
+            || row.expires_ms <= now_ms
+            || row.liveness_ms <= now_ms
+            || now_ms >= row.created_ms.saturating_add(absolute_ms)
+        {
+            return LivenessNote::Stale;
+        }
+        if let Some(row) = self.rows.get_mut(login) {
+            row.liveness_ms = now_ms.saturating_add(recovery_ms());
+        }
+        LivenessNote::Noted
     }
 
     pub fn release(&mut self, login: &str, generation: u64, now_ms: u64) -> ReleaseOccupancy {
@@ -309,6 +436,8 @@ impl OccupancyBook {
         }
         if let Some(row) = self.rows.get_mut(login) {
             row.expires_ms = now_ms;
+            row.liveness_ms = now_ms;
+            row.phase_gameplay = false;
         }
         ReleaseOccupancy::Released
     }
@@ -325,16 +454,39 @@ impl OccupancyBook {
         now_ms: u64,
         idle_ms: u64,
         absolute_ms: u64,
-    ) -> bool {
-        let Some(row) = self.rows.get_mut(login) else {
-            return false;
+    ) -> RenewOccupancy {
+        let Some(row) = self.rows.get(login) else {
+            return RenewOccupancy::Missing;
         };
-        if row.generation != generation || row.holder != holder || row.expires_ms <= now_ms {
-            return false;
+        if row.generation != generation {
+            return RenewOccupancy::StaleGeneration;
+        }
+        if row.holder != holder {
+            return RenewOccupancy::WrongHolder;
+        }
+        if row.phase_gameplay {
+            let lease_held = self.gameplay.get(login).copied().unwrap_or(false);
+            if row.expires_ms <= now_ms && !lease_held {
+                return RenewOccupancy::Expired;
+            }
+            if let Some(row) = self.rows.get_mut(login) {
+                row.expires_ms = now_ms.saturating_add(idle_ms);
+                row.liveness_ms = row.expires_ms;
+            }
+            return RenewOccupancy::Renewed;
+        }
+        if row.expires_ms <= now_ms || row.liveness_ms <= now_ms {
+            return RenewOccupancy::Expired;
         }
         let cap = row.created_ms.saturating_add(absolute_ms);
-        row.expires_ms = now_ms.saturating_add(idle_ms).min(cap);
-        true
+        if now_ms >= cap {
+            return RenewOccupancy::Expired;
+        }
+        if let Some(row) = self.rows.get_mut(login) {
+            row.expires_ms = now_ms.saturating_add(idle_ms).min(cap);
+            row.liveness_ms = now_ms.saturating_add(recovery_ms());
+        }
+        RenewOccupancy::Renewed
     }
 
     pub fn release_credential(&mut self, login: &str, credential_id: &str, now_ms: u64) -> bool {
@@ -351,7 +503,14 @@ impl OccupancyBook {
     pub fn admits(&self, login: &str, credential_id: &str, now_ms: u64) -> OccupancyAdmit {
         match self.rows.get(login) {
             None => OccupancyAdmit::Absent,
-            Some(row) if row.expires_ms > now_ms && row.credential_id == credential_id => {
+            Some(row)
+                if row.credential_id == credential_id
+                    && row_blocks_login(
+                        row,
+                        now_ms,
+                        u64::try_from(OCCUPANCY_ABSOLUTE.as_millis()).unwrap_or(u64::MAX),
+                    ) =>
+            {
                 OccupancyAdmit::Current
             }
             Some(_) => OccupancyAdmit::Rejected,
@@ -368,20 +527,42 @@ impl OccupancyBook {
         absolute_ms: u64,
     ) -> Option<u64> {
         let row = self.rows.get_mut(login)?;
-        if row.generation != generation || row.holder != holder || row.expires_ms <= now_ms {
+        if row.phase_gameplay
+            || row.generation != generation
+            || row.holder != holder
+            || row.expires_ms <= now_ms
+            || row.liveness_ms <= now_ms
+            || now_ms >= row.created_ms.saturating_add(absolute_ms)
+        {
             return None;
         }
         row.generation = row.generation.saturating_add(1);
         let cap = row.created_ms.saturating_add(absolute_ms);
         row.expires_ms = now_ms.saturating_add(idle_ms).min(cap);
+        row.liveness_ms = now_ms.saturating_add(recovery_ms());
         Some(row.generation)
     }
 
     pub fn generation(&self, login: &str, now_ms: u64) -> Option<u64> {
+        let absolute = u64::try_from(OCCUPANCY_ABSOLUTE.as_millis()).unwrap_or(u64::MAX);
         self.rows
             .get(login)
-            .and_then(|row| (row.expires_ms > now_ms).then_some(row.generation))
+            .and_then(|row| row_blocks_login(row, now_ms, absolute).then_some(row.generation))
     }
+}
+
+fn recovery_ms() -> u64 {
+    u64::try_from(OCCUPANCY_DISCONNECT_RECOVERY.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn row_blocks_login(row: &Row, now_ms: u64, absolute_ms: u64) -> bool {
+    if row.expires_ms <= now_ms {
+        return false;
+    }
+    if row.phase_gameplay {
+        return true;
+    }
+    row.liveness_ms > now_ms && now_ms < row.created_ms.saturating_add(absolute_ms)
 }
 
 pub(crate) fn credential_ok(value: &str) -> bool {
@@ -397,6 +578,10 @@ fn idle_secs() -> f64 {
 
 fn absolute_secs() -> f64 {
     OCCUPANCY_ABSOLUTE.as_secs_f64()
+}
+
+fn recovery_secs() -> f64 {
+    OCCUPANCY_DISCONNECT_RECOVERY.as_secs_f64()
 }
 
 /// Grant or resume inside the caller's transaction. Does not commit.
@@ -457,10 +642,12 @@ pub(crate) fn acquire_tx(
     }
     let current = tx
         .query_opt(
-            "SELECT generation, credential_id, attempt_id, holder_process_id,
-                    expires_at > clock_timestamp()
+            "SELECT generation, credential_id, attempt_id, holder_process_id, phase,
+                    expires_at > clock_timestamp(),
+                    liveness_expires_at > clock_timestamp(),
+                    created_at + make_interval(secs => $2) > clock_timestamp()
              FROM account_occupancy WHERE owner_login = $1 FOR UPDATE",
-            &[&login.as_str()],
+            &[&login.as_str(), &absolute_secs()],
         )
         .map_err(map_sql_pub)?;
     if let Some(row) = current {
@@ -468,16 +655,38 @@ pub(crate) fn acquire_tx(
         let stored_credential: String = row.get(1);
         let stored_attempt: String = row.get(2);
         let stored_holder: String = row.get(3);
-        let live: bool = row.get(4);
-        if live {
+        let phase: String = row.get(4);
+        let activity_live: bool = row.get(5);
+        let liveness_live: bool = row.get(6);
+        let within_absolute: bool = row.get(7);
+        let blocks = if phase == "gameplay" {
+            activity_live
+        } else {
+            activity_live && liveness_live && within_absolute
+        };
+        if blocks {
             if stored_attempt == attempt_id {
                 tx.execute(
                     "UPDATE account_occupancy
-                     SET expires_at = LEAST(
-                         clock_timestamp() + make_interval(secs => $2),
-                         created_at + make_interval(secs => $3))
+                     SET expires_at = CASE
+                           WHEN phase = 'gameplay'
+                             THEN clock_timestamp() + make_interval(secs => $2)
+                           ELSE LEAST(
+                             clock_timestamp() + make_interval(secs => $2),
+                             created_at + make_interval(secs => $3))
+                         END,
+                         liveness_expires_at = CASE
+                           WHEN phase = 'gameplay'
+                             THEN clock_timestamp() + make_interval(secs => $2)
+                           ELSE clock_timestamp() + make_interval(secs => $4)
+                         END
                      WHERE owner_login = $1",
-                    &[&login.as_str(), &idle_secs(), &absolute_secs()],
+                    &[
+                        &login.as_str(),
+                        &idle_secs(),
+                        &absolute_secs(),
+                        &recovery_secs(),
+                    ],
                 )
                 .map_err(map_sql_pub)?;
                 return Ok(AcquireOccupancy::Granted(OccupancyGrant {
@@ -490,13 +699,27 @@ pub(crate) fn acquire_tx(
             }
             return Ok(AcquireOccupancy::Refused(OccupancyRefusal::AlreadyLoggedIn));
         }
+        if stored_attempt == attempt_id {
+            tx.execute(
+                "UPDATE account_occupancy
+                 SET expires_at = clock_timestamp(),
+                     liveness_expires_at = clock_timestamp()
+                 WHERE owner_login = $1 AND generation = $2",
+                &[&login.as_str(), &generation],
+            )
+            .map_err(map_sql_pub)?;
+            revoke_credential_session(tx, &stored_credential)?;
+            return Ok(AcquireOccupancy::Refused(OccupancyRefusal::Stale));
+        }
+        revoke_credential_session(tx, &stored_credential)?;
         let next = generation.saturating_add(1);
         tx.execute(
             "UPDATE account_occupancy
              SET generation = $2, credential_id = $3, attempt_id = $4,
                  holder_process_id = $5, phase = 'authenticated',
                  created_at = clock_timestamp(),
-                 expires_at = clock_timestamp() + make_interval(secs => $6)
+                 expires_at = clock_timestamp() + make_interval(secs => $6),
+                 liveness_expires_at = clock_timestamp() + make_interval(secs => $7)
              WHERE owner_login = $1",
             &[
                 &login.as_str(),
@@ -505,6 +728,7 @@ pub(crate) fn acquire_tx(
                 &attempt_id,
                 &holder,
                 &idle_secs(),
+                &recovery_secs(),
             ],
         )
         .map_err(map_sql_pub)?;
@@ -519,15 +743,17 @@ pub(crate) fn acquire_tx(
     tx.execute(
         "INSERT INTO account_occupancy
             (owner_login, generation, credential_id, attempt_id, holder_process_id,
-             phase, created_at, expires_at)
+             phase, created_at, expires_at, liveness_expires_at)
          VALUES ($1, 1, $2, $3, $4, 'authenticated', clock_timestamp(),
-                 clock_timestamp() + make_interval(secs => $5))",
+                 clock_timestamp() + make_interval(secs => $5),
+                 clock_timestamp() + make_interval(secs => $6))",
         &[
             &login.as_str(),
             &credential_id,
             &attempt_id,
             &holder,
             &idle_secs(),
+            &recovery_secs(),
         ],
     )
     .map_err(map_sql_pub)?;
@@ -606,9 +832,29 @@ fn renew_expiry(tx: &mut Transaction<'_>, login: &DevLogin) -> Result<(), Persis
         "UPDATE account_occupancy
          SET expires_at = LEAST(
              clock_timestamp() + make_interval(secs => $2),
-             created_at + make_interval(secs => $3))
+             created_at + make_interval(secs => $3)),
+             liveness_expires_at = clock_timestamp() + make_interval(secs => $4)
+         WHERE owner_login = $1 AND phase = 'authenticated'",
+        &[
+            &login.as_str(),
+            &idle_secs(),
+            &absolute_secs(),
+            &recovery_secs(),
+        ],
+    )
+    .map_err(map_sql_pub)?;
+    Ok(())
+}
+
+/// Gameplay occupancy follows the live character lease, not the browsing cap.
+fn gameplay_expiry(tx: &mut Transaction<'_>, login: &DevLogin) -> Result<(), PersistError> {
+    tx.execute(
+        "UPDATE account_occupancy
+         SET phase = 'gameplay',
+             expires_at = clock_timestamp() + make_interval(secs => $2),
+             liveness_expires_at = clock_timestamp() + make_interval(secs => $2)
          WHERE owner_login = $1",
-        &[&login.as_str(), &idle_secs(), &absolute_secs()],
+        &[&login.as_str(), &idle_secs()],
     )
     .map_err(map_sql_pub)?;
     Ok(())
@@ -646,8 +892,9 @@ pub(crate) fn continue_authenticated_tx(
     }
     let current = tx
         .query_opt(
-            "SELECT generation, credential_id, holder_process_id,
+            "SELECT generation, credential_id, holder_process_id, phase,
                     expires_at > clock_timestamp(),
+                    liveness_expires_at > clock_timestamp(),
                     created_at + make_interval(secs => $2) > clock_timestamp()
              FROM account_occupancy WHERE owner_login = $1 FOR UPDATE",
             &[&login.as_str(), &absolute_secs()],
@@ -659,14 +906,28 @@ pub(crate) fn continue_authenticated_tx(
     let generation: i64 = row.get(0);
     let stored_credential: String = row.get(1);
     let stored_holder: String = row.get(2);
-    let live: bool = row.get(3);
-    let within_absolute: bool = row.get(4);
+    let phase: String = row.get(3);
+    let live: bool = row.get(4);
+    let liveness_live: bool = row.get(5);
+    let within_absolute: bool = row.get(6);
     if stored_credential != credential_id {
         return Ok(AcquireOccupancy::Refused(if live {
             OccupancyRefusal::AlreadyLoggedIn
         } else {
             OccupancyRefusal::NotContinuable
         }));
+    }
+    if phase != "gameplay" && live && !liveness_live {
+        tx.execute(
+            "UPDATE account_occupancy
+             SET expires_at = clock_timestamp(),
+                 liveness_expires_at = clock_timestamp()
+             WHERE owner_login = $1 AND generation = $2",
+            &[&login.as_str(), &generation],
+        )
+        .map_err(map_sql_pub)?;
+        revoke_credential_session(tx, &stored_credential)?;
+        return Ok(AcquireOccupancy::Refused(OccupancyRefusal::NotContinuable));
     }
     if !live && !within_absolute {
         return Ok(AcquireOccupancy::Refused(OccupancyRefusal::NotContinuable));
@@ -690,7 +951,8 @@ pub(crate) fn continue_authenticated_tx(
          SET generation = $2, holder_process_id = $3,
              expires_at = LEAST(
                  clock_timestamp() + make_interval(secs => $4),
-                 created_at + make_interval(secs => $5))
+                 created_at + make_interval(secs => $5)),
+             liveness_expires_at = clock_timestamp() + make_interval(secs => $6)
          WHERE owner_login = $1",
         &[
             &login.as_str(),
@@ -698,6 +960,7 @@ pub(crate) fn continue_authenticated_tx(
             &holder,
             &idle_secs(),
             &absolute_secs(),
+            &recovery_secs(),
         ],
     )
     .map_err(map_sql_pub)?;
@@ -744,7 +1007,7 @@ pub(crate) fn adopt_gameplay_tx(
         return Ok(AcquireOccupancy::Refused(OccupancyRefusal::AlreadyLoggedIn));
     }
     if stored_holder == holder {
-        renew_expiry(tx, login)?;
+        gameplay_expiry(tx, login)?;
         return Ok(AcquireOccupancy::Granted(OccupancyGrant {
             credential_id: stored_credential,
             generation: u64::try_from(generation).unwrap_or(u64::MAX),
@@ -763,17 +1026,10 @@ pub(crate) fn adopt_gameplay_tx(
     tx.execute(
         "UPDATE account_occupancy
          SET generation = $2, holder_process_id = $3, phase = 'gameplay',
-             expires_at = LEAST(
-                 clock_timestamp() + make_interval(secs => $4),
-                 created_at + make_interval(secs => $5))
+             expires_at = clock_timestamp() + make_interval(secs => $4),
+             liveness_expires_at = clock_timestamp() + make_interval(secs => $4)
          WHERE owner_login = $1",
-        &[
-            &login.as_str(),
-            &next,
-            &holder,
-            &idle_secs(),
-            &absolute_secs(),
-        ],
+        &[&login.as_str(), &next, &holder, &idle_secs()],
     )
     .map_err(map_sql_pub)?;
     Ok(AcquireOccupancy::Granted(OccupancyGrant {
@@ -815,7 +1071,9 @@ pub(crate) fn release_tx(
     if live {
         tx.execute(
             "UPDATE account_occupancy
-             SET expires_at = clock_timestamp()
+             SET expires_at = clock_timestamp(),
+                 liveness_expires_at = clock_timestamp(),
+                 phase = 'authenticated'
              WHERE owner_login = $1 AND generation = $2
                AND expires_at > clock_timestamp()",
             &[&login.as_str(), &generation_i],
@@ -851,27 +1109,68 @@ pub(crate) fn renew_tx(
     login: &DevLogin,
     generation: u64,
     holder: &str,
-) -> Result<bool, PersistError> {
+) -> Result<RenewOccupancy, PersistError> {
     let generation_i = i64::try_from(generation).unwrap_or(i64::MAX);
-    let updated = tx
-        .execute(
-            "UPDATE account_occupancy
-             SET expires_at = LEAST(
-                 clock_timestamp() + make_interval(secs => $3),
-                 created_at + make_interval(secs => $4))
-             WHERE owner_login = $1 AND generation = $2
-               AND holder_process_id = $5
-               AND expires_at > clock_timestamp()",
-            &[
-                &login.as_str(),
-                &generation_i,
-                &idle_secs(),
-                &absolute_secs(),
-                &holder,
-            ],
+    let current = tx
+        .query_opt(
+            "SELECT generation, holder_process_id, phase, credential_id,
+                    expires_at > clock_timestamp(),
+                    liveness_expires_at > clock_timestamp(),
+                    created_at + make_interval(secs => $2) > clock_timestamp()
+             FROM account_occupancy WHERE owner_login = $1 FOR UPDATE",
+            &[&login.as_str(), &absolute_secs()],
         )
         .map_err(map_sql_pub)?;
-    Ok(updated == 1)
+    let Some(row) = current else {
+        return Ok(RenewOccupancy::Missing);
+    };
+    let stored_generation: i64 = row.get(0);
+    let stored_holder: String = row.get(1);
+    let phase: String = row.get(2);
+    let credential: String = row.get(3);
+    let activity_live: bool = row.get(4);
+    let liveness_live: bool = row.get(5);
+    let within_absolute: bool = row.get(6);
+    if stored_generation != generation_i {
+        return Ok(RenewOccupancy::StaleGeneration);
+    }
+    if stored_holder != holder {
+        return Ok(RenewOccupancy::WrongHolder);
+    }
+    if credential_revoked(tx, &credential)? {
+        return Ok(RenewOccupancy::CredentialRevoked);
+    }
+    if phase == "gameplay" {
+        let live_lease: bool = tx
+            .query_one(
+                "SELECT EXISTS(
+                    SELECT 1 FROM character_leases
+                    WHERE owner_login = $1
+                      AND continuity = 'live'
+                      AND expires_at > clock_timestamp()
+                 )",
+                &[&login.as_str()],
+            )
+            .map_err(map_sql_pub)?
+            .get(0);
+        if !live_lease {
+            return Ok(RenewOccupancy::Expired);
+        }
+        gameplay_expiry(tx, login)?;
+        return Ok(RenewOccupancy::Renewed);
+    }
+    if !activity_live || !liveness_live || !within_absolute {
+        return Ok(RenewOccupancy::Expired);
+    }
+    renew_expiry(tx, login)?;
+    Ok(RenewOccupancy::Renewed)
+}
+
+fn credential_revoked(tx: &mut Transaction<'_>, credential: &str) -> Result<bool, PersistError> {
+    if credential.len() != 32 || !credential.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Ok(false);
+    }
+    Ok(!session_credential_live(tx, credential)?)
 }
 
 pub(crate) fn bump_tx(
@@ -887,10 +1186,14 @@ pub(crate) fn bump_tx(
              SET generation = generation + 1,
                  expires_at = LEAST(
                      clock_timestamp() + make_interval(secs => $3),
-                     created_at + make_interval(secs => $4))
+                     created_at + make_interval(secs => $4)),
+                 liveness_expires_at = clock_timestamp() + make_interval(secs => $6)
              WHERE owner_login = $1 AND generation = $2
                AND holder_process_id = $5
+               AND phase = 'authenticated'
                AND expires_at > clock_timestamp()
+               AND liveness_expires_at > clock_timestamp()
+               AND created_at + make_interval(secs => $4) > clock_timestamp()
              RETURNING generation",
             &[
                 &login.as_str(),
@@ -898,6 +1201,7 @@ pub(crate) fn bump_tx(
                 &idle_secs(),
                 &absolute_secs(),
                 &holder,
+                &recovery_secs(),
             ],
         )
         .map_err(map_sql_pub)?;
@@ -914,14 +1218,154 @@ pub(crate) fn generation_tx(
     let row = tx
         .query_opt(
             "SELECT generation FROM account_occupancy
-             WHERE owner_login = $1 AND expires_at > clock_timestamp()",
-            &[&login.as_str()],
+             WHERE owner_login = $1 AND expires_at > clock_timestamp()
+               AND (
+                 phase = 'gameplay'
+                 OR (
+                   liveness_expires_at > clock_timestamp()
+                   AND created_at + make_interval(secs => $2) > clock_timestamp()
+                 )
+               )",
+            &[&login.as_str(), &absolute_secs()],
         )
         .map_err(map_sql_pub)?;
     Ok(row.map(|row| {
         let generation: i64 = row.get(0);
         u64::try_from(generation).unwrap_or(u64::MAX)
     }))
+}
+
+pub(crate) fn note_liveness_tx(
+    tx: &mut Transaction<'_>,
+    login: &DevLogin,
+    generation: u64,
+    holder: &str,
+) -> Result<LivenessNote, PersistError> {
+    // Lease before occupancy, the same order as grant and release.
+    let blocks = lease_blocks(tx, login)?;
+    let generation_i = i64::try_from(generation).unwrap_or(i64::MAX);
+    let updated = tx
+        .execute(
+            "UPDATE account_occupancy
+             SET liveness_expires_at = clock_timestamp() + make_interval(secs => $4)
+             WHERE owner_login = $1 AND generation = $2
+               AND holder_process_id = $3
+               AND phase = 'authenticated'
+               AND expires_at > clock_timestamp()
+               AND liveness_expires_at > clock_timestamp()
+               AND created_at + make_interval(secs => $5) > clock_timestamp()",
+            &[
+                &login.as_str(),
+                &generation_i,
+                &holder,
+                &recovery_secs(),
+                &absolute_secs(),
+            ],
+        )
+        .map_err(map_sql_pub)?;
+    if updated == 1 {
+        return Ok(LivenessNote::Noted);
+    }
+    if blocks {
+        return Ok(LivenessNote::Stale);
+    }
+    let current = tx
+        .query_opt(
+            "SELECT generation, phase
+             FROM account_occupancy WHERE owner_login = $1 FOR UPDATE",
+            &[&login.as_str()],
+        )
+        .map_err(map_sql_pub)?;
+    if let Some(row) = current {
+        let stored_generation: i64 = row.get(0);
+        let phase: String = row.get(1);
+        if stored_generation == generation_i && phase == "authenticated" {
+            let _ = release_tx(tx, login, generation)?;
+        }
+    }
+    Ok(LivenessNote::Stale)
+}
+
+pub(crate) fn resume_frontend_tx(
+    tx: &mut Transaction<'_>,
+    login: &DevLogin,
+    generation: u64,
+    holder: &str,
+    next_holder: &str,
+) -> Result<Result<u64, OccupancyRefusal>, PersistError> {
+    if !holder_ok(next_holder) {
+        return Err(PersistError::storage(
+            "account occupancy id is not a usable token",
+        ));
+    }
+    if lease_blocks(tx, login)? {
+        return Ok(Err(OccupancyRefusal::GameplayUnresolved));
+    }
+    let generation_i = i64::try_from(generation).unwrap_or(i64::MAX);
+    let row = tx
+        .query_opt(
+            "UPDATE account_occupancy
+             SET generation = generation + 1,
+                 holder_process_id = $4,
+                 phase = 'authenticated',
+                 created_at = clock_timestamp(),
+                 expires_at = clock_timestamp() + make_interval(secs => $5),
+                 liveness_expires_at = clock_timestamp() + make_interval(secs => $6)
+             WHERE owner_login = $1 AND generation = $2
+               AND holder_process_id = $3
+             RETURNING generation",
+            &[
+                &login.as_str(),
+                &generation_i,
+                &holder,
+                &next_holder,
+                &idle_secs(),
+                &recovery_secs(),
+            ],
+        )
+        .map_err(map_sql_pub)?;
+    let Some(row) = row else {
+        return Ok(Err(OccupancyRefusal::Stale));
+    };
+    let next: i64 = row.get(0);
+    Ok(Ok(u64::try_from(next).unwrap_or(u64::MAX)))
+}
+
+/// Release account rows left by a retired channel process after that channel's
+/// character lease is settled. Does not touch a live or recovering lease, and
+/// does not touch a holder that is not this channel's previous process.
+pub(crate) fn release_abandoned_channel_accounts(
+    tx: &mut Transaction<'_>,
+    channel_id: i64,
+    claiming_process: &str,
+) -> Result<u64, PersistError> {
+    let rows = tx
+        .query(
+            "SELECT o.owner_login, o.generation
+             FROM character_leases l
+             JOIN account_occupancy o ON o.owner_login = l.owner_login
+             WHERE l.holder_channel = $1
+               AND l.continuity = 'settled'
+               AND l.expires_at <= clock_timestamp()
+               AND o.holder_process_id LIKE 'channel:%'
+               AND o.holder_process_id <> $2
+             FOR UPDATE OF l",
+            &[&channel_id, &claiming_process],
+        )
+        .map_err(map_sql_pub)?;
+    let mut released = 0u64;
+    for row in rows {
+        let login = DevLogin::parse(row.get(0))
+            .map_err(|_| PersistError::storage("abandoned account login is invalid"))?;
+        let generation: i64 = row.get(1);
+        let generation = u64::try_from(generation).unwrap_or(u64::MAX);
+        if !lease_blocks(tx, &login)?
+            && release_tx(tx, &login, generation)? == ReleaseOccupancy::Released
+        {
+            released = released.saturating_add(1);
+        }
+    }
+    Ok(released)
 }
 
 /// Hex used as the occupancy credential for a password session id.
@@ -1130,22 +1574,28 @@ mod tests {
             book.release("acct.one", auth.generation, 20),
             ReleaseOccupancy::Stale
         );
-        assert!(!book.renew(
-            "acct.one",
-            auth.generation,
-            "auth:planted",
-            20,
-            idle,
-            absolute
-        ));
-        assert!(book.renew(
-            "acct.one",
-            lobby.generation,
-            "lobby:this",
-            20,
-            idle,
-            absolute
-        ));
+        assert_eq!(
+            book.renew(
+                "acct.one",
+                auth.generation,
+                "auth:planted",
+                20,
+                idle,
+                absolute
+            ),
+            RenewOccupancy::StaleGeneration
+        );
+        assert_eq!(
+            book.renew(
+                "acct.one",
+                lobby.generation,
+                "lobby:this",
+                20,
+                idle,
+                absolute
+            ),
+            RenewOccupancy::Renewed
+        );
         let adopted = book.adopt_gameplay(
             "acct.one",
             Some("sessioncredential01"),
@@ -1184,5 +1634,149 @@ mod tests {
             again,
             AcquireOccupancy::Granted(grant) if grant.generation > channel.generation
         ));
+    }
+
+    #[test]
+    fn liveness_expiry_refuses_the_same_attempt_and_allows_another() {
+        let mut book = OccupancyBook::default();
+        let idle = 15 * 60 * 1000;
+        let absolute = 12 * 60 * 60 * 1000;
+        let AcquireOccupancy::Granted(grant) = book.acquire(
+            "dev.one",
+            "attempt-aaa-0001",
+            "credential-aaa",
+            "lobby:a",
+            0,
+            idle,
+            absolute,
+        ) else {
+            panic!("grant");
+        };
+        let recovery = u64::try_from(OCCUPANCY_DISCONNECT_RECOVERY.as_millis()).unwrap();
+        assert_eq!(
+            book.note_liveness("dev.one", grant.generation, "lobby:a", 0, absolute),
+            LivenessNote::Noted
+        );
+        assert!(matches!(
+            book.acquire(
+                "dev.one",
+                "attempt-bbb-0002",
+                "credential-bbb",
+                "lobby:b",
+                recovery - 1,
+                idle,
+                absolute
+            ),
+            AcquireOccupancy::Refused(OccupancyRefusal::AlreadyLoggedIn)
+        ));
+        assert!(matches!(
+            book.acquire(
+                "dev.one",
+                "attempt-aaa-0001",
+                "credential-aaa",
+                "lobby:a",
+                recovery + 1,
+                idle,
+                absolute
+            ),
+            AcquireOccupancy::Refused(OccupancyRefusal::Stale)
+        ));
+        let AcquireOccupancy::Granted(next) = book.acquire(
+            "dev.one",
+            "attempt-bbb-0002",
+            "credential-bbb",
+            "lobby:b",
+            recovery + 2,
+            idle,
+            absolute,
+        ) else {
+            panic!("fresh login");
+        };
+        assert!(next.generation > grant.generation);
+        assert!(matches!(
+            book.note_liveness(
+                "dev.one",
+                grant.generation,
+                "lobby:a",
+                recovery + 3,
+                absolute
+            ),
+            LivenessNote::Stale
+        ));
+    }
+
+    #[test]
+    fn gameplay_renewal_ignores_the_browsing_cap() {
+        let mut book = OccupancyBook::default();
+        let idle = 1_000u64;
+        let absolute = 100u64;
+        let AcquireOccupancy::Granted(_) = book.acquire(
+            "dev.one",
+            "attempt-aaa-0001",
+            "credential-aaa",
+            "lobby:a",
+            0,
+            idle,
+            absolute,
+        ) else {
+            panic!("grant");
+        };
+        let AcquireOccupancy::Granted(channel) = book.adopt_gameplay(
+            "dev.one",
+            Some("credential-aaa"),
+            "channel:1",
+            10,
+            idle,
+            absolute,
+        ) else {
+            panic!("adopt");
+        };
+        book.block_gameplay("dev.one");
+        assert_eq!(
+            book.renew(
+                "dev.one",
+                channel.generation,
+                "channel:1",
+                absolute + 50,
+                idle,
+                absolute
+            ),
+            RenewOccupancy::Renewed
+        );
+        assert!(book.generation("dev.one", absolute + 50).is_some());
+        assert_eq!(
+            book.resume_frontend(
+                "dev.one",
+                channel.generation,
+                "channel:1",
+                "lobby:back",
+                absolute + 60,
+                idle
+            ),
+            Err(OccupancyRefusal::GameplayUnresolved)
+        );
+        book.clear_gameplay("dev.one");
+        let next = book
+            .resume_frontend(
+                "dev.one",
+                channel.generation,
+                "channel:1",
+                "lobby:back",
+                absolute + 60,
+                idle,
+            )
+            .expect("frontend");
+        assert!(next > channel.generation);
+        assert_eq!(
+            book.renew(
+                "dev.one",
+                next,
+                "lobby:back",
+                absolute + 12 * 60 * 60 * 1000,
+                idle,
+                absolute
+            ),
+            RenewOccupancy::Expired
+        );
     }
 }

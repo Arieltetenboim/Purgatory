@@ -172,7 +172,7 @@ impl MemoryStore {
         generation: u64,
         holder: &str,
         now_ms: u64,
-    ) -> bool {
+    ) -> crate::occupancy::RenewOccupancy {
         self.accounts.occupancy.renew(
             login.as_str(),
             generation,
@@ -180,6 +180,40 @@ impl MemoryStore {
             now_ms,
             crate::occupancy::OCCUPANCY_IDLE.as_millis() as u64,
             crate::occupancy::OCCUPANCY_ABSOLUTE.as_millis() as u64,
+        )
+    }
+
+    pub(crate) fn note_account_liveness(
+        &mut self,
+        login: &DevLogin,
+        generation: u64,
+        holder: &str,
+        now_ms: u64,
+    ) -> crate::occupancy::LivenessNote {
+        self.accounts.occupancy.note_liveness(
+            login.as_str(),
+            generation,
+            holder,
+            now_ms,
+            crate::occupancy::OCCUPANCY_ABSOLUTE.as_millis() as u64,
+        )
+    }
+
+    pub(crate) fn resume_frontend_occupancy(
+        &mut self,
+        login: &DevLogin,
+        generation: u64,
+        holder: &str,
+        next_holder: &str,
+        now_ms: u64,
+    ) -> Result<u64, crate::occupancy::OccupancyRefusal> {
+        self.accounts.occupancy.resume_frontend(
+            login.as_str(),
+            generation,
+            holder,
+            next_holder,
+            now_ms,
+            crate::occupancy::OCCUPANCY_IDLE.as_millis() as u64,
         )
     }
 
