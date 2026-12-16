@@ -872,24 +872,28 @@ impl FrontendFrame {
         &mut self,
         runtime: &FrontendRuntime,
         viewport: PixelViewport,
-        base: &[DrawQuad],
+        bodies: &[Vec<DrawQuad>; 3],
     ) {
-        if runtime.visible_stage() != Some(FrontendStage::CharacterSelect) || base.is_empty() {
+        if runtime.visible_stage() != Some(FrontendStage::CharacterSelect) {
             return;
-        }
-        let mut min = [f32::INFINITY; 2];
-        let mut max = [f32::NEG_INFINITY; 2];
-        for point in base.iter().flat_map(|quad| quad.world_corners()) {
-            for axis in 0..2 {
-                min[axis] = min[axis].min(point[axis]);
-                max[axis] = max[axis].max(point[axis]);
-            }
         }
         for (slot, state) in runtime.character_area.slots.iter().enumerate() {
             let creating =
                 runtime.character_area.mode == (CharacterAreaMode::Creating { slot: slot as u8 });
             if !creating && *state == CharacterSlotState::Empty {
                 continue;
+            }
+            let base = &bodies[slot];
+            if base.is_empty() {
+                continue;
+            }
+            let mut min = [f32::INFINITY; 2];
+            let mut max = [f32::NEG_INFINITY; 2];
+            for point in base.iter().flat_map(|quad| quad.world_corners()) {
+                for axis in 0..2 {
+                    min[axis] = min[axis].min(point[axis]);
+                    max[axis] = max[axis].max(point[axis]);
+                }
             }
             let left = 60.0 + slot as f32 * 400.0;
             let [x, y, width, height] = if creating {
@@ -1861,18 +1865,18 @@ mod tests {
         // Occupied slots share the ordinary Idle request, regardless of selection.
         assert!(has_character_preview(&runtime));
         preview.advance(has_character_preview(&runtime), &registry, 0.125);
-        let body = preview.quads(&assets, &pack);
+        let bodies = preview.slot_quads(&assets, &pack);
         assert!(
-            body.len() > 14,
+            bodies[0].len() > 14,
             "character select uses the production mesh, not the 14-quad legacy body"
         );
         let mut frame = FrontendFrame::default();
-        frame.add_previews(&runtime, viewport, &body);
-        assert_eq!(frame.preview_quads.len(), body.len() * 2);
+        frame.add_previews(&runtime, viewport, &bodies);
+        assert_eq!(frame.preview_quads.len(), bodies[0].len() * 2);
         runtime.character_area.slots.fill(CharacterSlotState::Empty);
         assert!(!has_character_preview(&runtime));
         preview.advance(has_character_preview(&runtime), &registry, 0.125);
-        assert!(preview.quads(&assets, &pack).is_empty());
+        assert!(preview.slot_quads(&assets, &pack).iter().all(Vec::is_empty));
         runtime.character_area.mode = CharacterAreaMode::Creating { slot: 1 };
         assert!(has_character_preview(&runtime));
         preview.advance(has_character_preview(&runtime), &registry, 0.125);
@@ -1886,7 +1890,8 @@ mod tests {
                 .any(|(a, b)| a.world_corners() != b.world_corners())
         );
         let mut frame = FrontendFrame::default();
-        frame.add_previews(&runtime, viewport, &second);
+        let creating_bodies = std::array::from_fn(|_| second.clone());
+        frame.add_previews(&runtime, viewport, &creating_bodies);
         assert_eq!(frame.preview_quads.len(), second.len());
     }
 
@@ -1959,7 +1964,8 @@ mod tests {
                             assets,
                             None,
                         );
-                        frame.add_previews(&runtime, viewport, &preview);
+                        let bodies = std::array::from_fn(|_| preview.clone());
+                        frame.add_previews(&runtime, viewport, &bodies);
                         if stage == FrontendStage::CharacterSelect {
                             assert_eq!(
                                 frame.preview_quads.len(),

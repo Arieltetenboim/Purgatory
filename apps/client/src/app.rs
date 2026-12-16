@@ -5164,7 +5164,7 @@ impl ClientApp {
                 viewport,
                 &self
                     .frontend_base_preview
-                    .quads(&self.asset_runtime, &self.character_visual_pack),
+                    .slot_quads(&self.asset_runtime, &self.character_visual_pack),
             );
             frame
         });
