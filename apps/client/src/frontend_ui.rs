@@ -867,16 +867,90 @@ pub(crate) fn has_character_preview(runtime: &FrontendRuntime) -> bool {
             ))
 }
 
+/// Rest-pose Master V1 body box used to fit every character card.
+///
+/// Equipment, texture padding, and later idle frames must not change this box.
+/// The same profile therefore keeps the same body scale, foot line, and
+/// horizontal center. Equipment uses that transform and may be clipped to the card.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PreviewBodyFit {
+    min: [f32; 2],
+    max: [f32; 2],
+}
+
+impl PreviewBodyFit {
+    pub(crate) fn from_quads(quads: &[DrawQuad]) -> Option<Self> {
+        let mut min = [f32::INFINITY; 2];
+        let mut max = [f32::NEG_INFINITY; 2];
+        let mut any = false;
+        for point in quads.iter().flat_map(|quad| quad.world_corners()) {
+            if !point[0].is_finite() || !point[1].is_finite() {
+                continue;
+            }
+            any = true;
+            for axis in 0..2 {
+                min[axis] = min[axis].min(point[axis]);
+                max[axis] = max[axis].max(point[axis]);
+            }
+        }
+        if !any || max[0] <= min[0] || max[1] <= min[1] {
+            return None;
+        }
+        Some(Self { min, max })
+    }
+
+    /// Body box of the production mesh at the rest sample. Not the current frame.
+    pub(crate) fn from_rest(
+        assets: &crate::asset_runtime::AssetRuntime,
+        pack: &crate::character_assets::CharacterVisualPack,
+        registry: &purgatory_content::ContentRegistry,
+    ) -> Option<Self> {
+        let mut preview = crate::character_presentation::FrontendCharacterPreview::new();
+        preview.advance(true, registry, 0.0);
+        Self::from_quads(&preview.slot_quads(assets, pack)[0])
+    }
+
+    pub(crate) fn scale_for(self, width: f32, height: f32) -> f32 {
+        (width / (self.max[0] - self.min[0])).min(height / (self.max[1] - self.min[1]))
+    }
+
+    fn card(slot: usize, creating: bool) -> [f32; 4] {
+        let left = 60.0 + slot as f32 * 400.0;
+        if creating {
+            [left + 15.0, 235.0, 115.0, 235.0]
+        } else {
+            [left + 110.0, 245.0, 140.0, 165.0]
+        }
+    }
+
+    pub(crate) fn place(
+        self,
+        viewport: PixelViewport,
+        slot: usize,
+        creating: bool,
+        point: [f32; 2],
+    ) -> [f32; 2] {
+        let [x, y, width, height] = Self::card(slot, creating);
+        let scale = self.scale_for(width, height);
+        Layout(viewport).point([
+            x + width / 2.0 + (point[0] - (self.min[0] + self.max[0]) / 2.0) * scale,
+            y + height / 2.0 - (point[1] - (self.min[1] + self.max[1]) / 2.0) * scale,
+        ])
+    }
+}
+
 impl FrontendFrame {
     pub(crate) fn add_previews(
         &mut self,
         runtime: &FrontendRuntime,
         viewport: PixelViewport,
         bodies: &[Vec<DrawQuad>; 3],
+        fit: &PreviewBodyFit,
     ) {
         if runtime.visible_stage() != Some(FrontendStage::CharacterSelect) {
             return;
         }
+        let layout = Layout(viewport);
         for (slot, state) in runtime.character_area.slots.iter().enumerate() {
             let creating =
                 runtime.character_area.mode == (CharacterAreaMode::Creating { slot: slot as u8 });
@@ -887,31 +961,20 @@ impl FrontendFrame {
             if base.is_empty() {
                 continue;
             }
-            let mut min = [f32::INFINITY; 2];
-            let mut max = [f32::NEG_INFINITY; 2];
-            for point in base.iter().flat_map(|quad| quad.world_corners()) {
-                for axis in 0..2 {
-                    min[axis] = min[axis].min(point[axis]);
-                    max[axis] = max[axis].max(point[axis]);
-                }
-            }
-            let left = 60.0 + slot as f32 * 400.0;
-            let [x, y, width, height] = if creating {
-                [left + 15.0, 235.0, 115.0, 235.0]
-            } else {
-                [left + 110.0, 245.0, 140.0, 165.0]
-            };
-            let scale = (width / (max[0] - min[0])).min(height / (max[1] - min[1]));
+            let [x, y, width, height] = PreviewBodyFit::card(slot, creating);
+            let card = layout.rect([x, y, width, height]);
             for quad in base {
                 let Some(texture) = quad.sprite_texture_id() else {
                     continue;
                 };
-                let corners = quad.world_corners().map(|point| {
-                    Layout(viewport).point([
-                        x + width / 2.0 + (point[0] - (min[0] + max[0]) / 2.0) * scale,
-                        y + height / 2.0 - (point[1] - (min[1] + max[1]) / 2.0) * scale,
-                    ])
-                });
+                let corners = quad
+                    .world_corners()
+                    .map(|point| fit.place(viewport, slot, creating, point));
+                // Clip to the card. A quad whose bounds miss the card is omitted.
+                // Overlap still paints; the body scale does not shrink to contain it.
+                if !quad_hits_card(corners, card) {
+                    continue;
+                }
                 self.preview_quads.push(UiTexturedQuad {
                     corners,
                     uvs: quad.uvs(),
@@ -921,6 +984,18 @@ impl FrontendFrame {
             }
         }
     }
+}
+
+fn quad_hits_card(corners: [[f32; 2]; 4], card: ScreenRect) -> bool {
+    let mut min = [f32::INFINITY; 2];
+    let mut max = [f32::NEG_INFINITY; 2];
+    for point in corners {
+        for axis in 0..2 {
+            min[axis] = min[axis].min(point[axis]);
+            max[axis] = max[axis].max(point[axis]);
+        }
+    }
+    max[0] >= card.min[0] && min[0] <= card.max[0] && max[1] >= card.min[1] && min[1] <= card.max[1]
 }
 
 fn name_bounds_units(runtime: &FrontendRuntime, form: LoginForm) -> [f32; 4] {
@@ -1871,7 +1946,8 @@ mod tests {
             "character select uses the production mesh, not the 14-quad legacy body"
         );
         let mut frame = FrontendFrame::default();
-        frame.add_previews(&runtime, viewport, &bodies);
+        let fit = PreviewBodyFit::from_quads(&bodies[0]).expect("rest body");
+        frame.add_previews(&runtime, viewport, &bodies, &fit);
         assert_eq!(frame.preview_quads.len(), bodies[0].len() * 2);
         runtime.character_area.slots.fill(CharacterSlotState::Empty);
         assert!(!has_character_preview(&runtime));
@@ -1891,8 +1967,82 @@ mod tests {
         );
         let mut frame = FrontendFrame::default();
         let creating_bodies = std::array::from_fn(|_| second.clone());
-        frame.add_previews(&runtime, viewport, &creating_bodies);
+        let fit = PreviewBodyFit::from_quads(&second).expect("rest body");
+        frame.add_previews(&runtime, viewport, &creating_bodies, &fit);
         assert_eq!(frame.preview_quads.len(), second.len());
+    }
+
+    #[test]
+    fn preview_scale_follows_the_body_not_equipment_or_the_frame() {
+        let body = DrawQuad::textured_sprite(
+            SpriteTextureId::from_raw(1),
+            [0.0, 1.0],
+            [[-0.3, -1.0], [0.3, -1.0], [0.3, 1.0], [-0.3, 1.0]],
+            [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            0.0,
+        );
+        let oversized = DrawQuad::textured_sprite(
+            SpriteTextureId::from_raw(2),
+            [0.2, 1.0],
+            [[-0.1, -0.1], [8.0, -0.1], [8.0, 8.0], [-0.1, 8.0]],
+            [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            0.0,
+        );
+        let fit = PreviewBodyFit::from_quads(&[body]).expect("body");
+        let expanded = PreviewBodyFit::from_quads(&[body, oversized]).expect("expanded");
+        assert!(
+            fit.scale_for(140.0, 165.0) > expanded.scale_for(140.0, 165.0) * 2.0,
+            "fitting every quad would shrink the body"
+        );
+        let (mut runtime, _) = at(FrontendStage::CharacterSelect);
+        runtime.character_area.slots.fill(CharacterSlotState::Empty);
+        runtime.character_area.slots[0] = CharacterSlotState::Occupied {
+            character_id: purgatory_common::CharacterId::from_raw(1),
+            name: "Ada".into(),
+        };
+        runtime.character_area.selected_slot = None;
+        let bare = std::array::from_fn(|_| vec![body]);
+        let armed = std::array::from_fn(|_| vec![body, oversized]);
+        let view_1280 = crate::renderer::constrained_pixel_viewport(1280, 720).unwrap();
+        let mut bare_frame = FrontendFrame::default();
+        bare_frame.add_previews(&runtime, view_1280, &bare, &fit);
+        let mut armed_frame = FrontendFrame::default();
+        armed_frame.add_previews(&runtime, view_1280, &armed, &fit);
+        let body_quads = |frame: &FrontendFrame| {
+            frame
+                .preview_quads
+                .iter()
+                .filter(|quad| quad.texture == SpriteTextureId::from_raw(1))
+                .map(|quad| quad.corners)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(body_quads(&bare_frame), body_quads(&armed_frame));
+        assert!(
+            armed_frame
+                .preview_quads
+                .iter()
+                .any(|quad| quad.texture == SpriteTextureId::from_raw(2)),
+            "oversized equipment is drawn when it still meets the card"
+        );
+        runtime.character_area.selected_slot = Some(0);
+        let mut selected = FrontendFrame::default();
+        selected.add_previews(&runtime, view_1280, &bare, &fit);
+        assert_eq!(body_quads(&bare_frame), body_quads(&selected));
+        let view_1920 = crate::renderer::constrained_pixel_viewport(1920, 1080).unwrap();
+        let fraction = |viewport: crate::renderer::PixelViewport| {
+            let placed = fit.place(viewport, 0, false, [0.0, 0.0]);
+            let scale = viewport.width as f32 / 1280.0;
+            [
+                (placed[0] - viewport.x as f32) / scale,
+                (placed[1] - viewport.y as f32) / scale,
+            ]
+        };
+        let low = fraction(view_1280);
+        let high = fraction(view_1920);
+        assert!(
+            (low[0] - high[0]).abs() < 0.01 && (low[1] - high[1]).abs() < 0.01,
+            "1280 and 1920 must share the card layout, {low:?} vs {high:?}"
+        );
     }
 
     #[test]
@@ -1965,7 +2115,8 @@ mod tests {
                             None,
                         );
                         let bodies = std::array::from_fn(|_| preview.clone());
-                        frame.add_previews(&runtime, viewport, &bodies);
+                        let fit = PreviewBodyFit::from_quads(&preview).expect("rest body");
+                        frame.add_previews(&runtime, viewport, &bodies, &fit);
                         if stage == FrontendStage::CharacterSelect {
                             assert_eq!(
                                 frame.preview_quads.len(),

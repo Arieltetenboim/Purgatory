@@ -325,13 +325,14 @@ mod tests {
                     equipped: Vec::new(),
                 },
             ],
-            1,
+            Some(1),
             &mut scene,
         );
         runtime.advance(1.0, &mut scene);
         let viewport = crate::renderer::constrained_pixel_viewport(1280, 720).unwrap();
+        let fit = crate::frontend_ui::PreviewBodyFit::from_quads(&bodies[1]).expect("bare body");
         let mut frame = crate::frontend_ui::FrontendFrame::default();
-        frame.add_previews(&runtime, viewport, &bodies);
+        frame.add_previews(&runtime, viewport, &bodies, &fit);
         let xs = |texture| {
             frame
                 .preview_quads
@@ -343,24 +344,28 @@ mod tests {
         };
         let sword_x = xs(sword_texture);
         assert!(!sword_x.is_empty(), "sword quads must be submitted");
-        let sword_max = sword_x.iter().copied().fold(f32::MIN, f32::max);
-        let all_max = frame
-            .preview_quads
-            .iter()
-            .flat_map(|quad| quad.corners)
-            .map(|corner| corner[0])
-            .fold(f32::MIN, f32::max);
-        let split = (sword_max + all_max) / 2.0;
-        let bare_min = frame
-            .preview_quads
-            .iter()
-            .flat_map(|quad| quad.corners)
-            .map(|corner| corner[0])
-            .filter(|x| *x > split)
-            .fold(f32::MAX, f32::min);
+        let body_texture = bodies[1][0].sprite_texture_id().expect("body texture");
+        let foot = |left: bool| {
+            frame
+                .preview_quads
+                .iter()
+                .filter(|quad| quad.texture == body_texture)
+                .flat_map(|quad| quad.corners)
+                .filter(|corner| {
+                    if left {
+                        corner[0] < 500.0
+                    } else {
+                        corner[0] >= 500.0
+                    }
+                })
+                .map(|corner| corner[1])
+                .fold(f32::MIN, f32::max)
+        };
+        let armed_foot = foot(true);
+        let bare_foot = foot(false);
         assert!(
-            bare_min.is_finite() && sword_max < bare_min,
-            "sword quads must stay in the equipped card, sword_max={sword_max} bare_min={bare_min}"
+            (armed_foot - bare_foot).abs() < 0.5,
+            "the practice sword must not move the body baseline, armed={armed_foot} bare={bare_foot}"
         );
         let cleared = apply(&mut preview, false);
         assert_eq!(cleared[0].len(), bodies[1].len());

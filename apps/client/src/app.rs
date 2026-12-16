@@ -309,6 +309,7 @@ struct ClientApp {
     frontend_scene: crate::frontend_scene::FrontendScene,
     frontend_scene_texture: crate::renderer::SpriteTextureId,
     character_visual_pack: crate::character_assets::CharacterVisualPack,
+    preview_body_fit: Option<crate::frontend_ui::PreviewBodyFit>,
     diagnostic_arm_texture: crate::renderer::SpriteTextureId,
     neutral_arm_texture: crate::renderer::SpriteTextureId,
     anatomical_arm_texture: crate::renderer::SpriteTextureId,
@@ -726,6 +727,11 @@ impl ClientApp {
             )
             .map_err(|error| format!("PURGATORY frontend textbox skin: {error}"))?
         };
+        let preview_body_fit = crate::frontend_ui::PreviewBodyFit::from_rest(
+            &asset_runtime,
+            &character_visual_pack,
+            &registry,
+        );
         let frontend_ui_assets = FrontendUiAssets {
             logo,
             logo_aspect,
@@ -759,6 +765,7 @@ impl ClientApp {
             frontend_base_preview: crate::character_presentation::FrontendCharacterPreview::new(),
             lobby: crate::lobby_browse::LobbyBrowse::from_env(),
             character_visual_pack,
+            preview_body_fit,
             diagnostic_arm_texture,
             neutral_arm_texture,
             anatomical_arm_texture,
@@ -2814,45 +2821,93 @@ impl ClientApp {
             return;
         };
         match event {
-            LobbyEvent::Directory(directory) => {
+            LobbyEvent::SignedIn { directory } => {
+                let directory = directory.unwrap_or(purgatory_protocol::ChannelDirectory {
+                    availability: purgatory_protocol::ChannelDirectoryAvailability::Unavailable,
+                    current_channel: 0,
+                    channels: Vec::new(),
+                });
+                let unavailable = directory.channels.is_empty()
+                    && matches!(
+                        directory.availability,
+                        purgatory_protocol::ChannelDirectoryAvailability::Unavailable
+                    );
                 if let Some(lobby) = self.lobby.as_mut() {
                     lobby.note_open();
+                    lobby.notice = if unavailable {
+                        "The channel directory is unavailable. This Lobby session is still signed in."
+                            .into()
+                    } else {
+                        "Choose a channel. This does not join it.".into()
+                    };
+                }
+                self.frontend_runtime
+                    .account_directory_ready(directory, &mut self.frontend_scene);
+            }
+            LobbyEvent::Directory(directory) => {
+                if let Some(lobby) = self.lobby.as_mut() {
                     lobby.notice = "Choose a channel. This does not join it.".into();
                 }
                 self.frontend_runtime
                     .account_directory_ready(directory, &mut self.frontend_scene);
             }
             LobbyEvent::Roster { channel, cards } => {
+                let draft = self
+                    .frontend_runtime
+                    .character_area
+                    .draft
+                    .as_ref()
+                    .map(|draft| draft.name.clone());
+                let reconcile = self.lobby.as_mut().and_then(|lobby| lobby.take_reconcile());
                 self.frontend_runtime
                     .show_lobby_roster(&cards, channel, &mut self.frontend_scene);
-                if let Some(lobby) = self.lobby.as_mut() {
+                let committed = draft
+                    .as_deref()
+                    .is_some_and(|name| cards.iter().any(|card| card.name == name));
+                if let Some(error) = reconcile.filter(|_| !committed) {
+                    self.frontend_runtime.character_area.creation =
+                        CreationState::Rejected(error.create_rejection());
+                    if let Some(lobby) = self.lobby.as_mut() {
+                        lobby.notice = error.notice().to_string();
+                    }
+                } else if let Some(lobby) = self.lobby.as_mut() {
                     lobby.notice =
                         "Roster loaded from the Lobby. Enter World is not connected.".into();
                 }
             }
-            LobbyEvent::Failed { message } => {
-                let expired = message.contains("expired") || message.contains("Sign in again");
-                if self.frontend_runtime.character_area.creation == CreationState::Pending {
-                    let reason = if message.contains("already used") {
-                        purgatory_protocol::CharacterCreateRejection::NameTaken
-                    } else if message.contains("three characters") {
-                        purgatory_protocol::CharacterCreateRejection::RosterFull
-                    } else if message.contains("not allowed") {
-                        purgatory_protocol::CharacterCreateRejection::InvalidName
-                    } else if message.contains("not registered") {
-                        purgatory_protocol::CharacterCreateRejection::Unregistered
-                    } else {
-                        purgatory_protocol::CharacterCreateRejection::StorageFailure
-                    };
-                    self.frontend_runtime.create_result(
-                        &purgatory_protocol::CreateCharacterResult::Rejected(reason),
-                    );
-                }
-                if expired {
+            LobbyEvent::Failed { error } => {
+                let pending =
+                    self.frontend_runtime.character_area.creation == CreationState::Pending;
+                if error.ends_session() {
+                    if let Some(lobby) = self.lobby.as_mut() {
+                        lobby.notice = error.notice().to_string();
+                    }
+                    if pending {
+                        self.frontend_runtime.create_result(
+                            &purgatory_protocol::CreateCharacterResult::Rejected(
+                                error.create_rejection(),
+                            ),
+                        );
+                    }
                     self.frontend_runtime.disconnected(&mut self.frontend_scene);
-                }
-                if let Some(lobby) = self.lobby.as_mut() {
-                    lobby.notice = message;
+                } else if pending && error.reconciles() {
+                    let channel = self.frontend_runtime.selected_channel();
+                    if let Some(lobby) = self.lobby.as_mut() {
+                        lobby.arm_reconcile(error);
+                        lobby.notice = error.notice().to_string();
+                        lobby.roster(channel);
+                    }
+                } else {
+                    if pending {
+                        self.frontend_runtime.create_result(
+                            &purgatory_protocol::CreateCharacterResult::Rejected(
+                                error.create_rejection(),
+                            ),
+                        );
+                    }
+                    if let Some(lobby) = self.lobby.as_mut() {
+                        lobby.notice = error.notice().to_string();
+                    }
                 }
             }
             LobbyEvent::Closed => {}
@@ -2908,7 +2963,7 @@ impl ClientApp {
             && selected_before != Some(channel)
             && let Some(lobby) = self.lobby.as_mut()
         {
-            lobby.roster(channel);
+            lobby.roster(Some(channel));
         }
         if action == FrontendAction::RetryChannels
             && let Some(lobby) = self.lobby.as_mut()
@@ -2926,7 +2981,7 @@ impl ClientApp {
                 .as_ref()
                 .map(|draft| draft.name.clone())
                 .unwrap_or_default();
-            let channel = self.frontend_runtime.selected_channel().unwrap_or(1);
+            let channel = self.frontend_runtime.selected_channel();
             if let Some(lobby) = self.lobby.as_mut() {
                 lobby.create(channel, name);
             }
@@ -5325,13 +5380,16 @@ impl ClientApp {
                 self.frontend_ui_assets,
                 self.cursor_position,
             );
-            frame.add_previews(
-                &self.frontend_runtime,
-                viewport,
-                &self
-                    .frontend_base_preview
-                    .slot_quads(&self.asset_runtime, &self.character_visual_pack),
-            );
+            if let Some(fit) = &self.preview_body_fit {
+                frame.add_previews(
+                    &self.frontend_runtime,
+                    viewport,
+                    &self
+                        .frontend_base_preview
+                        .slot_quads(&self.asset_runtime, &self.character_visual_pack),
+                    fit,
+                );
+            }
             frame
         });
         let mut ui_compositions = Vec::with_capacity(7);

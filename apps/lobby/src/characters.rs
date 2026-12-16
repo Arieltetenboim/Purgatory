@@ -4,8 +4,11 @@
 //! and return equipped content identities. It does not take a lease, change
 //! equipment, or save gameplay.
 
-use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use purgatory_common::DevLogin;
 use purgatory_persistence::{
@@ -16,18 +19,33 @@ use tokio::sync::oneshot;
 enum Job {
     Roster {
         login: String,
-        reply: oneshot::Sender<Result<Vec<CharacterFrontendCard>, PersistError>>,
+        reply: oneshot::Sender<Result<Vec<CharacterFrontendCard>, FrontendError>>,
     },
     Create {
         login: String,
         name: String,
-        reply: oneshot::Sender<Result<Vec<CharacterFrontendCard>, PersistError>>,
+        reply: oneshot::Sender<Result<Vec<CharacterFrontendCard>, FrontendError>>,
     },
 }
+
+const STORAGE_UNKNOWN: u8 = 0;
+const STORAGE_READY: u8 = 1;
+const STORAGE_UNAVAILABLE: u8 = 2;
 
 #[derive(Clone)]
 pub struct CharacterFrontend {
     tx: SyncSender<Job>,
+    storage: Arc<AtomicU8>,
+}
+
+impl CharacterFrontend {
+    pub fn storage_label(&self) -> &'static str {
+        match self.storage.load(Ordering::Relaxed) {
+            STORAGE_READY => "ready",
+            STORAGE_UNAVAILABLE => "unavailable",
+            _ => "unknown",
+        }
+    }
 }
 
 impl CharacterFrontend {
@@ -36,44 +54,31 @@ impl CharacterFrontend {
         Self::start(Some(service))
     }
 
-    /// Opens PostgreSQL on the worker. A missing database leaves roster reads
-    /// as storage failures, which is not an empty account.
+    /// Opens PostgreSQL on the worker. A failed open is retried with backoff.
+    /// A missing database leaves roster reads as storage failures, which is
+    /// not an empty account. A failed create is not replayed.
     pub fn spawn_from_env() -> Self {
-        let (tx, rx) = sync_channel(16);
-        thread::Builder::new()
-            .name("lobby-characters".into())
-            .spawn(move || {
-                let mut service = match PersistenceService::open_from_env() {
-                    Ok(service) => Some(service),
-                    Err(_) => {
-                        tracing::warn!(
-                            target: "purgatory_lobby",
-                            "character storage is unavailable"
-                        );
-                        None
-                    }
-                };
-                while let Ok(job) = rx.recv() {
-                    dispatch(service.as_mut(), job);
-                }
-            })
-            .expect("lobby character worker");
-        Self { tx }
+        Self::start_with(None, true)
     }
 
     #[cfg(test)]
     fn start(service: Option<PersistenceService>) -> Self {
+        Self::start_with(service, false)
+    }
+
+    fn start_with(service: Option<PersistenceService>, discover: bool) -> Self {
         let (tx, rx) = sync_channel(16);
+        let storage = Arc::new(AtomicU8::new(if service.is_some() {
+            STORAGE_READY
+        } else {
+            STORAGE_UNKNOWN
+        }));
+        let published = Arc::clone(&storage);
         thread::Builder::new()
             .name("lobby-characters".into())
-            .spawn(move || {
-                let mut service = service;
-                while let Ok(job) = rx.recv() {
-                    dispatch(service.as_mut(), job);
-                }
-            })
+            .spawn(move || worker(service, discover, published, rx))
             .expect("lobby character worker");
-        Self { tx }
+        Self { tx, storage }
     }
 
     pub async fn roster(&self, login: String) -> Result<Vec<CharacterFrontendCard>, FrontendError> {
@@ -81,9 +86,7 @@ impl CharacterFrontend {
         self.tx
             .try_send(Job::Roster { login, reply })
             .map_err(|_| FrontendError::Busy)?;
-        rx.await
-            .map_err(|_| FrontendError::Closed)?
-            .map_err(FrontendError::Store)
+        rx.await.map_err(|_| FrontendError::Closed)?
     }
 
     pub async fn create(
@@ -95,51 +98,191 @@ impl CharacterFrontend {
         self.tx
             .try_send(Job::Create { login, name, reply })
             .map_err(|_| FrontendError::Busy)?;
-        rx.await
-            .map_err(|_| FrontendError::Closed)?
-            .map_err(FrontendError::Store)
+        rx.await.map_err(|_| FrontendError::Closed)?
     }
 }
 
-fn dispatch(service: Option<&mut PersistenceService>, job: Job) {
-    match job {
-        Job::Roster { login, reply } => {
-            let _ = reply.send(read_roster(service, &login));
+fn worker(
+    mut service: Option<PersistenceService>,
+    discover: bool,
+    storage: Arc<AtomicU8>,
+    rx: Receiver<Job>,
+) {
+    let mut failures = 0u32;
+    let mut next_try = Instant::now();
+    while let Ok(job) = rx.recv() {
+        if discover {
+            ensure_open(&mut service, &storage, &mut failures, &mut next_try);
         }
-        Job::Create { login, name, reply } => {
-            let _ = reply.send(create_then_roster(service, &login, &name));
+        let result = match &job {
+            Job::Roster { login, .. } => {
+                read_roster(&mut service, &storage, &mut failures, &mut next_try, login)
+            }
+            Job::Create { login, name, .. } => create_then_roster(
+                &mut service,
+                &storage,
+                &mut failures,
+                &mut next_try,
+                login,
+                name,
+            ),
+        };
+        let sent = match job {
+            Job::Roster { reply, .. } | Job::Create { reply, .. } => reply.send(result).is_ok(),
+        };
+        if !sent {
+            break;
         }
     }
+}
+
+fn ensure_open(
+    service: &mut Option<PersistenceService>,
+    storage: &AtomicU8,
+    failures: &mut u32,
+    next_try: &mut Instant,
+) {
+    if service.is_some() || Instant::now() < *next_try {
+        return;
+    }
+    match PersistenceService::open_from_env() {
+        Ok(opened) => {
+            *service = Some(opened);
+            *failures = 0;
+            storage.store(STORAGE_READY, Ordering::Relaxed);
+        }
+        Err(_) => {
+            *failures = failures.saturating_add(1);
+            *next_try = Instant::now() + retry_delay(*failures);
+            storage.store(STORAGE_UNAVAILABLE, Ordering::Relaxed);
+            tracing::warn!(
+                target: "purgatory_lobby",
+                failures,
+                "character storage is unavailable; the next open waits"
+            );
+        }
+    }
+}
+
+fn lose_connection(
+    service: &mut Option<PersistenceService>,
+    storage: &AtomicU8,
+    failures: &mut u32,
+    next_try: &mut Instant,
+) {
+    *service = None;
+    *failures = failures.saturating_add(1);
+    *next_try = Instant::now() + retry_delay(*failures);
+    storage.store(STORAGE_UNAVAILABLE, Ordering::Relaxed);
 }
 
 fn read_roster(
-    service: Option<&mut PersistenceService>,
+    service: &mut Option<PersistenceService>,
+    storage: &AtomicU8,
+    failures: &mut u32,
+    next_try: &mut Instant,
     login: &str,
-) -> Result<Vec<CharacterFrontendCard>, PersistError> {
-    let Some(service) = service else {
-        return Err(PersistError::storage("character storage is unavailable"));
+) -> Result<Vec<CharacterFrontendCard>, FrontendError> {
+    let Some(store) = service.as_mut() else {
+        return Err(FrontendError::Store(PersistError::storage(
+            "character storage is unavailable",
+        )));
     };
-    let login = DevLogin::parse(login)
-        .map_err(|_| PersistError::CreateRejected(CreateCharacterRejection::Unregistered))?;
-    service.roster_cards(&login)
+    let login = DevLogin::parse(login).map_err(|_| {
+        FrontendError::Store(PersistError::CreateRejected(
+            CreateCharacterRejection::Unregistered,
+        ))
+    })?;
+    match store.roster_cards(&login) {
+        Ok(cards) => Ok(cards),
+        Err(PersistError::Storage { .. }) => {
+            lose_connection(service, storage, failures, next_try);
+            Err(FrontendError::Store(PersistError::storage(
+                "character storage is unavailable",
+            )))
+        }
+        Err(other) => Err(FrontendError::Store(other)),
+    }
 }
 
 fn create_then_roster(
-    service: Option<&mut PersistenceService>,
+    service: &mut Option<PersistenceService>,
+    storage: &AtomicU8,
+    failures: &mut u32,
+    next_try: &mut Instant,
     login: &str,
     name: &str,
-) -> Result<Vec<CharacterFrontendCard>, PersistError> {
-    let Some(service) = service else {
-        return Err(PersistError::storage("character storage is unavailable"));
+) -> Result<Vec<CharacterFrontendCard>, FrontendError> {
+    let Some(store) = service.as_mut() else {
+        return Err(FrontendError::Store(PersistError::storage(
+            "character storage is unavailable",
+        )));
     };
-    let login = DevLogin::parse(login)
-        .map_err(|_| PersistError::CreateRejected(CreateCharacterRejection::Unregistered))?;
-    service.create_character(&login, name)?;
-    service.roster_cards(&login)
+    let login = DevLogin::parse(login).map_err(|_| {
+        FrontendError::Store(PersistError::CreateRejected(
+            CreateCharacterRejection::Unregistered,
+        ))
+    })?;
+    match store.create_character(&login, name) {
+        Ok(_) => match store.roster_cards(&login) {
+            Ok(cards) => Ok(cards),
+            Err(PersistError::Storage { .. }) => {
+                lose_connection(service, storage, failures, next_try);
+                Err(FrontendError::OutcomeUnknown)
+            }
+            Err(other) => Err(FrontendError::Store(other)),
+        },
+        Err(PersistError::Storage { .. }) => {
+            // The insert may have committed. Do not run it again.
+            lose_connection(service, storage, failures, next_try);
+            Err(FrontendError::OutcomeUnknown)
+        }
+        Err(other) => Err(FrontendError::Store(other)),
+    }
+}
+
+fn retry_delay(failures: u32) -> Duration {
+    let shift = failures.saturating_sub(1).min(7);
+    Duration::from_millis(250u64.saturating_mul(1 << shift)).min(Duration::from_secs(30))
 }
 
 pub enum FrontendError {
     Busy,
     Closed,
+    /// The create may have committed. The caller must read the roster.
+    OutcomeUnknown,
     Store(PersistError),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_backoff_is_bounded() {
+        assert_eq!(retry_delay(1), Duration::from_millis(250));
+        assert_eq!(retry_delay(2), Duration::from_millis(500));
+        assert_eq!(retry_delay(4), Duration::from_millis(2_000));
+        assert_eq!(retry_delay(20), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn a_missing_service_does_not_attempt_a_create() {
+        let mut service = None;
+        let storage = AtomicU8::new(STORAGE_UNKNOWN);
+        let err = create_then_roster(
+            &mut service,
+            &storage,
+            &mut 0,
+            &mut Instant::now(),
+            "ada",
+            "Ada",
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            FrontendError::Store(PersistError::Storage { .. })
+        ));
+        assert!(service.is_none());
+    }
 }

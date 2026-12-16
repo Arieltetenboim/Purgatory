@@ -201,12 +201,14 @@ impl FrontendRuntime {
     pub(crate) fn show_lobby_roster(
         &mut self,
         cards: &[LobbyCard],
-        channel: u32,
+        channel: Option<u32>,
         scene: &mut FrontendScene,
     ) {
         self.session = FrontendSession::Ready;
-        self.account_channel = Some(channel);
-        self.selected_channel = Some(channel);
+        if let Some(channel) = channel {
+            self.account_channel = Some(channel);
+            self.selected_channel = Some(channel);
+        }
         self.character_area.slots = std::array::from_fn(|_| CharacterSlotState::Empty);
         self.appearances.clear();
         for card in cards {
@@ -1221,7 +1223,7 @@ mod account_channel_tests {
                     equipped: Vec::new(),
                 },
             ],
-            2,
+            Some(2),
             &mut scene,
         );
         assert_eq!(
@@ -1240,7 +1242,7 @@ mod account_channel_tests {
                 roster_position: 0,
                 equipped: Vec::new(),
             }],
-            2,
+            Some(2),
             &mut scene,
         );
         assert!(runtime.appearance_pairs(ada).is_empty());

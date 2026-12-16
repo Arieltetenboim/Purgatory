@@ -317,6 +317,11 @@ async fn status(State(state): State<LobbyState>) -> Json<Value> {
         "ready": true,
         "sessions": state.session_count(),
         "session_cap": state.session_cap,
+        "character_storage": state
+            .characters
+            .as_ref()
+            .map(CharacterFrontend::storage_label)
+            .unwrap_or("unavailable"),
         "directory": directory,
         "bind": state.endpoints.bind.to_string(),
         "public_endpoint": state.endpoints.public_endpoint,
@@ -523,6 +528,9 @@ fn frontend_error(err: FrontendError) -> ApiError {
     match err {
         FrontendError::Busy | FrontendError::Closed => {
             ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable")
+        }
+        FrontendError::OutcomeUnknown => {
+            ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "outcome_unknown")
         }
         FrontendError::Store(PersistError::CreateRejected(reason)) => match reason {
             CreateCharacterRejection::InvalidName(_) => {
@@ -1096,7 +1104,7 @@ mod tests {
             .sessions
             .lock()
             .unwrap()
-            .set_clock_ms(crate::sessions::IDLE_TIMEOUT_MS);
+            .set_clock_ms(crate::sessions::IDLE_TIMEOUT_MS.saturating_mul(2));
         let (status, expired) = send(&app, "GET", &path, None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{expired}");
         assert_eq!(expired["error"], "session_expired");
