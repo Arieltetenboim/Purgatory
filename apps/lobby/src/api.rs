@@ -20,11 +20,13 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::characters::{CharacterFrontend, FrontendError};
 use crate::config::LobbyEndpoints;
 use crate::sessions::{DirectoryBody, OpenError, SessionError, SessionTable, directory_body};
+use purgatory_persistence::{CharacterFrontendCard, CreateCharacterRejection, PersistError};
 
 /// Lobby HTTP contract. Independent of `PROTOCOL_VERSION`.
-pub const LOBBY_API_VERSION: u32 = 1;
+pub const LOBBY_API_VERSION: u32 = 2;
 /// One shared Director read serves every session poll inside this window.
 ///
 /// The next read after the window sees Empty, Unavailable, Full, and the
@@ -88,6 +90,7 @@ pub struct LobbyState {
     sessions: Arc<std::sync::Mutex<SessionTable>>,
     auth_keys: Option<VerifyingKeys>,
     directory_cache: Arc<tokio::sync::Mutex<DirectoryCache>>,
+    characters: Option<CharacterFrontend>,
 }
 
 impl LobbyState {
@@ -118,6 +121,7 @@ impl LobbyState {
             directory,
             sessions: Arc::new(std::sync::Mutex::new(SessionTable::new(session_cap))),
             auth_keys,
+            characters: None,
             directory_cache: Arc::new(tokio::sync::Mutex::new(DirectoryCache {
                 stored: None,
                 inflight: false,
@@ -164,12 +168,19 @@ impl LobbyState {
             }
             _ => None,
         };
-        Ok(Self::assemble(
+        let mut state = Self::assemble(
             config.session_cap,
             directory,
             config.endpoints.clone(),
             auth_keys,
-        ))
+        );
+        state.characters = Some(CharacterFrontend::spawn_from_env());
+        Ok(state)
+    }
+
+    #[cfg(test)]
+    pub fn install_characters(&mut self, service: purgatory_persistence::PersistenceService) {
+        self.characters = Some(CharacterFrontend::spawn(service));
     }
 
     #[must_use]
@@ -284,6 +295,8 @@ pub fn router(state: LobbyState) -> Router {
         .route("/v1/sessions/{id}", axum::routing::delete(close_session))
         .route("/v1/sessions/{id}/directory", get(session_directory))
         .route("/v1/sessions/{id}/intent", post(set_intent))
+        .route("/v1/sessions/{id}/roster", get(session_roster))
+        .route("/v1/sessions/{id}/characters", post(create_character))
         .route("/v1/sessions/{id}/reconnect", post(reconnect_session))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state)
@@ -434,6 +447,103 @@ async fn close_session(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize)]
+struct CreateCharacterRequest {
+    generation: u64,
+    name: String,
+}
+
+async fn session_roster(
+    State(state): State<LobbyState>,
+    Path(id): Path<String>,
+    uri: Uri,
+) -> Result<Json<Value>, ApiError> {
+    let generation = required_generation(uri.query())?;
+    let login = live_login(&state, &id, generation)?;
+    let cards = ask_roster(&state, login).await?;
+    Ok(Json(roster_json(&cards)))
+}
+
+async fn create_character(
+    State(state): State<LobbyState>,
+    Path(id): Path<String>,
+    Json(body): Json<CreateCharacterRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let login = live_login(&state, &id, body.generation)?;
+    let Some(characters) = state.characters.clone() else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "storage_unavailable",
+        ));
+    };
+    let cards = characters
+        .create(login, body.name)
+        .await
+        .map_err(frontend_error)?;
+    Ok(Json(roster_json(&cards)))
+}
+
+fn live_login(state: &LobbyState, id: &str, generation: u64) -> Result<String, ApiError> {
+    let mut table = state.sessions.lock().unwrap_or_else(|err| err.into_inner());
+    let session = table
+        .require_live(id, generation, purgatory_auth_token::unix_now())
+        .map_err(session_error)?;
+    Ok(session.login.clone())
+}
+
+async fn ask_roster(
+    state: &LobbyState,
+    login: String,
+) -> Result<Vec<CharacterFrontendCard>, ApiError> {
+    let Some(characters) = state.characters.clone() else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "storage_unavailable",
+        ));
+    };
+    characters.roster(login).await.map_err(frontend_error)
+}
+
+fn roster_json(cards: &[CharacterFrontendCard]) -> Value {
+    json!({
+        "lobby_api": LOBBY_API_VERSION,
+        "characters": cards.iter().map(|card| json!({
+            "character_id": card.character_id.raw(),
+            "display_name": card.display_name.as_str(),
+            "roster_position": card.roster_position,
+            "equipped": card.equipped.iter().map(|visual| json!({
+                "slot": visual.slot.as_str(),
+                "content_id": visual.content_id.raw().unwrap_or(0),
+            })).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+fn frontend_error(err: FrontendError) -> ApiError {
+    match err {
+        FrontendError::Busy | FrontendError::Closed => {
+            ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable")
+        }
+        FrontendError::Store(PersistError::CreateRejected(reason)) => match reason {
+            CreateCharacterRejection::InvalidName(_) => {
+                ApiError::new(StatusCode::BAD_REQUEST, "invalid_name")
+            }
+            CreateCharacterRejection::NameTaken => {
+                ApiError::new(StatusCode::CONFLICT, "name_taken")
+            }
+            CreateCharacterRejection::RosterFull => {
+                ApiError::new(StatusCode::CONFLICT, "roster_full")
+            }
+            CreateCharacterRejection::Unregistered => {
+                ApiError::new(StatusCode::FORBIDDEN, "unregistered")
+            }
+        },
+        FrontendError::Store(_) => {
+            ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable")
+        }
+    }
+}
+
 fn required_generation(query: Option<&str>) -> Result<u64, ApiError> {
     let Some(raw) = query else {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "bad_generation"));
@@ -454,6 +564,7 @@ fn required_generation(query: Option<&str>) -> Result<u64, ApiError> {
 fn session_error(err: SessionError) -> ApiError {
     match err {
         SessionError::Missing => ApiError::new(StatusCode::NOT_FOUND, "unknown_session"),
+        SessionError::Expired => ApiError::new(StatusCode::UNAUTHORIZED, "session_expired"),
         SessionError::Stale => ApiError::new(StatusCode::CONFLICT, "stale_session"),
         SessionError::BadChannel => ApiError::new(StatusCode::BAD_REQUEST, "bad_channel"),
     }
@@ -854,5 +965,140 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{rejected}");
         assert_eq!(state.session_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn roster_follows_the_authenticated_account_and_storage_failure_is_not_empty() {
+        use purgatory_common::{ContentId, DevLogin};
+        use purgatory_persistence::{DurableEquipmentSlot, PersistenceService};
+
+        let mut state = LobbyState::new(8, DirectorySource::Unavailable);
+        let app = router(state.clone());
+        let (status, opened) = send(
+            &app,
+            "POST",
+            "/v1/sessions",
+            Some(json!({"kind":"dev","login":"dev.ada"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{opened}");
+        let path = format!(
+            "/v1/sessions/{}/roster?generation={}",
+            opened["session_id"].as_str().unwrap(),
+            opened["generation"].as_u64().unwrap()
+        );
+        let (status, missing) = send(&app, "GET", &path, None).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{missing}");
+        assert_eq!(missing["error"], "storage_unavailable");
+        assert!(missing.get("characters").is_none());
+
+        let mut service = PersistenceService::unit_fixture();
+        let ada = DevLogin::parse("dev.ada").unwrap();
+        let bob = DevLogin::parse("dev.bob").unwrap();
+        service.provision_dev_user(&ada).unwrap();
+        service.provision_dev_user(&bob).unwrap();
+        let armed = service.create_character(&ada, "Ada").unwrap();
+        service.create_character(&ada, "Bea").unwrap();
+        service
+            .note_fixture_equipped(
+                armed.character_id,
+                DurableEquipmentSlot::Weapon,
+                ContentId::from_raw(30_006),
+            )
+            .unwrap();
+        state.install_characters(service);
+        let app = router(state.clone());
+        let (status, roster) = send(&app, "GET", &path, None).await;
+        assert_eq!(status, StatusCode::OK, "{roster}");
+        assert_eq!(roster["characters"].as_array().unwrap().len(), 2);
+        assert_eq!(roster["characters"][0]["display_name"], "Ada");
+        assert_eq!(roster["characters"][0]["equipped"][0]["slot"], "weapon");
+        assert_eq!(roster["characters"][0]["equipped"][0]["content_id"], 30_006);
+        assert!(
+            roster["characters"][1]["equipped"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!roster.to_string().contains("item_instance"));
+
+        let (status, other) = send(
+            &app,
+            "POST",
+            "/v1/sessions",
+            Some(json!({"kind":"dev","login":"dev.bob"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{other}");
+        let other_path = format!(
+            "/v1/sessions/{}/roster?generation={}",
+            other["session_id"].as_str().unwrap(),
+            other["generation"].as_u64().unwrap()
+        );
+        let (status, empty) = send(&app, "GET", &other_path, None).await;
+        assert_eq!(status, StatusCode::OK, "{empty}");
+        assert!(empty["characters"].as_array().unwrap().is_empty());
+
+        let create_path = format!(
+            "/v1/sessions/{}/characters",
+            opened["session_id"].as_str().unwrap()
+        );
+        let generation = opened["generation"].as_u64().unwrap();
+        let (status, taken) = send(
+            &app,
+            "POST",
+            &create_path,
+            Some(json!({"generation": generation, "name": "Ada"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{taken}");
+        assert_eq!(taken["error"], "name_taken");
+        let (status, created) = send(
+            &app,
+            "POST",
+            &create_path,
+            Some(json!({"generation": generation, "name": "Cara"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        assert_eq!(created["characters"].as_array().unwrap().len(), 3);
+        assert!(
+            created["characters"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|card| card["display_name"] == "Cara")
+        );
+        let (status, full) = send(
+            &app,
+            "POST",
+            &create_path,
+            Some(json!({"generation": generation, "name": "Dora"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{full}");
+        assert_eq!(full["error"], "roster_full");
+
+        let (status, stale) = send(
+            &app,
+            "GET",
+            &format!(
+                "/v1/sessions/{}/roster?generation=99",
+                opened["session_id"].as_str().unwrap()
+            ),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{stale}");
+        assert_eq!(stale["error"], "stale_session");
+
+        state
+            .sessions
+            .lock()
+            .unwrap()
+            .set_clock_ms(crate::sessions::IDLE_TIMEOUT_MS);
+        let (status, expired) = send(&app, "GET", &path, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{expired}");
+        assert_eq!(expired["error"], "session_expired");
     }
 }

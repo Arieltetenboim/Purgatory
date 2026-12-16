@@ -73,6 +73,14 @@ fn spawn_lobby(port: u16, director: Option<&str>, shutdown: &std::path::Path) ->
         .env_remove("PURGATORY_AUTH_PUBLIC_KEYS")
         .env_remove("PURGATORY_DEPLOYMENT_ID")
         .env_remove("PURGATORY_DIRECTOR_SERVICE_TOKEN")
+        // Do not discover config/local/database.env. That file is the owner's
+        // database. A closed port makes character storage unavailable.
+        .env(
+            "PURGATORY_DATABASE_URL",
+            "postgres://127.0.0.1:1/purgatory_lobby_absent",
+        )
+        .env_remove("PURGATORY_DATABASE_MIGRATION_URL")
+        .env_remove("PURGATORY_DATABASE_ADMIN_URL")
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     if let Some(url) = director {
@@ -122,6 +130,17 @@ fn lobby_process_covers_two_sessions_directory_and_restart() {
         Some(r#"{"kind":"dev","login":"dev.one"}"#),
     );
     assert_eq!(status, 200, "{first}");
+    let early_id = json_string(&first, "session_id");
+    let early_generation = json_string(&first, "generation");
+    let (status, roster) = http(
+        port,
+        "GET",
+        &format!("/v1/sessions/{early_id}/roster?generation={early_generation}"),
+        None,
+    );
+    assert_eq!(status, 503, "{roster}");
+    assert!(roster.contains("storage_unavailable"), "{roster}");
+    assert!(!roster.contains("\"characters\""), "{roster}");
     let (status, second) = http(
         port,
         "POST",

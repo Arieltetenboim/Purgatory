@@ -1,8 +1,8 @@
 # Phase 13.2 — World entry and channel separation
 
-**Status: design accepted for this pass (ADR-0089). Implementation of L0–L2 and S5 is in progress on `phase13/continue-from-dev`. L3–L7 are not authorized. Root `VERSION` stays `13.1.0`. `PHASE` stays `13`. Gameplay `PROTOCOL_VERSION` stays 39.**
+**Status: L0–L3 roster and creation are implemented on `phase13/continue-from-dev`. L4 is design only. L5–L7 are not started. Root `VERSION` stays `13.1.0`. `PHASE` stays `13`. Gameplay `PROTOCOL_VERSION` stays 39.**
 
-This document is the Phase 13.2 design. ADR-0089 is the decision. Do not treat this file as authorization to start L3 or later.
+This document is the Phase 13.2 design. ADR-0089 is the decision. L5–L7 are not authorization to continue.
 
 ## Proposed milestone label
 
@@ -143,7 +143,21 @@ Bounded overlap: the client may hold the Lobby HTTP session and one gameplay con
 | Channel process restarts | Old-generation tickets die | Committed lease uses channel recovery |
 | Player returns to character selection | Channel lease released by the channel | Lobby does not keep gameplay authority |
 
-Owner decision still open: which existing verifier lets the Director mint an admission ticket without giving the Lobby the Director service token or signing key. The Lobby's public directory read is not that verifier. Transfer tickets stay `channel_ticket` and are not reused for this path.
+### L4 admission authorization (design only, not implemented)
+
+The Lobby authenticates the frontend session and checks account and character ownership in PostgreSQL. The Director remains the only process that mints `admission_ticket`. The destination channel validates that ticket and admits the character. The Lobby never receives the Director signing key and never receives the general Director administrative service token.
+
+Scoped authentication is a separate enrolled Lobby key. The operator gives the Director that public key and gives the Lobby the matching private key. The Lobby signs one admission-request statement: account id, login, character id, destination channel id, the destination generation it observed on the public directory, a nonce, and an expiry. The Director verifies that statement with the enrolled public key, checks that the destination is still on that generation, and then signs `admission_ticket` with the Director key. The public channel list is not this verifier. The administrative service token is not this verifier.
+
+The ticket stays distinct from `channel_ticket`. It names the destination channel and generation, expires quickly (the same 15 s order as a transfer ticket), and is single use by `jti` on the destination. A generation change on the destination invalidates it. The destination owns the admission reservation and its expiry. The Lobby does not hold a reservation.
+
+One Lobby session has one admission in flight. A second Enter World while the first ticket is outstanding is refused. The existing rule of one live gameplay character per account is enforced by the destination when it admits, not by a lease in the Lobby. A concurrent attempt for another character of the same account loses there.
+
+Failure before the Director signs leaves no ticket and leaves the Lobby session in place. Failure after the ticket is signed and before the destination commits leaves no lease; the ticket expires and the player can request another. Failure after the destination has committed is the existing lease expiry path. A lost Welcome retries the same `jti` until expiry. After a successful admission the client retires the Lobby session. If the destination then rejects the character, the Lobby session is still there unless the client already closed it, and no lease was taken.
+
+In-game channel transfers keep `channel_ticket` and the source lease. They are not admission requests and do not use the Lobby key.
+
+This section does not implement tickets, keys, or the Enter World call.
 
 ### Rollback
 
@@ -182,7 +196,7 @@ The Developer Hub's `127.0.0.1` port map is the development profile it passes in
 
 ## Lobby wire
 
-`LOBBY_API_VERSION = 1` is an HTTP/JSON contract on the Lobby process. It is not `PROTOCOL_VERSION`. Gameplay Hello, Welcome, replication, and transfer messages stay at protocol 39 until a gameplay change requires otherwise. Clients speak to the Lobby only on the pre-gameplay path. They do not receive the Director service token. The Lobby reads `GET /v1/channels`, which is already public on the Director (ADR-0082).
+`LOBBY_API_VERSION = 2` is an HTTP/JSON contract on the Lobby process. It is not `PROTOCOL_VERSION`. Version 2 adds `GET /v1/sessions/{id}/roster` and `POST /v1/sessions/{id}/characters`. Gameplay Hello, Welcome, replication, and transfer messages stay at protocol 39 until a gameplay change requires otherwise. Clients speak to the Lobby only on the pre-gameplay path. They do not receive the Director service token. The Lobby reads `GET /v1/channels`, which is already public on the Director (ADR-0082).
 
 L2 routes on that contract: `POST /v1/sessions` (development login or an existing session token), `GET /v1/sessions/{id}/directory`, `POST /v1/sessions/{id}/intent`, `POST /v1/sessions/{id}/reconnect`, and `DELETE /v1/sessions/{id}`. A directory row copies the channel `address` and `server_name`. Intent stores a channel id and does not reserve a slot or mint a ticket. A mismatched generation returns `stale_session` and leaves the current session unchanged. Verifying an account token does not consume its `jti`; channel admission still owns that.
 
@@ -194,13 +208,13 @@ L2 routes on that contract: `POST /v1/sessions` (development login or an existin
 | L1 | `purgatory-lobby` process, health, Hub supervision | Yes |
 | L2 | Frontend session and directory, no lease and no roster | Yes |
 | S5 | Shared official character presentation | Yes |
-| L3 | Character roster and creation move to the Lobby | Blocked: see below |
+| L3 | Character roster and creation move to the Lobby | Implemented through the restricted character frontend. Admission is not. |
 | L4 | Admission tickets | No |
 | L5 | Client cutover to Lobby-then-channel | No |
 | L6 | Remove the channel-hosted frontend | No |
 | L7 | Final acceptance | No |
 
-L3 stays blocked on the crate boundary in `docs/ARCHITECTURE.md`: `purgatory-lobby` may depend on `purgatory-common`, `purgatory-auth-token`, and `purgatory-world-link`, and must not depend on `purgatory-persistence`. Roster and creation already live on `PersistenceService` (`roster`, `create_character`, ownership, slot limits). Reusing them from the Lobby is a new dependency the architecture forbids. No second SQL model was added. Account isolation, name collision, appearance, and the additive client path are not implemented until that boundary is explicitly changed. The client preview can store a per-slot `EquipmentView`, and it does not copy the local gameplay player's equipment onto another slot. Appearance identifiers are not returned by the Lobby.
+L3 uses the ADR-0089 amendment: the Lobby may call `purgatory-persistence` only through the character frontend worker. That worker reads `roster_cards` and calls the existing `create_character`. Equipped appearance is the content id and slot of committed `item_instances` rows, not a second table and not an item instance id. The Lobby does not take a lease. The Hub **Lobby** button sets `PURGATORY_LOBBY_URL` and opens that screen. The ordinary **+1** client does not, and its character select still has no roster equipment. Enter World on the Lobby screen does not open a channel.
 
 ## Horizontal scale
 

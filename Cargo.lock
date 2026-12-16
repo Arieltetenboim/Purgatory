@@ -3125,6 +3125,7 @@ dependencies = [
  "http-body-util",
  "purgatory-auth-token",
  "purgatory-common",
+ "purgatory-persistence",
  "purgatory-world-link",
  "serde",
  "serde_json",

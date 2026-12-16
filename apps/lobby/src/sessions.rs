@@ -73,6 +73,8 @@ pub enum OpenError {
 #[derive(Debug)]
 pub enum SessionError {
     Missing,
+    /// The named session existed and failed idle, absolute, or auth expiry.
+    Expired,
     Stale,
     BadChannel,
 }
@@ -134,7 +136,7 @@ impl SessionTable {
         now_unix: u64,
     ) -> Result<&FrontendSession, SessionError> {
         if self.drop_if_expired(id, now_unix) {
-            return Err(SessionError::Missing);
+            return Err(SessionError::Expired);
         }
         self.require(id, generation)
     }
@@ -591,7 +593,7 @@ mod tests {
         assert_eq!(table.sweeps(), sweeps);
         assert!(matches!(
             table.require_live(&abandoned.id, abandoned.generation, 0),
-            Err(SessionError::Missing)
+            Err(SessionError::Expired)
         ));
         assert!(table.get(&abandoned.id).is_none());
         assert!(table.get(&kept.id).is_some());

@@ -4,6 +4,7 @@
 //! open a gameplay connection. Channel population stays on the channel servers.
 
 mod api;
+mod characters;
 mod config;
 mod sessions;
 
@@ -19,7 +20,8 @@ fn main() {
                  Serves the Lobby API. Environment: PURGATORY_LOBBY_BIND,\n\
                  PURGATORY_LOBBY_PUBLIC_ADDR, PURGATORY_LOBBY_TLS_NAME,\n\
                  PURGATORY_LOBBY_SESSION_CAP, PURGATORY_DIRECTOR_URL,\n\
-                 PURGATORY_AUTH_PUBLIC_KEYS, PURGATORY_DEPLOYMENT_ID, PURGATORY_SHUTDOWN_FILE."
+                 PURGATORY_AUTH_PUBLIC_KEYS, PURGATORY_DEPLOYMENT_ID,\n\
+                 PURGATORY_DATABASE_URL, PURGATORY_SHUTDOWN_FILE."
             );
             Ok(())
         }
