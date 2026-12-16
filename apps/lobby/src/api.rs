@@ -351,6 +351,10 @@ async fn open_session(
             StatusCode::SERVICE_UNAVAILABLE,
             "session_cap",
         )),
+        Err(OpenError::IdentityCap) => Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "identity_session_cap",
+        )),
         Err(OpenError::DevDisabled) => Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "development_login_disabled",

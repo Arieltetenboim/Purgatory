@@ -1,5 +1,8 @@
 //! Frontend sessions. A session is not a gameplay connection and not a character lease.
 //!
+//! The session id is a bearer credential. It is returned to the owning client
+//! and is not written to logs.
+//!
 //! Channel addresses in the directory are the values the Director registered.
 //! They are not rewritten to the Lobby bind address.
 
@@ -20,6 +23,10 @@ pub const IDLE_TIMEOUT_MS: u64 = 15 * 60 * 1000;
 pub const ABSOLUTE_TIMEOUT_MS: u64 = 12 * 60 * 60 * 1000;
 /// One shared sweep. Not one timer per session.
 pub const CLEANUP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+/// Resource ceiling for one login. This is not a one-session product rule.
+/// Two or more Lobby sessions per account remain allowed. One active gameplay
+/// character per account is unchanged and is not enforced here.
+pub const MAX_SESSIONS_PER_IDENTITY: u32 = 8;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -56,6 +63,7 @@ pub struct SessionTable {
 #[derive(Debug)]
 pub enum OpenError {
     Cap,
+    IdentityCap,
     DevDisabled,
     BadLogin,
     AuthUnavailable,
@@ -203,6 +211,14 @@ impl SessionTable {
         }
         if self.sessions.len() as u32 >= self.cap {
             return Err(OpenError::Cap);
+        }
+        let same_login = self
+            .sessions
+            .values()
+            .filter(|session| session.login == login)
+            .count() as u32;
+        if same_login >= MAX_SESSIONS_PER_IDENTITY {
+            return Err(OpenError::IdentityCap);
         }
         let id = random_id_hex().map_err(|_| OpenError::Cap)?;
         let now = self.monotonic_ms();
@@ -528,6 +544,26 @@ mod tests {
         assert_ne!(opened.id, abandoned.id);
         assert!(table.get(&abandoned.id).is_none());
         assert_eq!(table.len(), 1);
+    }
+
+    #[test]
+    fn one_login_may_hold_several_sessions_until_the_identity_ceiling() {
+        let mut table = dev_table(64);
+        let mut first = String::new();
+        for index in 0..MAX_SESSIONS_PER_IDENTITY {
+            let session = table.open_dev("dev.same", true).unwrap();
+            if index == 0 {
+                first = session.id;
+            }
+        }
+        assert!(matches!(
+            table.open_dev("dev.same", true),
+            Err(OpenError::IdentityCap)
+        ));
+        assert!(table.open_dev("dev.other", true).is_ok());
+        table.close(&first, 1).unwrap();
+        assert!(table.open_dev("dev.same", true).is_ok());
+        assert_eq!(table.sweeps(), 0);
     }
 
     #[test]
