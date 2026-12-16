@@ -48,6 +48,9 @@ pub struct SessionTable {
     epoch: Instant,
     /// Test clock. Production uses [`Self::epoch`].
     clock_ms: Option<u64>,
+    /// Full-table sweeps. Ordinary requests must leave this unchanged.
+    #[cfg(test)]
+    sweeps: u32,
 }
 
 #[derive(Debug)]
@@ -73,6 +76,8 @@ impl SessionTable {
             sessions: HashMap::new(),
             epoch: Instant::now(),
             clock_ms: None,
+            #[cfg(test)]
+            sweeps: 0,
         }
     }
 
@@ -88,19 +93,64 @@ impl SessionTable {
         u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
+    fn live(session: &FrontendSession, now_ms: u64, now_unix: u64) -> bool {
+        now_ms.saturating_sub(session.active_ms) < IDLE_TIMEOUT_MS
+            && now_ms.saturating_sub(session.created_ms) < ABSOLUTE_TIMEOUT_MS
+            && session.auth_exp_unix.is_none_or(|exp| now_unix <= exp)
+    }
+
+    /// Drop one session when that session itself has expired.
+    ///
+    /// Ordinary requests use this instead of scanning the table. A session
+    /// that is not named here stays until the periodic sweep or a capacity
+    /// recovery scan.
+    fn drop_if_expired(&mut self, id: &str, now_unix: u64) -> bool {
+        let now_ms = self.monotonic_ms();
+        let expired = self
+            .sessions
+            .get(id)
+            .is_some_and(|session| !Self::live(session, now_ms, now_unix));
+        if expired {
+            self.sessions.remove(id);
+        }
+        expired
+    }
+
+    /// Check idle, absolute, and authentication expiry for one session.
+    ///
+    /// Does not refresh activity and does not visit any other session.
+    pub fn require_live(
+        &mut self,
+        id: &str,
+        generation: u64,
+        now_unix: u64,
+    ) -> Result<&FrontendSession, SessionError> {
+        if self.drop_if_expired(id, now_unix) {
+            return Err(SessionError::Missing);
+        }
+        self.require(id, generation)
+    }
+
     /// Drop idle, absolute, and authentication-expired sessions.
     ///
-    /// Runs under the table lock. It re-reads each session, so a generation
-    /// bumped by a request that already holds this lock cannot be removed
-    /// from a stale snapshot.
+    /// This is the periodic sweep and the bounded scan used when the table
+    /// is at capacity. It re-reads each session, so a generation bumped by a
+    /// request that already holds this lock cannot be removed from a stale
+    /// snapshot. Ordinary directory, intent, reconnect, and close requests
+    /// do not call it.
     pub fn expire(&mut self, now_unix: u64) {
+        #[cfg(test)]
+        {
+            self.sweeps = self.sweeps.saturating_add(1);
+        }
         let now_ms = self.monotonic_ms();
-        self.sessions.retain(|_, session| {
-            let idle = now_ms.saturating_sub(session.active_ms) < IDLE_TIMEOUT_MS;
-            let absolute = now_ms.saturating_sub(session.created_ms) < ABSOLUTE_TIMEOUT_MS;
-            let auth_ok = session.auth_exp_unix.is_none_or(|exp| now_unix <= exp);
-            idle && absolute && auth_ok
-        });
+        self.sessions
+            .retain(|_, session| Self::live(session, now_ms, now_unix));
+    }
+
+    #[cfg(test)]
+    pub fn sweeps(&self) -> u32 {
+        self.sweeps
     }
 
     /// Drop every in-memory session. Process shutdown drops the table as well.
@@ -148,7 +198,9 @@ impl SessionTable {
         account_id: u64,
         auth_exp_unix: Option<u64>,
     ) -> Result<FrontendSession, OpenError> {
-        self.expire(unix_now());
+        if self.sessions.len() as u32 >= self.cap {
+            self.expire(unix_now());
+        }
         if self.sessions.len() as u32 >= self.cap {
             return Err(OpenError::Cap);
         }
@@ -187,7 +239,9 @@ impl SessionTable {
         id: &str,
         generation: u64,
     ) -> Result<FrontendSession, SessionError> {
-        self.expire(unix_now());
+        if self.drop_if_expired(id, unix_now()) {
+            return Err(SessionError::Missing);
+        }
         let now = self.monotonic_ms();
         let session = self.sessions.get_mut(id).ok_or(SessionError::Missing)?;
         if session.generation != generation {
@@ -207,7 +261,9 @@ impl SessionTable {
         if !(1..=MAX_CHANNEL_ID).contains(&channel) {
             return Err(SessionError::BadChannel);
         }
-        self.expire(unix_now());
+        if self.drop_if_expired(id, unix_now()) {
+            return Err(SessionError::Missing);
+        }
         let now = self.monotonic_ms();
         let session = self.sessions.get_mut(id).ok_or(SessionError::Missing)?;
         if session.generation != generation {
@@ -219,7 +275,9 @@ impl SessionTable {
     }
 
     pub fn close(&mut self, id: &str, generation: u64) -> Result<(), SessionError> {
-        self.expire(unix_now());
+        if self.drop_if_expired(id, unix_now()) {
+            return Err(SessionError::Missing);
+        }
         match self.sessions.get(id) {
             None => Err(SessionError::Missing),
             Some(session) if session.generation != generation => Err(SessionError::Stale),
@@ -405,7 +463,9 @@ mod tests {
         let mut table = dev_table(1);
         let session = table.open_dev("dev.local", true).unwrap();
         table.set_clock_ms(IDLE_TIMEOUT_MS - 1);
-        table.set_intent(&session.id, session.generation, 1).unwrap();
+        table
+            .set_intent(&session.id, session.generation, 1)
+            .unwrap();
         table.set_clock_ms(IDLE_TIMEOUT_MS + IDLE_TIMEOUT_MS - 2);
         table.expire(0);
         assert_eq!(table.len(), 1);
@@ -418,11 +478,7 @@ mod tests {
     fn expired_credentials_invalidate_the_session() {
         let mut table = dev_table(1);
         let session = table.open_dev("dev.local", true).unwrap();
-        table
-            .sessions
-            .get_mut(&session.id)
-            .unwrap()
-            .auth_exp_unix = Some(50);
+        table.sessions.get_mut(&session.id).unwrap().auth_exp_unix = Some(50);
         table.expire(50);
         assert_eq!(table.len(), 1);
         table.expire(51);
@@ -440,7 +496,10 @@ mod tests {
             table.close(&session.id, session.generation),
             Err(SessionError::Stale)
         ));
-        assert_eq!(table.get(&session.id).unwrap().generation, bumped.generation);
+        assert_eq!(
+            table.get(&session.id).unwrap().generation,
+            bumped.generation
+        );
     }
 
     #[test]
@@ -450,7 +509,10 @@ mod tests {
         table.set_clock_ms(IDLE_TIMEOUT_MS - 1);
         let bumped = table.reconnect(&session.id, session.generation).unwrap();
         table.expire(0);
-        assert_eq!(table.get(&session.id).unwrap().generation, bumped.generation);
+        assert_eq!(
+            table.get(&session.id).unwrap().generation,
+            bumped.generation
+        );
         assert!(matches!(
             table.close(&session.id, session.generation),
             Err(SessionError::Stale)
@@ -475,5 +537,70 @@ mod tests {
         table.open_dev("dev.other", true).unwrap();
         table.shutdown();
         assert_eq!(table.len(), 0);
+    }
+
+    #[test]
+    fn one_expired_session_is_refused_without_sweeping_the_table() {
+        let mut table = dev_table(4);
+        let kept = table.open_dev("dev.kept", true).unwrap();
+        let abandoned = table.open_dev("dev.abandoned", true).unwrap();
+        table.set_clock_ms(IDLE_TIMEOUT_MS - 1);
+        table
+            .set_intent(&kept.id, kept.generation, 1)
+            .expect("intent refreshes only the named session");
+        let sweeps = table.sweeps();
+        table.set_clock_ms(IDLE_TIMEOUT_MS);
+        assert!(table.require_live(&kept.id, kept.generation, 0).is_ok());
+        assert!(table.get(&abandoned.id).is_some());
+        assert_eq!(table.sweeps(), sweeps);
+        assert!(matches!(
+            table.require_live(&abandoned.id, abandoned.generation, 0),
+            Err(SessionError::Missing)
+        ));
+        assert!(table.get(&abandoned.id).is_none());
+        assert!(table.get(&kept.id).is_some());
+        assert_eq!(table.sweeps(), sweeps);
+        table.set_clock_ms(IDLE_TIMEOUT_MS + IDLE_TIMEOUT_MS);
+        assert!(matches!(
+            table.close(&kept.id, kept.generation),
+            Err(SessionError::Missing)
+        ));
+        assert_eq!(table.len(), 0);
+        assert_eq!(table.sweeps(), sweeps);
+    }
+
+    #[test]
+    fn capacity_recovery_is_the_only_open_path_that_sweeps() {
+        let mut table = dev_table(1);
+        let abandoned = table.open_dev("dev.local", true).unwrap();
+        assert_eq!(table.sweeps(), 0);
+        table.set_clock_ms(IDLE_TIMEOUT_MS);
+        let opened = table.open_dev("dev.other", true).unwrap();
+        assert_ne!(opened.id, abandoned.id);
+        assert_eq!(table.sweeps(), 1);
+        assert!(table.open_dev("dev.third", true).is_err());
+        assert_eq!(table.sweeps(), 2);
+        assert_eq!(table.len(), 1);
+    }
+
+    #[test]
+    fn cleanup_keeps_a_newer_generation_and_close_races_stay_fenced() {
+        let mut table = dev_table(2);
+        let session = table.open_dev("dev.local", true).unwrap();
+        let other = table.open_dev("dev.other", true).unwrap();
+        table.set_clock_ms(1_000);
+        let bumped = table.reconnect(&session.id, session.generation).unwrap();
+        table.expire(0);
+        assert_eq!(
+            table.get(&session.id).unwrap().generation,
+            bumped.generation
+        );
+        assert!(table.get(&other.id).is_some());
+        assert!(matches!(
+            table.close(&session.id, session.generation),
+            Err(SessionError::Stale)
+        ));
+        table.close(&session.id, bumped.generation).unwrap();
+        assert!(table.get(&other.id).is_some());
     }
 }

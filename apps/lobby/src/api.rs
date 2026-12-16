@@ -7,6 +7,7 @@
 //! | `GET /v1/status` | session count, cap, and directory health |
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::StatusCode;
@@ -24,6 +25,11 @@ use crate::sessions::{DirectoryBody, OpenError, SessionError, SessionTable, dire
 
 /// Lobby HTTP contract. Independent of `PROTOCOL_VERSION`.
 pub const LOBBY_API_VERSION: u32 = 1;
+/// One shared Director read serves every session poll inside this window.
+///
+/// The next read after the window sees Empty, Unavailable, Full, and the
+/// current population. Session locks are not held across that read.
+pub const DIRECTORY_CACHE_TTL: Duration = Duration::from_secs(1);
 const MAX_BODY_BYTES: usize = 4 * 1024;
 
 /// How the public channel list looks to a frontend session.
@@ -58,6 +64,20 @@ pub enum DirectorySource {
 pub struct ScriptedDirectory {
     pub list: std::sync::Mutex<Option<ChannelList>>,
     pub reads: std::sync::atomic::AtomicU32,
+    /// When set, a read waits until `notify_waiters`. Used to overlap polls.
+    pub hold: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
+}
+
+struct StoredDirectory {
+    at: Instant,
+    list: Option<ChannelList>,
+}
+
+struct DirectoryCache {
+    stored: Option<StoredDirectory>,
+    inflight: bool,
+    generation: u64,
+    updates: tokio::sync::watch::Sender<u64>,
 }
 
 #[derive(Clone)]
@@ -67,6 +87,7 @@ pub struct LobbyState {
     directory: DirectorySource,
     sessions: Arc<std::sync::Mutex<SessionTable>>,
     auth_keys: Option<VerifyingKeys>,
+    directory_cache: Arc<tokio::sync::Mutex<DirectoryCache>>,
 }
 
 impl LobbyState {
@@ -97,7 +118,19 @@ impl LobbyState {
             directory,
             sessions: Arc::new(std::sync::Mutex::new(SessionTable::new(session_cap))),
             auth_keys,
+            directory_cache: Arc::new(tokio::sync::Mutex::new(DirectoryCache {
+                stored: None,
+                inflight: false,
+                generation: 0,
+                updates: tokio::sync::watch::channel(0).0,
+            })),
         }
+    }
+
+    /// Drop a cached directory so the next read observes the Director again.
+    #[cfg(test)]
+    pub async fn forget_directory_cache(&self) {
+        self.directory_cache.lock().await.stored = None;
     }
 
     /// Drop in-memory frontend sessions after the listener stops.
@@ -148,6 +181,52 @@ impl LobbyState {
     }
 
     async fn listed_channels(&self) -> Option<ChannelList> {
+        loop {
+            let follower = {
+                let mut cache = self.directory_cache.lock().await;
+                if let Some(stored) = &cache.stored
+                    && stored.at.elapsed() < DIRECTORY_CACHE_TTL
+                {
+                    return stored.list.clone();
+                }
+                if cache.inflight {
+                    Some(cache.updates.subscribe())
+                } else {
+                    cache.inflight = true;
+                    None
+                }
+            };
+            let Some(mut follower) = follower else {
+                let list = self.fetch_directory().await;
+                let mut cache = self.directory_cache.lock().await;
+                cache.stored = Some(StoredDirectory {
+                    at: Instant::now(),
+                    list: list.clone(),
+                });
+                cache.inflight = false;
+                cache.generation = cache.generation.wrapping_add(1);
+                let _ = cache.updates.send(cache.generation);
+                return list;
+            };
+            let seen = *follower.borrow();
+            {
+                let cache = self.directory_cache.lock().await;
+                if let Some(stored) = &cache.stored
+                    && stored.at.elapsed() < DIRECTORY_CACHE_TTL
+                {
+                    return stored.list.clone();
+                }
+                if cache.generation != seen {
+                    continue;
+                }
+            }
+            if follower.changed().await.is_err() {
+                continue;
+            }
+        }
+    }
+
+    async fn fetch_directory(&self) -> Option<ChannelList> {
         match &self.directory {
             DirectorySource::Unavailable => None,
             #[cfg(test)]
@@ -161,6 +240,14 @@ impl LobbyState {
                 scripted
                     .reads
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let hold = scripted
+                    .hold
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .clone();
+                if let Some(hold) = hold {
+                    hold.notified().await;
+                }
                 scripted
                     .list
                     .lock()
@@ -285,17 +372,19 @@ async fn session_directory(
     let generation = required_generation(uri.query())?;
     let generation = {
         let mut table = state.sessions.lock().unwrap_or_else(|err| err.into_inner());
-        // Directory reads are not meaningful activity.
-        table.expire(purgatory_auth_token::unix_now());
-        let session = table.require(&id, generation).map_err(session_error)?;
+        // Directory reads are not meaningful activity and do not scan the table.
+        let session = table
+            .require_live(&id, generation, purgatory_auth_token::unix_now())
+            .map_err(session_error)?;
         session.generation
     };
     // Fetch outside the session lock. A stale generation after the fetch is refused
     // and does not write the session.
     let listed = state.listed_channels().await;
     let mut table = state.sessions.lock().unwrap_or_else(|err| err.into_inner());
-    table.expire(purgatory_auth_token::unix_now());
-    table.require(&id, generation).map_err(session_error)?;
+    table
+        .require_live(&id, generation, purgatory_auth_token::unix_now())
+        .map_err(session_error)?;
     Ok(Json(directory_body(generation, listed)))
 }
 
@@ -568,12 +657,17 @@ mod tests {
             assert_eq!(status, StatusCode::OK);
         }
         assert_eq!(state.session_count(), 2);
-        assert!(scripted.reads.load(Ordering::Relaxed) >= 20);
+        assert_eq!(
+            scripted.reads.load(Ordering::Relaxed),
+            1,
+            "polls inside the directory window share one Director read"
+        );
 
         {
             let mut list = scripted.list.lock().unwrap();
             list.as_mut().unwrap().channels[0].status = ChannelState::Down;
         }
+        state.forget_directory_cache().await;
         let (status, directory) = send(
             &app,
             "GET",
@@ -621,6 +715,7 @@ mod tests {
             let mut list = scripted.list.lock().unwrap();
             *list = None;
         }
+        state.forget_directory_cache().await;
         let (status, directory) = send(
             &app,
             "GET",
@@ -642,6 +737,52 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::NO_CONTENT);
         assert_eq!(state.session_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn overlapping_directory_polls_share_one_director_read() {
+        use std::sync::atomic::Ordering;
+
+        let scripted = Arc::new(ScriptedDirectory::default());
+        *scripted.list.lock().unwrap() = Some(ChannelList::default());
+        let hold = Arc::new(tokio::sync::Notify::new());
+        *scripted.hold.lock().unwrap() = Some(Arc::clone(&hold));
+        let state = LobbyState::new(4, DirectorySource::Scripted(Arc::clone(&scripted)));
+        let app = router(state);
+        let (status, opened) = send(
+            &app,
+            "POST",
+            "/v1/sessions",
+            Some(json!({"kind":"dev","login":"dev.one"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{opened}");
+        let path = format!(
+            "/v1/sessions/{}/directory?generation={}",
+            opened["session_id"].as_str().unwrap(),
+            opened["generation"].as_u64().unwrap()
+        );
+        let left = app.clone();
+        let right = app.clone();
+        let left_path = path.clone();
+        let first = tokio::spawn(async move { send(&left, "GET", &left_path, None).await });
+        let second = tokio::spawn(async move { send(&right, "GET", &path, None).await });
+        for _ in 0..100 {
+            if scripted.reads.load(Ordering::Relaxed) >= 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        tokio::task::yield_now().await;
+        assert_eq!(scripted.reads.load(Ordering::Relaxed), 1);
+        hold.notify_waiters();
+        let (status_a, body_a) = first.await.unwrap();
+        let (status_b, body_b) = second.await.unwrap();
+        assert_eq!(status_a, StatusCode::OK, "{body_a}");
+        assert_eq!(status_b, StatusCode::OK, "{body_b}");
+        assert_eq!(body_a["directory"], "empty");
+        assert_eq!(body_b["directory"], "empty");
+        assert_eq!(scripted.reads.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
