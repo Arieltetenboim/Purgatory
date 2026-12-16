@@ -1,12 +1,12 @@
 # Phase 13.2 — World entry and channel separation
 
-**Status: L0–L3 roster and creation are implemented on `phase13/continue-from-dev`. L4 is design only. L5–L7 are not started. Root `VERSION` stays `13.1.0`. `PHASE` stays `13`. Gameplay `PROTOCOL_VERSION` stays 39.**
+**Status: L0–L3 roster and creation are implemented on `phase13/continue-from-dev`. L4 is design only. L5–L7 are not started. Root `VERSION` stays `13.1.1`. `PHASE` stays `13`. Gameplay `PROTOCOL_VERSION` stays 39.**
 
 This document is the Phase 13.2 design. ADR-0089 is the decision. L5–L7 are not authorization to continue.
 
 ## Proposed milestone label
 
-When the owner accepts the full migration (L3 roster, L4 admission tickets, L5 client cutover, L6 legacy frontend removal, L7 acceptance), the human-facing label for that milestone is **`13.2.0`**. This pass does not bump `VERSION`. `13.1.0` remains the label until that acceptance.
+When the owner accepts the full migration (L3 roster, L4 admission tickets, L5 client cutover, L6 legacy frontend removal, L7 acceptance), the human-facing label for that milestone is **`13.2.0`**. This pass does not bump `VERSION`. `13.1.1` remains the label until that acceptance.
 
 ## Current ownership
 
