@@ -72,6 +72,8 @@ The matching equipment gameplay and equipment-presentation facets use the same I
 | `60011` | `map.map7.portal.001` | active |
 | `60012` | `map.map7.portal.002` | active |
 | `60013` | `map.map8.portal.001` | active |
+| `60014` | `map.map1.portal.002` | active |
+| `60015` | `map.map4.portal.002` | active |
 
 `60004` and `60005` previously named the removed DEV definitions `entity.portal.to_footnote` and `entity.portal.to_second`. Those definitions were deleted in a controlled migration, and the owner explicitly approved reusing the IDs for the MAP1 and MAP2 map-owned portals. `portal.001` remains the map-local authoring label; the number is the canonical identity.
 
