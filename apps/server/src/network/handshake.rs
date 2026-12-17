@@ -1345,6 +1345,13 @@ async fn serve_connection(live: LiveSession) {
                                             active = true;
                                             uni_opened = false;
                                             if let Some((authority, deadline)) = leased {
+                                                channel
+                                                    .publish_online(
+                                                        login.as_str(),
+                                                        authority.character_id.raw(),
+                                                        authority.generation,
+                                                    )
+                                                    .await;
                                                 lease_renewal = Some(spawn_lease_renewal(
                                                     worker.clone(),
                                                     tx.clone(),
@@ -2395,6 +2402,7 @@ async fn serve_connection(live: LiveSession) {
         };
         if logged_out {
             lease.armed = false;
+            channel.publish_left(login.as_str()).await;
         } else {
             stats
                 .lifecycle_handoff_dropped

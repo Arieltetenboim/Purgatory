@@ -20,6 +20,8 @@ Related decisions: [ADR-0073](DECISIONS.md) (PostgreSQL is the only durable writ
 
 **Ambiguous commits.** A channel transfer stores `pending_transfer_id` before the Director call and does not hold a database lock across that call. `move_lease` updates the lease only while that id is still stored. A clear refusal, a timeout, or an unknown result clears the id only when this process still holds that live generation, and only then thaws. If the clear matches nothing, the move or another writer won and source gameplay stops. A storage error while proving the result is retried and does not thaw. A successful renew is not proof: renew does not change the generation, so a late move could still match an id that was left set. Callers do not invent a second lease to paper over an unknown result.
 
+**Director membership and recovery.** Routable presence is a published member in the Director's heartbeat registry, not the lease row and not a new table. Online on a channel that is not down is routable. Transferring is not. A lease with no publish is not. The directory does not grant a slot from that registry. One channel process has one incident clock. The first unreachable Director call starts it. A later failure or a single accepted heartbeat does not move the start. The incident ends only after three consecutive accepted heartbeats for the current channel generation and one accepted membership snapshot for that generation whose capacity matches the heartbeat. The 120-second band keeps players connected. Local simulation and lease renewal continue. Channel changes fail closed while the incident is open. PostgreSQL errors do not use this clock. A lost channel generation fences immediately.
+
 **Cancellation and shutdown.** Network reads that sit in `select` are owned by a reader task (ADR-0085). Logout waits a bounded time for a pending durable command, then saves under the lease before release (ADR-0076). Shutdown drains saves that were already admitted. It does not grant a new generation.
 
 **Simulation thread.** Gameplay rules and `World::tick` do not run on Tokio and do not block on PostgreSQL. Account liveness, lease renewal, and settlement run on the persistence worker or the Lobby worker. The client heartbeat is a Lobby HTTP request on the Lobby worker thread, at most once per 15 seconds, not once per frame.
@@ -39,6 +41,8 @@ These are the current development numbers. They are not promises about a future 
 | Frontend browsing cap | 12 hours from the browsing grant | `OCCUPANCY_ABSOLUTE` |
 | Gameplay occupancy | renewed with the character lease, not capped at 12 hours | gameplay phase of `account_occupancy` |
 | Character lease | existing expiry and renewal | `CHARACTER_LEASE_EXPIRY`, `CHARACTER_LEASE_RENEWAL` |
+| Director incident bands | 10, 30, and 120 seconds | `PURGATORY_DIRECTOR_GRACE_BANDS` |
+| Director incident clear | 3 consecutive heartbeats plus one current snapshot | `DIRECTOR_RECOVERY_HEARTBEATS` |
 | Occupancy storage failures before gameplay stops | 3 consecutive renewal attempts | `ACCOUNT_STORAGE_RENEW_LIMIT` |
 | Lobby liveness writes | one authenticated request per 15 seconds per session | `POST /v1/sessions/{id}/liveness` |
 | Local test clients | 4 slots in Hub test mode, 1 otherwise | `accepted_client_launches` |

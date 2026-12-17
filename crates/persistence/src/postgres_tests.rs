@@ -6670,6 +6670,123 @@ fn an_uninstalled_admission_returns_authenticated_without_revoking() {
     });
 }
 
+/// Wave 3: time the renewal work before combining any of it. The two renewal
+/// calls stay separate transactions. The 10 second interval stays.
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn renewal_cost_is_measured_without_combining_transactions() {
+    use std::time::Instant;
+
+    use crate::{
+        AcquireOccupancy, CHARACTER_LEASE_RENEWAL, ChannelClaim, LivenessNote, RenewOccupancy,
+        SessionAdmission,
+    };
+
+    with_db(|dir, settings| {
+        assert_eq!(CHARACTER_LEASE_RENEWAL, std::time::Duration::from_secs(10));
+        let mut service = open(dir, settings);
+        let alice = login("alice");
+        let AcquireOccupancy::Granted(session) = service
+            .acquire_account_occupancy(
+                &alice,
+                "attempt-wave3-renew",
+                "credential-wave3-renew",
+                "lobby:wave3",
+                true,
+            )
+            .unwrap()
+        else {
+            panic!("occupancy");
+        };
+        let started = Instant::now();
+        let liveness = service
+            .note_account_liveness(&alice, session.generation, &session.holder)
+            .unwrap();
+        let lobby_us = started.elapsed().as_micros();
+        assert_eq!(liveness, LivenessNote::Noted);
+        let started = Instant::now();
+        assert!(service.dev_login_allowed(&alice).unwrap());
+        let credential_us = started.elapsed().as_micros();
+        let entry = service.create_character(&alice, "Alice").unwrap();
+        let ChannelClaim::Claimed { generation, .. } = service.claim_channel(7, None).unwrap()
+        else {
+            panic!("channel claim");
+        };
+        let SessionAdmission::Granted {
+            authority: Some(lease),
+            ..
+        } = service.admit(&alice, entry.character_id).unwrap()
+        else {
+            panic!("admit");
+        };
+        let started = Instant::now();
+        service.renew_lease(&lease).unwrap();
+        let lease_us = started.elapsed().as_micros();
+        let AcquireOccupancy::Granted(playing) = service
+            .adopt_gameplay_occupancy(&alice, Some(&session.credential_id), "channel:wave3")
+            .unwrap()
+        else {
+            panic!("adopt");
+        };
+        let started = Instant::now();
+        assert_eq!(
+            service
+                .renew_account_occupancy(&alice, playing.generation, &playing.holder)
+                .unwrap(),
+            RenewOccupancy::Renewed
+        );
+        let occupancy_us = started.elapsed().as_micros();
+        let started = Instant::now();
+        service.orphan_settle_for_measure(7).unwrap();
+        let orphan_us = started.elapsed().as_micros();
+        let started = Instant::now();
+        service.renew_channel(7, generation).unwrap();
+        let channel_renew_us = started.elapsed().as_micros();
+
+        let mut worker = PersistenceService::open_postgresql(settings).unwrap();
+        let authority = lease.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (job_tx, job_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            ready_tx.send(()).unwrap();
+            let _ = job_rx.recv();
+            let started = Instant::now();
+            worker.renew_lease(&authority).unwrap();
+            done_tx.send(started.elapsed().as_micros()).unwrap();
+        });
+        ready_rx.recv().unwrap();
+        let enqueued = Instant::now();
+        job_tx.send(()).unwrap();
+        let worker_sql_us = done_rx.recv().unwrap();
+        let worker_total_us = enqueued.elapsed().as_micros();
+        let worker_queue_us = worker_total_us.saturating_sub(worker_sql_us);
+
+        let mut holder = PersistenceService::open_postgresql(settings).unwrap();
+        let mut contended = PersistenceService::open_postgresql(settings).unwrap();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let hold = std::thread::spawn(move || {
+            holder
+                .hold_channel_lock_for_measure(7, std::time::Duration::from_millis(200), locked_tx)
+                .unwrap();
+        });
+        locked_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the channel lock was not taken");
+        let started = Instant::now();
+        contended.renew_channel(7, generation).unwrap();
+        let lock_wait_us = started.elapsed().as_micros();
+        hold.join().unwrap();
+        assert!(
+            lock_wait_us >= 150_000,
+            "contended channel renew finished without waiting: {lock_wait_us}us"
+        );
+        eprintln!(
+            "WAVE3_RENEWAL lease_renew_us={lease_us} occupancy_renew_us={occupancy_us} credential_check_us={credential_us} lobby_liveness_us={lobby_us} orphan_settle_us={orphan_us} channel_renew_us={channel_renew_us} lock_wait_us={lock_wait_us} worker_queue_us={worker_queue_us} worker_sql_us={worker_sql_us} lease_renewal_interval_s=10"
+        );
+    });
+}
+
 struct KillOnDrop(std::process::Child);
 
 impl Drop for KillOnDrop {

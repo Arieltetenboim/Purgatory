@@ -1459,6 +1459,40 @@ impl PostgresStore {
     }
 
     #[cfg(test)]
+    pub(crate) fn orphan_settle_for_measure(
+        &mut self,
+        channel_id: i64,
+    ) -> Result<(), PersistError> {
+        let process_id = self.process_id.clone();
+        let mut tx = self.client.transaction().map_err(map_sql)?;
+        match lifecycle::auto_settle_orphaned_channel_leases(&mut tx, channel_id, &process_id) {
+            Ok(_) => tx.commit().map_err(map_sql),
+            Err(err) => {
+                let _ = tx.rollback();
+                Err(err)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_channel_lock_for_measure(
+        &mut self,
+        channel_id: i64,
+        hold: std::time::Duration,
+        locked: std::sync::mpsc::Sender<()>,
+    ) -> Result<(), PersistError> {
+        let mut tx = self.client.transaction().map_err(map_sql)?;
+        tx.query(
+            "SELECT generation FROM channel_generations WHERE channel_id = $1 FOR UPDATE",
+            &[&channel_id],
+        )
+        .map_err(map_sql)?;
+        let _ = locked.send(());
+        std::thread::sleep(hold);
+        tx.commit().map_err(map_sql)
+    }
+
+    #[cfg(test)]
     pub(crate) fn remember_channel_for_test(&mut self, channel_id: i64, generation: u64) {
         self.channels.insert(channel_id, generation);
     }

@@ -6,8 +6,8 @@
 //! host that resolves to loopback: the link has no TLS yet, so a Director on
 //! another host is refused rather than reached in the clear.
 //!
-//! Service calls (heartbeat, transfer, presence) carry the shared service
-//! token as `Authorization: Bearer <token>`. The channel list is public.
+//! Service calls (heartbeat, transfer, presence, membership) carry the shared
+//! service token as `Authorization: Bearer <token>`. The channel list is public.
 
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
@@ -145,12 +145,74 @@ pub mod transfer_error {
     pub const UNAUTHORIZED: &str = "unauthorized";
 }
 
-/// `GET /v1/presence/{login}`.
+/// Error codes of the membership routes. `stale_generation` is the same
+/// refusal a heartbeat gets when this process lost the channel.
+pub mod membership_error {
+    pub const STALE_GENERATION: &str = "stale_generation";
+    pub const STALE_MEMBERSHIP: &str = "stale_membership";
+    pub const INCONSISTENT: &str = "inconsistent";
+}
+
+/// `GET /v1/presence/{login}` answers from the lease row. It is not routable
+/// membership: a live lease that this channel has not published is absent there.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Presence {
     pub online: bool,
     pub character_id: Option<u64>,
     pub channel: Option<u32>,
+}
+
+/// Where a published member is. `left` removes the login. A snapshot lists
+/// only `online` and `transferring`; omission is the leave.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MembershipState {
+    Online,
+    Transferring,
+    Left,
+}
+
+/// One membership change from the channel that holds the character.
+/// `membership_generation` is that character's lease generation.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MembershipEvent {
+    pub channel_id: u32,
+    pub channel_generation: u64,
+    pub membership_generation: u64,
+    pub login: String,
+    pub character_id: u64,
+    pub state: MembershipState,
+}
+
+/// One installed or transferring character in a channel snapshot.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MembershipMember {
+    pub login: String,
+    pub character_id: u64,
+    pub membership_generation: u64,
+    pub state: MembershipState,
+}
+
+/// The channel's whole membership for its current generation. The roster is
+/// not attached to the heartbeat. `capacity` must match the heartbeat.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MembershipSnapshot {
+    pub channel_id: u32,
+    pub generation: u64,
+    pub capacity: u32,
+    pub members: Vec<MembershipMember>,
+}
+
+/// `GET /v1/routable/{login}`. Present only when the member is online on a
+/// channel that is not down. Transferring and absent logins are not this.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoutablePresence {
+    pub channel: u32,
+    pub character_id: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -300,6 +362,42 @@ impl DirectorClient {
         let path = format!("/v1/presence/{login}");
         let bytes = self.call::<()>(Method::GET, &path, None, true).await?;
         serde_json::from_slice(&bytes).map_err(|_| LinkError::Unavailable("presence reply".into()))
+    }
+
+    pub async fn publish_membership(&self, event: &MembershipEvent) -> Result<(), LinkError> {
+        self.call(Method::POST, "/v1/membership", Some(event), true)
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn reconcile_membership(
+        &self,
+        snapshot: &MembershipSnapshot,
+    ) -> Result<(), LinkError> {
+        self.call(
+            Method::POST,
+            "/v1/membership/reconcile",
+            Some(snapshot),
+            true,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn routable(&self, login: &str) -> Result<RoutablePresence, LinkError> {
+        if login.is_empty()
+            || !login
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+        {
+            return Err(LinkError::Rejected {
+                status: 400,
+                code: transfer_error::BAD_REQUEST.into(),
+            });
+        }
+        let path = format!("/v1/routable/{login}");
+        let bytes = self.call::<()>(Method::GET, &path, None, true).await?;
+        serde_json::from_slice(&bytes).map_err(|_| LinkError::Unavailable("routable reply".into()))
     }
 
     async fn call<T: Serialize>(
@@ -522,6 +620,26 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&ChannelState::Full).unwrap(),
             "\"full\""
+        );
+        let event = MembershipEvent {
+            channel_id: 1,
+            channel_generation: 3,
+            membership_generation: 8,
+            login: "alice".into(),
+            character_id: 7,
+            state: MembershipState::Transferring,
+        };
+        let json = serde_json::to_string(&event).unwrap();
+        assert_eq!(
+            serde_json::from_str::<MembershipEvent>(&json).unwrap(),
+            event
+        );
+        assert!(
+            serde_json::from_str::<MembershipEvent>(&json.replace('}', ",\"extra\":1}")).is_err()
+        );
+        assert_eq!(
+            serde_json::to_string(&MembershipState::Online).unwrap(),
+            "\"online\""
         );
     }
 

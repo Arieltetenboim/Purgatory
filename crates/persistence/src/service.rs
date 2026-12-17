@@ -704,6 +704,31 @@ impl PersistenceService {
         }
     }
 
+    /// The orphan settle statement by itself. Measurement only.
+    #[cfg(test)]
+    pub fn orphan_settle_for_measure(&mut self, channel_id: i64) -> Result<(), PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => store.orphan_settle_for_measure(channel_id),
+            Backend::Fixture(_) => Err(fixture_has_no_durable_store("orphan settle")),
+        }
+    }
+
+    /// Hold the channel generation row, then release it. Measurement only.
+    #[cfg(test)]
+    pub fn hold_channel_lock_for_measure(
+        &mut self,
+        channel_id: i64,
+        hold: std::time::Duration,
+        locked: std::sync::mpsc::Sender<()>,
+    ) -> Result<(), PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => {
+                store.hold_channel_lock_for_measure(channel_id, hold, locked)
+            }
+            Backend::Fixture(_) => Err(fixture_has_no_durable_store("channel lock")),
+        }
+    }
+
     pub fn release_channel(
         &mut self,
         channel_id: i64,

@@ -2,7 +2,10 @@
 
 use std::collections::BTreeMap;
 
-use purgatory_world_link::{CHANNEL_DOWN_AFTER, ChannelHeartbeat, ChannelState, ChannelStatus};
+use purgatory_world_link::{
+    CHANNEL_DOWN_AFTER, ChannelHeartbeat, ChannelState, ChannelStatus, MembershipEvent,
+    MembershipSnapshot, MembershipState,
+};
 use tokio::time::Instant;
 
 #[derive(Debug)]
@@ -11,9 +14,28 @@ struct Entry {
     seen: Instant,
 }
 
+#[derive(Clone, Debug)]
+struct Member {
+    character_id: u64,
+    channel_id: u32,
+    channel_generation: u64,
+    membership_generation: u64,
+    state: MembershipState,
+}
+
 #[derive(Debug, Default)]
 pub struct Registry {
     channels: BTreeMap<u32, Entry>,
+    /// Published membership. A live lease that was never published is absent.
+    members: BTreeMap<String, Member>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum MembershipRefusal {
+    UnknownChannel,
+    StaleChannel,
+    StaleMembership,
+    Inconsistent,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -30,8 +52,14 @@ impl Registry {
                 HeartbeatOutcome::Stale
             }
             Some(entry) => {
+                let advanced = heartbeat.generation > entry.heartbeat.generation;
+                let channel_id = heartbeat.channel_id;
                 entry.heartbeat = heartbeat;
                 entry.seen = now;
+                if advanced {
+                    self.members
+                        .retain(|_, member| member.channel_id != channel_id);
+                }
                 HeartbeatOutcome::Accepted
             }
             None => {
@@ -58,6 +86,138 @@ impl Registry {
             .values_mut()
             .map(|entry| status_of(entry, now))
             .collect()
+    }
+
+    /// Record one membership event. The directory and transfer admission do
+    /// not call this. An older membership generation is rejected. The same
+    /// generation from the same channel may change state. `left` removes it.
+    pub fn apply_membership(&mut self, event: MembershipEvent) -> Result<(), MembershipRefusal> {
+        let (generation, _) = self.channel_authority(event.channel_id)?;
+        if event.channel_generation != generation {
+            return Err(MembershipRefusal::StaleChannel);
+        }
+        if event.membership_generation == 0 || event.character_id == 0 {
+            return Err(MembershipRefusal::Inconsistent);
+        }
+        if let Some(existing) = self.members.get(&event.login) {
+            if event.membership_generation < existing.membership_generation {
+                return Err(MembershipRefusal::StaleMembership);
+            }
+            if event.membership_generation == existing.membership_generation
+                && existing.channel_id != event.channel_id
+            {
+                return Err(MembershipRefusal::StaleMembership);
+            }
+            if event.membership_generation == existing.membership_generation
+                && existing.channel_id == event.channel_id
+                && existing.channel_generation == event.channel_generation
+                && existing.character_id == event.character_id
+                && existing.state == event.state
+            {
+                return Ok(());
+            }
+        }
+        if event.state == MembershipState::Left {
+            if self.members.get(&event.login).is_some_and(|existing| {
+                existing.channel_id == event.channel_id
+                    && event.membership_generation >= existing.membership_generation
+            }) {
+                self.members.remove(&event.login);
+            }
+            return Ok(());
+        }
+        self.members.insert(
+            event.login,
+            Member {
+                character_id: event.character_id,
+                channel_id: event.channel_id,
+                channel_generation: event.channel_generation,
+                membership_generation: event.membership_generation,
+                state: event.state,
+            },
+        );
+        Ok(())
+    }
+
+    /// Replace this channel's members when the snapshot names the current
+    /// generation and the same capacity, and it is not larger than that
+    /// capacity. A member on another channel is left in place unless this
+    /// snapshot has a newer membership generation for that login.
+    pub fn reconcile(&mut self, snapshot: MembershipSnapshot) -> Result<(), MembershipRefusal> {
+        let (generation, capacity) = self.channel_authority(snapshot.channel_id)?;
+        if snapshot.generation != generation {
+            return Err(MembershipRefusal::StaleChannel);
+        }
+        let too_many = usize::try_from(capacity)
+            .ok()
+            .is_none_or(|limit| snapshot.members.len() > limit);
+        if snapshot.capacity != capacity || too_many {
+            return Err(MembershipRefusal::Inconsistent);
+        }
+        let mut seen = BTreeMap::<String, ()>::new();
+        for member in &snapshot.members {
+            if seen.insert(member.login.clone(), ()).is_some()
+                || member.character_id == 0
+                || member.membership_generation == 0
+                || member.state == MembershipState::Left
+            {
+                return Err(MembershipRefusal::Inconsistent);
+            }
+            if let Some(existing) = self.members.get(&member.login) {
+                if member.membership_generation < existing.membership_generation {
+                    return Err(MembershipRefusal::StaleMembership);
+                }
+                if member.membership_generation == existing.membership_generation
+                    && existing.channel_id != snapshot.channel_id
+                {
+                    return Err(MembershipRefusal::StaleMembership);
+                }
+            }
+        }
+        let channel_id = snapshot.channel_id;
+        let channel_generation = snapshot.generation;
+        self.members.retain(|login, member| {
+            member.channel_id != channel_id
+                || snapshot.members.iter().any(|row| row.login == *login)
+        });
+        for member in snapshot.members {
+            self.members.insert(
+                member.login,
+                Member {
+                    character_id: member.character_id,
+                    channel_id,
+                    channel_generation,
+                    membership_generation: member.membership_generation,
+                    state: member.state,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// Online on a channel that is still heartbeating. Transferring, absent,
+    /// and down are not routable. This does not grant a slot.
+    pub fn routable(&self, login: &str, now: Instant) -> Option<(u32, u64)> {
+        let member = self.members.get(login)?;
+        if member.state != MembershipState::Online {
+            return None;
+        }
+        let entry = self.channels.get(&member.channel_id)?;
+        if member.channel_generation != entry.heartbeat.generation {
+            return None;
+        }
+        if status_of(entry, now).status == ChannelState::Down {
+            return None;
+        }
+        Some((member.channel_id, member.character_id))
+    }
+
+    fn channel_authority(&self, channel_id: u32) -> Result<(u64, u32), MembershipRefusal> {
+        let entry = self
+            .channels
+            .get(&channel_id)
+            .ok_or(MembershipRefusal::UnknownChannel)?;
+        Ok((entry.heartbeat.generation, entry.heartbeat.capacity))
     }
 }
 
@@ -143,5 +303,211 @@ mod tests {
             HeartbeatOutcome::Accepted
         );
         assert_eq!(registry.list(now).len(), 1);
+    }
+
+    fn event(generation: u64, state: MembershipState) -> MembershipEvent {
+        MembershipEvent {
+            channel_id: 1,
+            channel_generation: 1,
+            membership_generation: generation,
+            login: "alice".into(),
+            character_id: 7,
+            state,
+        }
+    }
+
+    fn member(
+        login: &str,
+        generation: u64,
+        state: MembershipState,
+    ) -> purgatory_world_link::MembershipMember {
+        purgatory_world_link::MembershipMember {
+            login: login.into(),
+            character_id: 7,
+            membership_generation: generation,
+            state,
+        }
+    }
+
+    #[test]
+    fn a_live_lease_without_a_publish_is_not_routable() {
+        let now = Instant::now();
+        let mut registry = Registry::default();
+        registry.heartbeat(beat(1, 1, 0), now);
+        assert!(registry.routable("alice", now).is_none());
+        registry
+            .apply_membership(event(4, MembershipState::Online))
+            .unwrap();
+        assert_eq!(registry.routable("alice", now), Some((1, 7)));
+        registry
+            .apply_membership(event(5, MembershipState::Transferring))
+            .unwrap();
+        assert!(
+            registry.routable("alice", now).is_none(),
+            "transferring is not routable to an unready destination"
+        );
+        registry
+            .apply_membership(event(5, MembershipState::Online))
+            .unwrap();
+        assert_eq!(registry.routable("alice", now), Some((1, 7)));
+        registry
+            .apply_membership(event(4, MembershipState::Left))
+            .unwrap_err();
+        assert_eq!(registry.routable("alice", now), Some((1, 7)));
+        registry
+            .apply_membership(event(5, MembershipState::Left))
+            .unwrap();
+        assert!(registry.routable("alice", now).is_none());
+    }
+
+    #[test]
+    fn stale_generation_and_an_oversized_snapshot_are_rejected() {
+        let now = Instant::now();
+        let mut registry = Registry::default();
+        registry.heartbeat(beat(1, 5, 0), now);
+        let mut stale = event(1, MembershipState::Online);
+        stale.channel_generation = 4;
+        assert_eq!(
+            registry.apply_membership(stale),
+            Err(MembershipRefusal::StaleChannel)
+        );
+        registry
+            .apply_membership({
+                let mut current = event(2, MembershipState::Online);
+                current.channel_generation = 5;
+                current
+            })
+            .unwrap();
+        let mut older = event(1, MembershipState::Online);
+        older.channel_generation = 5;
+        assert_eq!(
+            registry.apply_membership(older),
+            Err(MembershipRefusal::StaleMembership)
+        );
+        assert_eq!(registry.routable("alice", now), Some((1, 7)));
+        let oversized = MembershipSnapshot {
+            channel_id: 1,
+            generation: 5,
+            capacity: 2,
+            members: vec![
+                member("a", 3, MembershipState::Online),
+                member("b", 3, MembershipState::Online),
+                member("c", 3, MembershipState::Transferring),
+            ],
+        };
+        assert_eq!(
+            registry.reconcile(oversized),
+            Err(MembershipRefusal::Inconsistent)
+        );
+        assert_eq!(
+            registry.routable("alice", now),
+            Some((1, 7)),
+            "a rejected snapshot changes nothing"
+        );
+        let mut wrong_cap = beat(1, 5, 0);
+        wrong_cap.capacity = 2;
+        registry.heartbeat(wrong_cap, now);
+        assert_eq!(
+            registry.reconcile(MembershipSnapshot {
+                channel_id: 1,
+                generation: 5,
+                capacity: 9,
+                members: vec![member("alice", 2, MembershipState::Online)],
+            }),
+            Err(MembershipRefusal::Inconsistent)
+        );
+    }
+
+    #[test]
+    fn a_new_channel_generation_drops_members_until_they_reconcile() {
+        let now = Instant::now();
+        let mut registry = Registry::default();
+        registry.heartbeat(beat(1, 1, 0), now);
+        registry.heartbeat(beat(2, 1, 0), now);
+        registry
+            .apply_membership(event(3, MembershipState::Online))
+            .unwrap();
+        registry
+            .apply_membership(MembershipEvent {
+                channel_id: 2,
+                channel_generation: 1,
+                membership_generation: 8,
+                login: "bob".into(),
+                character_id: 9,
+                state: MembershipState::Online,
+            })
+            .unwrap();
+        registry.heartbeat(beat(1, 2, 0), now);
+        assert!(registry.routable("alice", now).is_none());
+        assert_eq!(registry.routable("bob", now), Some((2, 9)));
+        assert_eq!(
+            registry.status(1, now).unwrap().status,
+            ChannelState::Up,
+            "membership does not change the heartbeat population"
+        );
+        assert_eq!(
+            registry.reconcile(MembershipSnapshot {
+                channel_id: 1,
+                generation: 1,
+                capacity: 2,
+                members: vec![member("alice", 3, MembershipState::Online)],
+            }),
+            Err(MembershipRefusal::StaleChannel)
+        );
+        registry
+            .reconcile(MembershipSnapshot {
+                channel_id: 1,
+                generation: 2,
+                capacity: 2,
+                members: vec![member("alice", 3, MembershipState::Online)],
+            })
+            .unwrap();
+        assert_eq!(registry.routable("alice", now), Some((1, 7)));
+        assert_eq!(
+            registry.reconcile(MembershipSnapshot {
+                channel_id: 1,
+                generation: 2,
+                capacity: 2,
+                members: vec![member("bob", 4, MembershipState::Online)],
+            }),
+            Err(MembershipRefusal::StaleMembership),
+            "an older generation cannot take bob from channel 2"
+        );
+        assert_eq!(registry.routable("bob", now), Some((2, 9)));
+        let down = now + CHANNEL_DOWN_AFTER + Duration::from_millis(1);
+        assert!(registry.routable("alice", down).is_none());
+    }
+
+    #[test]
+    fn reconciling_the_channel_capacity_is_timed_separately_from_population() {
+        let now = Instant::now();
+        let mut registry = Registry::default();
+        let mut beat = beat(1, 1, 0);
+        beat.capacity = 200;
+        registry.heartbeat(beat, now);
+        let members = (0..200)
+            .map(|index| purgatory_world_link::MembershipMember {
+                login: format!("user{index:02}"),
+                character_id: 1,
+                membership_generation: 1,
+                state: MembershipState::Online,
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        registry
+            .reconcile(MembershipSnapshot {
+                channel_id: 1,
+                generation: 1,
+                capacity: 200,
+                members,
+            })
+            .unwrap();
+        eprintln!(
+            "WAVE3_RECONCILE members=200 us={}",
+            started.elapsed().as_micros()
+        );
+        assert_eq!(registry.status(1, now).unwrap().players, 0);
+        assert_eq!(registry.routable("user00", now), Some((1, 1)));
+        assert!(registry.routable("user199", now).is_some());
     }
 }

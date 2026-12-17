@@ -335,10 +335,18 @@ A source stores `pending_transfer_id` only while it still holds that live genera
 
 Displayed population stays the runtime player count. Heartbeat `reserved` is the database slot count minus that displayed count. The Director marks `full` when players plus reserved reach capacity. The gameplay directory row did not gain a field. `TransferRequest.transfer_id` is required on the Director JSON of this revision; a channel and Director from different revisions fail that request closed. `PROTOCOL_VERSION` and `LOBBY_API_VERSION` are unchanged.
 
+## Director recovery (Wave 3)
+
+Membership lives in the Director's existing heartbeat registry. It is not a table and not a second service. `GET /v1/presence/{login}` still answers from the lease. `GET /v1/routable/{login}` answers only from a published member that is online on a channel the heartbeat does not show as down. Transferring is socially present and not routable. A live lease with no publish is absent from that route. The channel directory and `POST /v1/transfer` do not read membership and do not grant a slot from it.
+
+A channel publishes one event after runtime install, on leave, and when a transfer starts or returns. The roster is not attached to the 2-second heartbeat. After a Director reconnect, or when this process's channel generation changes, the next accepted heartbeat is followed by one snapshot. The Director accepts that snapshot only for the current channel generation, with the same capacity as the heartbeat, and with no more members than that capacity. An older membership generation is rejected. A newer channel generation drops that channel's members until the new process reconciles.
+
+Each channel process has one Director incident clock. The first timed-out or unreachable Director call starts it. Another failure does not move the start. One or two accepted heartbeats do not clear it, and they do not move the start. It clears only when this generation has three consecutive accepted heartbeats and an accepted snapshot for that same generation. The bands default to 10, 30, and 120 seconds (`PURGATORY_DIRECTOR_GRACE_BANDS`). At 120 seconds players stay connected, local simulation continues, and direct lease renewal continues. Channel changes fail closed until the incident clears. Heartbeats and the snapshot continue during the incident. A PostgreSQL error does not start the clock. A lost channel generation or lost character authority skips the grace and fences immediately.
+
+Lease renewal and occupancy renewal stay separate transactions. `CHARACTER_LEASE_RENEWAL` stays 10 seconds. The ignored PostgreSQL test `renewal_cost_is_measured_without_combining_transactions` prints those costs. It does not change the interval.
+
 ## Recorded for later waves
 
 These are not implemented here.
-
-Wave 3 Director recovery: one accepted heartbeat is not enough. Require the current channel generation, a successful registration or reconciliation, membership and capacity reconciliation, and stable communication. The starting recommendation is three consecutive successful heartbeats plus that reconciliation. A connection that flickers must not keep resetting the sustained-outage deadline.
 
 L4.1 automatic failover: "settled or expired" is not sufficient. Expiry alone does not authorize gameplay recovery. Require the previous authority to be fenced, settlement to be finished, no unresolved character lease, a valid World Session continuation, and destination capacity. Failover must not depend on a World Session that an earlier recovery step already revoked. Abandoned-session retirement and recoverable continuation have to be designed before L4.1. The Wave 1 release of a matching abandoned binding is the retirement path that later failover must not treat as a live session.

@@ -6,6 +6,9 @@
 //! | `GET /v1/channels` | anyone on loopback (auth service, tools) | channel list with load and status |
 //! | `POST /v1/transfer` | channel (service token) | move a lease (compare-and-set) and sign a channel ticket |
 //! | `GET /v1/presence/{login}` | channel (service token) | who holds a login's lease |
+//! | `POST /v1/membership` | channel (service token) | one membership event |
+//! | `POST /v1/membership/reconcile` | channel (service token) | one channel's membership snapshot |
+//! | `GET /v1/routable/{login}` | channel (service token) | published online member, not the lease |
 //! | `GET /healthz` | anyone | liveness |
 
 use std::sync::{Arc, Mutex};
@@ -21,15 +24,18 @@ use purgatory_persistence::{
     LeaseHolder, LeaseMove, LeaseMoveOutcome, LeaseMoveRefusal, PersistError, PersistenceService,
 };
 use purgatory_world_link::{
-    ChannelHeartbeat, ChannelList, ChannelState, ErrorBody, Presence, TransferGrant,
-    TransferRequest, token_matches, transfer_error,
+    ChannelHeartbeat, ChannelList, ChannelState, ErrorBody, MembershipEvent, MembershipSnapshot,
+    Presence, RoutablePresence, TransferGrant, TransferRequest, membership_error, token_matches,
+    transfer_error,
 };
 use tokio::time::Instant;
 
-use crate::registry::{HeartbeatOutcome, Registry};
+use crate::registry::{HeartbeatOutcome, MembershipRefusal, Registry};
 
-/// Largest request body.
+/// Largest request body for heartbeat, transfer, and one membership event.
 pub const MAX_BODY_BYTES: usize = 4 * 1024;
+/// One channel snapshot, bounded by that channel's capacity. Default 200 fits.
+pub const MEMBERSHIP_SNAPSHOT_BODY_BYTES: usize = 64 * 1024;
 /// Highest channel id (matches the protocol).
 pub const MAX_CHANNEL_ID: u32 = 99;
 const MAX_FIELD_BYTES: usize = 64;
@@ -120,14 +126,21 @@ impl DirectorState {
 }
 
 pub fn router(state: DirectorState) -> Router {
-    Router::new()
+    let events = Router::new()
         .route("/v1/channels/heartbeat", post(heartbeat))
         .route("/v1/channels", get(channels))
         .route("/v1/transfer", post(transfer))
         .route("/v1/presence/{login}", get(presence))
+        .route("/v1/membership", post(membership))
+        .route("/v1/routable/{login}", get(routable))
         .route("/healthz", get(|| async { "ok" }))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
-        .with_state(state)
+        .with_state(state.clone());
+    let reconcile = Router::new()
+        .route("/v1/membership/reconcile", post(reconcile_membership))
+        .layer(DefaultBodyLimit::max(MEMBERSHIP_SNAPSHOT_BODY_BYTES))
+        .with_state(state);
+    events.merge(reconcile)
 }
 
 fn field_ok(value: &str) -> bool {
@@ -159,7 +172,10 @@ async fn heartbeat(
         HeartbeatOutcome::Accepted => Ok(StatusCode::NO_CONTENT),
         HeartbeatOutcome::Stale => {
             tracing::warn!(target: "purgatory_director", channel = id, "stale channel generation heartbeat refused");
-            Err(ApiError::new(StatusCode::CONFLICT, "stale_generation"))
+            Err(ApiError::new(
+                StatusCode::CONFLICT,
+                membership_error::STALE_GENERATION,
+            ))
         }
     }
 }
@@ -298,6 +314,84 @@ async fn presence(
     }))
 }
 
+async fn membership(
+    State(state): State<DirectorState>,
+    headers: HeaderMap,
+    Json(event): Json<MembershipEvent>,
+) -> Result<StatusCode, ApiError> {
+    state.authorize(&headers)?;
+    if !channel_ok(event.channel_id)
+        || DevLogin::parse(&event.login).is_err()
+        || event.character_id == 0
+        || event.membership_generation == 0
+        || event.channel_generation == 0
+    {
+        return Err(ApiError::bad_request());
+    }
+    state
+        .registry()
+        .apply_membership(event)
+        .map(|()| StatusCode::NO_CONTENT)
+        .map_err(membership_error_status)
+}
+
+async fn reconcile_membership(
+    State(state): State<DirectorState>,
+    headers: HeaderMap,
+    Json(snapshot): Json<MembershipSnapshot>,
+) -> Result<StatusCode, ApiError> {
+    state.authorize(&headers)?;
+    if !channel_ok(snapshot.channel_id) || snapshot.generation == 0 || snapshot.capacity == 0 {
+        return Err(ApiError::bad_request());
+    }
+    if snapshot
+        .members
+        .iter()
+        .any(|member| DevLogin::parse(&member.login).is_err())
+    {
+        return Err(ApiError::bad_request());
+    }
+    state
+        .registry()
+        .reconcile(snapshot)
+        .map(|()| StatusCode::NO_CONTENT)
+        .map_err(membership_error_status)
+}
+
+async fn routable(
+    State(state): State<DirectorState>,
+    headers: HeaderMap,
+    Path(login): Path<String>,
+) -> Result<Json<RoutablePresence>, ApiError> {
+    state.authorize(&headers)?;
+    let login = DevLogin::parse(&login).map_err(|_| ApiError::bad_request())?;
+    let found = state.registry().routable(login.as_str(), Instant::now());
+    match found {
+        Some((channel, character_id)) => Ok(Json(RoutablePresence {
+            channel,
+            character_id,
+        })),
+        None => Err(ApiError::new(StatusCode::NOT_FOUND, "not_routable")),
+    }
+}
+
+fn membership_error_status(refusal: MembershipRefusal) -> ApiError {
+    match refusal {
+        MembershipRefusal::UnknownChannel => {
+            ApiError::new(StatusCode::NOT_FOUND, transfer_error::UNKNOWN_CHANNEL)
+        }
+        MembershipRefusal::StaleChannel => {
+            ApiError::new(StatusCode::CONFLICT, membership_error::STALE_GENERATION)
+        }
+        MembershipRefusal::StaleMembership => {
+            ApiError::new(StatusCode::CONFLICT, membership_error::STALE_MEMBERSHIP)
+        }
+        MembershipRefusal::Inconsistent => {
+            ApiError::new(StatusCode::CONFLICT, membership_error::INCONSISTENT)
+        }
+    }
+}
+
 // ------------------------------------------------------------------ errors
 
 #[derive(Debug)]
@@ -350,6 +444,7 @@ mod tests {
     use axum::http::Request;
     use http_body_util::BodyExt;
     use purgatory_auth_token::VerifyingKeys;
+    use purgatory_world_link::MembershipState;
     use tower::ServiceExt;
 
     const TOKEN: &str = "0123456789abcdef0123456789abcdef";
@@ -460,6 +555,17 @@ mod tests {
             .await;
             assert_eq!(status, StatusCode::UNAUTHORIZED);
             let (status, _) = call(&app, "GET", "/v1/presence/alice", None, token).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            let (status, _) = call(
+                &app,
+                "POST",
+                "/v1/membership",
+                Some(membership_body(MembershipState::Online, 1)),
+                token,
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            let (status, _) = call(&app, "GET", "/v1/routable/alice", None, token).await;
             assert_eq!(status, StatusCode::UNAUTHORIZED);
         }
         let (status, json) = call(&app, "GET", "/v1/channels", None, None).await;
@@ -644,6 +750,147 @@ mod tests {
         assert_eq!(
             (status, json["error"].as_str()),
             (StatusCode::CONFLICT, Some("channel_down"))
+        );
+    }
+
+    fn membership_body(state: MembershipState, generation: u64) -> serde_json::Value {
+        serde_json::json!({
+            "channel_id": 1,
+            "channel_generation": 1,
+            "membership_generation": generation,
+            "login": "alice",
+            "character_id": 7,
+            "state": match state {
+                MembershipState::Online => "online",
+                MembershipState::Transferring => "transferring",
+                MembershipState::Left => "left",
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn routable_membership_follows_publish_and_the_lease_route_does_not() {
+        let mut store = FakeStore::default();
+        store.leases.insert("alice".into(), (7, 3, 1));
+        let (app, _) = setup(store);
+        call(
+            &app,
+            "POST",
+            "/v1/channels/heartbeat",
+            Some(beat(1)),
+            Some(TOKEN),
+        )
+        .await;
+        let (status, json) = call(&app, "GET", "/v1/routable/alice", None, Some(TOKEN)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{json}");
+        let (status, json) = call(&app, "GET", "/v1/presence/alice", None, Some(TOKEN)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["online"], true);
+        assert_eq!(json["channel"], 1);
+        let (status, _) = call(
+            &app,
+            "POST",
+            "/v1/membership",
+            Some(membership_body(MembershipState::Online, 3)),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (_, json) = call(&app, "GET", "/v1/routable/alice", None, Some(TOKEN)).await;
+        assert_eq!(json["channel"], 1);
+        assert_eq!(json["character_id"], 7);
+        let (status, _) = call(
+            &app,
+            "POST",
+            "/v1/membership",
+            Some(membership_body(MembershipState::Transferring, 4)),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = call(&app, "GET", "/v1/routable/alice", None, Some(TOKEN)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, json) = call(
+            &app,
+            "POST",
+            "/v1/transfer",
+            Some(transfer_body(2, 3)),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{json}");
+        call(
+            &app,
+            "POST",
+            "/v1/channels/heartbeat",
+            Some(beat(2)),
+            Some(TOKEN),
+        )
+        .await;
+        let (status, _) = call(
+            &app,
+            "POST",
+            "/v1/transfer",
+            Some(transfer_body(2, 3)),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "transfer admission does not consult membership"
+        );
+        let mut next = beat(1);
+        next["generation"] = 2.into();
+        call(
+            &app,
+            "POST",
+            "/v1/channels/heartbeat",
+            Some(next),
+            Some(TOKEN),
+        )
+        .await;
+        let (status, _) = call(&app, "GET", "/v1/routable/alice", None, Some(TOKEN)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let snapshot = serde_json::json!({
+            "channel_id": 1,
+            "generation": 2,
+            "capacity": 10,
+            "members": [{
+                "login": "alice",
+                "character_id": 7,
+                "membership_generation": 4,
+                "state": "online"
+            }]
+        });
+        let (status, _) = call(
+            &app,
+            "POST",
+            "/v1/membership/reconcile",
+            Some(snapshot),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (_, json) = call(&app, "GET", "/v1/routable/alice", None, Some(TOKEN)).await;
+        assert_eq!(json["channel"], 1);
+        let stale = serde_json::json!({
+            "channel_id": 1,
+            "generation": 1,
+            "capacity": 10,
+            "members": []
+        });
+        let (status, json) = call(
+            &app,
+            "POST",
+            "/v1/membership/reconcile",
+            Some(stale),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(
+            (status, json["error"].as_str()),
+            (StatusCode::CONFLICT, Some("stale_generation"))
         );
     }
 }

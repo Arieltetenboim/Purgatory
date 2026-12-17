@@ -10,6 +10,7 @@
 //! | `PURGATORY_DIRECTOR_URL` | World Director, `http://` loopback only; unset = no heartbeats, no channel change |
 //! | `PURGATORY_DIRECTOR_SERVICE_TOKEN` | bearer token for the Director, required with the URL |
 //! | `PURGATORY_DIRECTOR_PUBLIC_KEYS` | Director ticket keys; required with the URL (a listed channel must admit arrivals); unset without a URL = channel tickets refused |
+//! | `PURGATORY_DIRECTOR_GRACE_BANDS` | notice, degraded, and sustained seconds, default `10,30,120` |
 //!
 //! A channel change (protocol v37) runs in the connection task: freeze the
 //! character, wait out a pending durable command, save under the lease, ask
@@ -20,9 +21,10 @@
 //! (`channel_live` false): the Director then shows the channel down within
 //! `CHANNEL_DOWN_AFTER` and login placement stops sending players to it.
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use purgatory_protocol::{
@@ -30,7 +32,8 @@ use purgatory_protocol::{
     ChannelDirectoryRowStatus, ConnectionId, TransferTo, channel_id_valid,
 };
 use purgatory_world_link::{
-    ChannelHeartbeat, ChannelState, DirectorClient, HEARTBEAT_INTERVAL, LinkError, TransferRequest,
+    ChannelHeartbeat, ChannelState, DirectorClient, HEARTBEAT_INTERVAL, LinkError, MembershipEvent,
+    MembershipMember, MembershipSnapshot, MembershipState, TransferRequest, membership_error,
     transfer_error,
 };
 
@@ -46,6 +49,174 @@ const PENDING_POLL: Duration = Duration::from_millis(25);
 /// Director request deadline during a change.
 const DIRECTOR_TIMEOUT: Duration = Duration::from_secs(3);
 const DEFAULT_CAPACITY: u32 = 200;
+/// Accepted heartbeats required, with one current reconcile, before an incident ends.
+const DIRECTOR_RECOVERY_HEARTBEATS: u32 = 3;
+
+#[derive(Clone, Debug)]
+struct LocalMember {
+    character_id: u64,
+    membership_generation: u64,
+    state: MembershipState,
+}
+
+/// One Director incident for this process. The start does not move again
+/// until a full recovery clears it.
+#[derive(Debug)]
+struct DirectorLink {
+    bands: [Duration; 3],
+    started: Option<std::time::Instant>,
+    consecutive: u32,
+    heartbeat_generation: Option<u64>,
+    reconciled_generation: Option<u64>,
+    last_band: u8,
+    needs_reconcile: bool,
+    members: BTreeMap<String, LocalMember>,
+}
+
+impl DirectorLink {
+    fn new(bands: [Duration; 3], needs_reconcile: bool) -> Self {
+        Self {
+            bands,
+            started: None,
+            consecutive: 0,
+            heartbeat_generation: None,
+            reconciled_generation: None,
+            last_band: 0,
+            needs_reconcile,
+            members: BTreeMap::new(),
+        }
+    }
+
+    fn transfers_blocked(&self) -> bool {
+        self.started.is_some()
+    }
+
+    /// The first Director-specific failure starts the clock. A later failure
+    /// does not move it. A flicker also drops the consecutive count and the
+    /// reconcile that had not yet cleared the incident.
+    fn note_director_failure(&mut self, now: std::time::Instant) {
+        if self.started.is_none() {
+            self.started = Some(now);
+            self.last_band = 0;
+        }
+        self.consecutive = 0;
+        self.reconciled_generation = None;
+        self.needs_reconcile = true;
+    }
+
+    fn note_heartbeat_accepted(&mut self, generation: u64) {
+        if generation == 0 {
+            return;
+        }
+        if self.heartbeat_generation != Some(generation) {
+            self.consecutive = 0;
+            self.heartbeat_generation = Some(generation);
+        }
+        self.consecutive = self.consecutive.saturating_add(1);
+        self.try_clear(generation);
+    }
+
+    fn note_reconciled(&mut self, generation: u64) {
+        if generation == 0 {
+            return;
+        }
+        self.reconciled_generation = Some(generation);
+        self.needs_reconcile = false;
+        self.try_clear(generation);
+    }
+
+    fn try_clear(&mut self, generation: u64) {
+        if self.started.is_some()
+            && self.heartbeat_generation == Some(generation)
+            && self.consecutive >= DIRECTOR_RECOVERY_HEARTBEATS
+            && self.reconciled_generation == Some(generation)
+        {
+            self.started = None;
+            self.consecutive = 0;
+            self.last_band = 0;
+        }
+    }
+
+    /// 0 clear, 1 notice, 2 degraded, 3 sustained. Reaching sustained does
+    /// not disconnect players and does not move the start.
+    fn band_at(&self, now: std::time::Instant) -> u8 {
+        let Some(started) = self.started else {
+            return 0;
+        };
+        let elapsed = now.saturating_duration_since(started);
+        if elapsed >= self.bands[2] {
+            3
+        } else if elapsed >= self.bands[1] {
+            2
+        } else if elapsed >= self.bands[0] {
+            1
+        } else {
+            0
+        }
+    }
+
+    fn observe_band(&mut self, now: std::time::Instant) -> Option<&'static str> {
+        let band = self.band_at(now);
+        if band <= self.last_band {
+            return None;
+        }
+        self.last_band = band;
+        Some(match band {
+            1 => "notice",
+            2 => "degraded",
+            _ => "sustained",
+        })
+    }
+}
+
+fn grace_bands(get: &impl Fn(&str) -> Option<String>) -> Result<[Duration; 3], String> {
+    let raw = get("PURGATORY_DIRECTOR_GRACE_BANDS").unwrap_or_else(|| "10,30,120".to_string());
+    let parts: Vec<&str> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.len() != 3 {
+        return Err(
+            "PURGATORY_DIRECTOR_GRACE_BANDS must be three increasing seconds, for example 10,30,120"
+                .into(),
+        );
+    }
+    let mut secs = [0u64; 3];
+    for (index, part) in parts.iter().enumerate() {
+        secs[index] = part.parse::<u64>().map_err(|_| {
+            "PURGATORY_DIRECTOR_GRACE_BANDS must be three increasing seconds, for example 10,30,120"
+                .to_string()
+        })?;
+        if secs[index] == 0 {
+            return Err(
+                "PURGATORY_DIRECTOR_GRACE_BANDS must be three increasing seconds, for example 10,30,120"
+                    .into(),
+            );
+        }
+    }
+    if secs[0] >= secs[1] || secs[1] >= secs[2] {
+        return Err(
+            "PURGATORY_DIRECTOR_GRACE_BANDS must be three increasing seconds, for example 10,30,120"
+                .into(),
+        );
+    }
+    Ok(secs.map(Duration::from_secs))
+}
+
+/// A lost channel generation is fenced immediately. It does not open grace.
+fn lost_channel_generation(err: &LinkError) -> bool {
+    matches!(
+        err,
+        LinkError::Rejected { code, .. } if code == membership_error::STALE_GENERATION
+    )
+}
+
+/// PostgreSQL reported through the Director, and an ordinary refusal, are not
+/// this clock. Only a missing or timed-out Director call is.
+fn director_link_outage(err: &LinkError) -> bool {
+    matches!(err, LinkError::Unavailable(_))
+}
 
 #[derive(Clone, Debug)]
 struct DirectorySnapshot {
@@ -71,6 +242,8 @@ pub(crate) struct ChannelRuntime {
     pub transfers_in: AtomicU64,
     /// Shared process-local directory for ListChannels / post-Welcome push.
     directory: std::sync::RwLock<DirectorySnapshot>,
+    /// Membership this process will publish, and the Director incident clock.
+    link: Mutex<DirectorLink>,
 }
 
 impl ChannelRuntime {
@@ -122,6 +295,7 @@ impl ChannelRuntime {
                 .ok_or("PURGATORY_CHANNEL_CAPACITY must be a positive number")?,
             None => DEFAULT_CAPACITY,
         };
+        let bands = grace_bands(&get)?;
         let director = match get("PURGATORY_DIRECTOR_URL") {
             Some(url) => {
                 let token = get("PURGATORY_DIRECTOR_SERVICE_TOKEN")
@@ -142,6 +316,7 @@ impl ChannelRuntime {
             }
             None => None,
         };
+        let needs_reconcile = director.is_some();
         Ok(Self {
             id,
             directory: std::sync::RwLock::new(DirectorySnapshot {
@@ -164,6 +339,7 @@ impl ChannelRuntime {
             transfers_out: AtomicU64::new(0),
             transfers_lost: AtomicU64::new(0),
             transfers_in: AtomicU64::new(0),
+            link: Mutex::new(DirectorLink::new(bands, needs_reconcile)),
         })
     }
 
@@ -175,7 +351,181 @@ impl ChannelRuntime {
     }
 
     pub(crate) fn set_generation(&self, generation: u64) {
-        self.generation.store(generation, Ordering::Relaxed);
+        let previous = self.generation.swap(generation, Ordering::Relaxed);
+        if previous == generation {
+            return;
+        }
+        let mut link = self.link.lock().unwrap_or_else(|err| err.into_inner());
+        if self.director.is_some() {
+            link.needs_reconcile = true;
+        }
+        if link.reconciled_generation != Some(generation) {
+            link.reconciled_generation = None;
+        }
+    }
+
+    pub(crate) fn transfers_blocked(&self) -> bool {
+        self.link
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .transfers_blocked()
+    }
+
+    /// Installed gameplay is socially online and routable once the Director accepts it.
+    pub(crate) async fn publish_online(
+        &self,
+        login: &str,
+        character_id: u64,
+        membership_generation: u64,
+    ) {
+        self.publish_state(
+            login,
+            character_id,
+            membership_generation,
+            MembershipState::Online,
+        )
+        .await;
+    }
+
+    /// The source keeps the character socially online and not routable until
+    /// the destination publishes its own install.
+    pub(crate) async fn publish_transferring(
+        &self,
+        login: &str,
+        character_id: u64,
+        membership_generation: u64,
+    ) {
+        self.publish_state(
+            login,
+            character_id,
+            membership_generation,
+            MembershipState::Transferring,
+        )
+        .await;
+    }
+
+    /// Logout or a completed leave. A login this process never published is a no-op.
+    pub(crate) async fn publish_left(&self, login: &str) {
+        if self.director.is_none() {
+            return;
+        }
+        let generation = self.generation.load(Ordering::Relaxed);
+        let event = {
+            let mut link = self.link.lock().unwrap_or_else(|err| err.into_inner());
+            let Some(member) = link.members.remove(login) else {
+                return;
+            };
+            MembershipEvent {
+                channel_id: self.id,
+                channel_generation: generation,
+                membership_generation: member.membership_generation,
+                login: login.to_string(),
+                character_id: member.character_id,
+                state: MembershipState::Left,
+            }
+        };
+        self.post_membership(event).await;
+    }
+
+    async fn publish_state(
+        &self,
+        login: &str,
+        character_id: u64,
+        membership_generation: u64,
+        state: MembershipState,
+    ) {
+        if self.director.is_none()
+            || login.is_empty()
+            || character_id == 0
+            || membership_generation == 0
+        {
+            return;
+        }
+        let generation = self.generation.load(Ordering::Relaxed);
+        if generation == 0 {
+            return;
+        }
+        {
+            let mut link = self.link.lock().unwrap_or_else(|err| err.into_inner());
+            link.members.insert(
+                login.to_string(),
+                LocalMember {
+                    character_id,
+                    membership_generation,
+                    state,
+                },
+            );
+        }
+        self.post_membership(MembershipEvent {
+            channel_id: self.id,
+            channel_generation: generation,
+            membership_generation,
+            login: login.to_string(),
+            character_id,
+            state,
+        })
+        .await;
+    }
+
+    async fn post_membership(&self, event: MembershipEvent) {
+        let Some(director) = &self.director else {
+            return;
+        };
+        match director.publish_membership(&event).await {
+            Ok(()) => {}
+            Err(err) if lost_channel_generation(&err) => {
+                eprintln!(
+                    "PURGATORY director membership refused a lost channel generation channel={}: {err}",
+                    self.id
+                );
+            }
+            Err(err) if director_link_outage(&err) => {
+                eprintln!(
+                    "PURGATORY director membership failed channel={}: {err}",
+                    self.id
+                );
+                self.note_director_failure();
+            }
+            Err(err) => {
+                eprintln!(
+                    "PURGATORY director membership refused channel={}: {err}",
+                    self.id
+                );
+            }
+        }
+    }
+
+    fn note_director_failure(&self) {
+        let now = std::time::Instant::now();
+        let mut link = self.link.lock().unwrap_or_else(|err| err.into_inner());
+        link.note_director_failure(now);
+        if let Some(band) = link.observe_band(now) {
+            log_director_band(self.id, band);
+        }
+    }
+
+    fn membership_snapshot(&self, generation: u64) -> MembershipSnapshot {
+        let link = self.link.lock().unwrap_or_else(|err| err.into_inner());
+        MembershipSnapshot {
+            channel_id: self.id,
+            generation,
+            capacity: self.capacity,
+            members: link
+                .members
+                .iter()
+                .map(|(login, member)| MembershipMember {
+                    login: login.clone(),
+                    character_id: member.character_id,
+                    membership_generation: member.membership_generation,
+                    state: member.state,
+                })
+                .collect(),
+        }
+    }
+
+    #[cfg(test)]
+    fn open_incident_for_test(&self) {
+        self.note_director_failure();
     }
 
     pub(crate) fn summary(&self) -> String {
@@ -266,6 +616,16 @@ impl ChannelRuntime {
     }
 }
 
+fn log_director_band(channel_id: u32, band: &str) {
+    if band == "sustained" {
+        eprintln!(
+            "PURGATORY director outage channel={channel_id} band={band}; players stay connected and channel changes stay closed"
+        );
+    } else {
+        eprintln!("PURGATORY director outage channel={channel_id} band={band}");
+    }
+}
+
 /// Report this channel to the Director every [`HEARTBEAT_INTERVAL`] until
 /// `stop` is set or the channel generation is lost (`channel_live` false).
 pub(crate) fn spawn_heartbeat(
@@ -342,33 +702,80 @@ async fn heartbeat_loop(
                 .saturating_sub(shown),
         };
         match director.heartbeat(&heartbeat).await {
-            Ok(()) if failing => {
-                failing = false;
-                println!(
-                    "PURGATORY director heartbeat restored channel={}",
-                    channel.id
-                );
-                channel
-                    .refresh_directory(&director, heartbeat.players)
-                    .await;
-            }
             Ok(()) => {
+                if failing {
+                    failing = false;
+                    println!(
+                        "PURGATORY director heartbeat restored channel={}",
+                        channel.id
+                    );
+                }
+                let generation = heartbeat.generation;
+                let reconcile = {
+                    let mut link = channel.link.lock().unwrap_or_else(|err| err.into_inner());
+                    link.note_heartbeat_accepted(generation);
+                    if let Some(band) = link.observe_band(std::time::Instant::now()) {
+                        log_director_band(channel.id, band);
+                    }
+                    generation != 0 && link.needs_reconcile
+                };
+                if reconcile {
+                    let snapshot = channel.membership_snapshot(generation);
+                    match director.reconcile_membership(&snapshot).await {
+                        Ok(()) => {
+                            let mut link =
+                                channel.link.lock().unwrap_or_else(|err| err.into_inner());
+                            link.note_reconciled(generation);
+                            if let Some(band) = link.observe_band(std::time::Instant::now()) {
+                                log_director_band(channel.id, band);
+                            }
+                        }
+                        Err(err) if lost_channel_generation(&err) => {
+                            eprintln!(
+                                "PURGATORY director reconcile refused a lost channel generation channel={}: {err}",
+                                channel.id
+                            );
+                            channel_live.store(false, Ordering::Relaxed);
+                            break;
+                        }
+                        Err(err) if director_link_outage(&err) => {
+                            eprintln!(
+                                "PURGATORY director reconcile failed channel={}: {err}",
+                                channel.id
+                            );
+                            channel.note_director_failure();
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "PURGATORY director reconcile refused channel={}: {err}",
+                                channel.id
+                            );
+                        }
+                    }
+                }
                 channel
                     .refresh_directory(&director, heartbeat.players)
                     .await;
             }
-            Err(err) if !failing => {
-                failing = true;
+            Err(err) if lost_channel_generation(&err) => {
                 eprintln!(
-                    "PURGATORY director heartbeat failed channel={}: {err}",
+                    "PURGATORY director heartbeats stopped channel={}: the channel generation is lost",
                     channel.id
                 );
-                channel.store_directory(
-                    ChannelDirectoryAvailability::Stale,
-                    vec![channel.local_directory_row(heartbeat.players)],
-                );
+                channel_live.store(false, Ordering::Relaxed);
+                break;
             }
-            Err(_) => {
+            Err(err) => {
+                if director_link_outage(&err) {
+                    channel.note_director_failure();
+                }
+                if !failing {
+                    failing = true;
+                    eprintln!(
+                        "PURGATORY director heartbeat failed channel={}: {err}",
+                        channel.id
+                    );
+                }
                 channel.store_directory(
                     ChannelDirectoryAvailability::Stale,
                     vec![channel.local_directory_row(heartbeat.players)],
@@ -418,6 +825,9 @@ pub(crate) async fn change_channel(
     if target == channel.id {
         return ChangeOutcome::Rejected(R::SameChannel);
     }
+    if channel.transfers_blocked() {
+        return ChangeOutcome::Rejected(R::DirectorUnavailable);
+    }
     let id = mover.connection_id;
     // 1. Freeze, waiting out a pending durable command.
     let give_up = tokio::time::Instant::now() + PENDING_WAIT;
@@ -457,8 +867,17 @@ pub(crate) async fn change_channel(
         .begin_transfer(authority.clone(), transfer_id.clone())
         .await
     {
-        Ok(true) => {}
+        Ok(true) => {
+            channel
+                .publish_transferring(
+                    mover.login.as_str(),
+                    authority.character_id.raw(),
+                    authority.generation,
+                )
+                .await;
+        }
         Ok(false) => {
+            channel.publish_left(mover.login.as_str()).await;
             let _ = tx.complete_transfer_stop(id, true, None).await;
             channel.transfers_lost.fetch_add(1, Ordering::Relaxed);
             return ChangeOutcome::Lost;
@@ -487,6 +906,7 @@ pub(crate) async fn change_channel(
                 server_name: grant.server_name,
                 ticket: grant.ticket.into_bytes(),
             };
+            channel.publish_left(mover.login.as_str()).await;
             if let Ok(Ok(())) = tx.complete_transfer_stop(id, true, None).await {
                 channel.transfers_out.fetch_add(1, Ordering::Relaxed);
                 return ChangeOutcome::Moved(transfer);
@@ -497,6 +917,9 @@ pub(crate) async fn change_channel(
             ChangeOutcome::Lost
         }
         Err(err) => {
+            if director_link_outage(&err) {
+                channel.note_director_failure();
+            }
             // A renew does not prove the lease stayed: it does not change the
             // generation, so a late move could still match. Clear the id only
             // when this process still holds that generation.
@@ -563,9 +986,21 @@ async fn prove_transfer_and_finish(attempt: TransferProofAttempt<'_>) -> ChangeO
         {
             Ok(TransferProof::StillHeld) => {
                 thaw(attempt.tx, attempt.id, Some(attempt.saved)).await;
+                attempt
+                    .channel
+                    .publish_online(
+                        attempt.authority.login.as_str(),
+                        attempt.authority.character_id.raw(),
+                        attempt.authority.generation,
+                    )
+                    .await;
                 return ChangeOutcome::Rejected(attempt.reason);
             }
             Ok(TransferProof::Lost) => {
+                attempt
+                    .channel
+                    .publish_left(attempt.authority.login.as_str())
+                    .await;
                 let _ = attempt
                     .tx
                     .complete_transfer_stop(attempt.id, true, None)
@@ -792,6 +1227,7 @@ mod tests {
         use super::super::persist::ScriptedLinkCall;
         let (url, seen) = fake_director(director).await;
         let channel = Arc::new(linked_channel(&url));
+        channel.set_generation(3);
         let (tx, mut life_rx, mut input_rx) = super::super::gameplay::gameplay_channels(8, 8);
         let (persist, mut calls) = PersistenceHandle::scripted_durable_for_test();
         let script = tokio::spawn(async move {
@@ -859,7 +1295,11 @@ mod tests {
         let entity = owner.entity_of(id).unwrap();
         let (outcome, channel, seen) = run_change(
             &mut owner,
-            vec![Reply::Json(409, r#"{"error":"channel_full"}"#)],
+            vec![
+                Reply::Json(204, ""),
+                Reply::Json(409, r#"{"error":"channel_full"}"#),
+                Reply::Json(204, ""),
+            ],
             // The refusal still has to clear the transfer id before the thaw.
             Renew::Renewed,
         )
@@ -871,7 +1311,14 @@ mod tests {
             ),
             "{outcome:?}"
         );
-        assert_eq!(seen, vec!["/v1/transfer".to_string()]);
+        assert_eq!(
+            seen,
+            vec![
+                "/v1/membership".to_string(),
+                "/v1/transfer".to_string(),
+                "/v1/membership".to_string(),
+            ]
+        );
         assert!(owner.contains_entity(entity), "the character stays");
         assert_eq!(
             owner.committed_revision_of(id),
@@ -888,8 +1335,12 @@ mod tests {
         let mut owner = entered_owner();
         let id = ConnectionId::from_raw(CONNECTION);
         let entity = owner.entity_of(id).unwrap();
-        let (outcome, channel, _) =
-            run_change(&mut owner, vec![Reply::Hangup], Renew::Renewed).await;
+        let (outcome, channel, _) = run_change(
+            &mut owner,
+            vec![Reply::Json(204, ""), Reply::Hangup, Reply::Json(204, "")],
+            Renew::Renewed,
+        )
+        .await;
         assert!(
             matches!(
                 outcome,
@@ -908,7 +1359,12 @@ mod tests {
         let mut owner = entered_owner();
         let id = ConnectionId::from_raw(CONNECTION);
         let entity = owner.entity_of(id).unwrap();
-        let (outcome, channel, _) = run_change(&mut owner, vec![Reply::Hangup], Renew::Lost).await;
+        let (outcome, channel, _) = run_change(
+            &mut owner,
+            vec![Reply::Json(204, ""), Reply::Hangup, Reply::Json(204, "")],
+            Renew::Lost,
+        )
+        .await;
         assert!(matches!(outcome, ChangeOutcome::Lost), "{outcome:?}");
         assert!(!owner.contains_entity(entity), "the character left World");
         assert_eq!(channel.transfers_lost.load(Ordering::Relaxed), 1);
@@ -922,10 +1378,14 @@ mod tests {
         let entity = owner.entity_of(id).unwrap();
         let (outcome, channel, _) = run_change(
             &mut owner,
-            vec![Reply::Json(
-                200,
-                r#"{"channel":2,"address":"127.0.0.1:5011","server_name":"localhost","ticket":"pgt1.t","generation":4}"#,
-            )],
+            vec![
+                Reply::Json(204, ""),
+                Reply::Json(
+                    200,
+                    r#"{"channel":2,"address":"127.0.0.1:5011","server_name":"localhost","ticket":"pgt1.t","generation":4}"#,
+                ),
+                Reply::Json(204, ""),
+            ],
             Renew::NotAsked,
         )
         .await;
@@ -1039,11 +1499,215 @@ mod tests {
                     "0123456789abcdef0123456789abcdef",
                 ),
             ],
+            &[("PURGATORY_DIRECTOR_GRACE_BANDS", "10,10,120")],
+            &[("PURGATORY_DIRECTOR_GRACE_BANDS", "30,10,120")],
+            &[("PURGATORY_DIRECTOR_GRACE_BANDS", "0,30,120")],
         ] {
             assert!(
                 ChannelRuntime::from_vars(BIND, vars(bad)).is_err(),
                 "{bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_flicker_does_not_move_the_sustained_outage_deadline() {
+        let mut link = DirectorLink::new(
+            [
+                Duration::from_secs(10),
+                Duration::from_secs(30),
+                Duration::from_secs(120),
+            ],
+            true,
+        );
+        let start = std::time::Instant::now();
+        link.note_director_failure(start);
+        link.note_heartbeat_accepted(4);
+        link.note_reconciled(4);
+        assert!(link.transfers_blocked());
+        assert_eq!(link.started, Some(start));
+        link.note_director_failure(start + Duration::from_secs(2));
+        assert_eq!(link.started, Some(start));
+        assert!(link.reconciled_generation.is_none());
+        assert_eq!(link.consecutive, 0);
+        link.note_heartbeat_accepted(4);
+        link.note_heartbeat_accepted(4);
+        link.note_reconciled(4);
+        assert!(
+            link.transfers_blocked(),
+            "two heartbeats do not clear grace"
+        );
+        assert_eq!(link.band_at(start + Duration::from_secs(9)), 0);
+        assert_eq!(link.band_at(start + Duration::from_secs(10)), 1);
+        assert_eq!(link.band_at(start + Duration::from_secs(30)), 2);
+        assert_eq!(link.band_at(start + Duration::from_secs(120)), 3);
+        assert_eq!(link.started, Some(start));
+        assert!(link.transfers_blocked());
+        link.note_heartbeat_accepted(4);
+        assert!(!link.transfers_blocked());
+        assert!(link.started.is_none());
+    }
+
+    #[test]
+    fn recovery_needs_the_current_generation_and_a_reconcile() {
+        let mut link = DirectorLink::new(
+            [
+                Duration::from_secs(10),
+                Duration::from_secs(30),
+                Duration::from_secs(120),
+            ],
+            true,
+        );
+        let start = std::time::Instant::now();
+        link.note_director_failure(start);
+        link.note_heartbeat_accepted(7);
+        link.note_heartbeat_accepted(7);
+        link.note_heartbeat_accepted(7);
+        assert!(
+            link.transfers_blocked(),
+            "heartbeats alone do not clear grace"
+        );
+        link.note_reconciled(6);
+        assert!(link.transfers_blocked());
+        link.note_heartbeat_accepted(8);
+        link.note_heartbeat_accepted(8);
+        link.note_reconciled(8);
+        assert!(link.transfers_blocked());
+        link.note_heartbeat_accepted(8);
+        assert!(!link.transfers_blocked());
+    }
+
+    #[test]
+    fn storage_and_a_lost_generation_are_not_the_director_clock() {
+        assert!(director_link_outage(&LinkError::Unavailable(
+            "timed out".into()
+        )));
+        assert!(!director_link_outage(&LinkError::Rejected {
+            status: 503,
+            code: "storage_failure".into(),
+        }));
+        assert!(lost_channel_generation(&LinkError::Rejected {
+            status: 409,
+            code: "stale_generation".into(),
+        }));
+        assert!(!director_link_outage(&LinkError::Rejected {
+            status: 409,
+            code: "stale_generation".into(),
+        }));
+        let link = DirectorLink::new(
+            [
+                Duration::from_secs(10),
+                Duration::from_secs(30),
+                Duration::from_secs(120),
+            ],
+            false,
+        );
+        assert!(link.started.is_none());
+        assert!(!link.transfers_blocked());
+    }
+
+    #[tokio::test]
+    async fn an_open_director_incident_refuses_a_change_without_calling_the_director() {
+        let (url, seen) = fake_director(Vec::new()).await;
+        let channel = linked_channel(&url);
+        channel.set_generation(3);
+        channel.open_incident_for_test();
+        let (tx, _life, _input) = super::super::gameplay::gameplay_channels(4, 4);
+        let (persist, _calls) =
+            super::super::persist::PersistenceHandle::scripted_durable_for_test();
+        let login = purgatory_common::DevLogin::parse("dev.local").unwrap();
+        let outcome = change_channel(
+            &channel,
+            &persist,
+            &tx,
+            &Mover {
+                login: &login,
+                account_id: 0,
+                session_id: "",
+                connection_id: ConnectionId::from_raw(1),
+            },
+            2,
+        )
+        .await;
+        assert!(
+            matches!(
+                outcome,
+                ChangeOutcome::Rejected(ChangeChannelRejection::DirectorUnavailable)
+            ),
+            "{outcome:?}"
+        );
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stale_generation_heartbeat_stops_without_opening_grace() {
+        let (url, seen) =
+            fake_director(vec![Reply::Json(409, r#"{"error":"stale_generation"}"#)]).await;
+        let channel = Arc::new(linked_channel(&url));
+        channel.set_generation(4);
+        let live = Arc::new(AtomicBool::new(true));
+        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let beating = tokio::spawn(heartbeat_loop(
+            channel.clone(),
+            channel.director.clone().unwrap(),
+            || 0,
+            live.clone(),
+            stop_rx,
+            None,
+        ));
+        tokio::time::timeout(Duration::from_secs(5), beating)
+            .await
+            .expect("a stale generation stops the heartbeat")
+            .unwrap();
+        assert!(!live.load(Ordering::Relaxed));
+        assert!(!channel.transfers_blocked());
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            ["/v1/channels/heartbeat".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_claimed_generation_reconciles_before_the_directory_refresh() {
+        let (url, seen) = fake_director(vec![
+            Reply::Json(204, ""),
+            Reply::Json(204, ""),
+            Reply::Json(200, r#"{"channels":[]}"#),
+        ])
+        .await;
+        let channel = Arc::new(linked_channel(&url));
+        channel.set_generation(3);
+        let live = Arc::new(AtomicBool::new(true));
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let beating = tokio::spawn(heartbeat_loop(
+            channel.clone(),
+            channel.director.clone().unwrap(),
+            || 1,
+            live,
+            stop_rx,
+            None,
+        ));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while seen.lock().unwrap().len() < 3 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "membership reconcile did not run"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let _ = stop_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(5), beating)
+            .await
+            .expect("heartbeat stops")
+            .unwrap();
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            [
+                "/v1/channels/heartbeat".to_string(),
+                "/v1/membership/reconcile".to_string(),
+                "/v1/channels".to_string(),
+            ]
+        );
+        assert!(!channel.transfers_blocked());
     }
 }
