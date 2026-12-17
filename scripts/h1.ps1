@@ -3,10 +3,16 @@
 # spam waits 2-4s and must be refused by the 5s cooldown.
 # full uses capacity 1. orphan force-kills one channel.
 # director restarts the Director across the notice band.
-# nine starts nine channels. -From resumes at one scenario.
+# nine starts nine channels.
+# ambiguous drops one committed transfer reply.
+# cooldown seeds a live basic-strike cooldown.
+# slot fills both capacity-1 channels and refuses the third login.
+# bands holds the Director down through notice, degraded, and sustained.
+# password logs in with a password and browses a full channel from the Lobby.
+# -From resumes at one scenario.
 # The database URL is never printed.
 param(
-    [ValidateSet('valid', 'spam', 'full', 'orphan', 'director', 'nine')]
+    [ValidateSet('valid', 'spam', 'full', 'orphan', 'director', 'nine', 'ambiguous', 'cooldown', 'slot', 'bands', 'password')]
     [string]$From = 'valid'
 )
 $ErrorActionPreference = 'Stop'
@@ -61,9 +67,22 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw "schema bootstrap exited $LASTEXITCODE"
     }
+    $role = 'p12a_rt_' + (Get-Date -Format 'yyyyMMddHHmmss')
+    $roleFile = Join-Path $Root 'target\h1-runtime-role.url'
+    $env:PURGATORY_SOAK_RUNTIME_ROLE = $role
+    $env:PURGATORY_SOAK_RUNTIME_URL_FILE = $roleFile
+    & cargo test --offline -p purgatory-persistence --lib soak_role::grant_soak_runtime_role_on_an_existing_schema -- --ignored --exact
+    if ($LASTEXITCODE -ne 0) {
+        throw "runtime role grant exited $LASTEXITCODE"
+    }
+    if (-not (Test-Path -LiteralPath $roleFile)) {
+        throw "runtime role grant did not write its url file"
+    }
+    Remove-Item Env:PURGATORY_SOAK_RUNTIME_ROLE -ErrorAction SilentlyContinue
+    Remove-Item Env:PURGATORY_SOAK_RUNTIME_URL_FILE -ErrorAction SilentlyContinue
     $ran = 0
     function Invoke-H1Step([string]$Name, [scriptblock]$Step) {
-        $order = @('valid', 'spam', 'full', 'orphan', 'director', 'nine')
+        $order = @('valid', 'spam', 'full', 'orphan', 'director', 'nine', 'ambiguous', 'cooldown', 'slot', 'bands', 'password')
         if ([array]::IndexOf($order, $Name) -lt [array]::IndexOf($order, $From)) {
             return
         }
@@ -79,6 +98,11 @@ try {
     Invoke-H1Step 'orphan' { & $bash 'scripts/channel_soak.sh' --scenario orphan --hold-min 6s --hold-max 9s --duration 110s --bots 4 --channels 2 --prefix h1k --kill-channel 1 --kill-at 5 --debug --no-build --scratch-database }
     Invoke-H1Step 'director' { & $bash 'scripts/channel_soak.sh' --scenario director --hold-min 6s --hold-max 9s --duration 70s --bots 1 --channels 2 --prefix h1d --restart-director 15 --debug --no-build --scratch-database }
     Invoke-H1Step 'nine' { & $bash 'scripts/channel_soak.sh' --scenario gate --hold-min 6s --hold-max 9s --duration 40s --bots 1 --channels 9 --prefix h1n --debug --no-build --scratch-database }
+    Invoke-H1Step 'ambiguous' { & $bash 'scripts/channel_soak.sh' --scenario ambiguous --hold-min 6s --hold-max 9s --duration 70s --bots 1 --channels 2 --prefix h1a --drop-transfer-replies 1 --auth --runtime-role-file $roleFile --debug --scratch-database }
+    Invoke-H1Step 'cooldown' { & $bash 'scripts/channel_soak.sh' --scenario cooldown --hold-min 6s --hold-max 9s --duration 40s --bots 1 --channels 2 --prefix h1c --runtime-role-file $roleFile --debug --scratch-database }
+    Invoke-H1Step 'slot' { & $bash 'scripts/channel_soak.sh' --scenario slot --capacity 1 --hold-min 6s --hold-max 9s --duration 30s --bots 3 --channels 2 --prefix h1t --runtime-role-file $roleFile --debug --no-build --scratch-database }
+    Invoke-H1Step 'bands' { & $bash 'scripts/channel_soak.sh' --scenario bands --hold-min 6s --hold-max 9s --duration 180s --bots 1 --channels 2 --prefix h1b --restart-director 15 --director-down 130 --runtime-role-file $roleFile --debug --no-build --scratch-database }
+    Invoke-H1Step 'password' { & $bash 'scripts/channel_soak.sh' --scenario password --capacity 1 --hold-min 6s --hold-max 9s --duration 45s --bots 1 --channels 2 --prefix h1p --auth --runtime-role-file $roleFile --debug --no-build --scratch-database }
     if ($script:ran -lt 1) {
         throw "no H1 scenario ran from $From"
     }
@@ -90,4 +114,9 @@ finally {
     Remove-Item Env:PURGATORY_TEST_DATABASE_URL -ErrorAction SilentlyContinue
     Remove-Item Env:PURGATORY_DATABASE_SCHEMA -ErrorAction SilentlyContinue
     Remove-Item Env:PURGATORY_DEPLOYMENT_ID -ErrorAction SilentlyContinue
+    Remove-Item Env:PURGATORY_SOAK_RUNTIME_ROLE -ErrorAction SilentlyContinue
+    Remove-Item Env:PURGATORY_SOAK_RUNTIME_URL_FILE -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath (Join-Path $Root 'target\h1-runtime-role.url')) {
+        Remove-Item -LiteralPath (Join-Path $Root 'target\h1-runtime-role.url') -Force
+    }
 }

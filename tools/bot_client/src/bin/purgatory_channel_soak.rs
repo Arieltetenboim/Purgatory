@@ -34,6 +34,12 @@ struct Args {
     /// Write the summary here as well as to stdout.
     #[arg(long)]
     out: Option<std::path::PathBuf>,
+    /// Password session token. Relogin uses this instead of a development login.
+    #[arg(long)]
+    session_token_file: Option<std::path::PathBuf>,
+    /// Lobby that resumes the password session before each channel hello.
+    #[arg(long)]
+    lobby_url: Option<String>,
 }
 
 fn parse_duration(text: &str) -> Result<Duration, String> {
@@ -66,6 +72,29 @@ fn main() {
         eprintln!("purgatory-channel-soak: --hold-max is below --hold-min");
         std::process::exit(2);
     }
+    let session_token = match args.session_token_file {
+        Some(path) => match std::fs::read(&path) {
+            Ok(bytes) => {
+                let token = bytes
+                    .into_iter()
+                    .filter(|byte| !byte.is_ascii_whitespace())
+                    .collect::<Vec<_>>();
+                if token.is_empty() {
+                    eprintln!("purgatory-channel-soak: session token file is empty");
+                    std::process::exit(2);
+                }
+                Some(token)
+            }
+            Err(err) => {
+                eprintln!(
+                    "purgatory-channel-soak: session token file {}: {err}",
+                    path.display()
+                );
+                std::process::exit(2);
+            }
+        },
+        None => None,
+    };
     let config = SoakConfig {
         channels,
         bots: args.bots,
@@ -75,6 +104,12 @@ fn main() {
         login_prefix: args.login_prefix,
         seed: args.seed,
         toggle_items: !args.no_items,
+        session_token,
+        lobby_url: args
+            .lobby_url
+            .or_else(|| std::env::var("PURGATORY_SOAK_LOBBY_URL").ok()),
+        auth_url: std::env::var("PURGATORY_SOAK_AUTH_URL").ok(),
+        password: std::env::var("PURGATORY_SOAK_PASSWORD").ok(),
     };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

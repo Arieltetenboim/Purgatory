@@ -4182,7 +4182,11 @@ fn release_ephemeral_roles(
 }
 
 #[cfg(test)]
-fn replace_userinfo(url: &str, user: &str, password: &str) -> Result<String, PersistError> {
+pub(crate) fn replace_userinfo(
+    url: &str,
+    user: &str,
+    password: &str,
+) -> Result<String, PersistError> {
     let (scheme, rest) = url
         .split_once("://")
         .ok_or_else(|| PersistError::storage("invalid database url"))?;

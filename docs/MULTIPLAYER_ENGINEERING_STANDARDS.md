@@ -55,7 +55,7 @@ Phase 12 showed that logout-time fencing is not enough when PostgreSQL is down a
 
 Phase 13 showed that one login needs one occupancy row across Auth, Lobby, and channels, and that a connection-owned release task stops after about 85 seconds if the character lease is still unresolved. That task dies with the process. The claim path above is the durable continuation.
 
-Database-level adoption of an occupancy row is not evidence that a player moved on a QUIC connection. Channel transfer acceptance has to use the real ticket and the real channel processes. The named check is `scripts/h1.ps1`. It runs `valid`, `spam`, `full`, `orphan`, `director`, and a nine-channel `gate`. Those runs record the Windows process ids, one lease read while the transfer id is armed and one when the move finishes, and the final lease. A final row alone does not prove the transfer. Headless success is not native visual acceptance.
+Database-level adoption of an occupancy row is not evidence that a player moved on a QUIC connection. Channel transfer acceptance has to use the real ticket and the real channel processes. The named check is `scripts/h1.ps1`. It runs `valid`, `spam`, `full`, `orphan`, `director`, a nine-channel `gate`, `ambiguous`, `cooldown`, `slot`, `bands`, and `password`. Those runs record the Windows process ids, one lease read while the transfer id is armed and one when the move finishes, and the final lease. A final row alone does not prove the transfer. Headless success is not native visual acceptance.
 
 ## Native visual acceptance
 

@@ -17,6 +17,8 @@ mod memory;
 mod occupancy;
 mod postgres;
 mod service;
+#[cfg(test)]
+mod soak_role;
 
 pub use admin::{
     AdminAudience, AdminFailure, AdminOutcome, DatabaseAdminRequest, DatabaseInspection,

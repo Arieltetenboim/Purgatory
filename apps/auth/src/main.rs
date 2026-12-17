@@ -178,6 +178,8 @@ fn run() -> Result<(), String> {
         .build()
         .map_err(|err| err.to_string())?;
     let result = runtime.block_on(async move {
+        println!("PURGATORY auth pid={}", std::process::id());
+        let _ = std::io::Write::flush(&mut std::io::stdout());
         let listener = tokio::net::TcpListener::bind(config.bind)
             .await
             .map_err(|err| format!("bind {}: {err}", config.bind))?;
