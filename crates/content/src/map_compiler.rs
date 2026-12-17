@@ -1314,4 +1314,119 @@ mod tests {
             [-12.0, 0.0]
         );
     }
+
+    /// Issue #169 maps-only fix: platform maps must not author vertical Solid
+    /// corner connectors, and every OneWay must have a surface within jump
+    /// reach (~1.68 wu; lock at 1.60) directly below across its span.
+    #[test]
+    fn platform_maps_4_through_8_have_no_vertical_solid_corners_and_oneway_clearances() {
+        const MAX_ONEWAY_CLEARANCE: f32 = 1.60;
+        const PLAYER_HALF_Y: f32 = 0.6;
+        let authoring = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../content/authoring/maps");
+        for name in [
+            "map.map4.gameplay.json",
+            "map.map5.gameplay.json",
+            "map.map6.gameplay.json",
+            "map.map7.gameplay.json",
+            "map.map8.gameplay.json",
+        ] {
+            let path = authoring.join(name);
+            let gameplay: crate::MapGameplayAuthoring =
+                serde_json::from_str(&fs::read_to_string(&path).unwrap_or_else(|e| {
+                    panic!("{name}: read failed: {e}");
+                }))
+                .unwrap_or_else(|e| panic!("{name}: parse failed: {e}"));
+            assert!(
+                !gameplay.foothold_paths.is_empty(),
+                "{name}: expected authored FOOTNOTE paths"
+            );
+
+            let mut ids = std::collections::HashSet::new();
+            for foothold in &gameplay.foothold_paths {
+                assert!(
+                    ids.insert(foothold.id.as_str()),
+                    "{name}: duplicate foothold id {}",
+                    foothold.id
+                );
+                assert!(
+                    foothold.points.len() >= 2,
+                    "{name}: {} needs ≥2 points",
+                    foothold.id
+                );
+                if foothold.kind == crate::FootholdKind::Solid {
+                    assert!(
+                        !foothold.drop_through,
+                        "{name}: Solid {} must not be drop-through",
+                        foothold.id
+                    );
+                }
+                for pair in foothold.points.windows(2) {
+                    assert_ne!(
+                        pair[0], pair[1],
+                        "{name}: {} has a zero-length segment",
+                        foothold.id
+                    );
+                    let vertical = (pair[0][0] - pair[1][0]).abs() <= f32::EPSILON
+                        && (pair[0][1] - pair[1][1]).abs() > f32::EPSILON;
+                    assert!(
+                        !(foothold.kind == crate::FootholdKind::Solid && vertical),
+                        "{name}: Solid {} has a vertical corner connector {:?}→{:?} (Issue #169)",
+                        foothold.id,
+                        pair[0],
+                        pair[1]
+                    );
+                }
+            }
+
+            let default = gameplay
+                .spawn_points
+                .iter()
+                .find(|spawn| spawn.id == "default")
+                .unwrap_or_else(|| panic!("{name}: missing default spawn"));
+            let feet = [default.position[0], default.position[1] - PLAYER_HALF_Y];
+            assert!(
+                crate::is_foothold_floor_contact(
+                    &gameplay.foothold_paths,
+                    feet,
+                    crate::FOOTHOLD_SURFACE_TOLERANCE,
+                ),
+                "{name}: default spawn feet {feet:?} must sit on a FOOTNOTE surface"
+            );
+
+            for foothold in &gameplay.foothold_paths {
+                if foothold.kind != crate::FootholdKind::OneWay {
+                    continue;
+                }
+                let y = foothold.points[0][1];
+                let x0 = foothold
+                    .points
+                    .iter()
+                    .map(|p| p[0])
+                    .fold(f32::INFINITY, f32::min);
+                let x1 = foothold
+                    .points
+                    .iter()
+                    .map(|p| p[0])
+                    .fold(f32::NEG_INFINITY, f32::max);
+                for x in [x0, (x0 + x1) * 0.5, x1] {
+                    let below: Vec<f32> =
+                        crate::foothold_surface_ys_at(&gameplay.foothold_paths, x)
+                            .into_iter()
+                            .filter(|surface| *surface < y - 1e-4)
+                            .collect();
+                    assert!(
+                        !below.is_empty(),
+                        "{name}: {} at x={x} y={y} has no surface below",
+                        foothold.id
+                    );
+                    let gap = y - below.into_iter().fold(f32::NEG_INFINITY, f32::max);
+                    assert!(
+                        gap <= MAX_ONEWAY_CLEARANCE + 1e-3,
+                        "{name}: {} clearance {gap} at x={x} exceeds {MAX_ONEWAY_CLEARANCE}",
+                        foothold.id
+                    );
+                }
+            }
+        }
+    }
 }

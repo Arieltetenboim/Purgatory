@@ -1358,22 +1358,28 @@ mod tests {
             id: "default".into(),
             position: [12.0, 4.68],
         }];
+        // Horizontal-only solids (Issue #169 maps-only contract).
         map.foothold_paths = vec![
             crate::FootholdPath {
                 id: "foothold.001".into(),
                 kind: crate::FootholdKind::Solid,
                 drop_through: false,
-                points: vec![
-                    [0.0, 5.28],
-                    [6.8, 5.28],
-                    [6.8, 4.08],
-                    [25.6, 4.08],
-                    [25.6, 5.28],
-                    [28.8, 5.28],
-                ],
+                points: vec![[0.0, 5.28], [6.8, 5.28]],
             },
             crate::FootholdPath {
                 id: "foothold.002".into(),
+                kind: crate::FootholdKind::Solid,
+                drop_through: false,
+                points: vec![[6.8, 4.08], [25.6, 4.08]],
+            },
+            crate::FootholdPath {
+                id: "foothold.003".into(),
+                kind: crate::FootholdKind::Solid,
+                drop_through: false,
+                points: vec![[25.6, 5.28], [28.8, 5.28]],
+            },
+            crate::FootholdPath {
+                id: "foothold.004".into(),
                 kind: crate::FootholdKind::OneWay,
                 drop_through: true,
                 points: vec![[7.8, 6.48], [14.2, 6.48]],

@@ -15,15 +15,14 @@
         [
           6.8,
           5.28
-        ],
-        [
-          6.8,
-          4.08
-        ],
-        [
-          25.6,
-          4.08
-        ],
+        ]
+      ]
+    },
+    {
+      "id": "foothold.002",
+      "kind": "solid",
+      "drop_through": false,
+      "points": [
         [
           25.6,
           5.28
@@ -35,32 +34,17 @@
       ]
     },
     {
-      "id": "foothold.002",
-      "kind": "one_way",
-      "drop_through": true,
-      "points": [
-        [
-          7.8,
-          6.48
-        ],
-        [
-          14.2,
-          6.48
-        ]
-      ]
-    },
-    {
       "id": "foothold.003",
-      "kind": "one_way",
-      "drop_through": true,
+      "kind": "solid",
+      "drop_through": false,
       "points": [
         [
-          15.2,
-          7.68
+          6.8,
+          4.08
         ],
         [
-          18.0,
-          7.68
+          25.6,
+          4.08
         ]
       ]
     },
@@ -76,6 +60,51 @@
         [
           24.8,
           8.88
+        ]
+      ]
+    },
+    {
+      "id": "foothold.005",
+      "kind": "one_way",
+      "drop_through": true,
+      "points": [
+        [
+          15.2,
+          7.68
+        ],
+        [
+          24.8,
+          7.68
+        ]
+      ]
+    },
+    {
+      "id": "foothold.006",
+      "kind": "one_way",
+      "drop_through": true,
+      "points": [
+        [
+          7.8,
+          6.48
+        ],
+        [
+          24.8,
+          6.48
+        ]
+      ]
+    },
+    {
+      "id": "foothold.007",
+      "kind": "one_way",
+      "drop_through": true,
+      "points": [
+        [
+          7.8,
+          5.28
+        ],
+        [
+          24.8,
+          5.28
         ]
       ]
     }
