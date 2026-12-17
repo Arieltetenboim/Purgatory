@@ -108,6 +108,67 @@ function Test-ProcessAlive([int]$procId) {
 }
 
 function Invoke-BoundedPgCtl([string]$arguments, [int]$timeoutMs) {
+    $proc = Start-HelperPgCtl $arguments
+    if (-not $proc.WaitForExit($timeoutMs)) {
+        return $false
+    }
+    return ($proc.ExitCode -eq 0)
+}
+
+function Get-ProcessIdentity([int]$procId) {
+    if ($procId -le 0) {
+        return $null
+    }
+    $proc = Get-CimInstance Win32_Process -Filter ("ProcessId=" + $procId) -ErrorAction SilentlyContinue
+    if ($null -eq $proc) {
+        return $null
+    }
+    return [pscustomobject]@{
+        Pid = [int]$proc.ProcessId
+        Name = [string]$proc.Name
+        Path = [string]$proc.ExecutablePath
+        Created = $proc.CreationDate
+    }
+}
+
+function Test-SameProcess($identity) {
+    if ($null -eq $identity) {
+        return $false
+    }
+    $proc = Get-CimInstance Win32_Process -Filter ("ProcessId=" + $identity.Pid) -ErrorAction SilentlyContinue
+    if ($null -eq $proc) {
+        return $false
+    }
+    if ([string]$proc.Name -ne $identity.Name) {
+        return $false
+    }
+    if ([string]$proc.ExecutablePath -ne $identity.Path) {
+        return $false
+    }
+    if ($null -eq $identity.Created -or $null -eq $proc.CreationDate) {
+        return $false
+    }
+    return ($identity.Created.ToUniversalTime().Ticks -eq $proc.CreationDate.ToUniversalTime().Ticks)
+}
+
+function Test-LivePostmasterFile([string]$data) {
+    $procId = Get-PostmasterPid $data
+    if ($procId -le 0) {
+        return $false
+    }
+    $proc = Get-CimInstance Win32_Process -Filter ("ProcessId=" + $procId) -ErrorAction SilentlyContinue
+    if ($null -eq $proc) {
+        return $false
+    }
+    return ([string]$proc.Name -eq 'postgres.exe')
+}
+
+function Test-PortAccepting([int]$port) {
+    & (Join-Path $Bin 'pg_isready.exe') -h 127.0.0.1 -p $port -t 1 -q | Out-Null
+    return ($LASTEXITCODE -eq 0)
+}
+
+function Start-HelperPgCtl([string]$arguments) {
     $info = New-Object System.Diagnostics.ProcessStartInfo
     $info.FileName = Join-Path $Bin 'pg_ctl.exe'
     $info.Arguments = $arguments
@@ -120,10 +181,57 @@ function Invoke-BoundedPgCtl([string]$arguments, [int]$timeoutMs) {
     [void]$proc.Start()
     $null = $proc.BeginOutputReadLine()
     $null = $proc.BeginErrorReadLine()
-    if (-not $proc.WaitForExit($timeoutMs)) {
-        return $false
+    return $proc
+}
+
+# pg_ctl stop exits 1 when the PID file is already gone. That is not a
+# running server. Shutdown is the recorded postgres process ending, the
+# port refusing connections, and the PID file not naming a live postgres.
+function Stop-RecordedPostmaster([string]$data, [int]$port, [int]$timeoutMs) {
+    $owned = Get-PostmasterPid $data
+    $identity = Get-ProcessIdentity $owned
+    $pg = Start-HelperPgCtl ("stop -D `"" + $data + "`" -m fast -w")
+    $deadline = [DateTime]::UtcNow.AddMilliseconds($timeoutMs)
+    $same = $false
+    $accepting = $false
+    $down = $false
+    while ($true) {
+        $same = Test-SameProcess $identity
+        $accepting = Test-PortAccepting $port
+        $livePid = Test-LivePostmasterFile $data
+        $down = ((-not $same) -and (-not $accepting) -and (-not $livePid))
+        if ($down -or ([DateTime]::UtcNow -ge $deadline)) {
+            break
+        }
+        Start-Sleep -Milliseconds 200
     }
-    return ($proc.ExitCode -eq 0)
+    $pgExit = 'running'
+    if ($pg.HasExited) {
+        try {
+            $null = $pg.WaitForExit()
+            $pgExit = [string]$pg.ExitCode
+        } catch {
+            $pgExit = 'unreadable'
+        }
+    } else {
+        try { $pg.Kill() } catch {}
+        try { $null = $pg.WaitForExit(2000) } catch {}
+    }
+    return [pscustomobject]@{
+        Down = [bool]$down
+        Pid = $owned
+        Alive = [bool]$same
+        Accepting = [bool]$accepting
+        PgExit = $pgExit
+    }
+}
+
+function Write-StopTimeout($result) {
+    Write-Output 'state=stop-timeout'
+    Write-Output ("postmaster_pid=" + $result.Pid)
+    Write-Output ("postmaster_alive=" + $result.Alive)
+    Write-Output ("accepting=" + $result.Accepting)
+    Write-Output ("pg_ctl_exit=" + $result.PgExit)
 }
 
 if ($Action -eq 'stop') {
@@ -141,22 +249,15 @@ if ($Action -eq 'stop') {
     if ($mark -ne $MarkerText) {
         Fail 'cluster marker does not match this helper'
     }
-    $owned = Get-PostmasterPid $state['data']
-    $stopped = Invoke-BoundedPgCtl ("stop -D `"" + $state['data'] + "`" -m fast -w") 20000
-    $alive = Test-ProcessAlive $owned
-    & (Join-Path $Bin 'pg_isready.exe') -h 127.0.0.1 -p ([int]$state['port']) -q | Out-Null
-    $accepting = ($LASTEXITCODE -eq 0)
-    if ($alive -or $accepting -or -not $stopped) {
-        Write-Output 'state=stop-timeout'
-        Write-Output ("postmaster_pid=" + $owned)
-        Write-Output ("postmaster_alive=" + $alive)
-        Write-Output ("accepting=" + $accepting)
+    $result = Stop-RecordedPostmaster $state['data'] ([int]$state['port']) 20000
+    if (-not $result.Down) {
+        Write-StopTimeout $result
         exit 1
     }
     Remove-Item -LiteralPath $state['data'] -Recurse -Force
     Remove-Item -LiteralPath $StatePath -Force
     Write-Output 'state=removed'
-    Write-Output ("postmaster_pid=" + $owned)
+    Write-Output ("postmaster_pid=" + $result.Pid)
     exit 0
 }
 
@@ -175,19 +276,13 @@ if ($Action -eq 'down' -or $Action -eq 'up') {
         Fail 'cluster marker does not match this helper'
     }
     if ($Action -eq 'down') {
-        $owned = Get-PostmasterPid $state['data']
-        $stopped = Invoke-BoundedPgCtl ("stop -D `"" + $state['data'] + "`" -m fast -w") 20000
-        $alive = Test-ProcessAlive $owned
-        & (Join-Path $Bin 'pg_isready.exe') -h 127.0.0.1 -p ([int]$state['port']) -q | Out-Null
-        $accepting = ($LASTEXITCODE -eq 0)
-        if ($alive -or $accepting -or -not $stopped) {
-            Write-Output 'state=stop-timeout'
-            Write-Output ("postmaster_pid=" + $owned)
-            Write-Output ("postmaster_alive=" + $alive)
+        $result = Stop-RecordedPostmaster $state['data'] ([int]$state['port']) 20000
+        if (-not $result.Down) {
+            Write-StopTimeout $result
             exit 1
         }
         Write-Output 'state=down'
-        Write-Output ("postmaster_pid=" + $owned)
+        Write-Output ("postmaster_pid=" + $result.Pid)
         Write-Output ("data=" + $state['data'])
         exit 0
     }
