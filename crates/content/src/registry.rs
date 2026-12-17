@@ -9,6 +9,9 @@ use crate::domain::ContentDomain;
 use crate::equipment::{EquipmentDefinition, EquipmentPresentation};
 use crate::error::{ContentError, ValidationIssue};
 use crate::item::{ItemCategory, ItemDefinition, ItemPresentation};
+use crate::map_gameplay_authoring::{
+    FOOTHOLD_SURFACE_TOLERANCE, is_foothold_floor_contact, is_inside_solid_wall,
+};
 use crate::monster::{
     MonsterBehavior, MonsterDefinition, MonsterPresentationDefinition, validate_monster_definition,
     validate_monster_presentation,
@@ -19,7 +22,7 @@ use crate::schema::{
 };
 use purgatory_common::{CONTENT_MAP_START, ContentId, ContentKind, MapId};
 use purgatory_simulation::{
-    Aabb, AbilityDefinition, PLAYER_HALF_EXTENTS, touches_or_overlaps,
+    Aabb, AbilityDefinition, PLAYER_HALF_EXTENTS, PORTAL_ACTIVATE_HALF, touches_or_overlaps,
 };
 
 /// Validated authored definitions. Runtime systems query this, not JSON.
@@ -669,6 +672,14 @@ impl ContentRegistry {
                     }
                 }
                 PlacementKind::Portal => {
+                    if p.id.starts_with("map.") || p.id.contains(map_authored) {
+                        issues.push(ValidationIssue::new(
+                            map_authored,
+                            &p.id,
+                            format!("placements[{i}].id"),
+                            "portal id must be map-local (for example portal.001), not a fully-qualified map.portal label",
+                        ));
+                    }
                     if let Some(reason) = portal_identity_error(map_authored, &p.id, p.content_id) {
                         issues.push(ValidationIssue::new(
                             map_authored,
@@ -808,10 +819,74 @@ impl ContentRegistry {
                     map_authored,
                     &placement.id,
                     format!("placements[{index}].position"),
-                    format!(
-                        "damaging monster overlaps Safe Point spawn '{point_id}'"
-                    ),
+                    format!("damaging monster overlaps Safe Point spawn '{point_id}'"),
                 ));
+            }
+        }
+        issues
+    }
+
+    /// Platform maps (map4–map8) require monster placements to be true floor contacts:
+    /// feet on a foothold surface, clear of solid walls, and clear of portal exits.
+    ///
+    /// Older maps (map1–map3) keep legacy placement tolerances and are not rewritten here.
+    fn platform_map_monster_placement_issues(&self) -> Vec<ValidationIssue> {
+        let mut issues = Vec::new();
+        for (map_authored, map) in &self.maps {
+            if !is_platform_map(map_authored) || map.foothold_paths.is_empty() {
+                continue;
+            }
+            let Some(placements) = self.placements.get(map_authored) else {
+                continue;
+            };
+            let portal_aabbs: Vec<Aabb> = placements
+                .iter()
+                .filter(|placement| placement.kind == PlacementKind::Portal)
+                .map(|placement| Aabb::new(placement.position, PORTAL_ACTIVATE_HALF))
+                .collect();
+            for (index, placement) in placements.iter().enumerate() {
+                if placement.kind != PlacementKind::Monster {
+                    continue;
+                }
+                let Some(monster) = self.monsters.get(&placement.content_authored) else {
+                    continue;
+                };
+                if !is_foothold_floor_contact(
+                    &map.foothold_paths,
+                    placement.position,
+                    FOOTHOLD_SURFACE_TOLERANCE,
+                ) {
+                    issues.push(ValidationIssue::new(
+                        map_authored,
+                        &placement.id,
+                        format!("placements[{index}].position"),
+                        "monster floor-contact point must sit on an authored FOOTNOTE surface",
+                    ));
+                }
+                let half_width = monster.collision_bounds.half_extents()[0];
+                if is_inside_solid_wall(&map.foothold_paths, placement.position, half_width) {
+                    issues.push(ValidationIssue::new(
+                        map_authored,
+                        &placement.id,
+                        format!("placements[{index}].position"),
+                        "monster floor-contact point must not sit inside a solid wall",
+                    ));
+                }
+                if !monster_deals_contact_damage(monster) {
+                    continue;
+                }
+                let monster_aabb = monster_floor_aabb(monster, placement.position);
+                if portal_aabbs
+                    .iter()
+                    .any(|portal| touches_or_overlaps(monster_aabb, *portal))
+                {
+                    issues.push(ValidationIssue::new(
+                        map_authored,
+                        &placement.id,
+                        format!("placements[{index}].position"),
+                        "damaging monster overlaps a portal exit activation zone",
+                    ));
+                }
             }
         }
         issues
@@ -971,6 +1046,7 @@ impl ContentRegistry {
             }
         }
         issues.extend(self.safe_spawn_monster_overlap_issues());
+        issues.extend(self.platform_map_monster_placement_issues());
         for dialogue in self.npc_dialogues.values() {
             for (beat_index, beat) in dialogue.beats.iter().enumerate() {
                 for (condition_index, condition) in beat.conditions.iter().enumerate() {
@@ -1058,6 +1134,13 @@ fn duplicate(id: &str, kind: &str) -> ContentError {
 
 fn monster_deals_contact_damage(monster: &MonsterDefinition) -> bool {
     matches!(monster.behavior, MonsterBehavior::ChaseContactWhenAttacked)
+}
+
+fn is_platform_map(map_authored: &str) -> bool {
+    matches!(
+        map_authored,
+        "map.map4" | "map.map5" | "map.map6" | "map.map7" | "map.map8"
+    )
 }
 
 fn monster_floor_aabb(monster: &MonsterDefinition, floor_position: [f32; 2]) -> Aabb {
@@ -1261,6 +1344,131 @@ mod tests {
         )
         .unwrap();
         reg.finish().expect("clear of Safe Point");
+    }
+
+    fn sample_platform_map4() -> MapDefinition {
+        let mut map = sample_map("map.map4");
+        map.bounds = WorldBounds {
+            min_x: 0.0,
+            max_x: 28.8,
+            min_y: 0.0,
+            max_y: 13.0,
+        };
+        map.spawn_points = vec![SpawnPoint {
+            id: "default".into(),
+            position: [12.0, 4.68],
+        }];
+        // Horizontal-only solids (Issue #169 maps-only contract).
+        map.foothold_paths = vec![
+            crate::FootholdPath {
+                id: "foothold.001".into(),
+                kind: crate::FootholdKind::Solid,
+                drop_through: false,
+                points: vec![[0.0, 5.28], [6.8, 5.28]],
+            },
+            crate::FootholdPath {
+                id: "foothold.002".into(),
+                kind: crate::FootholdKind::Solid,
+                drop_through: false,
+                points: vec![[6.8, 4.08], [25.6, 4.08]],
+            },
+            crate::FootholdPath {
+                id: "foothold.003".into(),
+                kind: crate::FootholdKind::Solid,
+                drop_through: false,
+                points: vec![[25.6, 5.28], [28.8, 5.28]],
+            },
+            crate::FootholdPath {
+                id: "foothold.004".into(),
+                kind: crate::FootholdKind::OneWay,
+                drop_through: true,
+                points: vec![[7.8, 6.48], [14.2, 6.48]],
+            },
+        ];
+        map
+    }
+
+    #[test]
+    fn platform_map_rejects_floating_monster_floor_contact() {
+        let mut reg = ContentRegistry::new();
+        reg.insert_map(sample_platform_map4()).unwrap();
+        reg.insert_monster(sample_contact_monster("monster.test.float"))
+            .unwrap();
+        reg.insert_placements(
+            "map.map4".into(),
+            vec![Placement {
+                id: "placement.mob_001".into(),
+                kind: PlacementKind::Monster,
+                content_authored: "monster.test.float".into(),
+                content_id: None,
+                // Ariel's proposed Map 4 point: above foothold.002 (y=6.48), floating.
+                position: [10.93, 6.8],
+                portal_link: None,
+            }],
+        )
+        .unwrap();
+        let err = reg.finish().expect_err("floating monster");
+        assert!(
+            err.issues
+                .iter()
+                .any(|issue| issue.reason.contains("FOOTNOTE surface"))
+        );
+    }
+
+    #[test]
+    fn platform_map_accepts_ground_contact_monster_clear_of_spawn_and_portal() {
+        let mut reg = ContentRegistry::new();
+        reg.insert_map(sample_platform_map4()).unwrap();
+        reg.insert_monster(sample_contact_monster("monster.test.ground"))
+            .unwrap();
+        reg.insert_placements(
+            "map.map4".into(),
+            vec![
+                Placement {
+                    id: "portal.001".into(),
+                    kind: PlacementKind::Portal,
+                    content_authored: String::new(),
+                    content_id: Some(purgatory_common::WORLD_OBJECT_MAP4_PORTAL_001),
+                    position: [27.2, 5.88],
+                    portal_link: None,
+                },
+                Placement {
+                    id: "placement.mob_001".into(),
+                    kind: PlacementKind::Monster,
+                    content_authored: "monster.test.ground".into(),
+                    content_id: None,
+                    // Corrected ground contact on foothold.002.
+                    position: [10.93, 6.48],
+                    portal_link: None,
+                },
+            ],
+        )
+        .unwrap();
+        reg.finish().expect("valid Map 4 ground contact");
+    }
+
+    #[test]
+    fn portal_id_rejects_fully_qualified_map_local_label() {
+        let mut reg = ContentRegistry::new();
+        reg.insert_map(sample_map("map.map4")).unwrap();
+        reg.insert_placements(
+            "map.map4".into(),
+            vec![Placement {
+                id: "map.map4.portal.001".into(),
+                kind: PlacementKind::Portal,
+                content_authored: String::new(),
+                content_id: Some(purgatory_common::WORLD_OBJECT_MAP4_PORTAL_001),
+                position: [27.2, 5.88],
+                portal_link: None,
+            }],
+        )
+        .unwrap();
+        let err = reg.finish().expect_err("qualified portal id");
+        assert!(
+            err.issues
+                .iter()
+                .any(|issue| issue.reason.contains("map-local"))
+        );
     }
 
     #[test]

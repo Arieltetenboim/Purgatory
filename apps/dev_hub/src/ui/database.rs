@@ -15,10 +15,7 @@ pub fn show(ui: &mut egui::Ui, snap: &HubSnapshot) -> Option<HubCommand> {
     );
 
     let _ = hub_card(ui, "⛁", "Connection", |ui| {
-        ui.label(format!(
-            "{} — {}",
-            snap.database_name, snap.database_status
-        ));
+        ui.label(format!("{} — {}", snap.database_name, snap.database_status));
         if !snap.database_detail.is_empty() {
             ui.add_space(4.0);
             ui.colored_label(theme::muted(), snap.database_detail.as_str());
@@ -81,9 +78,7 @@ pub fn show(ui: &mut egui::Ui, snap: &HubSnapshot) -> Option<HubCommand> {
                 if fill_button(ui, !busy && !user.trim().is_empty(), btn_ghost("Add User"))
                     .clicked()
                 {
-                    cmd = Some(HubCommand::DatabaseAddUser {
-                        user: user.clone(),
-                    });
+                    cmd = Some(HubCommand::DatabaseAddUser { user: user.clone() });
                 }
             });
         });

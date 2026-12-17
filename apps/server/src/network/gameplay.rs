@@ -5780,8 +5780,7 @@ impl GameplayOwner {
             match self.place_actor_at_safe_point(actor, dest) {
                 Some(safe_pose) => {
                     if let Some(binding) = self.bindings.get_mut(&connection_id) {
-                        binding.restore =
-                            authored_safe_point_intent(&self.registry, &map_authored);
+                        binding.restore = authored_safe_point_intent(&self.registry, &map_authored);
                     }
                     Some(safe_pose)
                 }
@@ -5872,8 +5871,7 @@ impl GameplayOwner {
             })
             .min_by(|a, b| a.0.total_cmp(&b.0))?;
         let (_, view, surface_y) = floor;
-        let (transform, state) =
-            PlayerState::standing_on_at(view.id, surface_y, spawn_position[0]);
+        let (transform, state) = PlayerState::standing_on_at(view.id, surface_y, spawn_position[0]);
         let placed = transform.position;
         let previous = {
             let (t, player) = self.world.player_parts_mut_for(actor)?;
@@ -7849,8 +7847,7 @@ mod tests {
             "channel transfer must use Safe Point, not a checkpoint carry"
         );
         assert_eq!(
-            owner.bindings[&connection].restore.checkpoint_id,
-            None,
+            owner.bindings[&connection].restore.checkpoint_id, None,
             "binding restore follows the transfer Safe Point intent"
         );
         owner

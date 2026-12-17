@@ -549,17 +549,26 @@ fn paint_nav_icon(painter: &egui::Painter, rect: egui::Rect, icon: NavIcon, colo
         }
         NavIcon::Database => {
             painter.rect_stroke(
-                egui::Rect::from_min_max(egui::pos2(l + 2.0, t + 2.0), egui::pos2(r - 2.0, b - 2.0)),
+                egui::Rect::from_min_max(
+                    egui::pos2(l + 2.0, t + 2.0),
+                    egui::pos2(r - 2.0, b - 2.0),
+                ),
                 2.0,
                 stroke,
                 egui::StrokeKind::Inside,
             );
             painter.line_segment(
-                [egui::pos2(l + 2.0, c.y - 2.0), egui::pos2(r - 2.0, c.y - 2.0)],
+                [
+                    egui::pos2(l + 2.0, c.y - 2.0),
+                    egui::pos2(r - 2.0, c.y - 2.0),
+                ],
                 stroke,
             );
             painter.line_segment(
-                [egui::pos2(l + 2.0, c.y + 2.0), egui::pos2(r - 2.0, c.y + 2.0)],
+                [
+                    egui::pos2(l + 2.0, c.y + 2.0),
+                    egui::pos2(r - 2.0, c.y + 2.0),
+                ],
                 stroke,
             );
         }

@@ -642,7 +642,11 @@ fn draw_center_toast(ctx: &Context, ui_state: &DebugUiState) {
 /// Channel change belongs on Settings → Change Channel (authoritative
 /// directory). The diagnostics strip must not invent 1..=N from
 /// `PURGATORY_CLIENT_CHANNELS`.
-fn draw_channel_buttons(ui: &mut egui::Ui, _frame: &DiagnosticsFrame, _ui_state: &mut DebugUiState) {
+fn draw_channel_buttons(
+    ui: &mut egui::Ui,
+    _frame: &DiagnosticsFrame,
+    _ui_state: &mut DebugUiState,
+) {
     ui.label("Use Settings → Change Channel");
 }
 

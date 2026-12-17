@@ -1,8 +1,8 @@
 pub mod clients;
 pub mod content;
 pub mod dashboard;
-pub mod database;
 pub mod dashboard_model;
+pub mod database;
 pub mod diagnostics;
 pub mod doctor;
 pub mod gate_pipeline;

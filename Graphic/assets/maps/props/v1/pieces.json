@@ -1,0 +1,1509 @@
+{
+ "grass_small_c": {
+  "file": "grass_small_c_63x64.png",
+  "category": "tall grass",
+  "label": "Tall grass, small",
+  "source": "grass_00",
+  "src_size": [
+   266,
+   270
+  ],
+  "size": [
+   63,
+   64
+  ],
+  "scale": 0.2222,
+  "base_anchor_x": 31,
+  "sharpened": true,
+  "grid_cells": [
+   3.15,
+   3.2
+  ],
+  "source_v2": "grass_small_b",
+  "v3_colour": {
+   "sat": 0.86,
+   "val": 0.98,
+   "pull": [
+    [
+     85,
+     160,
+     76,
+     0.35
+    ]
+   ]
+  }
+ },
+ "grass_medium_c": {
+  "file": "grass_medium_c_74x84.png",
+  "category": "tall grass",
+  "label": "Tall grass, medium",
+  "source": "grass_01",
+  "src_size": [
+   295,
+   339
+  ],
+  "size": [
+   74,
+   84
+  ],
+  "scale": 0.236,
+  "base_anchor_x": 36,
+  "sharpened": true,
+  "grid_cells": [
+   3.7,
+   4.2
+  ],
+  "source_v2": "grass_medium_b",
+  "v3_colour": {
+   "sat": 0.86,
+   "val": 0.98,
+   "pull": [
+    [
+     85,
+     160,
+     76,
+     0.35
+    ]
+   ]
+  }
+ },
+ "grass_wide_seed_c": {
+  "file": "grass_wide_seed_c_72x104.png",
+  "category": "tall grass",
+  "label": "Tall grass, wide, seed heads",
+  "source": "grass_02",
+  "src_size": [
+   230,
+   336
+  ],
+  "size": [
+   72,
+   104
+  ],
+  "scale": 0.2976,
+  "base_anchor_x": 34,
+  "sharpened": true,
+  "grid_cells": [
+   3.6,
+   5.2
+  ],
+  "source_v2": "grass_wide_seed_b",
+  "v3_colour": {
+   "sat": 0.86,
+   "val": 0.98,
+   "pull": [
+    [
+     85,
+     160,
+     76,
+     0.35
+    ]
+   ]
+  }
+ },
+ "grass_short_c": {
+  "file": "grass_short_c_74x74.png",
+  "category": "tall grass",
+  "label": "Tall grass, short",
+  "source": "grass_03",
+  "src_size": [
+   205,
+   204
+  ],
+  "size": [
+   74,
+   74
+  ],
+  "scale": 0.3431,
+  "base_anchor_x": 34,
+  "sharpened": true,
+  "grid_cells": [
+   3.7,
+   3.7
+  ],
+  "source_v2": "grass_short_b",
+  "v3_colour": {
+   "sat": 0.86,
+   "val": 0.98,
+   "pull": [
+    [
+     85,
+     160,
+     76,
+     0.35
+    ]
+   ]
+  }
+ },
+ "grass_lean_left_c": {
+  "file": "grass_lean_left_c_76x84.png",
+  "category": "tall grass",
+  "label": "Tall grass, leaning left",
+  "source": "grass_b_00",
+  "src_size": [
+   255,
+   285
+  ],
+  "size": [
+   76,
+   84
+  ],
+  "scale": 0.2807,
+  "base_anchor_x": 37,
+  "sharpened": true,
+  "grid_cells": [
+   3.8,
+   4.2
+  ],
+  "source_v2": "grass_lean_left_b",
+  "v3_colour": {
+   "sat": 0.86,
+   "val": 0.98,
+   "pull": [
+    [
+     85,
+     160,
+     76,
+     0.35
+    ]
+   ]
+  }
+ },
+ "grass_lean_right_c": {
+  "file": "grass_lean_right_c_82x94.png",
+  "category": "tall grass",
+  "label": "Tall grass, leaning right",
+  "source": "grass_b_01",
+  "src_size": [
+   306,
+   354
+  ],
+  "size": [
+   82,
+   94
+  ],
+  "scale": 0.2542,
+  "base_anchor_x": 44,
+  "sharpened": true,
+  "grid_cells": [
+   4.1,
+   4.7
+  ],
+  "source_v2": "grass_lean_right_b",
+  "v3_colour": {
+   "sat": 0.86,
+   "val": 0.98,
+   "pull": [
+    [
+     85,
+     160,
+     76,
+     0.35
+    ]
+   ]
+  }
+ },
+ "grass_fern_c": {
+  "file": "grass_fern_c_71x104.png",
+  "category": "tall grass",
+  "label": "Tall grass, fern-like, seed heads",
+  "source": "grass_b_02",
+  "src_size": [
+   241,
+   360
+  ],
+  "size": [
+   71,
+   104
+  ],
+  "scale": 0.2778,
+  "base_anchor_x": 34,
+  "sharpened": true,
+  "grid_cells": [
+   3.55,
+   5.2
+  ],
+  "source_v2": "grass_fern_b",
+  "v3_colour": {
+   "sat": 0.86,
+   "val": 0.98,
+   "pull": [
+    [
+     85,
+     160,
+     76,
+     0.35
+    ]
+   ]
+  }
+ },
+ "grass_white_flowers_c": {
+  "file": "grass_white_flowers_c_99x94.png",
+  "category": "tall grass",
+  "label": "Tall grass with white flowers",
+  "source": "grass_b_03",
+  "src_size": [
+   250,
+   238
+  ],
+  "size": [
+   99,
+   94
+  ],
+  "scale": 0.3782,
+  "base_anchor_x": 44,
+  "sharpened": true,
+  "grid_cells": [
+   4.95,
+   4.7
+  ],
+  "source_v2": "grass_white_flowers_b",
+  "v3_colour": {
+   "sat": 0.86,
+   "val": 0.98,
+   "pull": [
+    [
+     85,
+     160,
+     76,
+     0.35
+    ]
+   ]
+  }
+ },
+ "flower_daisy_c": {
+  "file": "flower_daisy_c_82x84.png",
+  "category": "flowers",
+  "label": "Flowers, white daisies",
+  "source": "flowers_00",
+  "src_size": [
+   254,
+   262
+  ],
+  "size": [
+   82,
+   84
+  ],
+  "scale": 0.3053,
+  "base_anchor_x": 41,
+  "sharpened": true,
+  "grid_cells": [
+   4.1,
+   4.2
+  ],
+  "source_v2": "flower_daisy_b",
+  "v3_colour": {
+   "sat": 0.74,
+   "val": 0.97,
+   "pull": [
+    [
+     85,
+     160,
+     76,
+     0.35
+    ],
+    [
+     0,
+     20,
+     12,
+     0.2
+    ],
+    [
+     345,
+     360,
+     350,
+     0.2
+    ]
+   ]
+  }
+ },
+ "flower_pink_c": {
+  "file": "flower_pink_c_73x84.png",
+  "category": "flowers",
+  "label": "Flowers, pink",
+  "source": "flowers_01",
+  "src_size": [
+   231,
+   267
+  ],
+  "size": [
+   73,
+   84
+  ],
+  "scale": 0.2996,
+  "base_anchor_x": 36,
+  "sharpened": true,
+  "grid_cells": [
+   3.65,
+   4.2
+  ],
+  "source_v2": "flower_pink_b",
+  "v3_colour": {
+   "sat": 0.74,
+   "val": 0.97,
+   "pull": [
+    [
+     85,
+     160,
+     76,
+     0.35
+    ],
+    [
+     0,
+     20,
+     12,
+     0.2
+    ],
+    [
+     345,
+     360,
+     350,
+     0.2
+    ]
+   ]
+  }
+ },
+ "flower_yellow_c": {
+  "file": "flower_yellow_c_75x84.png",
+  "category": "flowers",
+  "label": "Flowers, yellow",
+  "source": "flowers_02",
+  "src_size": [
+   230,
+   260
+  ],
+  "size": [
+   75,
+   84
+  ],
+  "scale": 0.3077,
+  "base_anchor_x": 37,
+  "sharpened": true,
+  "grid_cells": [
+   3.75,
+   4.2
+  ],
+  "source_v2": "flower_yellow_b",
+  "v3_colour": {
+   "sat": 0.74,
+   "val": 0.97,
+   "pull": [
+    [
+     85,
+     160,
+     76,
+     0.35
+    ],
+    [
+     0,
+     20,
+     12,
+     0.2
+    ],
+    [
+     345,
+     360,
+     350,
+     0.2
+    ]
+   ]
+  }
+ },
+ "flower_orange_c": {
+  "file": "flower_orange_c_70x84.png",
+  "category": "flowers",
+  "label": "Flowers, orange",
+  "source": "flowers_03",
+  "src_size": [
+   215,
+   262
+  ],
+  "size": [
+   70,
+   84
+  ],
+  "scale": 0.3053,
+  "base_anchor_x": 34,
+  "sharpened": true,
+  "grid_cells": [
+   3.5,
+   4.2
+  ],
+  "source_v2": "flower_orange_b",
+  "v3_colour": {
+   "sat": 0.74,
+   "val": 0.97,
+   "pull": [
+    [
+     85,
+     160,
+     76,
+     0.35
+    ],
+    [
+     0,
+     20,
+     12,
+     0.2
+    ],
+    [
+     345,
+     360,
+     350,
+     0.2
+    ]
+   ]
+  }
+ },
+ "flower_red_c": {
+  "file": "flower_red_c_74x84.png",
+  "category": "flowers",
+  "label": "Flowers, red poppies",
+  "source": "flowers_04",
+  "src_size": [
+   231,
+   263
+  ],
+  "size": [
+   74,
+   84
+  ],
+  "scale": 0.3042,
+  "base_anchor_x": 36,
+  "sharpened": true,
+  "grid_cells": [
+   3.7,
+   4.2
+  ],
+  "source_v2": "flower_red_b",
+  "v3_colour": {
+   "sat": 0.74,
+   "val": 0.97,
+   "pull": [
+    [
+     85,
+     160,
+     76,
+     0.35
+    ],
+    [
+     0,
+     20,
+     12,
+     0.2
+    ],
+    [
+     345,
+     360,
+     350,
+     0.2
+    ]
+   ]
+  }
+ },
+ "flower_coral_spikes_c": {
+  "file": "flower_coral_spikes_c_69x114.png",
+  "category": "flowers",
+  "label": "Flowers, coral spikes",
+  "source": "flowers_b_00",
+  "src_size": [
+   254,
+   432
+  ],
+  "size": [
+   69,
+   114
+  ],
+  "scale": 0.2546,
+  "base_anchor_x": 31,
+  "sharpened": true,
+  "grid_cells": [
+   3.45,
+   5.7
+  ],
+  "source_v2": "flower_coral_spikes_b",
+  "v3_colour": {
+   "sat": 0.74,
+   "val": 0.97,
+   "pull": [
+    [
+     85,
+     160,
+     76,
+     0.35
+    ],
+    [
+     0,
+     20,
+     12,
+     0.2
+    ],
+    [
+     345,
+     360,
+     350,
+     0.2
+    ]
+   ]
+  }
+ },
+ "flower_mixed_c": {
+  "file": "flower_mixed_c_68x94.png",
+  "category": "flowers",
+  "label": "Flowers, mixed wildflowers",
+  "source": "flowers_b_01",
+  "src_size": [
+   269,
+   381
+  ],
+  "size": [
+   68,
+   94
+  ],
+  "scale": 0.2362,
+  "base_anchor_x": 34,
+  "sharpened": true,
+  "grid_cells": [
+   3.4,
+   4.7
+  ],
+  "source_v2": "flower_mixed_b",
+  "v3_colour": {
+   "sat": 0.74,
+   "val": 0.97,
+   "pull": [
+    [
+     85,
+     160,
+     76,
+     0.35
+    ],
+    [
+     0,
+     20,
+     12,
+     0.2
+    ],
+    [
+     345,
+     360,
+     350,
+     0.2
+    ]
+   ]
+  }
+ },
+ "flower_marigold_c": {
+  "file": "flower_marigold_c_69x94.png",
+  "category": "flowers",
+  "label": "Flowers, orange marigolds",
+  "source": "flowers_b_02",
+  "src_size": [
+   264,
+   364
+  ],
+  "size": [
+   69,
+   94
+  ],
+  "scale": 0.2473,
+  "base_anchor_x": 33,
+  "sharpened": true,
+  "grid_cells": [
+   3.45,
+   4.7
+  ],
+  "source_v2": "flower_marigold_b",
+  "v3_colour": {
+   "sat": 0.74,
+   "val": 0.97,
+   "pull": [
+    [
+     85,
+     160,
+     76,
+     0.35
+    ],
+    [
+     0,
+     20,
+     12,
+     0.2
+    ],
+    [
+     345,
+     360,
+     350,
+     0.2
+    ]
+   ]
+  }
+ },
+ "flower_white_bells_c": {
+  "file": "flower_white_bells_c_72x114.png",
+  "category": "flowers",
+  "label": "Flowers, white bells",
+  "source": "flowers_b_03",
+  "src_size": [
+   262,
+   425
+  ],
+  "size": [
+   72,
+   114
+  ],
+  "scale": 0.2588,
+  "base_anchor_x": 37,
+  "sharpened": true,
+  "grid_cells": [
+   3.6,
+   5.7
+  ],
+  "source_v2": "flower_white_bells_b",
+  "v3_colour": {
+   "sat": 0.74,
+   "val": 0.97,
+   "pull": [
+    [
+     85,
+     160,
+     76,
+     0.35
+    ],
+    [
+     0,
+     20,
+     12,
+     0.2
+    ],
+    [
+     345,
+     360,
+     350,
+     0.2
+    ]
+   ]
+  }
+ },
+ "bush_dome_green_c": {
+  "file": "bush_dome_green_c_138x114.png",
+  "category": "bushes",
+  "label": "Bush, dome, green",
+  "source": "bushes_c_00",
+  "src_size": [
+   292,
+   240
+  ],
+  "size": [
+   138,
+   114
+  ],
+  "scale": 0.4583,
+  "base_anchor_x": 68,
+  "sharpened": false,
+  "grid_cells": [
+   6.9,
+   5.7
+  ],
+  "source_v2": "bush_dome_green_b",
+  "v3_colour": {
+   "sat": 0.84,
+   "val": 0.97,
+   "pull": [
+    [
+     85,
+     160,
+     76,
+     0.35
+    ]
+   ]
+  }
+ },
+ "bush_dome_white_c": {
+  "file": "bush_dome_white_c_137x114.png",
+  "category": "bushes",
+  "label": "Bush, dome, white flowers",
+  "source": "bushes_c_01",
+  "src_size": [
+   287,
+   238
+  ],
+  "size": [
+   137,
+   114
+  ],
+  "scale": 0.4622,
+  "base_anchor_x": 69,
+  "sharpened": false,
+  "grid_cells": [
+   6.85,
+   5.7
+  ],
+  "source_v2": "bush_dome_white_b",
+  "v3_colour": {
+   "sat": 0.84,
+   "val": 0.97,
+   "pull": [
+    [
+     85,
+     160,
+     76,
+     0.35
+    ]
+   ]
+  }
+ },
+ "bush_dome_pink_c": {
+  "file": "bush_dome_pink_c_137x114.png",
+  "category": "bushes",
+  "label": "Bush, dome, pink blossoms",
+  "source": "bushes_c_02",
+  "src_size": [
+   288,
+   239
+  ],
+  "size": [
+   137,
+   114
+  ],
+  "scale": 0.4603,
+  "base_anchor_x": 68,
+  "sharpened": false,
+  "grid_cells": [
+   6.85,
+   5.7
+  ],
+  "source_v2": "bush_dome_pink_b",
+  "v3_colour": {
+   "sat": 0.8,
+   "val": 0.97,
+   "pull": [
+    [
+     85,
+     160,
+     76,
+     0.35
+    ]
+   ]
+  }
+ },
+ "bush_dome_red_c": {
+  "file": "bush_dome_red_c_138x114.png",
+  "category": "bushes",
+  "label": "Bush, dome, red berries",
+  "source": "bushes_c_03",
+  "src_size": [
+   294,
+   241
+  ],
+  "size": [
+   138,
+   114
+  ],
+  "scale": 0.4564,
+  "base_anchor_x": 68,
+  "sharpened": false,
+  "grid_cells": [
+   6.9,
+   5.7
+  ],
+  "source_v2": "bush_dome_red_b",
+  "v3_colour": {
+   "sat": 0.8,
+   "val": 0.97,
+   "pull": [
+    [
+     85,
+     160,
+     76,
+     0.35
+    ]
+   ]
+  }
+ },
+ "bush_double_c": {
+  "file": "bush_double_c_156x134.png",
+  "category": "bushes",
+  "label": "Bush, double clump",
+  "source": "bushes_b_00",
+  "src_size": [
+   409,
+   350
+  ],
+  "size": [
+   156,
+   134
+  ],
+  "scale": 0.3714,
+  "base_anchor_x": 84,
+  "sharpened": false,
+  "grid_cells": [
+   7.8,
+   6.7
+  ],
+  "source_v2": "bush_double_b",
+  "v3_colour": {
+   "sat": 0.84,
+   "val": 0.97,
+   "pull": [
+    [
+     85,
+     160,
+     76,
+     0.35
+    ]
+   ]
+  }
+ },
+ "bush_sprawling_c": {
+  "file": "bush_sprawling_c_158x114.png",
+  "category": "bushes",
+  "label": "Bush, wide sprawling, pink",
+  "source": "bushes_b_02",
+  "src_size": [
+   432,
+   308
+  ],
+  "size": [
+   158,
+   114
+  ],
+  "scale": 0.3571,
+  "base_anchor_x": 78,
+  "sharpened": false,
+  "grid_cells": [
+   7.9,
+   5.7
+  ],
+  "source_v2": "bush_sprawling_b",
+  "v3_colour": {
+   "sat": 0.84,
+   "val": 0.97,
+   "pull": [
+    [
+     85,
+     160,
+     76,
+     0.35
+    ]
+   ]
+  }
+ },
+ "bush_small_tree_c": {
+  "file": "bush_small_tree_c_153x154.png",
+  "category": "bushes",
+  "label": "Small bushy tree (shrub-tree)",
+  "source": "bushes_b_01",
+  "src_size": [
+   383,
+   386
+  ],
+  "size": [
+   153,
+   154
+  ],
+  "scale": 0.3886,
+  "base_anchor_x": 77,
+  "sharpened": false,
+  "grid_cells": [
+   7.65,
+   7.7
+  ],
+  "source_v2": "bush_small_tree_b",
+  "v3_colour": {
+   "sat": 0.84,
+   "val": 0.97,
+   "pull": [
+    [
+     85,
+     160,
+     76,
+     0.35
+    ]
+   ]
+  }
+ },
+ "tree_medium_round_c": {
+  "file": "tree_medium_round_c_252x264.png",
+  "category": "medium trees",
+  "label": "Tree, medium, round",
+  "source": "medium_trees_00",
+  "src_size": [
+   418,
+   439
+  ],
+  "size": [
+   252,
+   264
+  ],
+  "scale": 0.5923,
+  "base_anchor_x": 127,
+  "sharpened": false,
+  "grid_cells": [
+   12.6,
+   13.2
+  ],
+  "source_v2": "tree_medium_round_b",
+  "v3_colour": {
+   "sat": 0.84,
+   "val": 0.97,
+   "pull": [
+    [
+     85,
+     160,
+     76,
+     0.35
+    ]
+   ]
+  }
+ },
+ "tree_medium_tiered_c": {
+  "file": "tree_medium_tiered_c_236x284.png",
+  "category": "medium trees",
+  "label": "Tree, medium, tiered",
+  "source": "medium_trees_01",
+  "src_size": [
+   367,
+   443
+  ],
+  "size": [
+   236,
+   284
+  ],
+  "scale": 0.6321,
+  "base_anchor_x": 122,
+  "sharpened": false,
+  "grid_cells": [
+   11.8,
+   14.2
+  ],
+  "source_v2": "tree_medium_tiered_b",
+  "v3_colour": {
+   "sat": 0.84,
+   "val": 0.97,
+   "pull": [
+    [
+     85,
+     160,
+     76,
+     0.35
+    ]
+   ]
+  }
+ },
+ "tree_medium_lobed_c": {
+  "file": "tree_medium_lobed_c_240x254.png",
+  "category": "medium trees",
+  "label": "Tree, medium, lobed",
+  "source": "medium_trees_02",
+  "src_size": [
+   414,
+   438
+  ],
+  "size": [
+   240,
+   254
+  ],
+  "scale": 0.5708,
+  "base_anchor_x": 120,
+  "sharpened": false,
+  "grid_cells": [
+   12.0,
+   12.7
+  ],
+  "source_v2": "tree_medium_lobed_b",
+  "v3_colour": {
+   "sat": 0.84,
+   "val": 0.97,
+   "pull": [
+    [
+     85,
+     160,
+     76,
+     0.35
+    ]
+   ]
+  }
+ },
+ "tree_medium_pink_c": {
+  "file": "tree_medium_pink_c_249x264.png",
+  "category": "medium trees",
+  "label": "Tree, medium, pink blossom",
+  "source": "medium_trees_b_s0",
+  "src_size": [
+   417,
+   442
+  ],
+  "size": [
+   249,
+   264
+  ],
+  "scale": 0.5882,
+  "base_anchor_x": 125,
+  "sharpened": false,
+  "grid_cells": [
+   12.45,
+   13.2
+  ],
+  "source_v2": "tree_medium_pink_b",
+  "v3_colour": {
+   "sat": 0.66,
+   "val": 0.95,
+   "pull": [
+    [
+     320,
+     360,
+     338,
+     0.25
+    ]
+   ]
+  }
+ },
+ "tree_medium_autumn_c": {
+  "file": "tree_medium_autumn_c_244x264.png",
+  "category": "medium trees",
+  "label": "Tree, medium, golden autumn",
+  "source": "medium_trees_b_s1",
+  "src_size": [
+   408,
+   442
+  ],
+  "size": [
+   244,
+   264
+  ],
+  "scale": 0.5882,
+  "base_anchor_x": 122,
+  "sharpened": false,
+  "grid_cells": [
+   12.2,
+   13.2
+  ],
+  "source_v2": "tree_medium_autumn_b",
+  "v3_colour": {
+   "sat": 0.7,
+   "val": 0.95,
+   "pull": [
+    [
+     20,
+     50,
+     34,
+     0.3
+    ]
+   ]
+  }
+ },
+ "tree_medium_hollow_c": {
+  "file": "tree_medium_hollow_c_261x274.png",
+  "category": "medium trees",
+  "label": "Tree, medium, hollow trunk",
+  "source": "medium_trees_b_s2",
+  "src_size": [
+   421,
+   442
+  ],
+  "size": [
+   261,
+   274
+  ],
+  "scale": 0.6109,
+  "base_anchor_x": 128,
+  "sharpened": false,
+  "grid_cells": [
+   13.05,
+   13.7
+  ],
+  "source_v2": "tree_medium_hollow_b",
+  "v3_colour": {
+   "sat": 0.84,
+   "val": 0.97,
+   "pull": [
+    [
+     85,
+     160,
+     76,
+     0.35
+    ]
+   ]
+  }
+ },
+ "tree_large_ancient_c": {
+  "file": "tree_large_ancient_c_386x444.png",
+  "category": "large trees",
+  "label": "Tree, large, ancient",
+  "source": "large_tree_a_00",
+  "src_size": [
+   852,
+   982
+  ],
+  "size": [
+   386,
+   444
+  ],
+  "scale": 0.4481,
+  "base_anchor_x": 193,
+  "sharpened": false,
+  "grid_cells": [
+   19.3,
+   22.2
+  ],
+  "source_v2": "tree_large_ancient_b",
+  "v3_colour": {
+   "sat": 0.84,
+   "val": 0.97,
+   "pull": [
+    [
+     85,
+     160,
+     76,
+     0.35
+    ]
+   ]
+  }
+ },
+ "tree_large_oak_c": {
+  "file": "tree_large_oak_c_348x404.png",
+  "category": "large trees",
+  "label": "Tree, large, oak",
+  "source": "large_tree_b_00",
+  "src_size": [
+   864,
+   1005
+  ],
+  "size": [
+   348,
+   404
+  ],
+  "scale": 0.398,
+  "base_anchor_x": 174,
+  "sharpened": false,
+  "grid_cells": [
+   17.4,
+   20.2
+  ],
+  "source_v2": "tree_large_oak_b",
+  "v3_colour": {
+   "sat": 0.84,
+   "val": 0.97,
+   "pull": [
+    [
+     85,
+     160,
+     76,
+     0.35
+    ]
+   ]
+  }
+ },
+ "tree_large_broad_c": {
+  "file": "tree_large_broad_c_442x484.png",
+  "category": "large trees",
+  "label": "Tree, large, broad",
+  "source": "large_tree_c_00",
+  "src_size": [
+   864,
+   946
+  ],
+  "size": [
+   442,
+   484
+  ],
+  "scale": 0.5074,
+  "base_anchor_x": 221,
+  "sharpened": false,
+  "grid_cells": [
+   22.1,
+   24.2
+  ],
+  "source_v2": "tree_large_broad_b",
+  "v3_colour": {
+   "sat": 0.84,
+   "val": 0.97,
+   "pull": [
+    [
+     85,
+     160,
+     76,
+     0.35
+    ]
+   ]
+  }
+ },
+ "tree_large_pink_c": {
+  "file": "tree_large_pink_c_369x424.png",
+  "category": "large trees",
+  "label": "Tree, large, pink blossom",
+  "source": "large_tree_pink_blue_00",
+  "src_size": [
+   859,
+   989
+  ],
+  "size": [
+   369,
+   424
+  ],
+  "scale": 0.4247,
+  "base_anchor_x": 184,
+  "sharpened": false,
+  "grid_cells": [
+   18.45,
+   21.2
+  ],
+  "source_v2": "tree_large_pink_b",
+  "v3_colour": {
+   "sat": 0.66,
+   "val": 0.95,
+   "pull": [
+    [
+     320,
+     360,
+     338,
+     0.25
+    ]
+   ]
+  }
+ },
+ "stone_small_c": {
+  "file": "stone_small_c_52x44.png",
+  "category": "stones",
+  "label": "Stone, small",
+  "source": "stones_wood_00",
+  "src_size": [
+   96,
+   80
+  ],
+  "size": [
+   52,
+   44
+  ],
+  "scale": 0.5,
+  "base_anchor_x": 25,
+  "sharpened": false,
+  "grid_cells": [
+   2.6,
+   2.2
+  ],
+  "source_v2": "stone_small_b",
+  "v3_colour": {
+   "sat": 0.9,
+   "val": 0.98,
+   "pull": []
+  }
+ },
+ "stones_group_c": {
+  "file": "stones_group_c_56x44.png",
+  "category": "stones",
+  "label": "Stones, small group",
+  "source": "stones_wood_01",
+  "src_size": [
+   152,
+   118
+  ],
+  "size": [
+   56,
+   44
+  ],
+  "scale": 0.339,
+  "base_anchor_x": 28,
+  "sharpened": false,
+  "grid_cells": [
+   2.8,
+   2.2
+  ],
+  "source_v2": "stones_group_b",
+  "v3_colour": {
+   "sat": 0.9,
+   "val": 0.98,
+   "pull": []
+  }
+ },
+ "stone_medium_mossy_c": {
+  "file": "stone_medium_mossy_c_75x64.png",
+  "category": "stones",
+  "label": "Stone, medium mossy",
+  "source": "stones_wood_02",
+  "src_size": [
+   187,
+   159
+  ],
+  "size": [
+   75,
+   64
+  ],
+  "scale": 0.3774,
+  "base_anchor_x": 37,
+  "sharpened": false,
+  "grid_cells": [
+   3.75,
+   3.2
+  ],
+  "source_v2": "stone_medium_mossy_b",
+  "v3_colour": {
+   "sat": 0.9,
+   "val": 0.98,
+   "pull": []
+  }
+ },
+ "stone_large_mossy_c": {
+  "file": "stone_large_mossy_c_99x84.png",
+  "category": "stones",
+  "label": "Stone, large mossy",
+  "source": "stones_wood_03",
+  "src_size": [
+   232,
+   196
+  ],
+  "size": [
+   99,
+   84
+  ],
+  "scale": 0.4082,
+  "base_anchor_x": 50,
+  "sharpened": false,
+  "grid_cells": [
+   4.95,
+   4.2
+  ],
+  "source_v2": "stone_large_mossy_b",
+  "v3_colour": {
+   "sat": 0.9,
+   "val": 0.98,
+   "pull": []
+  }
+ },
+ "stone_flat_c": {
+  "file": "stone_flat_c_87x64.png",
+  "category": "stones",
+  "label": "Stone, flat-topped",
+  "source": "stones_wood_04",
+  "src_size": [
+   201,
+   145
+  ],
+  "size": [
+   87,
+   64
+  ],
+  "scale": 0.4138,
+  "base_anchor_x": 44,
+  "sharpened": false,
+  "grid_cells": [
+   4.35,
+   3.2
+  ],
+  "source_v2": "stone_flat_b",
+  "v3_colour": {
+   "sat": 0.9,
+   "val": 0.98,
+   "pull": []
+  }
+ },
+ "log_fallen_c": {
+  "file": "log_fallen_c_113x64.png",
+  "category": "wood",
+  "label": "Log, fallen",
+  "source": "stones_wood_05",
+  "src_size": [
+   268,
+   147
+  ],
+  "size": [
+   113,
+   64
+  ],
+  "scale": 0.4082,
+  "base_anchor_x": 24,
+  "sharpened": false,
+  "grid_cells": [
+   5.65,
+   3.2
+  ],
+  "source_v2": "log_fallen_b",
+  "v3_colour": {
+   "sat": 0.86,
+   "val": 0.97,
+   "pull": []
+  }
+ },
+ "log_branch_c": {
+  "file": "log_branch_c_102x64.png",
+  "category": "wood",
+  "label": "Log, branch stub",
+  "source": "stones_wood_06",
+  "src_size": [
+   277,
+   169
+  ],
+  "size": [
+   102,
+   64
+  ],
+  "scale": 0.355,
+  "base_anchor_x": 24,
+  "sharpened": false,
+  "grid_cells": [
+   5.1,
+   3.2
+  ],
+  "source_v2": "log_branch_b",
+  "v3_colour": {
+   "sat": 0.86,
+   "val": 0.97,
+   "pull": []
+  }
+ },
+ "log_mossy_c": {
+  "file": "log_mossy_c_118x64.png",
+  "category": "wood",
+  "label": "Log, mossy",
+  "source": "stones_wood_07",
+  "src_size": [
+   284,
+   149
+  ],
+  "size": [
+   118,
+   64
+  ],
+  "scale": 0.4027,
+  "base_anchor_x": 32,
+  "sharpened": false,
+  "grid_cells": [
+   5.9,
+   3.2
+  ],
+  "source_v2": "log_mossy_b",
+  "v3_colour": {
+   "sat": 0.86,
+   "val": 0.97,
+   "pull": []
+  }
+ },
+ "stump_c": {
+  "file": "stump_c_118x84.png",
+  "category": "wood",
+  "label": "Stump",
+  "source": "stones_wood_08",
+  "src_size": [
+   269,
+   188
+  ],
+  "size": [
+   118,
+   84
+  ],
+  "scale": 0.4255,
+  "base_anchor_x": 62,
+  "sharpened": false,
+  "grid_cells": [
+   5.9,
+   4.2
+  ],
+  "source_v2": "stump_b",
+  "v3_colour": {
+   "sat": 0.86,
+   "val": 0.97,
+   "pull": []
+  }
+ }
+}

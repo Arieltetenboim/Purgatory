@@ -15,7 +15,14 @@
         [
           6.8,
           2.88
-        ],
+        ]
+      ]
+    },
+    {
+      "id": "foothold.002",
+      "kind": "solid",
+      "drop_through": false,
+      "points": [
         [
           6.8,
           1.68
@@ -27,82 +34,7 @@
       ]
     },
     {
-      "id": "foothold.002",
-      "kind": "one_way",
-      "drop_through": true,
-      "points": [
-        [
-          7.8,
-          4.08
-        ],
-        [
-          10.6,
-          4.08
-        ]
-      ]
-    },
-    {
       "id": "foothold.003",
-      "kind": "one_way",
-      "drop_through": true,
-      "points": [
-        [
-          11.6,
-          5.28
-        ],
-        [
-          14.4,
-          5.28
-        ]
-      ]
-    },
-    {
-      "id": "foothold.004",
-      "kind": "one_way",
-      "drop_through": true,
-      "points": [
-        [
-          15.2,
-          6.48
-        ],
-        [
-          21.6,
-          6.48
-        ]
-      ]
-    },
-    {
-      "id": "foothold.005",
-      "kind": "one_way",
-      "drop_through": true,
-      "points": [
-        [
-          11.6,
-          7.68
-        ],
-        [
-          14.4,
-          7.68
-        ]
-      ]
-    },
-    {
-      "id": "foothold.006",
-      "kind": "one_way",
-      "drop_through": true,
-      "points": [
-        [
-          7.8,
-          8.88
-        ],
-        [
-          10.6,
-          8.88
-        ]
-      ]
-    },
-    {
-      "id": "foothold.007",
       "kind": "one_way",
       "drop_through": true,
       "points": [
@@ -113,6 +45,66 @@
         [
           6.8,
           10.08
+        ]
+      ]
+    },
+    {
+      "id": "foothold.004",
+      "kind": "one_way",
+      "drop_through": true,
+      "points": [
+        [
+          0.4,
+          8.88
+        ],
+        [
+          6.8,
+          8.88
+        ]
+      ]
+    },
+    {
+      "id": "foothold.005",
+      "kind": "one_way",
+      "drop_through": true,
+      "points": [
+        [
+          7.8,
+          8.88
+        ],
+        [
+          10.6,
+          8.88
+        ]
+      ]
+    },
+    {
+      "id": "foothold.006",
+      "kind": "one_way",
+      "drop_through": true,
+      "points": [
+        [
+          0.4,
+          7.68
+        ],
+        [
+          6.8,
+          7.68
+        ]
+      ]
+    },
+    {
+      "id": "foothold.007",
+      "kind": "one_way",
+      "drop_through": true,
+      "points": [
+        [
+          7.8,
+          7.68
+        ],
+        [
+          14.4,
+          7.68
         ]
       ]
     },
@@ -128,6 +120,171 @@
         [
           29.0,
           7.68
+        ]
+      ]
+    },
+    {
+      "id": "foothold.009",
+      "kind": "one_way",
+      "drop_through": true,
+      "points": [
+        [
+          0.4,
+          6.48
+        ],
+        [
+          6.8,
+          6.48
+        ]
+      ]
+    },
+    {
+      "id": "foothold.010",
+      "kind": "one_way",
+      "drop_through": true,
+      "points": [
+        [
+          7.8,
+          6.48
+        ],
+        [
+          21.6,
+          6.48
+        ]
+      ]
+    },
+    {
+      "id": "foothold.011",
+      "kind": "one_way",
+      "drop_through": true,
+      "points": [
+        [
+          22.6,
+          6.48
+        ],
+        [
+          29.0,
+          6.48
+        ]
+      ]
+    },
+    {
+      "id": "foothold.012",
+      "kind": "one_way",
+      "drop_through": true,
+      "points": [
+        [
+          0.4,
+          5.28
+        ],
+        [
+          6.8,
+          5.28
+        ]
+      ]
+    },
+    {
+      "id": "foothold.013",
+      "kind": "one_way",
+      "drop_through": true,
+      "points": [
+        [
+          7.8,
+          5.28
+        ],
+        [
+          21.6,
+          5.28
+        ]
+      ]
+    },
+    {
+      "id": "foothold.014",
+      "kind": "one_way",
+      "drop_through": true,
+      "points": [
+        [
+          22.6,
+          5.28
+        ],
+        [
+          29.0,
+          5.28
+        ]
+      ]
+    },
+    {
+      "id": "foothold.015",
+      "kind": "one_way",
+      "drop_through": true,
+      "points": [
+        [
+          0.4,
+          4.08
+        ],
+        [
+          6.8,
+          4.08
+        ]
+      ]
+    },
+    {
+      "id": "foothold.016",
+      "kind": "one_way",
+      "drop_through": true,
+      "points": [
+        [
+          7.8,
+          4.08
+        ],
+        [
+          21.6,
+          4.08
+        ]
+      ]
+    },
+    {
+      "id": "foothold.017",
+      "kind": "one_way",
+      "drop_through": true,
+      "points": [
+        [
+          22.6,
+          4.08
+        ],
+        [
+          29.0,
+          4.08
+        ]
+      ]
+    },
+    {
+      "id": "foothold.018",
+      "kind": "one_way",
+      "drop_through": true,
+      "points": [
+        [
+          7.8,
+          2.88
+        ],
+        [
+          21.6,
+          2.88
+        ]
+      ]
+    },
+    {
+      "id": "foothold.019",
+      "kind": "one_way",
+      "drop_through": true,
+      "points": [
+        [
+          22.6,
+          2.88
+        ],
+        [
+          29.0,
+          2.88
         ]
       ]
     }

@@ -2030,6 +2030,116 @@ mod tests {
         f.write_all(body.as_bytes()).unwrap();
     }
 
+    /// Rules 1–4 for maps that connect into the platform chain (map1↔map4–map8, map2↔map1).
+    fn assert_platform_portal_invariants(registry: &ContentRegistry) {
+        let maps = [
+            "map.map1", "map.map2", "map.map4", "map.map5", "map.map6", "map.map7", "map.map8",
+        ];
+        for map_authored in maps {
+            let map = registry
+                .map(map_authored)
+                .unwrap_or_else(|| panic!("{map_authored}"));
+            let placements = registry.placements(map_authored);
+            for placement in placements {
+                if placement.kind != PlacementKind::Portal {
+                    continue;
+                }
+                // Rule 1–2: map-local portal id + numeric ContentId for {map}.{portal}.
+                assert!(
+                    !placement.id.starts_with("map."),
+                    "{map_authored}/{} must use a map-local portal id",
+                    placement.id
+                );
+                assert_eq!(
+                    placement.content_id,
+                    Some(
+                        crate::catalog_portal_content_id(map_authored, &placement.id)
+                            .unwrap_or_else(|| {
+                                panic!("{map_authored}/{} missing catalog ContentId", placement.id)
+                            })
+                    ),
+                    "{map_authored}/{} ContentId must match catalog label {{map}}.{{portal}}",
+                    placement.id
+                );
+                if map.is_gameplay_ready() && map_authored != "map.map1" {
+                    let surface_y =
+                        placement.position[1] - purgatory_simulation::PLAYER_HALF_EXTENTS[1];
+                    assert!(
+                        crate::is_foothold_floor_contact(
+                            &map.foothold_paths,
+                            [placement.position[0], surface_y],
+                            crate::FOOTHOLD_SURFACE_TOLERANCE,
+                        ),
+                        "{map_authored}/{} must stand on a FOOTNOTE surface (center {:?})",
+                        placement.id,
+                        placement.position
+                    );
+                }
+                let Some(link) = &placement.portal_link else {
+                    continue;
+                };
+                let dest = registry
+                    .placements(&link.map_authored)
+                    .iter()
+                    .find(|candidate| {
+                        candidate.kind == PlacementKind::Portal && candidate.id == link.portal_id
+                    })
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{map_authored}/{} links to missing {}/{}",
+                            placement.id, link.map_authored, link.portal_id
+                        )
+                    });
+                // Rule 3: return only works when the destination also links back.
+                // Every currently authored platform-chain portal is an intended return path.
+                let back = dest.portal_link.as_ref().unwrap_or_else(|| {
+                    panic!(
+                        "{}/{} has no return link for {}/{}",
+                        link.map_authored, link.portal_id, map_authored, placement.id
+                    )
+                });
+                assert_eq!(
+                    (back.map_authored.as_str(), back.portal_id.as_str()),
+                    (map_authored, placement.id.as_str()),
+                    "{map_authored}/{} ↔ {}/{} must be reciprocal",
+                    placement.id,
+                    link.map_authored,
+                    link.portal_id
+                );
+                // Rule 4 (content side): transition resolves to the destination portal placement
+                // identity, not a spawn-point id. Runtime arrival uses that portal's pose.
+                let transition = registry
+                    .portal_transition_by_id(placement.content_id.expect("portal content_id"))
+                    .unwrap_or_else(|| {
+                        panic!("{map_authored}/{} missing transition", placement.id)
+                    });
+                assert_eq!(transition.map_authored, link.map_authored);
+                assert_eq!(transition.portal_authored, link.portal_id);
+                assert_eq!(dest.id, link.portal_id);
+            }
+            // Rule 5 for any committed platform-map monsters (none yet on map4–map8).
+            if matches!(
+                map_authored,
+                "map.map4" | "map.map5" | "map.map6" | "map.map7" | "map.map8"
+            ) {
+                for placement in placements
+                    .iter()
+                    .filter(|p| p.kind == PlacementKind::Monster)
+                {
+                    assert!(
+                        crate::is_foothold_floor_contact(
+                            &map.foothold_paths,
+                            placement.position,
+                            crate::FOOTHOLD_SURFACE_TOLERANCE,
+                        ),
+                        "{map_authored}/{} must be a FOOTNOTE ground-contact point",
+                        placement.id
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn gameplay_authored_spawn_overrides_bootstrap_map_spawn() {
         let root = default_content_root();
@@ -2924,6 +3034,7 @@ mod tests {
                 .map(|link| (link.map_authored, link.portal_authored)),
             Some(("map.map7".into(), "portal.002".into()))
         );
+        assert_platform_portal_invariants(&registry);
         assert!(registry.entity("entity.portal.to_footnote").is_none());
         assert!(registry.entity("entity.portal.to_second").is_none());
 

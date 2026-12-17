@@ -12,10 +12,10 @@ pub mod load;
 pub mod log_buffer;
 pub mod log_tail;
 pub mod metrics_series;
-pub mod server_log;
 pub mod paths;
 pub mod phase78;
 pub mod process;
+pub mod server_log;
 pub mod session;
 pub mod settings;
 pub mod validation;
@@ -41,11 +41,11 @@ pub use process::{
     CheckStatus, ListenerDiag, ProcessLifetime, ProcessOrigin, ServerLaunchOptions, ServerState,
 };
 pub use purgatory_common::{CapacityLiveSnapshot, SaturationClass, TickOwnerId};
+pub use server_log::ServerLogSource;
 pub use session::{HubClientView, HubSession, HubSnapshot, LiveHubSession};
 pub use settings::{BuildProfile, LogLevel};
 pub use validation::{
     RunSummaryBrief, StatusReasonView, ValidationDuration, ValidationLastResult,
     ValidationLiveStatus, ValidationPreset, ValidationSpec, ValidationState, read_capacity_live,
 };
-pub use server_log::ServerLogSource;
 pub use world::{WorldLaunchConfig, WorldServiceKey, WorldServiceView, WorldTopology};
