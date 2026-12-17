@@ -23,6 +23,11 @@ pub const NPC_WELCOME_WORKSHOP_CRAFTSPERSON: ContentId = ContentId::from_raw(20_
 
 pub const MAP1: ContentId = ContentId::from_raw(50_001);
 pub const MAP2: ContentId = ContentId::from_raw(50_002);
+pub const MAP4: ContentId = ContentId::from_raw(50_004);
+pub const MAP5: ContentId = ContentId::from_raw(50_005);
+pub const MAP6: ContentId = ContentId::from_raw(50_006);
+pub const MAP7: ContentId = ContentId::from_raw(50_007);
+pub const MAP8: ContentId = ContentId::from_raw(50_008);
 
 pub const ITEM_CLOTH_CAP: ContentId = ContentId::from_raw(30_001);
 pub const ITEM_CLOTH_PANTS: ContentId = ContentId::from_raw(30_002);
@@ -46,6 +51,14 @@ pub const WORLD_OBJECT_MAP_B_SWITCH: ContentId = ContentId::from_raw(60_002);
 pub const WORLD_OBJECT_SWITCH: ContentId = ContentId::from_raw(60_003);
 pub const WORLD_OBJECT_MAP1_PORTAL_001: ContentId = ContentId::from_raw(60_004);
 pub const WORLD_OBJECT_MAP2_PORTAL_001: ContentId = ContentId::from_raw(60_005);
+pub const WORLD_OBJECT_MAP4_PORTAL_001: ContentId = ContentId::from_raw(60_006);
+pub const WORLD_OBJECT_MAP5_PORTAL_001: ContentId = ContentId::from_raw(60_007);
+pub const WORLD_OBJECT_MAP5_PORTAL_002: ContentId = ContentId::from_raw(60_008);
+pub const WORLD_OBJECT_MAP5_PORTAL_003: ContentId = ContentId::from_raw(60_009);
+pub const WORLD_OBJECT_MAP6_PORTAL_001: ContentId = ContentId::from_raw(60_010);
+pub const WORLD_OBJECT_MAP7_PORTAL_001: ContentId = ContentId::from_raw(60_011);
+pub const WORLD_OBJECT_MAP7_PORTAL_002: ContentId = ContentId::from_raw(60_012);
+pub const WORLD_OBJECT_MAP8_PORTAL_001: ContentId = ContentId::from_raw(60_013);
 
 /// Runtime basic-attack override for an equipped weapon, if that weapon defines one.
 #[must_use]
@@ -77,6 +90,11 @@ pub fn allocated_id_for_label(label: &str) -> Option<ContentId> {
         "npc.welcome.workshop_craftsperson" => NPC_WELCOME_WORKSHOP_CRAFTSPERSON,
         "map.map1" => MAP1,
         "map.map2" => MAP2,
+        "map.map4" => MAP4,
+        "map.map5" => MAP5,
+        "map.map6" => MAP6,
+        "map.map7" => MAP7,
+        "map.map8" => MAP8,
         "equipment.debug.cloth_cap" => ITEM_CLOTH_CAP,
         "equipment.debug.cloth_pants" => ITEM_CLOTH_PANTS,
         "equipment.debug.iron_boots" => ITEM_IRON_BOOTS,
@@ -98,6 +116,14 @@ pub fn allocated_id_for_label(label: &str) -> Option<ContentId> {
         "entity.interactable.switch" => WORLD_OBJECT_SWITCH,
         "map.map1.portal.001" => WORLD_OBJECT_MAP1_PORTAL_001,
         "map.map2.portal.001" => WORLD_OBJECT_MAP2_PORTAL_001,
+        "map.map4.portal.001" => WORLD_OBJECT_MAP4_PORTAL_001,
+        "map.map5.portal.001" => WORLD_OBJECT_MAP5_PORTAL_001,
+        "map.map5.portal.002" => WORLD_OBJECT_MAP5_PORTAL_002,
+        "map.map5.portal.003" => WORLD_OBJECT_MAP5_PORTAL_003,
+        "map.map6.portal.001" => WORLD_OBJECT_MAP6_PORTAL_001,
+        "map.map7.portal.001" => WORLD_OBJECT_MAP7_PORTAL_001,
+        "map.map7.portal.002" => WORLD_OBJECT_MAP7_PORTAL_002,
+        "map.map8.portal.001" => WORLD_OBJECT_MAP8_PORTAL_001,
         _ => return None,
     })
 }
@@ -120,6 +146,11 @@ pub fn label_for_allocated_id(id: ContentId) -> Option<&'static str> {
         NPC_WELCOME_WORKSHOP_CRAFTSPERSON => "npc.welcome.workshop_craftsperson",
         MAP1 => "map.map1",
         MAP2 => "map.map2",
+        MAP4 => "map.map4",
+        MAP5 => "map.map5",
+        MAP6 => "map.map6",
+        MAP7 => "map.map7",
+        MAP8 => "map.map8",
         ITEM_CLOTH_CAP => "equipment.debug.cloth_cap",
         ITEM_CLOTH_PANTS => "equipment.debug.cloth_pants",
         ITEM_IRON_BOOTS => "equipment.debug.iron_boots",
@@ -141,6 +172,14 @@ pub fn label_for_allocated_id(id: ContentId) -> Option<&'static str> {
         WORLD_OBJECT_SWITCH => "entity.interactable.switch",
         WORLD_OBJECT_MAP1_PORTAL_001 => "map.map1.portal.001",
         WORLD_OBJECT_MAP2_PORTAL_001 => "map.map2.portal.001",
+        WORLD_OBJECT_MAP4_PORTAL_001 => "map.map4.portal.001",
+        WORLD_OBJECT_MAP5_PORTAL_001 => "map.map5.portal.001",
+        WORLD_OBJECT_MAP5_PORTAL_002 => "map.map5.portal.002",
+        WORLD_OBJECT_MAP5_PORTAL_003 => "map.map5.portal.003",
+        WORLD_OBJECT_MAP6_PORTAL_001 => "map.map6.portal.001",
+        WORLD_OBJECT_MAP7_PORTAL_001 => "map.map7.portal.001",
+        WORLD_OBJECT_MAP7_PORTAL_002 => "map.map7.portal.002",
+        WORLD_OBJECT_MAP8_PORTAL_001 => "map.map8.portal.001",
         _ => return None,
     })
 }
@@ -196,7 +235,7 @@ mod tests {
         ] {
             assert_eq!(id.kind(), Some(ContentKind::Npc));
         }
-        for id in [MAP1, MAP2] {
+        for id in [MAP1, MAP2, MAP4, MAP5, MAP6, MAP7, MAP8] {
             assert_eq!(id.kind(), Some(ContentKind::Map));
         }
         for id in [
@@ -205,6 +244,14 @@ mod tests {
             WORLD_OBJECT_SWITCH,
             WORLD_OBJECT_MAP1_PORTAL_001,
             WORLD_OBJECT_MAP2_PORTAL_001,
+            WORLD_OBJECT_MAP4_PORTAL_001,
+            WORLD_OBJECT_MAP5_PORTAL_001,
+            WORLD_OBJECT_MAP5_PORTAL_002,
+            WORLD_OBJECT_MAP5_PORTAL_003,
+            WORLD_OBJECT_MAP6_PORTAL_001,
+            WORLD_OBJECT_MAP7_PORTAL_001,
+            WORLD_OBJECT_MAP7_PORTAL_002,
+            WORLD_OBJECT_MAP8_PORTAL_001,
         ] {
             assert_eq!(id.kind(), Some(ContentKind::WorldObject));
         }
@@ -224,6 +271,11 @@ mod tests {
             "npc.welcome.workshop_craftsperson",
             "map.map1",
             "map.map2",
+            "map.map4",
+            "map.map5",
+            "map.map6",
+            "map.map7",
+            "map.map8",
             "equipment.debug.practice_sword",
             "item.debug.small_potion",
             "item.package",
@@ -231,6 +283,14 @@ mod tests {
             "entity.interactable.chest",
             "map.map1.portal.001",
             "map.map2.portal.001",
+            "map.map4.portal.001",
+            "map.map5.portal.001",
+            "map.map5.portal.002",
+            "map.map5.portal.003",
+            "map.map6.portal.001",
+            "map.map7.portal.001",
+            "map.map7.portal.002",
+            "map.map8.portal.001",
         ] {
             let id = allocated_id_for_label(label).expect("allocated label");
             assert_eq!(label_for_allocated_id(id), Some(label));

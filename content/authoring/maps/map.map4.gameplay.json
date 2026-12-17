@@ -1,0 +1,96 @@
+{
+  "schema_version": 1,
+  "map_authored": "map.map4",
+  "name": "Start Town",
+  "foothold_paths": [
+    {
+      "id": "foothold.001",
+      "kind": "solid",
+      "drop_through": false,
+      "points": [
+        [
+          0.0,
+          5.28
+        ],
+        [
+          6.8,
+          5.28
+        ],
+        [
+          6.8,
+          4.08
+        ],
+        [
+          25.6,
+          4.08
+        ],
+        [
+          25.6,
+          5.28
+        ],
+        [
+          28.8,
+          5.28
+        ]
+      ]
+    },
+    {
+      "id": "foothold.002",
+      "kind": "one_way",
+      "drop_through": true,
+      "points": [
+        [
+          7.8,
+          6.48
+        ],
+        [
+          14.2,
+          6.48
+        ]
+      ]
+    },
+    {
+      "id": "foothold.003",
+      "kind": "one_way",
+      "drop_through": true,
+      "points": [
+        [
+          15.2,
+          7.68
+        ],
+        [
+          18.0,
+          7.68
+        ]
+      ]
+    },
+    {
+      "id": "foothold.004",
+      "kind": "one_way",
+      "drop_through": true,
+      "points": [
+        [
+          18.4,
+          8.88
+        ],
+        [
+          24.8,
+          8.88
+        ]
+      ]
+    }
+  ],
+  "spawn_points": [
+    {
+      "id": "default",
+      "position": [
+        12.0,
+        4.68
+      ]
+    }
+  ],
+  "restore": {
+    "policy": "safe_point",
+    "point": "default"
+  }
+}

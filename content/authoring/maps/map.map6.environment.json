@@ -1,0 +1,58 @@
+{
+  "schema_version": 1,
+  "map_authored": "map.map6",
+  "sky_gradient": {
+    "top_rgba": [
+      104,
+      155,
+      214,
+      255
+    ],
+    "bottom_rgba": [
+      232,
+      214,
+      188,
+      255
+    ]
+  },
+  "parallax_layers": [
+    {
+      "id": "background.001",
+      "asset_path": "assets/skys/parallax_far2.png",
+      "depth": "far",
+      "fill_mode": "cover",
+      "parallax": 0.18,
+      "offset_world": [
+        0.0,
+        0.0
+      ],
+      "motion_world_per_second": [
+        0.0,
+        0.0
+      ],
+      "repeat_x": false,
+      "repeat_y": false,
+      "opacity": 1.0
+    },
+    {
+      "id": "background.002",
+      "asset_path": "assets/skys/parallax_mid.png",
+      "depth": "mid",
+      "fill_mode": "cover",
+      "parallax": 0.38,
+      "offset_world": [
+        0.0,
+        0.0
+      ],
+      "motion_world_per_second": [
+        0.0,
+        0.0
+      ],
+      "repeat_x": false,
+      "repeat_y": false,
+      "opacity": 1.0
+    }
+  ],
+  "foreground_layers": [],
+  "cloud_fields": []
+}

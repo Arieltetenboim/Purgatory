@@ -898,8 +898,34 @@ mod tests {
     #[test]
     fn production_maps_use_the_canonical_tile_grid() {
         let maps = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Graphic/assets/maps");
-        for name in ["50001.tmx", "50002.tmx"] {
+        for name in [
+            "50001.tmx",
+            "50002.tmx",
+            "50004.tmx",
+            "50005.tmx",
+            "50006.tmx",
+            "50007.tmx",
+            "50008.tmx",
+        ] {
             validate_canonical_map_grid(&maps.join(name)).expect(name);
+        }
+    }
+
+    #[test]
+    fn new_platform_maps_compile_from_sidecars() {
+        let authoring = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../content/authoring/maps");
+        for name in [
+            "map.map4.purgatory-map.json",
+            "map.map5.purgatory-map.json",
+            "map.map6.purgatory-map.json",
+            "map.map7.purgatory-map.json",
+            "map.map8.purgatory-map.json",
+        ] {
+            let path = authoring.join(name);
+            let map = compile_tiled_map(&path).unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert!(!map.layers.is_empty(), "{name} has no visual layers");
+            assert!(map.world_bounds[2] > map.world_bounds[0], "{name}");
+            assert!(map.world_bounds[3] > map.world_bounds[1], "{name}");
         }
     }
 
