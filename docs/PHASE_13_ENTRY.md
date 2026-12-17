@@ -1,7 +1,7 @@
 # Phase 13 — Multiplayer & Client Foundations
 
 **Active.** Opened 2026-12-13. The owner revised the scope on 2026-12-17. Acceptance remains open.
-Tracking: [GitHub #145](https://github.com/Arieltetenboim/Purgatory/issues/145). Docs alignment: [#161](https://github.com/Arieltetenboim/Purgatory/pull/161).
+Tracking: [GitHub #145](https://github.com/Arieltetenboim/Purgatory/issues/145). Use the [acceptance matrix](PHASE_13_ACCEPTANCE.md) for the integrated candidate. The scope in [#161](https://github.com/Arieltetenboim/Purgatory/pull/161) is historical.
 
 ## Entry and objective
 
@@ -26,6 +26,8 @@ Root `PHASE` on `DEV` is `13` (owner instruction 2026-12-14: Phase 12 closed, Ph
 The branch report records implementation for 13A–13G and F1–F4, plus UI modularization and HUD integration. The branch TEST_GATES records an automated pass on 2026-12-12. Native visual acceptance remains explicitly open; the recorded pass does not certify the current integration candidate.
 
 ## Multiplayer acceptance
+
+Use the [stage checks](PHASE_13_ACCEPTANCE.md) alongside the original native matrix below. Stage labels are planning identifiers. They do not change root VERSION.
 
 The 2026-12-17 decision moves the 2026-12-14 [character-system extension](PHASE_13_CHARACTER_SYSTEMS.md) to Phase 14. Preserve working windows and basic combat. Keep existing regression checks.
 
@@ -66,7 +68,7 @@ Record results against the revision under test. Automation alone does **not** cl
 
 ## Foundation bug triage (#146–#149, #154)
 
-Blocking rule: character-systems **design** may proceed in parallel. Only defects that break authority / movement / ability / persist continuity that new systems will sit on block **future implementation**.
+Keep unresolved native checks visible through closeout. Track deferred character design under Phase 14. A deferred editor must not hide a runtime regression.
 
 | Issue | Topic | Disposition | Foundation-blocking? |
 |---|---|---|---|

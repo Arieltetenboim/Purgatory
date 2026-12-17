@@ -18,7 +18,8 @@ Scoped workflows: [`.cursor/skills/`](.cursor/skills/) (`purgatory-implement`, `
 - `docs/ARCHITECTURE.md` — structural rules and ownership
 - `docs/DECISIONS.md` — Architecture Decision Records
 - `docs/PROTOCOL.md` — wire protocol
-- `docs/ROADMAP.md` — phase order and status
+- `docs/ROADMAP.md` — current phase order and status. Its approved scope supersedes historical stage numbering in the master plan.
+- For Phase 13 read `docs/PHASE_13_ENTRY.md` and only the relevant rows of `docs/PHASE_13_ACCEPTANCE.md`. Keep Phase 14 mechanics separate from existing window behavior.
 - `docs/TEST_GATES.md` — verification gates
 - `docs/QUALITY.md` — repository quality policy
 - `docs/PERFORMANCE_BUDGETS.md` — living performance budgets

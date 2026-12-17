@@ -1,7 +1,7 @@
 # Phase 14 — Character systems design record
 
 Status: deferred to Phase 14 by owner decision on 2026-12-17. The original filename preserves links. Earlier design decisions remain available for review.
-Canonical phase scope: [entry](PHASE_13_ENTRY.md); [roadmap](ROADMAP.md); [#145](https://github.com/Arieltetenboim/Purgatory/issues/145).
+See the [roadmap](ROADMAP.md) and [modifier issue #11](https://github.com/Arieltetenboim/Purgatory/issues/11). [#145](https://github.com/Arieltetenboim/Purgatory/issues/145) tracks the preceding multiplayer phase.
 
 ## Decisions recovered from the owner discussion (2026-12-12 to 2026-12-14)
 
@@ -137,12 +137,12 @@ Continuous equipment requirements can disable items that themselves contribute a
 - Premature generic frameworks beyond the minimal recompute contract.
 - Runtime implementation in this documentation pass.
 
-## Implementation sequence and proof
+## Proposed sequence after Phase 14 authorization
 
 1. Reproduce existing gameplay bugs against DEV; fix or explicitly defer each according to its acceptance criteria.
 2. Define and prove a single authoritative modifier pipeline (existing [#11](https://github.com/Arieltetenboim/Purgatory/issues/11), movement speed as proposed initial proof); reuse the existing simulation, equipment, effect and ability owners.
 3. Complete combat formula design, then implement narrow authoritative behavior slices. Test base values, modifier application/removal, deterministic recomputation, requirements and relevant failure paths.
 4. Connect actual authoritative values and eligible skill/point actions to the current UI; define durable state and prove reconnect/restart continuity where required. No fabricated live values.
-5. Keep 13A–13G/F1–F4 acceptance open until verified. Assign new slice IDs only after design/dependencies are approved. **No automatic 13H.**
+5. Track Skill Lab under [#163](https://github.com/Arieltetenboim/Purgatory/issues/163). Verify that authored changes reach the existing authoritative ability path. Keep the original cooldown reset check under #147 independent of editor delivery.
 
 Phase 13 owns shared window interactions. Phase 14 connects authoritative character behavior to the existing windows after separate approval.
