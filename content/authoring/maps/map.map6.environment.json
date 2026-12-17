@@ -3,22 +3,22 @@
   "map_authored": "map.map6",
   "sky_gradient": {
     "top_rgba": [
-      104,
-      155,
-      214,
+      103,
+      159,
+      224,
       255
     ],
     "bottom_rgba": [
-      232,
-      214,
-      188,
+      199,
+      201,
+      225,
       255
     ]
   },
   "parallax_layers": [
     {
       "id": "background.001",
-      "asset_path": "assets/skys/parallax_far2.png",
+      "asset_path": "assets/skys/v1/far_climb_2320x1540.png",
       "depth": "far",
       "fill_mode": "cover",
       "parallax": 0.18,
@@ -36,7 +36,7 @@
     },
     {
       "id": "background.002",
-      "asset_path": "assets/skys/parallax_mid.png",
+      "asset_path": "assets/skys/v1/mid_50006_2320x1800.png",
       "depth": "mid",
       "fill_mode": "cover",
       "parallax": 0.38,

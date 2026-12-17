@@ -930,6 +930,41 @@ mod tests {
     }
 
     #[test]
+    fn platform_map_environments_resolve_two_parallax_layers() {
+        let content_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../content");
+        let graphic = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Graphic");
+        let compiled =
+            compile_registered_map_presentations(&content_root).expect("registered maps compile");
+        for raw in [50004_u32, 50005, 50006, 50007, 50008] {
+            let map = compiled
+                .iter()
+                .find(|entry| entry.content_id.raw() == Some(raw))
+                .unwrap_or_else(|| panic!("missing compiled map {raw}"));
+            assert_eq!(
+                map.environment.parallax_layers.len(),
+                2,
+                "{} should compile with far+mid parallax layers",
+                map.authored_id
+            );
+            assert!(
+                map.environment.foreground_layers.is_empty(),
+                "{} should have no foreground layers",
+                map.authored_id
+            );
+            for layer in &map.environment.parallax_layers {
+                let path = graphic.join(&layer.asset_path);
+                assert!(
+                    path.is_file(),
+                    "{} layer {} missing Graphic asset {}",
+                    map.authored_id,
+                    layer.id,
+                    path.display()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn real_fixture_compiles_to_valid_nonempty_visual_map() {
         let path = fixture_sidecar();
         let source = load_map_authoring(&path).expect("fixture sidecar loads");
