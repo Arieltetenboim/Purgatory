@@ -2743,24 +2743,46 @@ mod tests {
     #[test]
     fn workspace_pack_loads_numeric_maps_and_shared_content() {
         let registry = load_registry(&default_content_root(), LoadMode::Full).expect("pack");
-        assert_eq!(registry.map_count(), 3);
+        assert_eq!(registry.map_count(), 8);
         assert!(registry.entity_count() >= 4);
 
         let map1 = registry.map(purgatory_common::MAP1_AUTHORED).expect("MAP1");
         let map2 = registry.map(purgatory_common::MAP2_AUTHORED).expect("MAP2");
         let map3 = registry.map("map.map3").expect("MAP3");
+        let map4 = registry.map("map.map4").expect("MAP4");
+        let map5 = registry.map("map.map5").expect("MAP5");
+        let map6 = registry.map("map.map6").expect("MAP6");
+        let map7 = registry.map("map.map7").expect("MAP7");
+        let map8 = registry.map("map.map8").expect("MAP8");
         assert_eq!(map1.content_id, purgatory_common::MAP1);
         assert_eq!(map2.content_id, purgatory_common::MAP2);
         assert_eq!(map3.content_id.raw(), Some(50_003));
+        assert_eq!(map4.content_id, purgatory_common::MAP4);
+        assert_eq!(map5.content_id, purgatory_common::MAP5);
+        assert_eq!(map6.content_id, purgatory_common::MAP6);
+        assert_eq!(map7.content_id, purgatory_common::MAP7);
+        assert_eq!(map8.content_id, purgatory_common::MAP8);
         assert!(map1.is_gameplay_ready());
         assert!(map2.is_gameplay_ready());
         assert!(!map3.is_gameplay_ready());
         assert!(map3.spawn_points.is_empty());
         assert!(map3.restore.is_none());
+        assert!(map4.is_gameplay_ready());
+        assert!(map5.is_gameplay_ready());
+        assert!(map6.is_gameplay_ready());
+        assert!(map7.is_gameplay_ready());
+        assert!(map8.is_gameplay_ready());
         assert!((map1.bounds.max_x - 23.2).abs() < 1e-4);
         assert!((map1.bounds.max_y - 15.2).abs() < 1e-4);
         assert!((map2.bounds.max_x - 40.0).abs() < 1e-4);
         assert!((map2.bounds.max_y - 13.0).abs() < 1e-4);
+        assert!((map4.bounds.max_x - 28.8).abs() < 1e-4);
+        assert!((map4.bounds.max_y - 13.0).abs() < 1e-4);
+        assert!((map5.bounds.max_x - 43.2).abs() < 1e-4);
+        assert!((map6.bounds.max_y - 26.0).abs() < 1e-4);
+        assert!((map7.bounds.max_x - 36.0).abs() < 1e-4);
+        assert!((map8.bounds.max_x - 32.4).abs() < 1e-4);
+        assert!((map8.bounds.max_y - 15.6).abs() < 1e-4);
         assert!(matches!(
             map2.restore,
             Some(RestorePolicy::SafePoint { ref point_id }) if point_id == "default"
@@ -2789,7 +2811,7 @@ mod tests {
         );
 
         let shared = load_registry(&default_content_root(), LoadMode::Shared).expect("shared");
-        assert_eq!(shared.map_count(), 3);
+        assert_eq!(shared.map_count(), 8);
         assert_eq!(shared.entity_count(), 0);
         assert!(shared.item_count() >= 11);
         assert!(shared.item("item.package").is_some());
@@ -2851,6 +2873,36 @@ mod tests {
         assert_eq!(
             registry.portal_content_id(purgatory_common::MAP2_AUTHORED, "portal.001"),
             Some(purgatory_common::WORLD_OBJECT_MAP2_PORTAL_001)
+        );
+        assert_eq!(
+            registry.portal_content_id("map.map4", "portal.001"),
+            Some(purgatory_common::WORLD_OBJECT_MAP4_PORTAL_001)
+        );
+        assert_eq!(
+            registry.portal_content_id("map.map5", "portal.002"),
+            Some(purgatory_common::WORLD_OBJECT_MAP5_PORTAL_002)
+        );
+        assert_eq!(
+            registry.portal_content_id("map.map8", "portal.001"),
+            Some(purgatory_common::WORLD_OBJECT_MAP8_PORTAL_001)
+        );
+        assert_eq!(
+            registry
+                .portal_transition_by_id(purgatory_common::WORLD_OBJECT_MAP4_PORTAL_001)
+                .map(|link| (link.map_authored, link.portal_authored)),
+            Some(("map.map5".into(), "portal.001".into()))
+        );
+        assert_eq!(
+            registry
+                .portal_transition_by_id(purgatory_common::WORLD_OBJECT_MAP5_PORTAL_002)
+                .map(|link| (link.map_authored, link.portal_authored)),
+            Some(("map.map6".into(), "portal.001".into()))
+        );
+        assert_eq!(
+            registry
+                .portal_transition_by_id(purgatory_common::WORLD_OBJECT_MAP8_PORTAL_001)
+                .map(|link| (link.map_authored, link.portal_authored)),
+            Some(("map.map7".into(), "portal.002".into()))
         );
         assert!(registry.entity("entity.portal.to_footnote").is_none());
         assert!(registry.entity("entity.portal.to_second").is_none());

@@ -1,0 +1,149 @@
+{
+  "schema_version": 1,
+  "map_authored": "map.map5",
+  "name": "Crossroads (junction)",
+  "foothold_paths": [
+    {
+      "id": "foothold.001",
+      "kind": "solid",
+      "drop_through": false,
+      "points": [
+        [
+          0.0,
+          2.88
+        ],
+        [
+          6.8,
+          2.88
+        ],
+        [
+          6.8,
+          1.68
+        ],
+        [
+          36.4,
+          1.68
+        ],
+        [
+          36.4,
+          2.88
+        ],
+        [
+          40.0,
+          2.88
+        ],
+        [
+          40.0,
+          4.08
+        ],
+        [
+          43.2,
+          4.08
+        ]
+      ]
+    },
+    {
+      "id": "foothold.002",
+      "kind": "one_way",
+      "drop_through": true,
+      "points": [
+        [
+          7.8,
+          4.08
+        ],
+        [
+          14.2,
+          4.08
+        ]
+      ]
+    },
+    {
+      "id": "foothold.003",
+      "kind": "one_way",
+      "drop_through": true,
+      "points": [
+        [
+          15.2,
+          5.28
+        ],
+        [
+          18.0,
+          5.28
+        ]
+      ]
+    },
+    {
+      "id": "foothold.004",
+      "kind": "one_way",
+      "drop_through": true,
+      "points": [
+        [
+          11.6,
+          6.48
+        ],
+        [
+          14.4,
+          6.48
+        ]
+      ]
+    },
+    {
+      "id": "foothold.005",
+      "kind": "one_way",
+      "drop_through": true,
+      "points": [
+        [
+          15.2,
+          7.68
+        ],
+        [
+          18.0,
+          7.68
+        ]
+      ]
+    },
+    {
+      "id": "foothold.006",
+      "kind": "one_way",
+      "drop_through": true,
+      "points": [
+        [
+          18.4,
+          8.88
+        ],
+        [
+          28.4,
+          8.88
+        ]
+      ]
+    },
+    {
+      "id": "foothold.007",
+      "kind": "one_way",
+      "drop_through": true,
+      "points": [
+        [
+          29.4,
+          4.08
+        ],
+        [
+          35.8,
+          4.08
+        ]
+      ]
+    }
+  ],
+  "spawn_points": [
+    {
+      "id": "default",
+      "position": [
+        13.0,
+        2.28
+      ]
+    }
+  ],
+  "restore": {
+    "policy": "safe_point",
+    "point": "default"
+  }
+}

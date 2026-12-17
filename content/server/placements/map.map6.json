@@ -1,0 +1,19 @@
+{
+  "schema_version": 2,
+  "map": "map.map6",
+  "placements": [
+    {
+      "id": "portal.001",
+      "kind": "portal",
+      "content_id": 60010,
+      "position": [
+        18.0,
+        2.28
+      ],
+      "linked_portal": {
+        "map": "map.map5",
+        "portal": "portal.002"
+      }
+    }
+  ]
+}
