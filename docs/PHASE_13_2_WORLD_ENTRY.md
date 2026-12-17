@@ -373,15 +373,26 @@ A channel hello does not accept a password session until the Lobby holds that oc
 
 There is no channel-change cancel message. A source whose `clear_transfer` returns `StillHeld` thaws, publishes the player online, and rejects the change, so the character stays in play. The connection task awaits `change_channel` through the Director call. Closing the client during that wait does not cancel the call. If the call then commits, the source stops and the next login recovers the destination, which is the same recovery as the lost reply above. That disconnect path is the connection loop. This pass did not run a separate soak that closed the client in the middle of the call.
 
-Native visual acceptance is pending a person. The headless runs are not that acceptance. On a current build, with auth, the Director, two channels, and the restricted database:
+The automated H1 scenarios above are complete. Native visual acceptance is the remaining mandatory blocker. Headless results are not that acceptance. This checklist has not been performed.
 
-1. Start the client without `PURGATORY_LOBBY_URL`. Register a password of at least 10 characters and enter a channel. Confirm one character, and that the login was not a development login.
-2. Seat another account on a capacity-1 channel. Start a second client with `PURGATORY_LOBBY_URL`, open the directory, and confirm that channel is full while the Lobby session stays open. Enter World from that screen is not connected; do not treat this step as a channel join.
-3. From the seated client, change channel with the channel control. Confirm the character appears once on the destination, with the same health and equipment, and that a basic strike which was on cooldown before the change is still refused after it.
-4. Start a channel change and close the client while it is in progress. Log in again. Confirm there is one character. If the move committed, it is on the destination and the source is not simulating it. If the source still holds the lease, it is still on the source. There is no second copy either way.
-5. Record the build revision and what was seen.
+Launch, from the repository root, on a build whose `git rev-parse HEAD` is `d2f595dc` or a descendant that has not changed login, Lobby entry, or channel change. Do not use port 5432 or the database `purgatory_dev`. Do not print the database URL, the runtime role URL, the signing key, or the Director token.
 
-These runs do not close H1. The visual checklist has not been performed. Wave 5 stays blocked until that observation is recorded and the rest of this section still matches the build.
+1. Start a disposable cluster with `scripts/isolated_postgres.ps1 -Action start`. Put its URL, unread, into `PURGATORY_DATABASE_URL` and `PURGATORY_TEST_DATABASE_URL`. Set `PURGATORY_DATABASE_SCHEMA` and `PURGATORY_DEPLOYMENT_ID` to the same new `p12a_` name.
+2. Bootstrap that schema with `cargo test --offline -p purgatory-server --test postgres_startup bootstrap_disposable_schema_for_channel_soak -- --ignored --exact`. Grant a `p12a_rt_` runtime role with `cargo test --offline -p purgatory-persistence --lib soak_role::grant_soak_runtime_role_on_an_existing_schema -- --ignored --exact`, using `PURGATORY_SOAK_RUNTIME_ROLE` and `PURGATORY_SOAK_RUNTIME_URL_FILE` as `scripts/h1.ps1` does. Point `PURGATORY_DATABASE_URL` at that role file. The role is not a superuser.
+3. Generate an auth key with `purgatory-auth --generate-key` into an untracked file. Export `PURGATORY_AUTH_SIGNING_KEY_FILE` and the printed `PURGATORY_AUTH_PUBLIC_KEYS`. Set `PURGATORY_CHANNEL_CAPACITY=1` and `PURGATORY_DIRECTOR_URL=http://127.0.0.1:7790`.
+4. From that environment, run `scripts/start_world.sh --channels 2`. It starts the Director on `127.0.0.1:7790`, channel 1 on `127.0.0.1:5001`, channel 2 on `127.0.0.1:5011`, and auth on `127.0.0.1:7780`. In another terminal with the same variables, run `cargo run -p purgatory-lobby`. The Lobby listens on `127.0.0.1:7770`.
+
+Play from two clients. The seated client has `PURGATORY_AUTH_URL=http://127.0.0.1:7780` and `PURGATORY_CLIENT_CHANNELS=2`, and does not have `PURGATORY_LOBBY_URL`. The browser client has `PURGATORY_LOBBY_URL=http://127.0.0.1:7770` as well. Escape opens Settings. Change Channel is the channel window. `J` is Basic Strike. Authored Basic Strike lasts 15 ticks, so it can expire during a move.
+
+| Step | Do | Pass | Fail |
+|---|---|---|---|
+| Password entry | Register a new account with a password of at least 10 characters and enter a channel. Leave the password empty on a second attempt. | One character appears. The account login is the one that enters. | An empty password enters the world. Two characters appear. |
+| Full channel | Seat that account on a channel. Open the Lobby directory from the second account. | That channel is shown full and the Lobby session stays open. | The directory shows the channel open, or the Lobby session drops. Enter World from the Lobby joining a channel is not a pass; that path is not connected. |
+| Move | Note health and worn equipment. Press `J`, then Settings → Change Channel, and move to the other channel before Basic Strike's indicator expires. | One character is on the destination, with the same health and worn equipment. The source is not still drawing it. If the strike indicator is still showing, `J` does not start a new strike. | A second character appears, health or worn equipment differs, or `J` starts a strike while the indicator is still showing. An indicator that expired during the move is inconclusive, not a failure. |
+| Close during a move | Start Change Channel and close the client before the result is shown. Log in again with the same password. | One character. It is on the destination if the move committed, and on the source if the source still holds the lease. | Two characters, or the character on both channels. |
+| Record | Write the revision, what each step showed, and any inconclusive strike. | The four rows above are passes, or a row is explicitly inconclusive only where this table allows it. | A fail row, or a skipped row recorded as a pass. |
+
+Stop the world with Ctrl-C in `start_world.sh`, then `scripts/isolated_postgres.ps1 -Action stop`. Wave 5 stays blocked until this table is filled in and the rest of this section still matches the build.
 
 ## Recorded for later waves
 
