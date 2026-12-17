@@ -965,6 +965,178 @@ mod tests {
     }
 
     #[test]
+    fn platform_maps_include_props_v1_with_draw_order_and_assets() {
+        let authoring = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../content/authoring/maps");
+        let graphic = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Graphic");
+        let props_root = graphic.join("assets/maps/props/v1");
+        let pieces: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(props_root.join("pieces.json")).expect("pieces.json"),
+        )
+        .expect("pieces.json parses");
+        let pieces_obj = pieces.as_object().expect("pieces object");
+        assert_eq!(pieces_obj.len(), 43, "v3 prop set must contain 43 pieces");
+        for (key, meta) in pieces_obj {
+            let file = meta
+                .get("file")
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| panic!("{key} missing file"));
+            let png = props_root.join("png").join(file);
+            assert!(
+                png.is_file(),
+                "missing prop png for {key}: {}",
+                png.display()
+            );
+            let tsx = props_root.join(format!("{key}.tsx"));
+            assert!(
+                tsx.is_file(),
+                "missing prop tsx for {key}: {}",
+                tsx.display()
+            );
+        }
+
+        for name in [
+            "map.map4.purgatory-map.json",
+            "map.map5.purgatory-map.json",
+            "map.map6.purgatory-map.json",
+            "map.map7.purgatory-map.json",
+            "map.map8.purgatory-map.json",
+        ] {
+            let map = compile_tiled_map(&authoring.join(name))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let layer_names: Vec<&str> =
+                map.layers.iter().map(|layer| layer.name.as_str()).collect();
+            let behind = layer_names
+                .iter()
+                .position(|n| *n == "PROPS_BEHIND")
+                .unwrap_or_else(|| panic!("{name}: missing PROPS_BEHIND"));
+            let ground = layer_names
+                .iter()
+                .position(|n| *n == "GROUND_MAIN")
+                .unwrap_or_else(|| panic!("{name}: missing GROUND_MAIN"));
+            let front = layer_names
+                .iter()
+                .position(|n| *n == "PROPS_FRONT")
+                .unwrap_or_else(|| panic!("{name}: missing PROPS_FRONT"));
+            assert!(
+                behind < ground,
+                "{name}: PROPS_BEHIND must draw before GROUND_MAIN (behind terrain)"
+            );
+            assert!(
+                front > ground,
+                "{name}: PROPS_FRONT must draw after GROUND_MAIN (in front of terrain)"
+            );
+            assert!(
+                map.layers[behind].kind == PresentationLayerKind::Object
+                    && !map.layers[behind].sprites.is_empty(),
+                "{name}: PROPS_BEHIND must be a non-empty object layer"
+            );
+            assert!(
+                map.layers[front].kind == PresentationLayerKind::Object
+                    && !map.layers[front].sprites.is_empty(),
+                "{name}: PROPS_FRONT must be a non-empty object layer"
+            );
+
+            for asset in &map.assets {
+                if !asset.source_path.contains("maps/props/v1/") {
+                    continue;
+                }
+                let path = graphic.join(&asset.source_path);
+                assert!(
+                    path.is_file(),
+                    "{name}: compiled prop asset missing {}",
+                    path.display()
+                );
+                let (width, height) = image_size_from_path(&path);
+                assert_eq!(
+                    asset.image_size_px,
+                    [width, height],
+                    "{name}: asset size mismatch for {}",
+                    asset.source_path
+                );
+            }
+
+            // Front layer is tufts only: grass/flower strip atlases (or single-tile PNGs).
+            for sprite in &map.layers[front].sprites {
+                let asset = map
+                    .assets
+                    .iter()
+                    .find(|a| a.id == sprite.asset_id)
+                    .unwrap_or_else(|| panic!("{name}: missing asset {}", sprite.asset_id));
+                let path = asset.source_path.replace('\\', "/");
+                assert!(
+                    path.contains("/grass_") || path.contains("/flower_"),
+                    "{name}: PROPS_FRONT must only reference grass/flower assets, got {path}"
+                );
+            }
+
+            // Portals must stay clear of props (especially front tufts).
+            let map_key = name.trim_end_matches(".purgatory-map.json");
+            let placements_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../content/server/placements")
+                .join(format!("{map_key}.json"));
+            let placements: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(&placements_path).expect("placements"),
+            )
+            .expect("placements json");
+            let portals: Vec<[f32; 2]> = placements["placements"]
+                .as_array()
+                .expect("placements array")
+                .iter()
+                .filter(|p| p["kind"].as_str() == Some("portal"))
+                .map(|p| {
+                    let pos = p["position"].as_array().expect("portal position");
+                    [
+                        pos[0].as_f64().unwrap() as f32,
+                        pos[1].as_f64().unwrap() as f32,
+                    ]
+                })
+                .collect();
+            for (layer_idx, layer_label) in [(behind, "PROPS_BEHIND"), (front, "PROPS_FRONT")] {
+                for sprite in &map.layers[layer_idx].sprites {
+                    let [sx, sy] = sprite.position_world;
+                    for [px, py] in &portals {
+                        let clear_x = if map_key == "map.map5" && (*px - 23.4).abs() < 0.05 {
+                            1.35
+                        } else {
+                            1.2
+                        };
+                        assert!(
+                            (sx - px).abs() > clear_x || (sy - py).abs() > 2.5,
+                            "{name}: {layer_label} sprite at ({sx:.2},{sy:.2}) collides with portal ({px:.2},{py:.2})"
+                        );
+                    }
+                }
+            }
+            if map_key == "map.map5" {
+                for (layer_idx, layer_label) in [(behind, "PROPS_BEHIND"), (front, "PROPS_FRONT")] {
+                    for sprite in &map.layers[layer_idx].sprites {
+                        let [sx, sy] = sprite.position_world;
+                        assert!(
+                            !((22.3..=24.5).contains(&sx) && sy >= 8.0),
+                            "{name}: {layer_label} sprite at ({sx:.2},{sy:.2}) inside 50005 upper clear band"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn image_size_from_path(path: &Path) -> (u32, u32) {
+        // PNG IHDR is at a fixed offset for standard PNGs authored here.
+        let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        assert!(bytes.len() >= 24, "{} too small", path.display());
+        assert_eq!(
+            &bytes[0..8],
+            b"\x89PNG\r\n\x1a\n",
+            "{} not PNG",
+            path.display()
+        );
+        let width = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
+        let height = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
+        (width, height)
+    }
+
+    #[test]
     fn real_fixture_compiles_to_valid_nonempty_visual_map() {
         let path = fixture_sidecar();
         let source = load_map_authoring(&path).expect("fixture sidecar loads");
