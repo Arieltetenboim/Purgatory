@@ -187,22 +187,23 @@ mod tests {
 
     #[test]
     fn map4_proposed_monster_point_is_floating_until_snapped_to_surface() {
+        // Horizontal-only solids (Issue #169): vertical step connectors are authored
+        // as separate wall paths when needed, never as floor polyline corners.
         let paths = vec![
             FootholdPath {
-                id: "foothold.001".into(),
+                id: "foothold.floor".into(),
                 kind: FootholdKind::Solid,
                 drop_through: false,
-                points: vec![
-                    [0.0, 5.28],
-                    [6.8, 5.28],
-                    [6.8, 4.08],
-                    [25.6, 4.08],
-                    [25.6, 5.28],
-                    [28.8, 5.28],
-                ],
+                points: vec![[6.8, 4.08], [25.6, 4.08]],
             },
             FootholdPath {
-                id: "foothold.002".into(),
+                id: "foothold.wall".into(),
+                kind: FootholdKind::Solid,
+                drop_through: false,
+                points: vec![[6.8, 5.28], [6.8, 4.08]],
+            },
+            FootholdPath {
+                id: "foothold.one_way".into(),
                 kind: FootholdKind::OneWay,
                 drop_through: true,
                 points: vec![[7.8, 6.48], [14.2, 6.48]],
