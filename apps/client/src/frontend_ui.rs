@@ -2454,6 +2454,65 @@ mod tests {
     }
 
     #[test]
+    fn frontend_enter_submits_once_and_a_pending_login_does_not_submit_again() {
+        let (mut runtime, _) = at(FrontendStage::Login);
+        let mut ui = FrontendUi {
+            allow_dev_login: false,
+            ..FrontendUi::default()
+        };
+        let mut login = "ann.player".to_owned();
+        click(&mut ui, &runtime, &login, [640.0, 420.0]);
+        ui.key(
+            &mut runtime,
+            &mut login,
+            &Key::Character("s".into()),
+            Some("secret-pass"),
+            false,
+            UiTextNav::default(),
+            None,
+        );
+        assert_eq!(
+            ui.key(
+                &mut runtime,
+                &mut login,
+                &Key::Named(NamedKey::Enter),
+                None,
+                true,
+                UiTextNav::default(),
+                None,
+            ),
+            None,
+            "a repeated Enter does not submit a second login"
+        );
+        assert_eq!(
+            ui.key(
+                &mut runtime,
+                &mut login,
+                &Key::Named(NamedKey::Enter),
+                None,
+                false,
+                UiTextNav::default(),
+                None,
+            ),
+            Some(FrontendAction::ContinueFromLogin)
+        );
+        runtime.session = crate::frontend_runtime::FrontendSession::Pending;
+        assert_eq!(
+            ui.key(
+                &mut runtime,
+                &mut login,
+                &Key::Named(NamedKey::Enter),
+                None,
+                false,
+                UiTextNav::default(),
+                None,
+            ),
+            None,
+            "login stays submitted once while the attempt is pending"
+        );
+    }
+
+    #[test]
     fn frontend_empty_password_is_a_development_login_in_dev_builds() {
         let mut ui = FrontendUi::default();
         assert_eq!(
