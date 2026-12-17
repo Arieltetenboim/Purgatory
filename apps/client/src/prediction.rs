@@ -1452,10 +1452,7 @@ mod tests {
                 ended = true;
             }
         }
-        assert!(
-            ended,
-            "Dash movement window ends during the jump sequence"
-        );
+        assert!(ended, "Dash movement window ends during the jump sequence");
         assert!(pred.try_push_pending(cmd(2, left)));
 
         auth_at(&mut replica, 2, id, base);

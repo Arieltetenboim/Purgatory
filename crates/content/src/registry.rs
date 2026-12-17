@@ -18,9 +18,7 @@ use crate::schema::{
     portal_identity_error, resolve_portal_content_id,
 };
 use purgatory_common::{CONTENT_MAP_START, ContentId, ContentKind, MapId};
-use purgatory_simulation::{
-    Aabb, AbilityDefinition, PLAYER_HALF_EXTENTS, touches_or_overlaps,
-};
+use purgatory_simulation::{Aabb, AbilityDefinition, PLAYER_HALF_EXTENTS, touches_or_overlaps};
 
 /// Validated authored definitions. Runtime systems query this, not JSON.
 #[derive(Clone, Debug, Default)]
@@ -808,9 +806,7 @@ impl ContentRegistry {
                     map_authored,
                     &placement.id,
                     format!("placements[{index}].position"),
-                    format!(
-                        "damaging monster overlaps Safe Point spawn '{point_id}'"
-                    ),
+                    format!("damaging monster overlaps Safe Point spawn '{point_id}'"),
                 ));
             }
         }
