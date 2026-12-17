@@ -113,10 +113,29 @@ impl DirectorLink {
         self.needs_reconcile = true;
     }
 
+    /// One accepted heartbeat. `director_reconcile` means this Director has
+    /// no roster for the generation, so a snapshot accepted by a previous
+    /// Director process is not recovery evidence. That evidence is dropped
+    /// before the consecutive count is judged. The count itself stays: this
+    /// call succeeded. A silent restart is not a failed heartbeat.
+    ///
     /// `occupancy_known` is false when the slot count failed. That heartbeat
     /// still happened, but it is not evidence the channel's occupancy is
     /// valid, so it cannot continue or complete recovery. It does not start
     /// an incident and it does not move one that is already open.
+    fn accept_director_heartbeat(
+        &mut self,
+        generation: u64,
+        occupancy_known: bool,
+        director_reconcile: bool,
+    ) {
+        if director_reconcile {
+            self.reconciled_generation = None;
+            self.needs_reconcile = true;
+        }
+        self.note_heartbeat_accepted(generation, occupancy_known);
+    }
+
     fn note_heartbeat_accepted(&mut self, generation: u64, occupancy_known: bool) {
         if generation == 0 {
             return;
@@ -766,10 +785,7 @@ async fn heartbeat_loop(
                 let generation = heartbeat.generation;
                 let reconcile = {
                     let mut link = channel.link.lock().unwrap_or_else(|err| err.into_inner());
-                    link.note_heartbeat_accepted(generation, occupancy_known);
-                    if director_reconcile {
-                        link.needs_reconcile = true;
-                    }
+                    link.accept_director_heartbeat(generation, occupancy_known, director_reconcile);
                     if let Some(band) = link.observe_band(std::time::Instant::now()) {
                         log_director_band(channel.id, band);
                     }
@@ -1671,6 +1687,85 @@ mod tests {
         link.note_heartbeat_accepted(4, true);
         assert!(!link.transfers_blocked());
         assert!(link.started.is_none());
+    }
+
+    #[test]
+    fn a_restarted_director_cannot_clear_before_its_snapshot_is_accepted() {
+        let mut link = DirectorLink::new(
+            [
+                Duration::from_secs(10),
+                Duration::from_secs(30),
+                Duration::from_secs(120),
+            ],
+            true,
+        );
+        let start = std::time::Instant::now();
+        link.note_director_failure(start);
+        link.note_reconciled(4);
+        link.accept_director_heartbeat(4, true, false);
+        link.accept_director_heartbeat(4, true, false);
+        assert!(link.transfers_blocked());
+        assert_eq!(link.consecutive, 2);
+        assert_eq!(link.started, Some(start));
+
+        // The replacement Director has no roster. The snapshot is not in yet.
+        link.accept_director_heartbeat(4, true, true);
+        assert!(
+            link.transfers_blocked(),
+            "the previous snapshot cannot finish recovery"
+        );
+        assert_eq!(link.started, Some(start));
+        assert!(link.needs_reconcile);
+        assert!(link.reconciled_generation.is_none());
+        assert_eq!(link.consecutive, 3);
+
+        // The requested snapshot is still missing on the next beat.
+        link.accept_director_heartbeat(4, true, false);
+        assert!(link.transfers_blocked());
+        assert_eq!(link.started, Some(start));
+
+        // A second restart before that snapshot also leaves the incident open.
+        link.accept_director_heartbeat(4, true, true);
+        assert!(link.transfers_blocked());
+        assert!(link.reconciled_generation.is_none());
+        assert_eq!(link.started, Some(start));
+
+        link.note_reconciled(4);
+        assert!(!link.transfers_blocked());
+        assert!(link.started.is_none());
+    }
+
+    #[test]
+    fn unknown_occupancy_on_a_reconcile_request_cannot_clear() {
+        let mut link = DirectorLink::new(
+            [
+                Duration::from_secs(10),
+                Duration::from_secs(30),
+                Duration::from_secs(120),
+            ],
+            true,
+        );
+        let start = std::time::Instant::now();
+        link.note_director_failure(start);
+        link.note_reconciled(4);
+        link.accept_director_heartbeat(4, true, false);
+        link.accept_director_heartbeat(4, true, false);
+        link.accept_director_heartbeat(4, false, true);
+        assert!(link.transfers_blocked());
+        assert_eq!(link.started, Some(start));
+        assert_eq!(link.consecutive, 0);
+        assert!(link.reconciled_generation.is_none());
+        link.note_reconciled(4);
+        assert!(
+            link.transfers_blocked(),
+            "a snapshot without a known occupancy streak does not clear"
+        );
+        link.accept_director_heartbeat(4, true, false);
+        link.accept_director_heartbeat(4, true, false);
+        assert!(link.transfers_blocked());
+        link.accept_director_heartbeat(4, true, false);
+        assert!(!link.transfers_blocked());
+        assert!(!link.needs_reconcile);
     }
 
     #[test]
