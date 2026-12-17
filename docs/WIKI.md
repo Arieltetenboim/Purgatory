@@ -47,7 +47,7 @@ Core direction:
 
 Do not hardcode phase/version/protocol numbers here — they go stale (lesson from superseded docs PRs #128/#129). Read live markers:
 
-- Root [`PHASE`](../PHASE) — active phase (Phase 13 in progress on the integration line; owner visual acceptance still pending)
+- Root [`PHASE`](../PHASE) — active phase and [current scope](ROADMAP.md)
 - Root [`VERSION`](../VERSION) — human-facing release label ([VERSIONING.md](VERSIONING.md))
 - [`PROTOCOL.md`](PROTOCOL.md#version) — wire `PROTOCOL_VERSION`
 - Persistence: PostgreSQL only (ADR-0073); no partner/MMO-only live DB
@@ -57,7 +57,7 @@ Do not hardcode phase/version/protocol numbers here — they go stale (lesson fr
 - Production UI foundations: inventory, Settings, and Glyphon text are merged
 - Hub splash / Cancel / progress / sigil: Phase 13 presentation on the integration branch
 
-Status and gates: [ROADMAP.md](ROADMAP.md), [PHASE_13_ENTRY.md](PHASE_13_ENTRY.md), [README.md](README.md).
+Status and gates: [ROADMAP.md](ROADMAP.md), [PHASE_13_ENTRY.md](PHASE_13_ENTRY.md), [acceptance matrix](PHASE_13_ACCEPTANCE.md), [README.md](README.md).
 
 ## Persistence
 
