@@ -59,6 +59,8 @@ pub const WORLD_OBJECT_MAP6_PORTAL_001: ContentId = ContentId::from_raw(60_010);
 pub const WORLD_OBJECT_MAP7_PORTAL_001: ContentId = ContentId::from_raw(60_011);
 pub const WORLD_OBJECT_MAP7_PORTAL_002: ContentId = ContentId::from_raw(60_012);
 pub const WORLD_OBJECT_MAP8_PORTAL_001: ContentId = ContentId::from_raw(60_013);
+pub const WORLD_OBJECT_MAP1_PORTAL_002: ContentId = ContentId::from_raw(60_014);
+pub const WORLD_OBJECT_MAP4_PORTAL_002: ContentId = ContentId::from_raw(60_015);
 
 /// Runtime basic-attack override for an equipped weapon, if that weapon defines one.
 #[must_use]
@@ -124,6 +126,8 @@ pub fn allocated_id_for_label(label: &str) -> Option<ContentId> {
         "map.map7.portal.001" => WORLD_OBJECT_MAP7_PORTAL_001,
         "map.map7.portal.002" => WORLD_OBJECT_MAP7_PORTAL_002,
         "map.map8.portal.001" => WORLD_OBJECT_MAP8_PORTAL_001,
+        "map.map1.portal.002" => WORLD_OBJECT_MAP1_PORTAL_002,
+        "map.map4.portal.002" => WORLD_OBJECT_MAP4_PORTAL_002,
         _ => return None,
     })
 }
@@ -180,6 +184,8 @@ pub fn label_for_allocated_id(id: ContentId) -> Option<&'static str> {
         WORLD_OBJECT_MAP7_PORTAL_001 => "map.map7.portal.001",
         WORLD_OBJECT_MAP7_PORTAL_002 => "map.map7.portal.002",
         WORLD_OBJECT_MAP8_PORTAL_001 => "map.map8.portal.001",
+        WORLD_OBJECT_MAP1_PORTAL_002 => "map.map1.portal.002",
+        WORLD_OBJECT_MAP4_PORTAL_002 => "map.map4.portal.002",
         _ => return None,
     })
 }
@@ -252,6 +258,8 @@ mod tests {
             WORLD_OBJECT_MAP7_PORTAL_001,
             WORLD_OBJECT_MAP7_PORTAL_002,
             WORLD_OBJECT_MAP8_PORTAL_001,
+            WORLD_OBJECT_MAP1_PORTAL_002,
+            WORLD_OBJECT_MAP4_PORTAL_002,
         ] {
             assert_eq!(id.kind(), Some(ContentKind::WorldObject));
         }
@@ -291,6 +299,8 @@ mod tests {
             "map.map7.portal.001",
             "map.map7.portal.002",
             "map.map8.portal.001",
+            "map.map1.portal.002",
+            "map.map4.portal.002",
         ] {
             let id = allocated_id_for_label(label).expect("allocated label");
             assert_eq!(label_for_allocated_id(id), Some(label));

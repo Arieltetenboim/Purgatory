@@ -2871,6 +2871,10 @@ mod tests {
             Some(purgatory_common::WORLD_OBJECT_MAP1_PORTAL_001)
         );
         assert_eq!(
+            registry.portal_content_id(purgatory_common::MAP1_AUTHORED, "portal.002"),
+            Some(purgatory_common::WORLD_OBJECT_MAP1_PORTAL_002)
+        );
+        assert_eq!(
             registry.portal_content_id(purgatory_common::MAP2_AUTHORED, "portal.001"),
             Some(purgatory_common::WORLD_OBJECT_MAP2_PORTAL_001)
         );
@@ -2879,12 +2883,28 @@ mod tests {
             Some(purgatory_common::WORLD_OBJECT_MAP4_PORTAL_001)
         );
         assert_eq!(
+            registry.portal_content_id("map.map4", "portal.002"),
+            Some(purgatory_common::WORLD_OBJECT_MAP4_PORTAL_002)
+        );
+        assert_eq!(
             registry.portal_content_id("map.map5", "portal.002"),
             Some(purgatory_common::WORLD_OBJECT_MAP5_PORTAL_002)
         );
         assert_eq!(
             registry.portal_content_id("map.map8", "portal.001"),
             Some(purgatory_common::WORLD_OBJECT_MAP8_PORTAL_001)
+        );
+        assert_eq!(
+            registry
+                .portal_transition_by_id(purgatory_common::WORLD_OBJECT_MAP1_PORTAL_002)
+                .map(|link| (link.map_authored, link.portal_authored)),
+            Some(("map.map4".into(), "portal.002".into()))
+        );
+        assert_eq!(
+            registry
+                .portal_transition_by_id(purgatory_common::WORLD_OBJECT_MAP4_PORTAL_002)
+                .map(|link| (link.map_authored, link.portal_authored)),
+            Some((purgatory_common::MAP1_AUTHORED.into(), "portal.002".into()))
         );
         assert_eq!(
             registry

@@ -25,6 +25,19 @@
       }
     },
     {
+      "id": "portal.002",
+      "kind": "portal",
+      "content_id": 60014,
+      "position": [
+        1.5,
+        3.6
+      ],
+      "linked_portal": {
+        "map": "map.map4",
+        "portal": "portal.002"
+      }
+    },
+    {
       "id": "placement.npc_001",
       "kind": "entity",
       "content": "npc.welcome.gate_watchman",
