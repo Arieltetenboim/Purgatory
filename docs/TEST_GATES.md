@@ -43,7 +43,7 @@ For a local edit, select the profile covering the changed owner. Combine profile
 ./scripts/check.ps1 character items
 ```
 
-On Linux or macOS use `./scripts/check.sh` with the same arguments. On Windows the Developer Hub Dashboard's **Quality Gate** menu runs a single profile and shows its planned steps. The CLI accepts multiple profiles and runs each shared step once. Node.js runs the catalog, Cargo runs Rust steps, and Python 3 runs the Python suites. Python discovery and filtered Rust runs fail when they execute zero tests.
+On Linux or macOS use `./scripts/check.sh` with the same arguments. On Windows the Developer Hub Dashboard's **Quality Gate** menu runs a single profile and shows its planned steps. The CLI accepts multiple profiles and runs each shared step once. Node.js runs the catalog, Cargo runs Rust steps, and Python 3 runs the Python suites. Python discovery and filtered Rust runs fail when they execute zero tests. A filtered run is streamed and is finished when Cargo exits. The runner does not wait for that process's output pipes to close, because a PostgreSQL restart test leaves the database server running and that server can inherit the pipe.
 
 | Profile | Choose it for |
 | --- | --- |
