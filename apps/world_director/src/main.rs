@@ -144,6 +144,8 @@ fn run() -> Result<(), String> {
         let listener = tokio::net::TcpListener::bind(config.bind)
             .await
             .map_err(|err| format!("bind {}: {err}", config.bind))?;
+        println!("PURGATORY director pid={}", std::process::id());
+        let _ = std::io::Write::flush(&mut std::io::stdout());
         tracing::info!(
             target: "purgatory_director",
             bind = %config.bind,

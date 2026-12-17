@@ -12,8 +12,8 @@ use crate::identity::{CharacterFrontendCard, CharacterRosterEntry};
 use crate::lifecycle::LeaseBarrier;
 use crate::lifecycle::{
     Admission, ChannelClaim, CrashRecoveryRequest, LeaseAuthority, LeaseHolder, LeaseMove,
-    LeaseMoveOutcome, OwnedRestore, RecoveryAuthority, TransferAdmission, TransferProof,
-    UnresolvedLease,
+    LeaseMoveOutcome, OwnedRestore, RecoveryAuthority, TransferAdmission, TransferObservation,
+    TransferProof, UnresolvedLease,
 };
 use crate::memory::MemoryStore;
 use crate::postgres::{PostgresSettings, PostgresStore};
@@ -567,6 +567,16 @@ impl PersistenceService {
     pub fn abandon_uninstalled(&mut self, authority: &LeaseAuthority) -> Result<(), PersistError> {
         match &mut self.backend {
             Backend::Postgres(store) => store.abandon_uninstalled(authority),
+            Backend::Fixture(_) => Err(fixture_has_no_durable_store("character leases")),
+        }
+    }
+
+    pub fn observe_transfer(
+        &mut self,
+        login: &DevLogin,
+    ) -> Result<TransferObservation, PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => store.observe_transfer(login),
             Backend::Fixture(_) => Err(fixture_has_no_durable_store("character leases")),
         }
     }

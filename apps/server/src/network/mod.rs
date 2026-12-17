@@ -257,6 +257,7 @@ async fn run(config: ServerEndpointConfig) -> Result<(), String> {
     let bound = endpoint::bind(&config)?;
     let persist = persist::PersistenceHandle::spawn_from_env().await?;
     println!("network listening on {}", bound.local_addr());
+    println!("PURGATORY server pid={}", std::process::id());
     println!("PURGATORY persist backend=postgresql");
     let _ = std::io::Write::flush(&mut std::io::stdout());
 

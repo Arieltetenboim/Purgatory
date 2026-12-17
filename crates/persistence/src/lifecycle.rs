@@ -195,6 +195,42 @@ pub enum TransferProof {
     Lost,
 }
 
+/// One login's lease and occupancy at a single moment. A read, not a write.
+/// `rows` is every lease row for the login. The table allows one. `live_rows`
+/// counts only an unexpired `live` row. `reserved_on_holder` counts unexpired
+/// live or settled leases on the channel that holds this row.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TransferObservation {
+    pub rows: i64,
+    pub live_rows: i64,
+    pub lease_generation: u64,
+    pub continuity: String,
+    pub holder_channel: i64,
+    pub pending_transfer_id: String,
+    pub occupancy_generation: u64,
+    pub occupancy_phase: String,
+    pub reserved_on_holder: i64,
+    pub holder_channel_generation: u64,
+}
+
+impl TransferObservation {
+    #[must_use]
+    pub fn absent() -> Self {
+        Self {
+            rows: 0,
+            live_rows: 0,
+            lease_generation: 0,
+            continuity: String::new(),
+            holder_channel: -1,
+            pending_transfer_id: String::new(),
+            occupancy_generation: 0,
+            occupancy_phase: String::new(),
+            reserved_on_holder: 0,
+            holder_channel_generation: 0,
+        }
+    }
+}
+
 impl LeaseMoveRefusal {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -1069,6 +1105,62 @@ pub(crate) fn renew_channel(
     } else {
         Ok(())
     }
+}
+
+/// Read the lease, occupancy, and reservation count for one login.
+/// Does not lock the row and does not change it.
+pub(crate) fn observe_transfer(
+    tx: &mut Transaction<'_>,
+    login: &DevLogin,
+) -> Result<TransferObservation, PersistError> {
+    let row = tx
+        .query_opt(
+            "SELECT
+                (SELECT count(*)::bigint FROM character_leases WHERE owner_login = $1),
+                (SELECT count(*)::bigint FROM character_leases
+                  WHERE owner_login = $1 AND continuity = 'live'
+                    AND expires_at > clock_timestamp()),
+                l.generation,
+                l.continuity,
+                coalesce(l.holder_channel, -1),
+                coalesce(l.pending_transfer_id, ''),
+                coalesce(o.generation, 0),
+                coalesce(o.phase, ''),
+                CASE WHEN l.holder_channel IS NULL THEN 0
+                ELSE (
+                  SELECT count(*)::bigint FROM character_leases r
+                  WHERE r.holder_channel = l.holder_channel
+                    AND r.expires_at > clock_timestamp()
+                    AND r.continuity IN ('live', 'settled')
+                ) END,
+                coalesce((
+                  SELECT g.generation FROM channel_generations g
+                  WHERE g.channel_id = l.holder_channel
+                ), 0)
+             FROM character_leases l
+             LEFT JOIN account_occupancy o ON o.owner_login = l.owner_login
+             WHERE l.owner_login = $1",
+            &[&login.as_str()],
+        )
+        .map_err(map_sql)?;
+    let Some(row) = row else {
+        return Ok(TransferObservation::absent());
+    };
+    let lease_generation: i64 = row.get(2);
+    let holder_channel_generation: i64 = row.get(9);
+    let occupancy_generation: i64 = row.get(6);
+    Ok(TransferObservation {
+        rows: row.get(0),
+        live_rows: row.get(1),
+        lease_generation: u64::try_from(lease_generation).unwrap_or(0),
+        continuity: row.get(3),
+        holder_channel: row.get(4),
+        pending_transfer_id: row.get(5),
+        occupancy_generation: u64::try_from(occupancy_generation).unwrap_or(0),
+        occupancy_phase: row.get(7),
+        reserved_on_holder: row.get(8),
+        holder_channel_generation: u64::try_from(holder_channel_generation).unwrap_or(0),
+    })
 }
 
 pub(crate) fn release_channel(

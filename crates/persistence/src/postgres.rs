@@ -1213,6 +1213,17 @@ impl PostgresStore {
         }
     }
 
+    pub(crate) fn observe_transfer(
+        &mut self,
+        login: &DevLogin,
+    ) -> Result<lifecycle::TransferObservation, PersistError> {
+        self.ensure_connection()?;
+        let mut tx = self.client.transaction().map_err(map_sql)?;
+        let observed = lifecycle::observe_transfer(&mut tx, login);
+        let _ = tx.rollback();
+        observed
+    }
+
     pub(crate) fn channel_slot_count(&mut self, channel_id: i64) -> Result<i64, PersistError> {
         self.ensure_connection()?;
         let mut tx = self.client.transaction().map_err(map_sql)?;

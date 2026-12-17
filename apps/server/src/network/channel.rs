@@ -947,8 +947,18 @@ pub(crate) async fn change_channel(
                     authority.generation,
                 )
                 .await;
+            log_transfer_evidence(worker, &authority, &transfer_id, "armed", channel, target).await;
         }
         Ok(false) => {
+            log_transfer_evidence(
+                worker,
+                &authority,
+                &transfer_id,
+                "begin_lost",
+                channel,
+                target,
+            )
+            .await;
             channel.publish_left(mover.login.as_str()).await;
             let _ = tx.complete_transfer_stop(id, true, None).await;
             channel.transfers_lost.fetch_add(1, Ordering::Relaxed);
@@ -980,11 +990,22 @@ pub(crate) async fn change_channel(
             };
             channel.publish_left(mover.login.as_str()).await;
             if let Ok(Ok(())) = tx.complete_transfer_stop(id, true, None).await {
+                log_transfer_evidence(worker, &authority, &transfer_id, "moved", channel, target)
+                    .await;
                 channel.transfers_out.fetch_add(1, Ordering::Relaxed);
                 return ChangeOutcome::Moved(transfer);
             }
             // The owner refused the stop (it lost the binding meanwhile).
             // The lease is the target's; this connection ends.
+            log_transfer_evidence(
+                worker,
+                &authority,
+                &transfer_id,
+                "moved_unstopped",
+                channel,
+                target,
+            )
+            .await;
             channel.transfers_lost.fetch_add(1, Ordering::Relaxed);
             ChangeOutcome::Lost
         }
@@ -1028,6 +1049,7 @@ pub(crate) async fn change_channel(
                 transfer_id: &transfer_id,
                 saved,
                 reason,
+                target,
             })
             .await
         }
@@ -1043,6 +1065,7 @@ struct TransferProofAttempt<'a> {
     transfer_id: &'a str,
     saved: u64,
     reason: ChangeChannelRejection,
+    target: u32,
 }
 
 /// Clear the pending transfer when this process still holds the generation.
@@ -1057,6 +1080,15 @@ async fn prove_transfer_and_finish(attempt: TransferProofAttempt<'_>) -> ChangeO
             .await
         {
             Ok(TransferProof::StillHeld) => {
+                log_transfer_evidence(
+                    attempt.worker,
+                    &attempt.authority,
+                    attempt.transfer_id,
+                    "still_held",
+                    attempt.channel,
+                    attempt.target,
+                )
+                .await;
                 thaw(attempt.tx, attempt.id, Some(attempt.saved)).await;
                 attempt
                     .channel
@@ -1069,6 +1101,15 @@ async fn prove_transfer_and_finish(attempt: TransferProofAttempt<'_>) -> ChangeO
                 return ChangeOutcome::Rejected(attempt.reason);
             }
             Ok(TransferProof::Lost) => {
+                log_transfer_evidence(
+                    attempt.worker,
+                    &attempt.authority,
+                    attempt.transfer_id,
+                    "lost",
+                    attempt.channel,
+                    attempt.target,
+                )
+                .await;
                 attempt
                     .channel
                     .publish_left(attempt.authority.login.as_str())
@@ -1095,6 +1136,57 @@ async fn prove_transfer_and_finish(attempt: TransferProofAttempt<'_>) -> ChangeO
         }
     }
     ChangeOutcome::Rejected(ChangeChannelRejection::DirectorUnavailable)
+}
+
+/// One line at the moment the lease row is read. The database read is its
+/// own short transaction and is not held across the Director call.
+async fn log_transfer_evidence(
+    worker: &PersistenceHandle,
+    authority: &purgatory_persistence::LeaseAuthority,
+    transfer_id: &str,
+    outcome: &str,
+    channel: &ChannelRuntime,
+    target: u32,
+) {
+    let login = evidence_token(authority.login.as_str());
+    let transfer_id = evidence_token(transfer_id);
+    let source_generation = authority.generation;
+    let channel_generation = channel.generation.load(Ordering::Relaxed);
+    match worker.observe_transfer(authority.login.clone()).await {
+        Ok(observed) => {
+            let continuity = evidence_token(&observed.continuity);
+            let pending = evidence_token(&observed.pending_transfer_id);
+            let phase = evidence_token(&observed.occupancy_phase);
+            println!(
+                "PURGATORY transfer evidence outcome={outcome} transfer_id={transfer_id} login={login} source_channel={} source_generation={source_generation} target_channel={target} channel_generation={channel_generation} rows={} live_rows={} lease_generation={} continuity={continuity} holder_channel={} pending={pending} occupancy_generation={} occupancy_phase={phase} reserved_on_holder={} holder_channel_generation={}",
+                channel.id,
+                observed.rows,
+                observed.live_rows,
+                observed.lease_generation,
+                observed.holder_channel,
+                observed.occupancy_generation,
+                observed.reserved_on_holder,
+                observed.holder_channel_generation,
+            );
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+        }
+        Err(err) => {
+            let err = evidence_token(&err.to_string());
+            eprintln!(
+                "PURGATORY transfer evidence outcome={outcome} transfer_id={transfer_id} login={login} source_channel={} source_generation={source_generation} target_channel={target} channel_generation={channel_generation} read_failed={err}",
+                channel.id,
+            );
+            let _ = std::io::Write::flush(&mut std::io::stderr());
+        }
+    }
+}
+
+fn evidence_token(value: &str) -> String {
+    if value.is_empty() {
+        "-".to_string()
+    } else {
+        value.replace([' ', '\n', '\r', '='], "_")
+    }
 }
 
 async fn thaw(tx: &GameplayTx, id: ConnectionId, saved_revision: Option<u64>) {

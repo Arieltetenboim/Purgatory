@@ -200,6 +200,12 @@ enum PersistCmd {
         authority: purgatory_persistence::LeaseAuthority,
         reply: tokio::sync::oneshot::Sender<Result<(), PersistError>>,
     },
+    ObserveTransfer {
+        login: DevLogin,
+        reply: tokio::sync::oneshot::Sender<
+            Result<purgatory_persistence::TransferObservation, PersistError>,
+        >,
+    },
     ChannelSlotCount {
         channel_id: i64,
         reply: tokio::sync::oneshot::Sender<Result<i64, PersistError>>,
@@ -648,16 +654,29 @@ pub(crate) fn renewal_keeps_gameplay(
 impl ScriptedDurableCalls {
     /// The next awaited save or lease renewal.
     pub async fn recv_link(&mut self) -> ScriptedLinkCall {
-        match self.rx.recv().await.expect("persistence call") {
-            PersistCmd::SaveFinalCharacterHandoff {
-                snapshot, reply, ..
-            } => ScriptedLinkCall::Save {
-                revision: snapshot.persistence_revision,
-                reply,
-            },
-            PersistCmd::BeginTransfer { reply, .. } => ScriptedLinkCall::Begin { reply },
-            PersistCmd::ClearTransfer { reply, .. } => ScriptedLinkCall::Clear { reply },
-            _ => panic!("unexpected persistence command"),
+        loop {
+            match self.rx.recv().await.expect("persistence call") {
+                PersistCmd::SaveFinalCharacterHandoff {
+                    snapshot, reply, ..
+                } => {
+                    return ScriptedLinkCall::Save {
+                        revision: snapshot.persistence_revision,
+                        reply,
+                    };
+                }
+                PersistCmd::BeginTransfer { reply, .. } => {
+                    return ScriptedLinkCall::Begin { reply };
+                }
+                PersistCmd::ClearTransfer { reply, .. } => {
+                    return ScriptedLinkCall::Clear { reply };
+                }
+                // Event-time evidence is a read. Tests that script the
+                // transfer do not have a database row to observe.
+                PersistCmd::ObserveTransfer { reply, .. } => {
+                    let _ = reply.send(Ok(purgatory_persistence::TransferObservation::absent()));
+                }
+                _ => panic!("unexpected persistence command"),
+            }
         }
     }
 
@@ -1121,6 +1140,9 @@ fn run_worker(
                     worker_shared.release_calls.fetch_add(1, Ordering::SeqCst);
                 }
                 let _ = reply.send(service.abandon_uninstalled(&authority));
+            }
+            PersistCmd::ObserveTransfer { login, reply } => {
+                let _ = reply.send(service.observe_transfer(&login));
             }
             PersistCmd::ChannelSlotCount { channel_id, reply } => {
                 let _ = reply.send(service.channel_slot_count(channel_id));
@@ -1969,6 +1991,18 @@ impl PersistenceHandle {
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.tx
             .send(PersistCmd::AbandonUninstalled { authority, reply })
+            .await
+            .map_err(|_| worker_closed())?;
+        rx.await.map_err(|_| worker_closed())?
+    }
+
+    pub async fn observe_transfer(
+        &self,
+        login: DevLogin,
+    ) -> Result<purgatory_persistence::TransferObservation, PersistError> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(PersistCmd::ObserveTransfer { login, reply })
             .await
             .map_err(|_| worker_closed())?;
         rx.await.map_err(|_| worker_closed())?

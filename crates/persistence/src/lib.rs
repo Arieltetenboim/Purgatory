@@ -41,7 +41,7 @@ pub use lifecycle::{
     CHARACTER_LEASE_EXPIRY, CHARACTER_LEASE_RENEWAL, ChannelClaim, ContinuityState,
     CrashRecoveryRequest, LeaseAuthority, LeaseBarrier, LeaseHolder, LeaseMove, LeaseMoveOutcome,
     LeaseMoveRefusal, OwnedRestore, RecoveryAuthority, TRANSFER_ARRIVAL_WINDOW, TransferAdmission,
-    TransferProof, TransferRefusal, UnresolvedLease, new_server_process_id,
+    TransferObservation, TransferProof, TransferRefusal, UnresolvedLease, new_server_process_id,
 };
 pub use local_config::{
     LocalDatabaseConfig, LocalDatabaseConfigError, RELATIVE_PATH as LOCAL_DATABASE_FILE,
