@@ -463,7 +463,6 @@ async fn prepare_password_entry(
 
 /// One basic-strike intent. A seeded cooldown must reject it; a character
 /// with no cooldown may accept it. The reply is counted by [`observe`].
-
 async fn probe_basic_strike(live: &mut Live, stats: &Mutex<SoakStats>) {
     let request = ClientControl::AbilityActivate(AbilityActivateRequest {
         seq: 1,
@@ -515,20 +514,20 @@ async fn bot_loop(
     // Set when a transfer failed: recovery clock.
     let mut recovering: Option<Instant> = None;
     while tokio::time::Instant::now() < deadline {
-        if matches!(credential, Credential::Session(_)) {
-            if let Some(token) = session_bytes.as_mut() {
-                if let Err(err) = prepare_password_entry(config, &login, token, force_login).await {
-                    force_login = err.starts_with("auth_") || err == "lobby_401";
-                    record(stats, |s| {
-                        s.login_failures += 1;
-                        s.error(&err);
-                    });
-                    tokio::time::sleep(RELOGIN_BACKOFF).await;
-                    continue;
-                }
-                force_login = false;
-                credential = Credential::Session(token.clone());
+        if matches!(credential, Credential::Session(_))
+            && let Some(token) = session_bytes.as_mut()
+        {
+            if let Err(err) = prepare_password_entry(config, &login, token, force_login).await {
+                force_login = err.starts_with("auth_") || err == "lobby_401";
+                record(stats, |s| {
+                    s.login_failures += 1;
+                    s.error(&err);
+                });
+                tokio::time::sleep(RELOGIN_BACKOFF).await;
+                continue;
             }
+            force_login = false;
+            credential = Credential::Session(token.clone());
         }
         let entered = enter(
             endpoint,

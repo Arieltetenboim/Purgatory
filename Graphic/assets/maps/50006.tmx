@@ -1,6 +1,49 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<map version="1.10" tiledversion="1.12.2" orientation="orthogonal" renderorder="right-down" width="116" height="130" tilewidth="20" tileheight="20" infinite="0" nextlayerid="6" nextobjectid="1">
+<map version="1.10" tiledversion="1.12.2" orientation="orthogonal" renderorder="right-down" width="116" height="130" tilewidth="20" tileheight="20" infinite="0" nextlayerid="12" nextobjectid="192">
  <tileset firstgid="1" source="terrain/terrain_grass_v1.tsx"/>
+ <tileset firstgid="24" source="props/v1/grass_small_c.tsx"/>
+ <tileset firstgid="26" source="props/v1/grass_medium_c.tsx"/>
+ <tileset firstgid="28" source="props/v1/grass_wide_seed_c.tsx"/>
+ <tileset firstgid="30" source="props/v1/grass_short_c.tsx"/>
+ <tileset firstgid="32" source="props/v1/grass_lean_left_c.tsx"/>
+ <tileset firstgid="34" source="props/v1/grass_lean_right_c.tsx"/>
+ <tileset firstgid="36" source="props/v1/grass_fern_c.tsx"/>
+ <tileset firstgid="38" source="props/v1/grass_white_flowers_c.tsx"/>
+ <tileset firstgid="40" source="props/v1/flower_daisy_c.tsx"/>
+ <tileset firstgid="42" source="props/v1/flower_pink_c.tsx"/>
+ <tileset firstgid="44" source="props/v1/flower_yellow_c.tsx"/>
+ <tileset firstgid="46" source="props/v1/flower_orange_c.tsx"/>
+ <tileset firstgid="48" source="props/v1/flower_red_c.tsx"/>
+ <tileset firstgid="50" source="props/v1/flower_coral_spikes_c.tsx"/>
+ <tileset firstgid="52" source="props/v1/flower_mixed_c.tsx"/>
+ <tileset firstgid="54" source="props/v1/flower_marigold_c.tsx"/>
+ <tileset firstgid="56" source="props/v1/flower_white_bells_c.tsx"/>
+ <tileset firstgid="58" source="props/v1/bush_dome_green_c.tsx"/>
+ <tileset firstgid="59" source="props/v1/bush_dome_white_c.tsx"/>
+ <tileset firstgid="60" source="props/v1/bush_dome_pink_c.tsx"/>
+ <tileset firstgid="61" source="props/v1/bush_dome_red_c.tsx"/>
+ <tileset firstgid="62" source="props/v1/bush_double_c.tsx"/>
+ <tileset firstgid="63" source="props/v1/bush_sprawling_c.tsx"/>
+ <tileset firstgid="64" source="props/v1/bush_small_tree_c.tsx"/>
+ <tileset firstgid="65" source="props/v1/tree_medium_round_c.tsx"/>
+ <tileset firstgid="66" source="props/v1/tree_medium_tiered_c.tsx"/>
+ <tileset firstgid="67" source="props/v1/tree_medium_lobed_c.tsx"/>
+ <tileset firstgid="68" source="props/v1/tree_medium_pink_c.tsx"/>
+ <tileset firstgid="69" source="props/v1/tree_medium_autumn_c.tsx"/>
+ <tileset firstgid="70" source="props/v1/tree_medium_hollow_c.tsx"/>
+ <tileset firstgid="71" source="props/v1/tree_large_ancient_c.tsx"/>
+ <tileset firstgid="72" source="props/v1/tree_large_oak_c.tsx"/>
+ <tileset firstgid="73" source="props/v1/tree_large_broad_c.tsx"/>
+ <tileset firstgid="74" source="props/v1/tree_large_pink_c.tsx"/>
+ <tileset firstgid="75" source="props/v1/stone_small_c.tsx"/>
+ <tileset firstgid="76" source="props/v1/stones_group_c.tsx"/>
+ <tileset firstgid="77" source="props/v1/stone_medium_mossy_c.tsx"/>
+ <tileset firstgid="78" source="props/v1/stone_large_mossy_c.tsx"/>
+ <tileset firstgid="79" source="props/v1/stone_flat_c.tsx"/>
+ <tileset firstgid="80" source="props/v1/log_fallen_c.tsx"/>
+ <tileset firstgid="81" source="props/v1/log_branch_c.tsx"/>
+ <tileset firstgid="82" source="props/v1/log_mossy_c.tsx"/>
+ <tileset firstgid="83" source="props/v1/stump_c.tsx"/>
  <layer id="1" name="TERRACE_BACK_2" width="116" height="130">
   <data encoding="csv">
 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
@@ -269,6 +312,166 @@
 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
 </data>
  </layer>
+ <objectgroup id="10" name="PROPS_BEHIND" draworder="topdown">
+  <object id="1" gid="66" x="1913.71" y="2432.47" width="228.30" height="274.73"/>
+  <object id="2" gid="68" x="212.93" y="2312.64" width="244.14" height="258.85"/>
+  <object id="3" gid="68" x="857.31" y="2433.60" width="242.06" height="256.64"/>
+  <object id="4" gid="67" x="1395.14" y="2433.71" width="230.84" height="244.31"/>
+  <object id="5" gid="65" x="1699.11" y="513.17" width="230.87" height="241.87"/>
+  <object id="6" gid="66" x="1774.34" y="1473.33" width="196.03" height="235.90"/>
+  <object id="7" gid="67" x="255.70" y="1112.20" width="220.16" height="233.00"/>
+  <object id="8" gid="62" x="1416.91" y="2433.07" width="154.20" height="132.45"/>
+  <object id="9" gid="62" x="252.74" y="2313.14" width="148.02" height="127.14"/>
+  <object id="10" gid="56" x="1948.59" y="2432.99" width="75.53" height="119.59"/>
+  <object id="11" gid="56" x="865.91" y="2432.55" width="75.51" height="119.56"/>
+  <object id="12" gid="56" x="931.59" y="1232.29" width="75.36" height="119.32"/>
+  <object id="13" gid="50" x="1746.03" y="1473.12" width="71.51" height="118.15"/>
+  <object id="14" gid="50" x="1891.93" y="513.36" width="71.43" height="118.01"/>
+  <object id="15" gid="50" x="1336.96" y="1833.95" width="70.79" height="116.95"/>
+  <object id="16" gid="50" x="2103.15" y="2432.55" width="70.30" height="116.14"/>
+  <object id="17" gid="60" x="753.08" y="2433.95" width="135.48" height="112.73"/>
+  <object id="18" gid="56" x="962.59" y="753.30" width="70.60" height="111.79"/>
+  <object id="19" gid="50" x="875.36" y="994.77" width="66.65" height="110.12"/>
+  <object id="20" gid="56" x="159.81" y="1112.78" width="69.00" height="109.24"/>
+  <object id="21" gid="61" x="987.46" y="2433.44" width="131.98" height="109.03"/>
+  <object id="22" gid="28" x="571.71" y="1112.82" width="75.09" height="108.46"/>
+  <object id="23" gid="59" x="1223.53" y="2432.43" width="130.26" height="108.39"/>
+  <object id="24" gid="28" x="1188.44" y="1592.33" width="74.73" height="107.94"/>
+  <object id="25" gid="36" x="907.47" y="2433.09" width="72.38" height="106.02"/>
+  <object id="26" gid="36" x="251.63" y="1113.46" width="72.02" height="105.49"/>
+  <object id="27" gid="28" x="194.28" y="1114.90" width="72.70" height="105.02"/>
+  <object id="28" gid="59" x="82.99" y="2313.26" width="125.61" height="104.52"/>
+  <object id="29" gid="61" x="477.60" y="2312.35" width="125.48" height="103.65"/>
+  <object id="30" gid="59" x="2117.75" y="2432.99" width="124.19" height="103.34"/>
+  <object id="31" gid="28" x="1278.13" y="1354.50" width="71.23" height="102.88"/>
+  <object id="32" gid="36" x="77.37" y="1112.12" width="68.92" height="100.95"/>
+  <object id="33" gid="28" x="832.61" y="2434.15" width="69.15" height="99.89"/>
+  <object id="34" gid="38" x="1619.33" y="1472.47" width="103.64" height="98.40"/>
+  <object id="35" gid="52" x="963.68" y="2433.09" width="70.85" height="97.94"/>
+  <object id="36" gid="38" x="1185.37" y="2072.60" width="102.98" height="97.78"/>
+  <object id="37" gid="54" x="1197.09" y="2434.91" width="71.12" height="96.89"/>
+  <object id="38" gid="54" x="875.72" y="1953.34" width="70.69" height="96.31"/>
+  <object id="39" gid="38" x="863.27" y="1473.88" width="101.17" height="96.06"/>
+  <object id="40" gid="54" x="815.71" y="992.95" width="70.51" height="96.05"/>
+  <object id="41" gid="54" x="377.28" y="2312.79" width="70.26" height="95.71"/>
+  <object id="42" gid="54" x="1974.54" y="1472.12" width="69.68" height="94.92"/>
+  <object id="43" gid="34" x="273.71" y="2313.45" width="82.68" height="94.78"/>
+  <object id="44" gid="59" x="1869.44" y="513.37" width="113.40" height="94.36"/>
+  <object id="45" gid="38" x="538.26" y="2312.29" width="99.13" height="94.12"/>
+  <object id="46" gid="54" x="1519.46" y="2433.01" width="68.68" height="93.57"/>
+  <object id="47" gid="34" x="165.28" y="2313.43" width="81.29" height="93.19"/>
+  <object id="48" gid="34" x="962.01" y="2193.69" width="81.20" height="93.08"/>
+  <object id="49" gid="52" x="1195.99" y="1112.99" width="66.86" height="92.43"/>
+  <object id="50" gid="52" x="1249.12" y="2433.87" width="66.72" height="92.24"/>
+  <object id="51" gid="52" x="1627.18" y="2432.57" width="66.19" height="91.50"/>
+  <object id="52" gid="63" x="1945.56" y="1472.62" width="125.35" height="90.44"/>
+  <object id="53" gid="59" x="160.29" y="1113.62" width="107.06" height="89.09"/>
+  <object id="54" gid="44" x="1990.09" y="2434.54" width="78.73" height="88.18"/>
+  <object id="55" gid="60" x="1701.80" y="1473.40" width="105.64" height="87.90"/>
+  <object id="56" gid="46" x="341.81" y="1113.10" width="72.87" height="87.45"/>
+  <object id="57" gid="78" x="873.99" y="2433.24" width="103.02" height="87.41"/>
+  <object id="58" gid="58" x="1605.14" y="512.21" width="105.12" height="86.83"/>
+  <object id="59" gid="58" x="439.31" y="1113.65" width="104.45" height="86.28"/>
+  <object id="60" gid="51" x="512.82" y="1104.03" width="52.14" height="86.14"/>
+  <object id="61" gid="26" x="1984.44" y="513.11" width="75.71" height="85.94"/>
+  <object id="62" gid="32" x="1881.31" y="1472.67" width="77.60" height="85.77"/>
+  <object id="63" gid="46" x="2047.58" y="2433.20" width="71.24" height="85.49"/>
+  <object id="64" gid="26" x="1475.35" y="2432.47" width="75.12" height="85.27"/>
+  <object id="65" gid="32" x="808.49" y="1714.30" width="76.76" height="84.84"/>
+  <object id="66" gid="46" x="868.84" y="1232.19" width="70.62" height="84.74"/>
+  <object id="67" gid="32" x="1572.01" y="2434.45" width="76.52" height="84.57"/>
+  <object id="68" gid="26" x="1331.03" y="2433.75" width="74.43" height="84.49"/>
+  <object id="69" gid="32" x="1931.46" y="1474.58" width="76.31" height="84.34"/>
+  <object id="70" gid="26" x="22.88" y="2312.32" width="74.04" height="84.05"/>
+  <object id="71" gid="44" x="436.90" y="1113.35" width="75.00" height="84.00"/>
+  <object id="72" gid="42" x="1601.19" y="512.55" width="72.97" height="83.97"/>
+  <object id="73" gid="40" x="1830.16" y="514.94" width="81.64" height="83.63"/>
+  <object id="74" gid="40" x="1184.07" y="874.70" width="80.91" height="82.89"/>
+  <object id="75" gid="44" x="2144.61" y="2433.36" width="73.98" height="82.85"/>
+  <object id="76" gid="42" x="1329.25" y="873.67" width="71.90" height="82.73"/>
+  <object id="77" gid="32" x="1279.80" y="633.08" width="74.71" height="82.57"/>
+  <object id="78" gid="32" x="73.93" y="2314.49" width="74.70" height="82.56"/>
+  <object id="79" gid="26" x="1843.69" y="1472.66" width="72.41" height="82.20"/>
+  <object id="80" gid="44" x="1188.50" y="1832.45" width="73.35" height="82.15"/>
+  <object id="81" gid="46" x="897.66" y="753.17" width="68.45" height="82.15"/>
+  <object id="82" gid="44" x="225.10" y="2312.29" width="73.15" height="81.93"/>
+  <object id="83" gid="42" x="1144.04" y="2434.19" width="71.20" height="81.93"/>
+  <object id="84" gid="44" x="1556.28" y="514.53" width="72.73" height="81.46"/>
+  <object id="85" gid="48" x="734.20" y="2434.66" width="71.58" height="81.25"/>
+  <object id="86" gid="48" x="2029.52" y="1472.30" width="71.56" height="81.23"/>
+  <object id="87" gid="32" x="1695.22" y="514.04" width="73.47" height="81.20"/>
+  <object id="88" gid="46" x="935.21" y="1714.07" width="67.59" height="81.10"/>
+  <object id="89" gid="46" x="896.28" y="2194.70" width="67.42" height="80.91"/>
+  <object id="90" gid="46" x="519.43" y="1112.84" width="67.15" height="80.58"/>
+  <object id="91" gid="26" x="688.29" y="2433.87" width="70.92" height="80.50"/>
+  <object id="92" gid="42" x="1106.21" y="2435.00" width="69.79" height="80.30"/>
+  <object id="93" gid="37" x="520.82" y="2305.91" width="54.56" height="79.91"/>
+  <object id="94" gid="44" x="593.27" y="2314.86" width="71.33" height="79.89"/>
+  <object id="95" gid="48" x="1387.86" y="2434.05" width="70.34" height="79.85"/>
+  <object id="96" gid="32" x="1247.04" y="1592.60" width="72.20" height="79.80"/>
+  <object id="97" gid="51" x="893.22" y="1701.87" width="48.10" height="79.46"/>
+  <object id="98" gid="29" x="1739.78" y="1461.53" width="54.54" height="78.79"/>
+  <object id="99" gid="30" x="494.27" y="2312.27" width="77.39" height="77.39"/>
+  <object id="100" gid="51" x="331.68" y="2302.85" width="46.76" height="77.25"/>
+  <object id="101" gid="51" x="1241.20" y="1580.27" width="45.38" height="74.98"/>
+  <object id="102" gid="30" x="413.00" y="2312.81" width="74.51" height="74.51"/>
+  <object id="103" gid="57" x="828.32" y="987.58" width="46.23" height="73.20"/>
+  <object id="104" gid="30" x="935.65" y="1472.33" width="73.06" height="73.06"/>
+  <object id="105" gid="37" x="727.84" y="2423.46" width="49.71" height="72.82"/>
+  <object id="106" gid="37" x="1935.31" y="506.65" width="49.67" height="72.76"/>
+  <object id="107" gid="37" x="1963.99" y="1458.24" width="49.05" height="71.85"/>
+  <object id="108" gid="35" x="82.70" y="1098.49" width="62.47" height="71.62"/>
+  <object id="109" gid="55" x="249.73" y="2302.79" width="52.12" height="71.01"/>
+  <object id="110" gid="78" x="304.77" y="1112.43" width="83.50" height="70.85"/>
+  <object id="111" gid="30" x="953.52" y="1954.14" width="70.65" height="70.65"/>
+  <object id="112" gid="30" x="1689.78" y="1474.19" width="70.52" height="70.52"/>
+  <object id="113" gid="55" x="1307.60" y="1347.62" width="51.53" height="70.20"/>
+  <object id="114" gid="37" x="1063.00" y="2427.14" width="46.51" height="68.13"/>
+  <object id="115" gid="37" x="1641.50" y="2419.77" width="45.73" height="66.99"/>
+  <object id="116" gid="24" x="1736.93" y="512.79" width="65.22" height="66.25"/>
+  <object id="117" gid="24" x="1509.52" y="513.41" width="64.87" height="65.90"/>
+  <object id="118" gid="33" x="929.87" y="1458.54" width="58.69" height="64.87"/>
+  <object id="119" gid="43" x="1187.33" y="864.27" width="56.01" height="64.45"/>
+  <object id="120" gid="24" x="781.69" y="2433.56" width="63.41" height="64.42"/>
+  <object id="121" gid="47" x="1844.16" y="500.42" width="52.98" height="63.58"/>
+  <object id="122" gid="81" x="1044.25" y="2433.68" width="100.96" height="63.35"/>
+  <object id="123" gid="43" x="160.20" y="1100.41" width="55.01" height="63.30"/>
+  <object id="124" gid="77" x="296.89" y="2313.33" width="74.05" height="63.19"/>
+  <object id="125" gid="81" x="278.56" y="2312.09" width="100.62" height="63.13"/>
+  <object id="126" gid="49" x="37.17" y="2298.94" width="55.51" height="63.01"/>
+  <object id="127" gid="45" x="829.77" y="2178.34" width="55.94" height="62.65"/>
+  <object id="128" gid="43" x="1357.39" y="2067.04" width="54.43" height="62.63"/>
+  <object id="129" gid="55" x="2250.70" y="2421.90" width="45.94" height="62.58"/>
+  <object id="130" gid="41" x="1186.96" y="1105.43" width="60.72" height="62.20"/>
+  <object id="131" gid="27" x="878.99" y="2423.08" width="54.43" height="61.78"/>
+  <object id="132" gid="24" x="485.88" y="1114.38" width="60.09" height="61.04"/>
+  <object id="133" gid="35" x="364.35" y="2306.77" width="53.19" height="60.98"/>
+  <object id="134" gid="27" x="1633.46" y="503.88" width="53.43" height="60.65"/>
+  <object id="135" gid="27" x="1259.27" y="627.33" width="52.93" height="60.08"/>
+  <object id="136" gid="33" x="1241.58" y="1825.79" width="53.80" height="59.46"/>
+  <object id="137" gid="33" x="143.57" y="1100.35" width="53.35" height="58.97"/>
+  <object id="138" gid="53" x="694.69" y="2418.75" width="42.59" height="58.87"/>
+  <object id="139" gid="49" x="1912.58" y="507.99" width="50.17" height="56.95"/>
+  <object id="140" gid="45" x="126.59" y="1103.51" width="50.80" height="56.89"/>
+  <object id="141" gid="31" x="2246.59" y="2423.75" width="56.56" height="56.56"/>
+  <object id="142" gid="49" x="1884.48" y="1461.86" width="48.79" height="55.38"/>
+  <object id="143" gid="80" x="307.39" y="1113.58" width="95.62" height="54.16"/>
+  <object id="144" gid="33" x="1623.58" y="1466.80" width="48.12" height="53.19"/>
+  <object id="145" gid="47" x="822.49" y="2419.71" width="44.12" height="52.95"/>
+  <object id="146" gid="47" x="841.92" y="1939.47" width="43.66" height="52.39"/>
+  <object id="147" gid="31" x="1641.22" y="2424.47" width="51.28" height="51.28"/>
+  <object id="148" gid="81" x="1762.66" y="513.30" width="79.37" height="49.80"/>
+  <object id="149" gid="81" x="1834.94" y="1472.41" width="76.98" height="48.30"/>
+  <object id="150" gid="25" x="2022.47" y="501.61" width="47.43" height="48.18"/>
+  <object id="151" gid="31" x="2119.36" y="1460.31" width="47.99" height="47.99"/>
+  <object id="152" gid="25" x="889.26" y="739.00" width="47.04" height="47.78"/>
+  <object id="153" gid="31" x="852.57" y="2426.62" width="46.09" height="46.09"/>
+  <object id="154" gid="76" x="2058.33" y="2433.95" width="54.01" height="42.43"/>
+  <object id="155" gid="25" x="946.06" y="1224.64" width="41.61" height="42.27"/>
+  <object id="156" gid="76" x="1284.59" y="2433.92" width="53.68" height="42.18"/>
+  <object id="157" gid="76" x="1771.31" y="513.05" width="50.59" height="39.75"/>
+  <object id="158" gid="75" x="1863.91" y="1472.29" width="43.92" height="37.16"/>
+ </objectgroup>
  <layer id="3" name="GROUND_MAIN" width="116" height="130">
   <data encoding="csv">
 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
@@ -671,4 +874,39 @@
 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
 </data>
  </layer>
+ <objectgroup id="11" name="PROPS_FRONT" draworder="topdown">
+  <object id="159" gid="44" x="1942.38" y="514.26" width="76.09" height="85.22"/>
+  <object id="160" gid="52" x="1645.26" y="515.53" width="69.74" height="96.40"/>
+  <object id="161" gid="36" x="1785.80" y="515.63" width="72.59" height="106.33"/>
+  <object id="162" gid="42" x="1193.98" y="635.80" width="68.76" height="79.12"/>
+  <object id="163" gid="26" x="817.06" y="757.10" width="74.60" height="84.68"/>
+  <object id="164" gid="48" x="1258.69" y="874.04" width="77.21" height="87.64"/>
+  <object id="165" gid="56" x="940.07" y="999.91" width="74.86" height="118.53"/>
+  <object id="166" gid="26" x="114.69" y="1115.36" width="67.08" height="76.14"/>
+  <object id="167" gid="50" x="1274.21" y="1115.89" width="67.58" height="111.66"/>
+  <object id="168" gid="28" x="385.77" y="1118.87" width="75.88" height="109.60"/>
+  <object id="169" gid="34" x="291.75" y="1118.98" width="79.87" height="91.56"/>
+  <object id="170" gid="28" x="810.40" y="1237.71" width="68.41" height="98.81"/>
+  <object id="171" gid="48" x="1191.52" y="1355.31" width="73.35" height="83.26"/>
+  <object id="172" gid="34" x="1798.73" y="1474.02" width="80.09" height="91.81"/>
+  <object id="173" gid="34" x="1583.42" y="1479.64" width="80.02" height="91.73"/>
+  <object id="174" gid="26" x="2086.15" y="1479.93" width="72.19" height="81.94"/>
+  <object id="175" gid="26" x="809.70" y="1479.95" width="77.55" height="88.03"/>
+  <object id="176" gid="50" x="1323.02" y="1596.87" width="62.79" height="103.74"/>
+  <object id="177" gid="28" x="874.65" y="1717.45" width="66.95" height="96.70"/>
+  <object id="178" gid="56" x="1255.78" y="1834.66" width="70.58" height="111.75"/>
+  <object id="179" gid="24" x="811.88" y="1957.15" width="57.24" height="58.15"/>
+  <object id="180" gid="46" x="1290.71" y="2079.60" width="64.48" height="77.38"/>
+  <object id="181" gid="44" x="812.03" y="2197.48" width="78.25" height="87.64"/>
+  <object id="182" gid="50" x="325.49" y="2314.10" width="63.21" height="104.43"/>
+  <object id="183" gid="42" x="454.82" y="2316.64" width="69.64" height="80.14"/>
+  <object id="184" gid="30" x="124.64" y="2319.27" width="72.72" height="72.72"/>
+  <object id="185" gid="56" x="1903.47" y="2434.39" width="72.49" height="114.77"/>
+  <object id="186" gid="52" x="2239.60" y="2435.27" width="64.82" height="89.60"/>
+  <object id="187" gid="56" x="1051.58" y="2435.49" width="73.26" height="116.00"/>
+  <object id="188" gid="52" x="1288.57" y="2437.17" width="68.61" height="94.85"/>
+  <object id="189" gid="36" x="1006.57" y="2438.04" width="76.29" height="111.75"/>
+  <object id="190" gid="56" x="1437.69" y="2438.29" width="65.33" height="103.44"/>
+  <object id="191" gid="50" x="2193.05" y="2438.34" width="65.98" height="109.01"/>
+ </objectgroup>
 </map>

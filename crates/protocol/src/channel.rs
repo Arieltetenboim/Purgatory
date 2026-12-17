@@ -205,7 +205,6 @@ pub(crate) fn decode_rejection(rest: &[u8]) -> Result<ChangeChannelRejection, Co
     ChangeChannelRejection::from_u8(rest[0]).ok_or(CodecError::UnknownDiscriminant(rest[0]))
 }
 
-
 /// Client asks for the current channel directory (empty body).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ListChannels;
@@ -381,8 +380,8 @@ pub(crate) fn decode_channel_directory(rest: &[u8]) -> Result<ChannelDirectory, 
 mod directory_tests {
     use super::*;
     use crate::message::{
-        decode_client_control, decode_server_control, encode_server_control, ClientControl,
-        ServerControl,
+        ClientControl, ServerControl, decode_client_control, decode_server_control,
+        encode_server_control,
     };
 
     #[test]
