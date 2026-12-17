@@ -339,6 +339,28 @@ fn pipes(child: &mut std::process::Child) -> (Arc<Mutex<String>>, Arc<Mutex<Stri
     (stdout, stderr)
 }
 
+/// Initializes one disposable schema for `scripts/channel_soak.sh`.
+/// The schema must start with `p12a_`. `Purgatory_dev` is refused.
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn bootstrap_disposable_schema_for_channel_soak() {
+    let url = std::env::var("PURGATORY_TEST_DATABASE_URL").unwrap_or_default();
+    assert!(
+        !url.trim().is_empty(),
+        "PURGATORY_TEST_DATABASE_URL is unset"
+    );
+    assert!(
+        !url.to_ascii_lowercase().contains("purgatory_dev"),
+        "refusing a bootstrap aimed at Purgatory_dev"
+    );
+    let schema =
+        std::env::var("PURGATORY_DATABASE_SCHEMA").unwrap_or_else(|_| "p12a_h1_soak".to_string());
+    let settings = PostgresSettings::for_tests(url, schema).expect("disposable schema");
+    if let Err(err) = PersistenceService::bootstrap_postgresql(&settings) {
+        assert!(err.to_string().contains("already bootstrapped"), "{err}");
+    }
+}
+
 fn pump(mut pipe: impl Read + Send + 'static, sink: Arc<Mutex<String>>) {
     std::thread::spawn(move || {
         let mut buf = [0u8; 512];

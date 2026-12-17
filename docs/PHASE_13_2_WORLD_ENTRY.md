@@ -347,6 +347,14 @@ Each channel process has one Director incident clock. The first timed-out or unr
 
 Lease renewal and occupancy renewal stay separate transactions. `CHARACTER_LEASE_RENEWAL` stays 10 seconds. The ignored PostgreSQL test `renewal_cost_is_measured_without_combining_transactions` prints those costs. It does not change the interval.
 
+## Wave 4 (H1)
+
+H1 is a real-process check, not a new service. The harness is `scripts/channel_soak.sh`. `bootstrap_disposable_schema_for_channel_soak` initializes one disposable `p12a_` schema and refuses `Purgatory_dev`. The soak writes `h1_evidence.txt` with the git revision, channel process ids, and the final lease, occupancy, channel generation, and reservation rows for that prefix.
+
+One debug run used two channel processes, the Director, real QUIC, and one development login for 40 seconds with holds of 2–4 seconds. The server revision was `a22d6238`. Six transfers completed. Six requests were refused by the 5-second channel-change cooldown. Thirty-one equips were accepted. Login failures, errors, and `TransferFailed` were zero. The item ledger stayed three live items. The final lease was settled at generation 17 with no pending transfer. Occupancy generation 9 was `authenticated`. Both channels were generation 1 with capacity 200. The script exited 1 because it counts a cooldown refusal as a failed transfer. A second start was refused while channel generation 1 was still live. On Windows, `kill -INT` from Git Bash did not stop the server processes; they were stopped externally, and the leases then cleared.
+
+Password login, Lobby browsers, a last-slot race, a Director restart during the soak, a killed channel and orphan recovery, and the nine-channel topology were not part of this run. Native client acceptance remains open.
+
 ## Recorded for later waves
 
 These are not implemented here.

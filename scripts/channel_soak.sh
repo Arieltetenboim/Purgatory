@@ -5,6 +5,7 @@
 #   scripts/channel_soak.sh --scratch-database [--duration 180s] [--bots 18]
 #       [--channels 3] [--hold-min 5s] [--hold-max 9s] [--prefix soak]
 #       [--kill-channel N --kill-at SECONDS] [--run-dir DIR] [--no-build]
+#       [--debug]
 #
 # Steps: build release binaries; start the World Director and N channel
 # servers on loopback (channel N on 127.0.0.1:(5001 + 10*(N-1))); add the
@@ -27,7 +28,7 @@
 # character_ids from the restarted channel log must equal the holder_channel
 # set dumped at kill. Anything else exits 1.
 #
-# Database: an initialized SCRATCH database (migrations through 0006), named
+# Database: an initialized SCRATCH database at the current migrations, named
 # by the same settings as a server: PURGATORY_DATABASE_URL,
 # PURGATORY_DATABASE_SCHEMA (default purgatory_game), PURGATORY_DEPLOYMENT_ID.
 # The ledger and seeding run through psql with PURGATORY_SOAK_SQL_URL
@@ -59,6 +60,7 @@ KILL_AT=30
 RUN_DIR=""
 BUILD=1
 SCRATCH=0
+PROFILE=release
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --duration) DURATION="$2"; shift 2 ;;
@@ -71,6 +73,7 @@ while [[ $# -gt 0 ]]; do
     --kill-at) KILL_AT="$2"; shift 2 ;;
     --run-dir) RUN_DIR="$2"; shift 2 ;;
     --no-build) BUILD=0; shift ;;
+    --debug) PROFILE=debug; shift ;;
     --scratch-database) SCRATCH=1; shift ;;
     -h|--help) sed -n '2,38p' "$0"; exit 0 ;;
     *) echo "unknown argument $1" >&2; exit 2 ;;
@@ -114,13 +117,18 @@ if [[ ! -d "$RUN_DIR" ]]; then
 fi
 
 if (( BUILD )); then
-  echo ">> cargo build --release (server, director, channel soak)"
+  echo ">> cargo build --$PROFILE (server, director, channel soak)"
   # Two commands: a `--bin` filter applies to every `-p` package, so one
   # command would build only the soak bot and leave stale server binaries.
-  cargo build --release -p purgatory-server -p purgatory-world-director
-  cargo build --release -p purgatory-bot-client --bin purgatory-channel-soak
+  if [[ "$PROFILE" == release ]]; then
+    cargo build --release -p purgatory-server -p purgatory-world-director
+    cargo build --release -p purgatory-bot-client --bin purgatory-channel-soak
+  else
+    cargo build -p purgatory-server -p purgatory-world-director
+    cargo build -p purgatory-bot-client --bin purgatory-channel-soak
+  fi
 fi
-BIN="$ROOT/target/release"
+BIN="$ROOT/target/$PROFILE"
 
 KEY="$RUN_DIR/director-ticket-key.pem"
 TOKEN_FILE="$RUN_DIR/director-service-token"
@@ -304,12 +312,39 @@ SOAK_EXIT=0
 wait "$SOAK_PID" || SOAK_EXIT=$?
 SOAK_PID=""
 sleep 3
+{
+  echo "revision=$(git -C "$ROOT" rev-parse HEAD)"
+  echo "channels=$CHANNELS"
+  echo "bots=$BOTS"
+  echo "duration=$DURATION"
+  echo "prefix=$PREFIX"
+  echo "schema=$SCHEMA"
+  for n in $(seq 1 "$CHANNELS"); do
+    echo "channel_${n}_pid=${CHANNEL_PIDS[$n]:-}"
+  done
+} >"$RUN_DIR/h1_evidence.txt"
 stop_world
 echo ">> world stopped; waiting for leases to clear"
 LEASES_CLEAR=1
 wait_no_leases 90 || LEASES_CLEAR=0
 sql -c "$COUNTS_SQL" >"$RUN_DIR/counts_after.txt"
 sql -c "$LEDGER_SQL" >"$RUN_DIR/ledger_after.txt"
+sql -c "SET search_path TO $SCHEMA;
+SELECT 'lease', owner_login, generation::text, continuity,
+       coalesce(holder_channel::text, '-'), coalesce(holder_process_id, '-'),
+       coalesce(pending_transfer_id, '-')
+FROM character_leases WHERE starts_with(owner_login, '$PREFIX.')
+ORDER BY owner_login;
+SELECT 'occupancy', owner_login, generation::text, phase, holder_process_id
+FROM account_occupancy WHERE starts_with(owner_login, '$PREFIX.')
+ORDER BY owner_login;
+SELECT 'channel', channel_id::text, generation::text, capacity::text
+FROM channel_generations ORDER BY channel_id;
+SELECT 'reserved', coalesce(holder_channel::text, '-'), count(*)::text
+FROM character_leases
+WHERE expires_at > now() AND continuity IN ('live', 'settled')
+GROUP BY holder_channel
+ORDER BY 1;" >>"$RUN_DIR/h1_evidence.txt"
 
 FAIL=0
 # The soak binary exits 0 even with login failures, errors or no transfers at
