@@ -41,14 +41,18 @@ type ControlFrame = Result<ClientControl, ControlReadError>;
 struct AccountOccupancyGuard {
     persist: super::persist::PersistenceHandle,
     login: DevLogin,
-    generation: u64,
+    /// `0` means this connection has not become the release owner.
+    generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Drop for AccountOccupancyGuard {
     fn drop(&mut self) {
         let persist = self.persist.clone();
         let login = self.login.clone();
-        let generation = self.generation;
+        let generation = self.generation.load(std::sync::atomic::Ordering::Relaxed);
+        if generation == 0 {
+            return;
+        }
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
                 release_account_until_settled(persist, login, generation).await;
@@ -240,6 +244,7 @@ pub(crate) async fn handle_incoming(incoming: quinn::Incoming, ctx: super::Incom
     let tickets = ticket_keys.as_deref().map(|keys| super::auth::TicketCheck {
         keys,
         channel_id: channel.id,
+        channel_generation: channel.claimed_generation(),
     });
     let identity = super::auth::resolve(
         &hello,
@@ -286,12 +291,13 @@ pub(crate) async fn handle_incoming(incoming: quinn::Incoming, ctx: super::Incom
             return;
         }
     };
-    let _occupancy_guard = release_generation.and_then(|generation| {
-        persist.clone().map(|handle| AccountOccupancyGuard {
-            persist: handle,
-            login: login.clone(),
-            generation,
-        })
+    let occupancy_generation = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
+        release_generation.unwrap_or(0),
+    ));
+    let _occupancy_guard = persist.clone().map(|handle| AccountOccupancyGuard {
+        persist: handle,
+        login: login.clone(),
+        generation: std::sync::Arc::clone(&occupancy_generation),
     });
     let connection_id = ids.allocate();
     println!("handshake identity connection_id={connection_id} method={method}");
@@ -510,6 +516,7 @@ pub(crate) async fn handle_incoming(incoming: quinn::Incoming, ctx: super::Incom
         account_generation: release_generation,
         account_holder: release_generation
             .map(|_| purgatory_persistence::stable_process_holder("channel")),
+        occupancy_generation,
     })
     .await;
 }
@@ -617,6 +624,7 @@ struct LiveSession {
     channel_live: Arc<std::sync::atomic::AtomicBool>,
     account_generation: Option<u64>,
     account_holder: Option<String>,
+    occupancy_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 async fn handshake_streams(
@@ -700,8 +708,20 @@ fn supervise_supersede(
     });
 }
 
-/// `arrival`: a channel ticket's (lease generation, this channel id); the
-/// moved lease is taken over instead of a fresh admission (ADR-0083).
+/// A ticket already checked at Hello.
+enum PresentedTicket {
+    /// Channel ticket: lease generation and this channel.
+    Transfer {
+        generation: u64,
+        channel: i64,
+        jti: String,
+    },
+    /// Admission ticket: committed here, together with the Lobby occupancy.
+    Admission { jti: String, credential_id: String },
+}
+
+/// `arrival`: a ticket checked at Hello. A channel ticket takes over the lease
+/// the Director moved here. An admission ticket commits the first lease.
 #[allow(clippy::too_many_arguments)]
 async fn activate_owned_character(
     worker: &super::persist::PersistenceHandle,
@@ -712,7 +732,7 @@ async fn activate_owned_character(
     requested_channel: u32,
     channel_live: &std::sync::atomic::AtomicBool,
     sessions: &Arc<std::sync::Mutex<super::session::SessionTable>>,
-    arrival: Option<(u64, i64, String)>,
+    arrival: Option<PresentedTicket>,
     occupancy: Option<purgatory_persistence::OccupancyBind>,
 ) -> Result<
     (
@@ -723,6 +743,7 @@ async fn activate_owned_character(
             purgatory_persistence::LeaseAuthority,
             super::lease_clock::LocalLeaseDeadline,
         )>,
+        Option<u64>,
     ),
     purgatory_protocol::CharacterEnterRejection,
 > {
@@ -737,10 +758,15 @@ async fn activate_owned_character(
         return Err(R::StorageFailure);
     }
     let admit_sent = tokio::time::Instant::now();
+    let mut armed_generation = None;
     let admission = match arrival {
         // A channel ticket: take over the lease the Director moved here
         // (ADR-0083). Single use: the generation moves on.
-        Some((generation, channel, jti)) => {
+        Some(PresentedTicket::Transfer {
+            generation,
+            channel,
+            jti,
+        }) => {
             use purgatory_persistence::{TransferAdmission, TransferRefusal};
             match worker
                 .admit_transfer_bound(
@@ -769,6 +795,15 @@ async fn activate_owned_character(
                     return Err(R::Occupied);
                 }
             }
+        }
+        Some(PresentedTicket::Admission { jti, credential_id }) => {
+            let holder = purgatory_persistence::stable_process_holder("channel");
+            let entry = worker
+                .admit_entry(login.clone(), character_id, jti, credential_id, holder)
+                .await
+                .map_err(|_| R::StorageFailure)?;
+            armed_generation = entry.occupancy_generation;
+            entry.admission
         }
         None => worker
             .admit_bound(login.clone(), character_id, occupancy.clone())
@@ -926,7 +961,7 @@ async fn activate_owned_character(
                 }
                 None => None,
             };
-            Ok((drain, wake, rx, leased))
+            Ok((drain, wake, rx, leased, armed_generation))
         }
         Ok(Err(EnterError::Occupied | EnterError::Pending)) => {
             // Another connection on this process already has the character.
@@ -1165,6 +1200,7 @@ async fn serve_connection(live: LiveSession) {
         channel_live,
         account_generation,
         account_holder,
+        occupancy_generation,
     } = live;
     // Earliest time a channel change is accepted (ADR-0081).
     let mut channel_change_after = tokio::time::Instant::now();
@@ -1305,13 +1341,48 @@ async fn serve_connection(live: LiveSession) {
                             match (&persist, &gameplay) {
                                 (Some(worker), Some(tx)) => {
                                     // A ticket admits only its own character, once.
-                                    let ticket = arrival.as_ref().filter(|a| a.character_id == character_id).map(
-                                        |a| (a.generation, i64::from(channel.id), a.jti.clone()),
-                                    );
-                                    let ticketed = ticket.is_some();
-                                    if ticketed {
-                                        arrival = None;
-                                    }
+                                    let ticket = match arrival.clone() {
+                                        Some(super::auth::Arrival::Admission {
+                                            character_id: ticket_character,
+                                            jti,
+                                            credential_id,
+                                            ..
+                                        }) => {
+                                            arrival = None;
+                                            if ticket_character != character_id {
+                                                Err(R::NotOwned)
+                                            } else {
+                                                Ok(Some(PresentedTicket::Admission {
+                                                    jti,
+                                                    credential_id,
+                                                }))
+                                            }
+                                        }
+                                        Some(super::auth::Arrival::Transfer {
+                                            character_id: ticket_character,
+                                            generation,
+                                            jti,
+                                        }) if ticket_character == character_id => {
+                                            arrival = None;
+                                            Ok(Some(PresentedTicket::Transfer {
+                                                generation,
+                                                channel: i64::from(channel.id),
+                                                jti,
+                                            }))
+                                        }
+                                        _ => Ok(None),
+                                    };
+                                    let ticket = match ticket {
+                                        Ok(ticket) => ticket,
+                                        Err(reason) => {
+                                            let response = ServerControl::EnterCharacterRejected(reason);
+                                            if write_server_control(&mut send, &response).await.is_err() {
+                                                break;
+                                            }
+                                            continue;
+                                        }
+                                    };
+                                    let transferred = matches!(ticket, Some(PresentedTicket::Transfer { .. }));
                                     match activate_owned_character(
                                         worker,
                                         tx,
@@ -1334,11 +1405,25 @@ async fn serve_connection(live: LiveSession) {
                                     )
                                     .await
                                     {
-                                        Ok((drain, wake, rx, leased)) => {
-                                            if ticketed {
+                                        Ok((drain, wake, rx, leased, armed)) => {
+                                            if transferred {
                                                 channel.transfers_in.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                                 channel_change_after = tokio::time::Instant::now() + super::channel::CHANNEL_CHANGE_COOLDOWN;
                                             }
+                                            if let Some(generation) = armed {
+                                                occupancy_generation.store(
+                                                    generation,
+                                                    std::sync::atomic::Ordering::Relaxed,
+                                                );
+                                            }
+                                            let renew_generation = armed.or(account_generation);
+                                            let renew_holder = if armed.is_some() {
+                                                Some(purgatory_persistence::stable_process_holder(
+                                                    "channel",
+                                                ))
+                                            } else {
+                                                account_holder.clone()
+                                            };
                                             occupancy = Some(OccupancyLease::new(tx.clone(), id));
                                             replication = Some((drain, wake));
                                             interact_rx = Some(rx);
@@ -1358,8 +1443,8 @@ async fn serve_connection(live: LiveSession) {
                                                     id,
                                                     authority,
                                                     deadline,
-                                                    account_generation,
-                                                    account_holder.clone(),
+                                                    renew_generation,
+                                                    renew_holder,
                                                 ));
                                             }
                                             Ok(())
@@ -3245,6 +3330,7 @@ mod admission_race {
             tokio::sync::watch::Receiver<u64>,
             tokio::sync::mpsc::Receiver<purgatory_protocol::ServerControl>,
             Option<(LeaseAuthority, LocalLeaseDeadline)>,
+            Option<u64>,
         ),
         CharacterEnterRejection,
     >;

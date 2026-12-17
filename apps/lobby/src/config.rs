@@ -36,6 +36,8 @@ pub struct LobbyConfig {
     pub session_cap: u32,
     pub auth_public_keys: Option<String>,
     pub deployment_id: Option<String>,
+    pub signing_key_file: Option<std::path::PathBuf>,
+    pub signing_key_id: String,
 }
 
 impl LobbyConfig {
@@ -92,6 +94,18 @@ impl LobbyConfig {
                 "PURGATORY_DEPLOYMENT_ID is required when PURGATORY_AUTH_PUBLIC_KEYS is set".into(),
             );
         }
+        let signing_key_file =
+            get("PURGATORY_LOBBY_SIGNING_KEY_FILE").map(std::path::PathBuf::from);
+        let signing_key_id = get("PURGATORY_LOBBY_KEY_ID").unwrap_or_else(|| "l1".into());
+        if !purgatory_auth_token::is_valid_key_id(&signing_key_id) {
+            return Err("PURGATORY_LOBBY_KEY_ID must be 1-32 chars of a-z, 0-9 or -".into());
+        }
+        if signing_key_file.is_some() && deployment_id.is_none() {
+            return Err(
+                "PURGATORY_DEPLOYMENT_ID is required when PURGATORY_LOBBY_SIGNING_KEY_FILE is set"
+                    .into(),
+            );
+        }
         Ok(Self {
             endpoints: LobbyEndpoints {
                 bind,
@@ -102,6 +116,8 @@ impl LobbyConfig {
             session_cap,
             auth_public_keys,
             deployment_id,
+            signing_key_file,
+            signing_key_id,
         })
     }
 }

@@ -389,6 +389,11 @@ impl ChannelRuntime {
         })
     }
 
+    /// Generation this process has claimed. `0` means it has not claimed one.
+    pub(crate) fn claimed_generation(&self) -> u64 {
+        self.generation.load(Ordering::Relaxed)
+    }
+
     /// No Director, channel 1: the single-process default (tests).
     #[cfg(test)]
     pub(crate) fn standalone() -> Self {

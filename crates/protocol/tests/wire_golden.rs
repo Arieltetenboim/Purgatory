@@ -701,7 +701,7 @@ fn v3_golden_vectors_remain_frozen() {
 
 #[test]
 fn current_protocol_version_is_38() {
-    assert_eq!(PROTOCOL_VERSION, 39);
+    assert_eq!(PROTOCOL_VERSION, 40);
 }
 
 /// v36 `Hello` with a session token: kind `1`, `u16` LE length, token bytes.
@@ -2106,6 +2106,44 @@ fn hello_v37_transfer_ticket_matches_golden_bytes() {
     // v36 vectors still decode unchanged.
     assert!(decode_client_control(HELLO_V36_SESSION_TOKEN).is_ok());
     assert!(decode_client_control(HELLO_V36_DEV_LOGIN).is_ok());
+}
+
+/// v40 `Hello` with an admission ticket: kind `4`, same layout as a channel ticket.
+const HELLO_V40_ADMISSION_TICKET: &[u8] = &[
+    0x01, // ClientControl::Hello discriminant
+    0x28, 0x00, 0x00, 0x00, // protocol_version = 40
+    0x04, // client_build byte length = 4
+    0x74, 0x65, 0x73, 0x74, // "test"
+    0x04, // credential kind = admission ticket
+    0x0B, 0x00, // ticket byte length = 11 (u16 LE)
+    0x70, 0x67, 0x74, 0x31, 0x2E, 0x64, 0x31, 0x2E, 0x61, 0x2E, 0x62, // "pgt1.d1.a.b"
+];
+
+#[test]
+fn hello_v40_admission_ticket_matches_golden_bytes() {
+    let hello = ClientControl::Hello(Hello {
+        protocol_version: 40,
+        client_build: "test".to_string(),
+        credential: HelloCredential::AdmissionTicket(b"pgt1.d1.a.b".to_vec()),
+    });
+    assert_eq!(
+        encode_client_control(&hello).expect("encode"),
+        HELLO_V40_ADMISSION_TICKET
+    );
+    assert_eq!(
+        decode_client_control(HELLO_V40_ADMISSION_TICKET).expect("decode"),
+        hello
+    );
+    let on_v39 = ClientControl::Hello(Hello {
+        protocol_version: 39,
+        client_build: "test".to_string(),
+        credential: HelloCredential::AdmissionTicket(b"pgt1.d1.a.b".to_vec()),
+    });
+    assert!(encode_client_control(&on_v39).is_err());
+    let mut older = HELLO_V40_ADMISSION_TICKET.to_vec();
+    older[1] = 39;
+    assert!(decode_client_control(&older).is_err());
+    assert!(decode_client_control(HELLO_V37_TRANSFER_TICKET).is_ok());
 }
 
 #[test]

@@ -423,6 +423,152 @@ pub(crate) fn admit(
     })
 }
 
+/// Initial entry from an admission ticket. There is no settled transfer row.
+/// The same `admission_jti` on a lease this process already made live returns
+/// that lease again. Any other unexpired lease for the login is left alone.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn admit_entry(
+    tx: &mut Transaction<'_>,
+    login: &DevLogin,
+    character_id: CharacterId,
+    holder_process_id: &str,
+    holder: i64,
+    channel_generation: u64,
+    admission_jti: &str,
+    barrier: &mut Option<LeaseBarrier>,
+) -> Result<Admission, PersistError> {
+    validate_holder_process_id(holder_process_id)?;
+    if !transfer_id_ok(admission_jti) {
+        return Err(PersistError::conflict(
+            db_path(),
+            "admission ticket id is not usable",
+        ));
+    }
+    // The login's own unexpired row is not a new slot, so a lost Welcome can
+    // replay on a channel that this character already fills.
+    match channel_slot(tx, holder, Some(login.as_str()))? {
+        ChannelSlot::Open => {}
+        ChannelSlot::Full => return Ok(Admission::Full),
+        ChannelSlot::Down => {
+            return Err(PersistError::conflict(
+                db_path(),
+                "channel generation is not live",
+            ));
+        }
+    }
+    if channel_generation_of(tx, holder)? != Some(channel_generation) {
+        return Err(PersistError::conflict(
+            db_path(),
+            "stale channel generation cannot admit",
+        ));
+    }
+    if !lock_owned(tx, login, character_id)? {
+        return Ok(Admission::NotOwned);
+    }
+    let existing = lock_lease_arrival(tx, login)?;
+    pause(barrier);
+    if let Some(row) = existing {
+        let same_ticket = row.admission_jti.as_deref() == Some(admission_jti)
+            && row.character_id == character_id
+            && row.holder_channel == Some(holder)
+            && row.holder_process_id.as_deref() == Some(holder_process_id)
+            && row.continuity == ContinuityState::Live
+            && !row.expired;
+        if same_ticket {
+            let restore = load_restore(tx, character_id)?;
+            return Ok(Admission::Granted {
+                authority: LeaseAuthority {
+                    login: login.clone(),
+                    character_id,
+                    generation: row.generation,
+                },
+                restore: Box::new(restore),
+            });
+        }
+        if !row.expired {
+            return Ok(Admission::Held);
+        }
+        match row.continuity {
+            ContinuityState::Live | ContinuityState::Recovering => {
+                return Ok(Admission::Unresolved(UnresolvedLease {
+                    character_id: row.character_id,
+                    generation: row.generation,
+                    continuity: row.continuity,
+                    holder_process_id: row.holder_process_id.unwrap_or_default(),
+                    expired: true,
+                }));
+            }
+            ContinuityState::Settled => {}
+        }
+        let next = row.generation.checked_add(1).ok_or_else(|| {
+            PersistError::integrity(db_path(), "character lease generation exhausted")
+        })?;
+        let secs = expiry_secs(CHARACTER_LEASE_EXPIRY)?;
+        let updated = tx
+            .execute(
+                "UPDATE character_leases
+                 SET character_id = $2, generation = $3,
+                     expires_at = clock_timestamp() + make_interval(secs => $4),
+                     continuity = 'live',
+                     holder_process_id = $5, holder_channel = $6,
+                     pending_transfer_id = NULL, admission_jti = $7
+                 WHERE owner_login = $1
+                   AND expires_at <= clock_timestamp()
+                   AND continuity = 'settled'",
+                &[
+                    &login.as_str(),
+                    &id_bytes(character_id.raw()).as_slice(),
+                    &revision_i64(next)?,
+                    &secs,
+                    &holder_process_id,
+                    &holder,
+                    &admission_jti,
+                ],
+            )
+            .map_err(map_sql)?;
+        if updated != 1 {
+            return Err(PersistError::LeaseLost);
+        }
+        let restore = load_restore(tx, character_id)?;
+        return Ok(Admission::Granted {
+            authority: LeaseAuthority {
+                login: login.clone(),
+                character_id,
+                generation: next,
+            },
+            restore: Box::new(restore),
+        });
+    }
+    let secs = expiry_secs(CHARACTER_LEASE_EXPIRY)?;
+    insert_lease(
+        tx,
+        login,
+        character_id,
+        1,
+        Some(holder),
+        secs,
+        holder_process_id,
+    )?;
+    let stamped = tx
+        .execute(
+            "UPDATE character_leases SET admission_jti = $2 WHERE owner_login = $1",
+            &[&login.as_str(), &admission_jti],
+        )
+        .map_err(map_sql)?;
+    if stamped != 1 {
+        return Err(PersistError::LeaseLost);
+    }
+    let restore = load_restore(tx, character_id)?;
+    Ok(Admission::Granted {
+        authority: LeaseAuthority {
+            login: login.clone(),
+            character_id,
+            generation: 1,
+        },
+        restore: Box::new(restore),
+    })
+}
+
 pub(crate) fn supersede(
     tx: &mut Transaction<'_>,
     authority: &LeaseAuthority,

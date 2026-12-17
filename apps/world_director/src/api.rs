@@ -5,6 +5,7 @@
 //! | `POST /v1/channels/heartbeat` | channel (service token) | register / refresh a channel |
 //! | `GET /v1/channels` | anyone on loopback (auth service, tools) | channel list with load and status |
 //! | `POST /v1/transfer` | channel (service token) | move a lease (compare-and-set) and sign a channel ticket |
+//! | `POST /v1/admission` | Lobby (signed statement, not the service token) | sign an admission ticket |
 //! | `GET /v1/presence/{login}` | channel (service token) | who holds a login's lease |
 //! | `POST /v1/membership` | channel (service token) | one membership event |
 //! | `POST /v1/membership/reconcile` | channel (service token) | one channel's membership snapshot |
@@ -18,15 +19,18 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use purgatory_auth_token::{ChannelTicketClaims, ChannelTicketGrant, SigningKey, is_random_id_hex};
+use purgatory_auth_token::{
+    AdmissionTicketClaims, ChannelTicketClaims, ChannelTicketGrant, SigningKey, VerifyingKeys,
+    is_random_id_hex,
+};
 use purgatory_common::{CharacterId, DevLogin};
 use purgatory_persistence::{
     LeaseHolder, LeaseMove, LeaseMoveOutcome, LeaseMoveRefusal, PersistError, PersistenceService,
 };
 use purgatory_world_link::{
-    ChannelHeartbeat, ChannelList, ChannelState, ErrorBody, HeartbeatAck, MembershipEvent,
-    MembershipSnapshot, Presence, RoutablePresence, TransferGrant, TransferRequest,
-    membership_error, token_matches, transfer_error,
+    AdmissionGrant, AdmissionRequestBody, ChannelHeartbeat, ChannelList, ChannelState, ErrorBody,
+    HeartbeatAck, MembershipEvent, MembershipSnapshot, Presence, RoutablePresence, TransferGrant,
+    TransferRequest, membership_error, token_matches, transfer_error,
 };
 use tokio::time::Instant;
 
@@ -64,6 +68,7 @@ pub struct DirectorState {
     store: Arc<Mutex<Box<dyn LeaseStore>>>,
     registry: Arc<Mutex<Registry>>,
     signer: Arc<SigningKey>,
+    lobby_keys: Option<Arc<VerifyingKeys>>,
     audience: Arc<str>,
     service_token: Arc<str>,
     clock: Clock,
@@ -81,10 +86,18 @@ impl DirectorState {
             store: Arc::new(Mutex::new(store)),
             registry: Arc::new(Mutex::new(Registry::default())),
             signer: Arc::new(signer),
+            lobby_keys: None,
             audience: audience.into(),
             service_token: service_token.into(),
             clock,
         }
+    }
+
+    /// Public keys of the enrolled Lobby. Admission is refused without them.
+    #[must_use]
+    pub fn with_lobby_keys(mut self, keys: VerifyingKeys) -> Self {
+        self.lobby_keys = Some(Arc::new(keys));
+        self
     }
 
     fn registry(&self) -> std::sync::MutexGuard<'_, Registry> {
@@ -130,6 +143,7 @@ pub fn router(state: DirectorState) -> Router {
         .route("/v1/channels/heartbeat", post(heartbeat))
         .route("/v1/channels", get(channels))
         .route("/v1/transfer", post(transfer))
+        .route("/v1/admission", post(admission))
         .route("/v1/presence/{login}", get(presence))
         .route("/v1/membership", post(membership))
         .route("/v1/routable/{login}", get(routable))
@@ -289,6 +303,62 @@ async fn transfer(
         server_name: target.server_name,
         ticket,
         generation,
+    }))
+}
+
+async fn admission(
+    State(state): State<DirectorState>,
+    Json(body): Json<AdmissionRequestBody>,
+) -> Result<Json<AdmissionGrant>, ApiError> {
+    let Some(keys) = state.lobby_keys.clone() else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "admission_unconfigured",
+        ));
+    };
+    let now = (state.clock)();
+    let request = keys
+        .verify_admission_request(body.statement.as_bytes(), now)
+        .map_err(|_| ApiError::new(StatusCode::UNAUTHORIZED, transfer_error::UNAUTHORIZED))?;
+    let target = state
+        .registry()
+        .status(request.ch, Instant::now())
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, transfer_error::UNKNOWN_CHANNEL))?;
+    if target.generation != request.cgen {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            membership_error::STALE_GENERATION,
+        ));
+    }
+    match target.status {
+        ChannelState::Down => return Err(ApiError::conflict(transfer_error::CHANNEL_DOWN)),
+        ChannelState::Full => return Err(ApiError::conflict(transfer_error::CHANNEL_FULL)),
+        ChannelState::Up => {}
+    }
+    let login = DevLogin::parse(&request.login).map_err(|_| ApiError::bad_request())?;
+    let holder = state
+        .with_store(move |store| store.live_holder(&login))
+        .await?;
+    if holder.is_some() {
+        return Err(ApiError::conflict(transfer_error::LEASE_HELD));
+    }
+    let claims = AdmissionTicketClaims::issue(&request, now).map_err(|_| ApiError::internal())?;
+    let ticket = state
+        .signer
+        .sign_admission_ticket(&claims)
+        .map_err(|_| ApiError::internal())?;
+    tracing::info!(
+        target: "purgatory_director",
+        channel = request.ch,
+        generation = request.cgen,
+        "admission ticket issued"
+    );
+    Ok(Json(AdmissionGrant {
+        channel: target.id,
+        address: target.address,
+        server_name: target.server_name,
+        ticket,
+        generation: request.cgen,
     }))
 }
 
@@ -893,6 +963,102 @@ mod tests {
         .await;
         assert_eq!(
             (status, json["error"].as_str()),
+            (StatusCode::CONFLICT, Some("stale_generation"))
+        );
+    }
+
+    #[tokio::test]
+    async fn admission_uses_the_lobby_statement_and_not_the_service_token() {
+        use purgatory_auth_token::{AdmissionRequestClaims, AdmissionRequestGrant, SigningKey};
+        let lobby =
+            SigningKey::from_pkcs8_pem("l1", &SigningKey::generate_pkcs8_pem().unwrap()).unwrap();
+        let lobby_keys = VerifyingKeys::parse_list(&lobby.public_entry(), AUD).unwrap();
+        let director =
+            SigningKey::from_pkcs8_pem("d1", &SigningKey::generate_pkcs8_pem().unwrap()).unwrap();
+        let director_keys = VerifyingKeys::parse_list(&director.public_entry(), AUD).unwrap();
+        let state = DirectorState::new(
+            Box::new(FakeStore::default()),
+            director,
+            AUD,
+            TOKEN,
+            Arc::new(|| NOW),
+        )
+        .with_lobby_keys(lobby_keys);
+        let app = router(state);
+        let (status, _) = call(
+            &app,
+            "POST",
+            "/v1/channels/heartbeat",
+            Some(beat(1)),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let request = AdmissionRequestClaims::new(
+            &AdmissionRequestGrant {
+                account_id: 0,
+                login: "dev.ada".into(),
+                session_id: "ab".repeat(16),
+                character_id: 9,
+                channel: 1,
+                channel_generation: 1,
+            },
+            AUD,
+            NOW,
+        )
+        .unwrap();
+        let statement = lobby.sign_admission_request(&request).unwrap();
+        let (status, body) = call(
+            &app,
+            "POST",
+            "/v1/admission",
+            Some(serde_json::json!({ "statement": statement })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let ticket = body["ticket"].as_str().unwrap();
+        let claims = director_keys
+            .verify_admission_ticket(ticket.as_bytes(), NOW)
+            .unwrap();
+        assert_eq!((claims.ch, claims.cgen, claims.chr), (1, 1, 9));
+        let (status, _) = call(
+            &app,
+            "POST",
+            "/v1/admission",
+            Some(serde_json::json!({ "statement": "not-a-ticket" })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let stale = AdmissionRequestClaims::new(
+            &AdmissionRequestGrant {
+                channel_generation: 99,
+                ..AdmissionRequestGrant {
+                    account_id: 0,
+                    login: "dev.ada".into(),
+                    session_id: "ab".repeat(16),
+                    character_id: 9,
+                    channel: 1,
+                    channel_generation: 1,
+                }
+            },
+            AUD,
+            NOW,
+        )
+        .unwrap();
+        let (status, refused) = call(
+            &app,
+            "POST",
+            "/v1/admission",
+            Some(serde_json::json!({
+                "statement": lobby.sign_admission_request(&stale).unwrap()
+            })),
+            None,
+        )
+        .await;
+        assert_eq!(
+            (status, refused["error"].as_str()),
             (StatusCode::CONFLICT, Some("stale_generation"))
         );
     }

@@ -114,8 +114,8 @@ pub use snapshot::{
     decode_world_snapshot, encode_world_snapshot,
 };
 pub use version::{
-    DEV_CHANNEL_MAX, HELLO_CREDENTIAL_SINCE, HELLO_DEV_LOGIN_SINCE, HELLO_TRANSFER_TICKET_SINCE,
-    PROTOCOL_VERSION,
+    DEV_CHANNEL_MAX, HELLO_ADMISSION_TICKET_SINCE, HELLO_CREDENTIAL_SINCE, HELLO_DEV_LOGIN_SINCE,
+    HELLO_TRANSFER_TICKET_SINCE, PROTOCOL_VERSION,
 };
 
 /// Cargo package version for this crate.
@@ -139,7 +139,7 @@ mod tests {
 
     #[test]
     fn protocol_version_is_defined() {
-        assert_eq!(PROTOCOL_VERSION, 39);
+        assert_eq!(PROTOCOL_VERSION, 40);
     }
 
     #[test]

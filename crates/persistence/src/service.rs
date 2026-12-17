@@ -34,6 +34,14 @@ pub enum SessionAdmission {
     Full,
 }
 
+/// An admission-ticket entry. `occupancy_generation` is set only when the
+/// lease committed and this process became the occupancy's release owner.
+#[derive(Debug)]
+pub struct InitialEntry {
+    pub admission: SessionAdmission,
+    pub occupancy_generation: Option<u64>,
+}
+
 /// Single-threaded owner of development users and character state.
 ///
 /// Server startup uses [`Self::open_from_env`] on the persistence worker and
@@ -532,6 +540,43 @@ impl PersistenceService {
                 bind,
                 admission_jti,
             ),
+            Backend::Fixture(_) => Err(fixture_has_no_durable_store("character leases")),
+        }
+    }
+
+    /// Initial gameplay entry for an admission ticket. The Lobby occupancy is
+    /// adopted in the same transaction as the lease. A fixture has no lease.
+    pub fn admit_entry(
+        &mut self,
+        login: &DevLogin,
+        character_id: CharacterId,
+        admission_jti: &str,
+        credential_id: &str,
+        occupancy_holder: &str,
+    ) -> Result<InitialEntry, PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => {
+                let (admission, occupancy_generation) = store.admit_entry_bound(
+                    login,
+                    character_id,
+                    admission_jti,
+                    credential_id,
+                    occupancy_holder,
+                )?;
+                Ok(InitialEntry {
+                    admission: match admission {
+                        Admission::Granted { authority, restore } => SessionAdmission::Granted {
+                            authority: Some(authority),
+                            restore,
+                        },
+                        Admission::Held => SessionAdmission::Held,
+                        Admission::NotOwned => SessionAdmission::NotOwned,
+                        Admission::Unresolved(row) => SessionAdmission::Unresolved(row),
+                        Admission::Full => SessionAdmission::Full,
+                    },
+                    occupancy_generation,
+                })
+            }
             Backend::Fixture(_) => Err(fixture_has_no_durable_store("character leases")),
         }
     }

@@ -5,6 +5,7 @@
 //! | `GET /health` | process is up |
 //! | `GET /ready` | accepting frontend sessions, even when every channel is full |
 //! | `GET /v1/status` | session count, cap, and directory health |
+//! | `POST /v1/sessions/{id}/enter` | ask the Director for one admission ticket |
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -14,7 +15,9 @@ use axum::http::StatusCode;
 use axum::http::Uri;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use purgatory_auth_token::VerifyingKeys;
+use purgatory_auth_token::{
+    AdmissionRequestClaims, AdmissionRequestGrant, SigningKey, VerifyingKeys,
+};
 use purgatory_world_link::{ChannelList, DirectorClient};
 use serde::Deserialize;
 use serde::Serialize;
@@ -84,6 +87,13 @@ struct DirectoryCache {
     updates: tokio::sync::watch::Sender<u64>,
 }
 
+#[cfg(test)]
+type AdmissionOverride = Arc<
+    std::sync::Mutex<
+        Option<Result<purgatory_world_link::AdmissionGrant, (StatusCode, &'static str)>>,
+    >,
+>;
+
 #[derive(Clone)]
 pub struct LobbyState {
     session_cap: u32,
@@ -91,7 +101,12 @@ pub struct LobbyState {
     directory: DirectorySource,
     sessions: Arc<std::sync::Mutex<SessionTable>>,
     auth_keys: Option<VerifyingKeys>,
+    signer: Option<Arc<SigningKey>>,
+    audience: String,
     directory_cache: Arc<tokio::sync::Mutex<DirectoryCache>>,
+    /// Test stand-in for the Director admission call.
+    #[cfg(test)]
+    admission_override: AdmissionOverride,
     characters: Option<CharacterFrontend>,
 }
 
@@ -123,6 +138,8 @@ impl LobbyState {
             directory,
             sessions: Arc::new(std::sync::Mutex::new(SessionTable::new(session_cap))),
             auth_keys,
+            signer: None,
+            audience: "local".into(),
             characters: {
                 #[cfg(test)]
                 {
@@ -141,7 +158,25 @@ impl LobbyState {
                 generation: 0,
                 updates: tokio::sync::watch::channel(0).0,
             })),
+            #[cfg(test)]
+            admission_override: Arc::new(std::sync::Mutex::new(None)),
         }
+    }
+
+    #[cfg(test)]
+    pub fn set_signer(&mut self, key: SigningKey) {
+        self.signer = Some(Arc::new(key));
+    }
+
+    #[cfg(test)]
+    pub fn set_admission_override(
+        &self,
+        result: Result<purgatory_world_link::AdmissionGrant, (StatusCode, &'static str)>,
+    ) {
+        *self
+            .admission_override
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = Some(result);
     }
 
     /// Drop a cached directory so the next read observes the Director again.
@@ -188,6 +223,16 @@ impl LobbyState {
             auth_keys,
         );
         state.characters = Some(CharacterFrontend::spawn_from_env());
+        if let Some(audience) = &config.deployment_id {
+            state.audience = audience.clone();
+        }
+        if let Some(file) = &config.signing_key_file {
+            let pem = std::fs::read_to_string(file)
+                .map_err(|err| format!("read {}: {err}", file.display()))?;
+            let key = SigningKey::from_pkcs8_pem(&config.signing_key_id, &pem)
+                .map_err(|err| err.to_string())?;
+            state.signer = Some(Arc::new(key));
+        }
         Ok(state)
     }
 
@@ -312,6 +357,7 @@ pub fn router(state: LobbyState) -> Router {
         )
         .route("/v1/sessions/{id}/directory", get(session_directory))
         .route("/v1/sessions/{id}/intent", post(set_intent))
+        .route("/v1/sessions/{id}/enter", post(enter_world))
         .route("/v1/sessions/{id}/roster", get(session_roster))
         .route("/v1/sessions/{id}/characters", post(create_character))
         .route("/v1/sessions/{id}/reconnect", post(reconnect_session))
@@ -564,6 +610,177 @@ async fn set_intent(
         "generation": session.generation,
         "intent_channel": session.intent_channel,
     })))
+}
+
+#[derive(Deserialize)]
+struct EnterRequest {
+    character_id: u64,
+}
+
+async fn enter_world(
+    State(state): State<LobbyState>,
+    Path(id): Path<String>,
+    uri: Uri,
+    Json(body): Json<EnterRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let generation = required_generation(uri.query())?;
+    if body.character_id == 0 {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "bad_character"));
+    }
+    let Some(signer) = state.signer.clone() else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "admission_unconfigured",
+        ));
+    };
+    let (login, account_id, channel) = {
+        let mut table = state.sessions.lock().unwrap_or_else(|err| err.into_inner());
+        let session = table
+            .require_live(&id, generation, purgatory_auth_token::unix_now())
+            .map_err(session_error)?;
+        let channel = session
+            .intent_channel
+            .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "no_intent"))?;
+        (session.login.clone(), session.account_id, channel)
+    };
+    let cards = ask_roster(&state, login.clone()).await?;
+    if !cards
+        .iter()
+        .any(|card| card.character_id.raw() == body.character_id)
+    {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "not_owned"));
+    }
+    let listed = state.listed_channels().await;
+    let Some(row) = listed
+        .as_ref()
+        .and_then(|list| list.channels.iter().find(|row| row.id == channel))
+    else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "directory_unavailable",
+        ));
+    };
+    if row.generation == 0 || row.status != purgatory_world_link::ChannelState::Up {
+        let code = match row.status {
+            purgatory_world_link::ChannelState::Full => "channel_full",
+            purgatory_world_link::ChannelState::Down => "channel_down",
+            purgatory_world_link::ChannelState::Up => "stale_generation",
+        };
+        return Err(ApiError::new(StatusCode::CONFLICT, code));
+    }
+    let channel_generation = row.generation;
+    let now = purgatory_auth_token::unix_now();
+    {
+        let mut table = state.sessions.lock().unwrap_or_else(|err| err.into_inner());
+        table
+            .begin_admission(
+                &id,
+                generation,
+                now,
+                now.saturating_add(purgatory_auth_token::CHANNEL_TICKET_TTL_SECS),
+            )
+            .map_err(session_error)?;
+    }
+    let audience = signer_audience(&state);
+    let request = match AdmissionRequestClaims::new(
+        &AdmissionRequestGrant {
+            account_id,
+            login,
+            session_id: id.clone(),
+            character_id: body.character_id,
+            channel,
+            channel_generation,
+        },
+        &audience,
+        now,
+    ) {
+        Ok(claims) => claims,
+        Err(_) => {
+            clear_admission(&state, &id);
+            return Err(ApiError::new(StatusCode::BAD_REQUEST, "bad_request"));
+        }
+    };
+    let statement = match signer.sign_admission_request(&request) {
+        Ok(statement) => statement,
+        Err(_) => {
+            clear_admission(&state, &id);
+            return Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "admission_unconfigured",
+            ));
+        }
+    };
+    let grant = match request_admission(&state, &statement).await {
+        Ok(grant) => grant,
+        Err(err) => {
+            clear_admission(&state, &id);
+            return Err(err);
+        }
+    };
+    Ok(Json(json!({
+        "lobby_api": LOBBY_API_VERSION,
+        "channel": grant.channel,
+        "address": grant.address,
+        "server_name": grant.server_name,
+        "generation": grant.generation,
+        "ticket": grant.ticket,
+    })))
+}
+
+fn signer_audience(state: &LobbyState) -> String {
+    state.audience.clone()
+}
+
+fn clear_admission(state: &LobbyState, id: &str) {
+    let mut table = state.sessions.lock().unwrap_or_else(|err| err.into_inner());
+    table.clear_admission(id);
+}
+
+async fn request_admission(
+    state: &LobbyState,
+    statement: &str,
+) -> Result<purgatory_world_link::AdmissionGrant, ApiError> {
+    #[cfg(test)]
+    if let Some(scripted) = state
+        .admission_override
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .clone()
+    {
+        return scripted.map_err(|(status, code)| ApiError::new(status, code));
+    }
+    let DirectorySource::Http(client) = &state.directory else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "directory_unavailable",
+        ));
+    };
+    client.request_admission(statement).await.map_err(|err| {
+        use purgatory_world_link::LinkError;
+        match err {
+            LinkError::Rejected { status, code } => ApiError::new(
+                StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
+                static_director_code(&code),
+            ),
+            LinkError::Unavailable(_) => {
+                ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "director_unavailable")
+            }
+        }
+    })
+}
+
+fn static_director_code(code: &str) -> &'static str {
+    match code {
+        "channel_full" => "channel_full",
+        "channel_down" => "channel_down",
+        "unknown_channel" => "unknown_channel",
+        "stale_generation" => "stale_generation",
+        "lease_held" => "lease_held",
+        "unauthorized" => "unauthorized",
+        "bad_request" => "bad_request",
+        "admission_unconfigured" => "admission_unconfigured",
+        _ => "director_unavailable",
+    }
 }
 
 async fn reconnect_session(
@@ -831,6 +1048,9 @@ fn session_error(err: SessionError) -> ApiError {
         SessionError::Expired => ApiError::new(StatusCode::UNAUTHORIZED, "session_expired"),
         SessionError::Stale => ApiError::new(StatusCode::CONFLICT, "stale_session"),
         SessionError::BadChannel => ApiError::new(StatusCode::BAD_REQUEST, "bad_channel"),
+        SessionError::AdmissionInFlight => {
+            ApiError::new(StatusCode::CONFLICT, "admission_in_flight")
+        }
     }
 }
 
@@ -966,6 +1186,7 @@ mod tests {
                         players: 1,
                         capacity: 1,
                         reserved: 0,
+                        generation: 1,
                         status: ChannelState::Full,
                     },
                     ChannelStatus {
@@ -976,6 +1197,7 @@ mod tests {
                         players: 1,
                         capacity: 1,
                         reserved: 0,
+                        generation: 1,
                         status: ChannelState::Full,
                     },
                 ],
@@ -1400,5 +1622,84 @@ mod tests {
         let (status, expired) = send(&app, "GET", &path, None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{expired}");
         assert_eq!(expired["error"], "session_expired");
+    }
+
+    #[tokio::test]
+    async fn enter_world_returns_one_ticket_and_refuses_a_second_while_it_is_outstanding() {
+        use purgatory_auth_token::SigningKey;
+        use purgatory_world_link::{AdmissionGrant, ChannelList, ChannelState, ChannelStatus};
+
+        let scripted = Arc::new(ScriptedDirectory::default());
+        *scripted.list.lock().unwrap() = Some(ChannelList {
+            channels: vec![ChannelStatus {
+                id: 1,
+                name: "Channel 1".into(),
+                address: "127.0.0.1:5001".into(),
+                server_name: "localhost".into(),
+                players: 0,
+                capacity: 10,
+                reserved: 0,
+                generation: 3,
+                status: ChannelState::Up,
+            }],
+        });
+        let mut state = LobbyState::new(4, DirectorySource::Scripted(scripted));
+        state.set_signer(
+            SigningKey::from_pkcs8_pem("l1", &SigningKey::generate_pkcs8_pem().unwrap()).unwrap(),
+        );
+        state.set_admission_override(Ok(AdmissionGrant {
+            channel: 1,
+            address: "127.0.0.1:5001".into(),
+            server_name: "localhost".into(),
+            ticket: "pgt1.d1.ticket.sig".into(),
+            generation: 3,
+        }));
+        let app = router(state);
+        let (status, opened) = send(
+            &app,
+            "POST",
+            "/v1/sessions",
+            Some(json!({"kind":"dev","login":"dev.ada"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{opened}");
+        let id = opened["session_id"].as_str().unwrap();
+        let generation = opened["generation"].as_u64().unwrap();
+        let (status, created) = send(
+            &app,
+            "POST",
+            &format!("/v1/sessions/{id}/characters"),
+            Some(json!({"generation": generation, "name": "Ada"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        let character_id = created["characters"][0]["character_id"].as_u64().unwrap();
+        let (status, intent) = send(
+            &app,
+            "POST",
+            &format!("/v1/sessions/{id}/intent"),
+            Some(json!({"generation": generation, "channel": 1})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{intent}");
+        let (status, entered) = send(
+            &app,
+            "POST",
+            &format!("/v1/sessions/{id}/enter?generation={generation}"),
+            Some(json!({"character_id": character_id})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{entered}");
+        assert_eq!(entered["ticket"], "pgt1.d1.ticket.sig");
+        assert_eq!(entered["generation"], 3);
+        let (status, again) = send(
+            &app,
+            "POST",
+            &format!("/v1/sessions/{id}/enter?generation={generation}"),
+            Some(json!({"character_id": character_id})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{again}");
+        assert_eq!(again["error"], "admission_in_flight");
     }
 }

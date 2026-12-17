@@ -68,13 +68,24 @@ pub(crate) struct Identity {
     pub release_generation: Option<u64>,
 }
 
-/// The lease a channel ticket moved to this channel.
+/// A ticket presented at Hello. The lease is taken at `EnterCharacter`.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct Arrival {
-    pub character_id: purgatory_common::CharacterId,
-    pub generation: u64,
-    /// Ticket id. A replay of this id returns the admission already stored.
-    pub jti: String,
+pub(crate) enum Arrival {
+    /// A channel ticket moved an existing lease here.
+    Transfer {
+        character_id: purgatory_common::CharacterId,
+        generation: u64,
+        /// Ticket id. A replay of this id returns the admission already stored.
+        jti: String,
+    },
+    /// An admission ticket. No lease exists until enter commits it.
+    Admission {
+        character_id: purgatory_common::CharacterId,
+        channel_generation: u64,
+        jti: String,
+        /// Lobby occupancy credential. Adopted in the admission transaction.
+        credential_id: String,
+    },
 }
 
 /// Director public keys from `PURGATORY_DIRECTOR_PUBLIC_KEYS`, for this
@@ -99,6 +110,8 @@ pub(crate) fn ticket_keys_from_env() -> Result<Option<Arc<VerifyingKeys>>, Strin
 pub(crate) struct TicketCheck<'a> {
     pub keys: &'a VerifyingKeys,
     pub channel_id: u32,
+    /// This process's claimed channel generation. `0` has not claimed one.
+    pub channel_generation: u64,
 }
 
 /// A refusal: the reason sent to the client, and whether storage failed
@@ -300,12 +313,59 @@ pub(crate) async fn resolve(
                 method: "channel_ticket",
                 account_id: claims.sub,
                 session_id: claims.sid,
-                arrival: Some(Arrival {
+                arrival: Some(Arrival::Transfer {
                     character_id: purgatory_common::CharacterId::from_raw(claims.chr),
                     generation: claims.generation,
                     jti: claims.jti,
                 }),
                 release_generation: Some(generation),
+            })
+        }
+        HelloCredential::AdmissionTicket(ticket) => {
+            let Some(check) = tickets else {
+                return Err(unauthenticated("admission tickets are not configured"));
+            };
+            if check.channel_generation == 0 {
+                return Err(unauthenticated("channel generation is not claimed"));
+            }
+            let now = unix_now();
+            let claims = check
+                .keys
+                .verify_admission_ticket(ticket, now)
+                .map_err(|err| unauthenticated(err.as_str()))?;
+            if claims.ch != check.channel_id || claims.cgen != check.channel_generation {
+                return Err(unauthenticated("ticket is for another channel"));
+            }
+            let login = DevLogin::parse(&claims.login).map_err(|_| unauthenticated("claims"))?;
+            let Some(worker) = persist else {
+                return Err(Refusal::StorageUnavailable(
+                    "admission tickets need the database".into(),
+                ));
+            };
+            if claims.is_development() {
+                if !abuse.allow_dev_login {
+                    return Err(unauthenticated("development login is disabled"));
+                }
+                match worker.dev_login_allowed(login.clone()).await {
+                    Ok(true) => {}
+                    Ok(false) => return Err(unauthenticated("dev_login")),
+                    Err(err) => return Err(Refusal::StorageUnavailable(err.to_string())),
+                }
+            }
+            // The occupancy row stays with the Lobby until enter commits.
+            Ok(Identity {
+                login,
+                readiness_probe: false,
+                method: "admission_ticket",
+                account_id: claims.sub,
+                session_id: claims.sid.clone(),
+                arrival: Some(Arrival::Admission {
+                    character_id: purgatory_common::CharacterId::from_raw(claims.chr),
+                    channel_generation: claims.cgen,
+                    jti: claims.jti,
+                    credential_id: claims.sid,
+                }),
+                release_generation: None,
             })
         }
         HelloCredential::DevLogin(text) => {

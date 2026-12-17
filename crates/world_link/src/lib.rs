@@ -80,6 +80,9 @@ pub struct ChannelStatus {
     /// Capacity slots that are not included in `players`. Older lists omit it.
     #[serde(default)]
     pub reserved: u32,
+    /// Channel generation the heartbeat registered. Older lists omit it.
+    #[serde(default)]
+    pub generation: u64,
     pub status: ChannelState,
 }
 
@@ -143,6 +146,40 @@ pub mod transfer_error {
     pub const STORAGE_FAILURE: &str = "storage_failure";
     pub const BAD_REQUEST: &str = "bad_request";
     pub const UNAUTHORIZED: &str = "unauthorized";
+    /// A live gameplay lease already holds this login.
+    pub const LEASE_HELD: &str = "lease_held";
+}
+
+/// Body of `POST /v1/admission`. The statement is a Lobby-signed request.
+/// The administrative service token is not this verifier.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdmissionRequestBody {
+    pub statement: String,
+}
+
+/// Director reply: the admission ticket and where to take it.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AdmissionGrant {
+    pub channel: u32,
+    pub address: String,
+    pub server_name: String,
+    /// Director-signed `admission_ticket`. Not logged.
+    pub ticket: String,
+    /// Destination channel generation bound into the ticket.
+    pub generation: u64,
+}
+
+impl std::fmt::Debug for AdmissionGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdmissionGrant")
+            .field("channel", &self.channel)
+            .field("address", &self.address)
+            .field("server_name", &self.server_name)
+            .field("ticket", &"<redacted>")
+            .field("generation", &self.generation)
+            .finish()
+    }
 }
 
 /// Error codes of the membership routes. `stale_generation` is the same
@@ -365,6 +402,21 @@ impl DirectorClient {
             .call::<()>(Method::GET, "/v1/channels", None, false)
             .await?;
         serde_json::from_slice(&bytes).map_err(|_| LinkError::Unavailable("channel list".into()))
+    }
+
+    /// Ask the Director to sign an admission ticket. No service token is sent.
+    pub async fn request_admission(&self, statement: &str) -> Result<AdmissionGrant, LinkError> {
+        let bytes = self
+            .call(
+                Method::POST,
+                "/v1/admission",
+                Some(&AdmissionRequestBody {
+                    statement: statement.to_string(),
+                }),
+                false,
+            )
+            .await?;
+        serde_json::from_slice(&bytes).map_err(|_| LinkError::Unavailable("admission reply".into()))
     }
 
     pub async fn transfer(&self, request: &TransferRequest) -> Result<TransferGrant, LinkError> {

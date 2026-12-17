@@ -55,7 +55,7 @@ pub use occupancy::{
     OccupancyRefusal, ReleaseOccupancy, RenewOccupancy, hex_id, stable_process_holder,
 };
 pub use postgres::{PostgresSettings, drop_test_schema};
-pub use service::{PersistenceService, SessionAdmission};
+pub use service::{InitialEntry, PersistenceService, SessionAdmission};
 
 #[cfg(test)]
 mod postgres_tests;

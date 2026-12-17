@@ -952,6 +952,89 @@ impl PostgresStore {
         ))
     }
 
+    /// Commit an admission-ticket entry and adopt the Lobby occupancy in the
+    /// same transaction. A refusal leaves both as they were.
+    pub(crate) fn admit_entry_bound(
+        &mut self,
+        login: &DevLogin,
+        character_id: CharacterId,
+        admission_jti: &str,
+        credential_id: &str,
+        occupancy_holder: &str,
+    ) -> Result<(lifecycle::Admission, Option<u64>), PersistError> {
+        let Some(channel) = self.holder_channel else {
+            return Err(PersistError::conflict(
+                db_path(),
+                "this process does not hold a channel",
+            ));
+        };
+        let Some(channel_generation) = self.channels.get(&channel).copied() else {
+            return Err(PersistError::conflict(
+                db_path(),
+                "this process does not hold the channel generation",
+            ));
+        };
+        let process_id = self.process_id.clone();
+        for _ in 0..2 {
+            let mut barrier = self.take_barrier();
+            let mut tx = self.client.transaction().map_err(map_sql)?;
+            match lifecycle::admit_entry(
+                &mut tx,
+                login,
+                character_id,
+                &process_id,
+                channel,
+                channel_generation,
+                admission_jti,
+                &mut barrier,
+            ) {
+                Ok(lifecycle::Admission::Granted { authority, restore }) => {
+                    let adopted = crate::occupancy::adopt_gameplay_tx(
+                        &mut tx,
+                        login,
+                        Some(credential_id),
+                        occupancy_holder,
+                    )?;
+                    let crate::AcquireOccupancy::Granted(grant) = adopted else {
+                        let _ = tx.rollback();
+                        return Ok((lifecycle::Admission::Held, None));
+                    };
+                    let bind = crate::OccupancyBind {
+                        generation: grant.generation,
+                        holder: grant.holder,
+                    };
+                    if let Err(err) =
+                        crate::occupancy::write_gameplay_binding(&mut tx, login, Some(&bind))
+                    {
+                        let _ = tx.rollback();
+                        return Err(err);
+                    }
+                    let generation = bind.generation;
+                    tx.commit().map_err(|err| ambiguous_commit(map_sql(err)))?;
+                    return Ok((
+                        lifecycle::Admission::Granted { authority, restore },
+                        Some(generation),
+                    ));
+                }
+                Ok(other) => {
+                    let _ = tx.rollback();
+                    return Ok((other, None));
+                }
+                Err(err) if lease_insert_raced(&err) => {
+                    let _ = tx.rollback();
+                }
+                Err(err) => {
+                    let _ = tx.rollback();
+                    return Err(err);
+                }
+            }
+        }
+        Err(PersistError::conflict(
+            db_path(),
+            "character lease insert raced",
+        ))
+    }
+
     pub(crate) fn supersede_bound(
         &mut self,
         authority: &LeaseAuthority,

@@ -40,8 +40,8 @@ use crate::presentation_oneshot::{
 };
 use crate::snapshot::{WireEntityId, read_u16};
 use crate::{
-    ConnectionId, HELLO_CREDENTIAL_SINCE, HELLO_DEV_LOGIN_SINCE, HELLO_TRANSFER_TICKET_SINCE,
-    MAX_DATAGRAM_BYTES, MAX_LABEL_BYTES, PROTOCOL_VERSION,
+    ConnectionId, HELLO_ADMISSION_TICKET_SINCE, HELLO_CREDENTIAL_SINCE, HELLO_DEV_LOGIN_SINCE,
+    HELLO_TRANSFER_TICKET_SINCE, MAX_DATAGRAM_BYTES, MAX_LABEL_BYTES, PROTOCOL_VERSION,
 };
 
 const TAG_HELLO: u8 = 1;
@@ -218,7 +218,8 @@ pub struct Hello {
 /// Wire (v36+): kind `u8`, then `1` = session token (`u16` LE length
 /// 1..=[`MAX_SESSION_TOKEN_BYTES`], ASCII bytes) or `2` = development login
 /// (bounded string); v37 adds `3` = channel ticket (same layout as a session
-/// token). v10–v35 carried only the development login string; earlier
+/// token); v40 adds `4` = admission ticket (same layout as a session token).
+/// v10–v35 carried only the development login string; earlier
 /// versions carried nothing and decode as an empty development login.
 #[derive(Clone, Eq, PartialEq)]
 pub enum HelloCredential {
@@ -226,6 +227,8 @@ pub enum HelloCredential {
     DevLogin(String),
     /// A World Director channel ticket from `TransferTo` (protocol v37).
     TransferTicket(Vec<u8>),
+    /// A World Director admission ticket for initial entry (protocol v40).
+    AdmissionTicket(Vec<u8>),
 }
 
 /// Largest session token on the wire. Matches the token crate's limit.
@@ -233,6 +236,7 @@ pub const MAX_SESSION_TOKEN_BYTES: usize = 1024;
 const CREDENTIAL_SESSION_TOKEN: u8 = 1;
 const CREDENTIAL_DEV_LOGIN: u8 = 2;
 const CREDENTIAL_TRANSFER_TICKET: u8 = 3;
+const CREDENTIAL_ADMISSION_TICKET: u8 = 4;
 
 impl HelloCredential {
     /// The development login text, if this is one.
@@ -240,7 +244,7 @@ impl HelloCredential {
     pub fn dev_login(&self) -> Option<&str> {
         match self {
             Self::DevLogin(login) => Some(login),
-            Self::SessionToken(_) | Self::TransferTicket(_) => None,
+            Self::SessionToken(_) | Self::TransferTicket(_) | Self::AdmissionTicket(_) => None,
         }
     }
 }
@@ -252,6 +256,9 @@ impl std::fmt::Debug for HelloCredential {
             Self::SessionToken(token) => write!(f, "SessionToken(<{} bytes>)", token.len()),
             Self::DevLogin(login) => f.debug_tuple("DevLogin").field(login).finish(),
             Self::TransferTicket(ticket) => write!(f, "TransferTicket(<{} bytes>)", ticket.len()),
+            Self::AdmissionTicket(ticket) => {
+                write!(f, "AdmissionTicket(<{} bytes>)", ticket.len())
+            }
         }
     }
 }
@@ -456,7 +463,9 @@ pub fn validate_hello(hello: &Hello) -> Result<(), DisconnectReason> {
                 ));
             }
         }
-        HelloCredential::SessionToken(token) | HelloCredential::TransferTicket(token) => {
+        HelloCredential::SessionToken(token)
+        | HelloCredential::TransferTicket(token)
+        | HelloCredential::AdmissionTicket(token) => {
             if token.is_empty() || token.len() > MAX_SESSION_TOKEN_BYTES || !token.is_ascii() {
                 return Err(DisconnectReason::new(
                     DisconnectReasonCode::Malformed,
@@ -1605,6 +1614,12 @@ fn write_hello_credential(
                 }
                 write_token_credential(out, CREDENTIAL_TRANSFER_TICKET, ticket)?;
             }
+            HelloCredential::AdmissionTicket(ticket) => {
+                if protocol_version < HELLO_ADMISSION_TICKET_SINCE {
+                    return Err(CodecError::InvalidValue);
+                }
+                write_token_credential(out, CREDENTIAL_ADMISSION_TICKET, ticket)?;
+            }
             HelloCredential::DevLogin(login) => {
                 out.push(CREDENTIAL_DEV_LOGIN);
                 write_bounded_string(out, login)?;
@@ -1668,6 +1683,10 @@ fn read_hello_credential(
         CREDENTIAL_TRANSFER_TICKET if protocol_version >= HELLO_TRANSFER_TICKET_SINCE => {
             let (ticket, rest) = read_token_credential(rest)?;
             Ok((HelloCredential::TransferTicket(ticket), rest))
+        }
+        CREDENTIAL_ADMISSION_TICKET if protocol_version >= HELLO_ADMISSION_TICKET_SINCE => {
+            let (ticket, rest) = read_token_credential(rest)?;
+            Ok((HelloCredential::AdmissionTicket(ticket), rest))
         }
         CREDENTIAL_DEV_LOGIN => {
             let (login, rest) = read_bounded_string(rest)?;

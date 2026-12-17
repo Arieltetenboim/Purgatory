@@ -159,6 +159,15 @@ enum PersistCmd {
             Result<purgatory_persistence::TransferAdmission, PersistError>,
         >,
     },
+    AdmitEntry {
+        login: DevLogin,
+        character_id: purgatory_common::CharacterId,
+        admission_jti: String,
+        credential_id: String,
+        holder: String,
+        reply:
+            tokio::sync::oneshot::Sender<Result<purgatory_persistence::InitialEntry, PersistError>>,
+    },
     Supersede {
         authority: purgatory_persistence::LeaseAuthority,
         occupancy: Option<purgatory_persistence::OccupancyBind>,
@@ -1062,6 +1071,22 @@ fn run_worker(
                     admission_jti.as_deref(),
                 ));
             }
+            PersistCmd::AdmitEntry {
+                login,
+                character_id,
+                admission_jti,
+                credential_id,
+                holder,
+                reply,
+            } => {
+                let _ = reply.send(service.admit_entry(
+                    &login,
+                    character_id,
+                    &admission_jti,
+                    &credential_id,
+                    &holder,
+                ));
+            }
             PersistCmd::Supersede {
                 authority,
                 occupancy,
@@ -1736,6 +1761,29 @@ impl PersistenceHandle {
             wait_hold(hold).await;
         }
         result
+    }
+
+    pub async fn admit_entry(
+        &self,
+        login: DevLogin,
+        character_id: purgatory_common::CharacterId,
+        admission_jti: String,
+        credential_id: String,
+        holder: String,
+    ) -> Result<purgatory_persistence::InitialEntry, PersistError> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(PersistCmd::AdmitEntry {
+                login,
+                character_id,
+                admission_jti,
+                credential_id,
+                holder,
+                reply,
+            })
+            .await
+            .map_err(|_| worker_closed())?;
+        rx.await.map_err(|_| worker_closed())?
     }
 
     /// Hold the next `admit().await` after the worker has produced its reply.

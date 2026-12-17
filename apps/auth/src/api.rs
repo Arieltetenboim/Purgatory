@@ -1250,6 +1250,7 @@ mod tests {
             players,
             capacity,
             reserved: 0,
+            generation: 0,
             status,
         };
         let ordered = placement_order(vec![

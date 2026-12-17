@@ -52,6 +52,8 @@ pub struct FrontendSession {
     liveness_ms: u64,
     /// Account token `exp` in unix seconds. `None` for DEV sessions.
     auth_exp_unix: Option<u64>,
+    /// Unix seconds until the outstanding admission ticket expires.
+    admission_until: Option<u64>,
 }
 
 pub struct SessionTable {
@@ -82,6 +84,8 @@ pub enum SessionError {
     Expired,
     Stale,
     BadChannel,
+    /// An admission ticket from this session is still outstanding.
+    AdmissionInFlight,
 }
 
 impl SessionTable {
@@ -232,6 +236,7 @@ impl SessionTable {
             active_ms: now,
             liveness_ms: now,
             auth_exp_unix,
+            admission_until: None,
         };
         self.sessions.insert(id, session.clone());
         Ok(session)
@@ -259,6 +264,7 @@ impl SessionTable {
             active_ms: now,
             liveness_ms: now,
             auth_exp_unix,
+            admission_until: None,
         })
     }
 
@@ -391,6 +397,31 @@ impl SessionTable {
         Ok(session.clone())
     }
 
+    /// One admission ticket at a time. `until` is the ticket's expiry, in unix seconds.
+    pub fn begin_admission(
+        &mut self,
+        id: &str,
+        generation: u64,
+        now: u64,
+        until: u64,
+    ) -> Result<(), SessionError> {
+        let session = self.sessions.get_mut(id).ok_or(SessionError::Missing)?;
+        if session.generation != generation {
+            return Err(SessionError::Stale);
+        }
+        if session.admission_until.is_some_and(|exp| now < exp) {
+            return Err(SessionError::AdmissionInFlight);
+        }
+        session.admission_until = Some(until);
+        Ok(())
+    }
+
+    pub fn clear_admission(&mut self, id: &str) {
+        if let Some(session) = self.sessions.get_mut(id) {
+            session.admission_until = None;
+        }
+    }
+
     pub fn close(&mut self, id: &str, generation: u64) -> Result<(), SessionError> {
         if self.drop_if_expired(id, unix_now()) {
             return Err(SessionError::Missing);
@@ -510,6 +541,7 @@ mod tests {
                     players: 1,
                     capacity: 1,
                     reserved: 0,
+                    generation: 1,
                     status: ChannelState::Full,
                 }],
             }),

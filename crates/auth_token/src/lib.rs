@@ -16,6 +16,10 @@
 //! server verifies it with the Director's public keys, so neither the account
 //! service nor the Director can mint the other's credential.
 //!
+//! An admission ticket (ADR-0089) uses `typ` = `admission_ticket`. The Lobby
+//! signs `admission_request` with its own key. The Director verifies that
+//! statement and signs the ticket. The Lobby never holds the Director key.
+//!
 //! `aud` names the world deployment the token was issued for
 //! (`PURGATORY_DEPLOYMENT_ID`). A verifier is built for one audience and
 //! refuses tokens for any other, so a token from one world (or a test
@@ -46,8 +50,13 @@ pub const CLOCK_SKEW_SECS: u64 = 30;
 pub const TYP_SESSION: &str = "session";
 /// `typ` of a channel ticket (ADR-0083), signed by the World Director.
 pub const TYP_CHANNEL_TICKET: &str = "channel_ticket";
+/// `typ` of a Lobby admission request (ADR-0089). The Lobby signs it.
+pub const TYP_ADMISSION_REQUEST: &str = "admission_request";
+/// `typ` of an admission ticket (ADR-0089). The World Director signs it.
+pub const TYP_ADMISSION_TICKET: &str = "admission_ticket";
 /// Channel ticket lifetime. The lease the ticket names is held for the
 /// arrival for 10 s; the ticket only has to outlive that window.
+/// An admission ticket uses the same window.
 pub const CHANNEL_TICKET_TTL_SECS: u64 = 15;
 /// Length of a random id (`sid`, `jti`) in bytes; hex text is twice this.
 pub const RANDOM_ID_BYTES: usize = 16;
@@ -278,6 +287,151 @@ impl ChannelTicketClaims {
     }
 }
 
+/// What an admission request names. [`AdmissionRequestClaims::new`] adds the
+/// envelope. `session_id` is the Lobby occupancy credential, including for a
+/// development login, so the channel can adopt that row.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdmissionRequestGrant {
+    /// Account id, or 0 for a development login.
+    pub account_id: u64,
+    pub login: String,
+    /// Occupancy credential, 32 lowercase hex characters.
+    pub session_id: String,
+    pub character_id: u64,
+    pub channel: u32,
+    /// Destination channel generation observed on the public directory.
+    pub channel_generation: u64,
+}
+
+/// Lobby-signed statement asking the Director to mint an admission ticket.
+/// Unknown fields are refused. This is not a channel ticket and not a lease.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdmissionRequestClaims {
+    pub typ: String,
+    pub aud: String,
+    /// Account id, or 0 for a development login.
+    pub sub: u64,
+    pub login: String,
+    /// Lobby occupancy credential. Never empty.
+    pub sid: String,
+    /// Character id. Never zero.
+    pub chr: u64,
+    /// Destination channel id. Never zero.
+    pub ch: u32,
+    /// Destination channel generation. Never zero.
+    pub cgen: u64,
+    /// One-request id, 32 lowercase hex characters.
+    pub nonce: String,
+    pub iat: u64,
+    pub exp: u64,
+}
+
+impl AdmissionRequestClaims {
+    /// Claims for deployment `audience`, issued at `now`.
+    pub fn new(grant: &AdmissionRequestGrant, audience: &str, now: u64) -> Result<Self, KeyError> {
+        if !is_valid_audience(audience) {
+            return Err(KeyError(
+                "audience must be 1-64 ASCII letters, digits, dots, underscores or hyphens".into(),
+            ));
+        }
+        let claims = Self {
+            typ: TYP_ADMISSION_REQUEST.into(),
+            aud: audience.into(),
+            sub: grant.account_id,
+            login: grant.login.clone(),
+            sid: grant.session_id.clone(),
+            chr: grant.character_id,
+            ch: grant.channel,
+            cgen: grant.channel_generation,
+            nonce: random_id_hex()?,
+            iat: now,
+            exp: now.saturating_add(CHANNEL_TICKET_TTL_SECS),
+        };
+        claims
+            .validate_fields()
+            .map_err(|_| KeyError("admission request has an invalid field".into()))?;
+        Ok(claims)
+    }
+
+    fn validate_fields(&self) -> Result<(), TokenError> {
+        let ok = is_valid_audience(&self.aud)
+            && purgatory_common::DevLogin::parse(&self.login).is_ok()
+            && is_random_id_hex(&self.sid)
+            && self.chr != 0
+            && self.ch != 0
+            && self.cgen != 0
+            && is_random_id_hex(&self.nonce);
+        if ok {
+            Ok(())
+        } else {
+            Err(TokenError::InvalidClaims)
+        }
+    }
+}
+
+/// Director-signed admission ticket. `cgen` is the destination channel
+/// generation, not a character-lease generation.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdmissionTicketClaims {
+    pub typ: String,
+    pub aud: String,
+    pub sub: u64,
+    pub login: String,
+    pub sid: String,
+    pub chr: u64,
+    pub ch: u32,
+    pub cgen: u64,
+    pub jti: String,
+    pub iat: u64,
+    pub exp: u64,
+}
+
+impl AdmissionTicketClaims {
+    /// A new ticket for a request the Director has already verified.
+    pub fn issue(request: &AdmissionRequestClaims, now: u64) -> Result<Self, KeyError> {
+        let claims = Self {
+            typ: TYP_ADMISSION_TICKET.into(),
+            aud: request.aud.clone(),
+            sub: request.sub,
+            login: request.login.clone(),
+            sid: request.sid.clone(),
+            chr: request.chr,
+            ch: request.ch,
+            cgen: request.cgen,
+            jti: random_id_hex()?,
+            iat: now,
+            exp: now.saturating_add(CHANNEL_TICKET_TTL_SECS),
+        };
+        claims
+            .validate_fields()
+            .map_err(|_| KeyError("admission ticket has an invalid field".into()))?;
+        Ok(claims)
+    }
+
+    /// True when the ticket was issued for a development login.
+    #[must_use]
+    pub fn is_development(&self) -> bool {
+        self.sub == 0
+    }
+
+    fn validate_fields(&self) -> Result<(), TokenError> {
+        let ok = is_valid_audience(&self.aud)
+            && purgatory_common::DevLogin::parse(&self.login).is_ok()
+            && is_random_id_hex(&self.sid)
+            && self.chr != 0
+            && self.ch != 0
+            && self.cgen != 0
+            && is_random_id_hex(&self.jti);
+        if ok {
+            Ok(())
+        } else {
+            Err(TokenError::InvalidClaims)
+        }
+    }
+}
+
 /// `[a-z0-9-]`, 1..=32 bytes.
 #[must_use]
 pub fn is_valid_key_id(kid: &str) -> bool {
@@ -389,6 +543,24 @@ impl SigningKey {
 
     /// Sign channel ticket claims into ticket text (World Director only).
     pub fn sign_ticket(&self, claims: &ChannelTicketClaims) -> Result<String, KeyError> {
+        let json = serde_json::to_vec(claims).map_err(|err| KeyError(err.to_string()))?;
+        Ok(self.sign_raw(&json))
+    }
+
+    /// Sign a Lobby admission request. The Lobby key signs only this statement.
+    pub fn sign_admission_request(
+        &self,
+        claims: &AdmissionRequestClaims,
+    ) -> Result<String, KeyError> {
+        let json = serde_json::to_vec(claims).map_err(|err| KeyError(err.to_string()))?;
+        Ok(self.sign_raw(&json))
+    }
+
+    /// Sign an admission ticket. The World Director key signs only this ticket.
+    pub fn sign_admission_ticket(
+        &self,
+        claims: &AdmissionTicketClaims,
+    ) -> Result<String, KeyError> {
         let json = serde_json::to_vec(claims).map_err(|err| KeyError(err.to_string()))?;
         Ok(self.sign_raw(&json))
     }
@@ -520,6 +692,46 @@ impl VerifyingKeys {
         let claims: ChannelTicketClaims =
             serde_json::from_slice(&json).map_err(|_| TokenError::InvalidClaims)?;
         if claims.typ != TYP_CHANNEL_TICKET {
+            return Err(TokenError::WrongType);
+        }
+        claims.validate_fields()?;
+        if claims.aud != self.audience {
+            return Err(TokenError::WrongAudience);
+        }
+        check_times(claims.iat, claims.exp, now)?;
+        Ok(claims)
+    }
+
+    /// Verify a Lobby admission request. Does not accept a channel ticket.
+    pub fn verify_admission_request(
+        &self,
+        token: &[u8],
+        now: u64,
+    ) -> Result<AdmissionRequestClaims, TokenError> {
+        let json = self.verify_signature(token)?;
+        let claims: AdmissionRequestClaims =
+            serde_json::from_slice(&json).map_err(|_| TokenError::InvalidClaims)?;
+        if claims.typ != TYP_ADMISSION_REQUEST {
+            return Err(TokenError::WrongType);
+        }
+        claims.validate_fields()?;
+        if claims.aud != self.audience {
+            return Err(TokenError::WrongAudience);
+        }
+        check_times(claims.iat, claims.exp, now)?;
+        Ok(claims)
+    }
+
+    /// Verify an admission ticket. Does not accept a channel ticket.
+    pub fn verify_admission_ticket(
+        &self,
+        token: &[u8],
+        now: u64,
+    ) -> Result<AdmissionTicketClaims, TokenError> {
+        let json = self.verify_signature(token)?;
+        let claims: AdmissionTicketClaims =
+            serde_json::from_slice(&json).map_err(|_| TokenError::InvalidClaims)?;
+        if claims.typ != TYP_ADMISSION_TICKET {
             return Err(TokenError::WrongType);
         }
         claims.validate_fields()?;
@@ -1072,6 +1284,56 @@ mod tests {
                 NOW
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn an_admission_ticket_is_not_a_channel_ticket_or_a_lobby_request() {
+        let lobby = key("l1");
+        let director = key("d1");
+        let lobby_keys = keys_for(&lobby);
+        let director_keys = keys_for(&director);
+        let request = AdmissionRequestClaims::new(
+            &AdmissionRequestGrant {
+                account_id: 0,
+                login: "dev.ada".into(),
+                session_id: "ab".repeat(16),
+                character_id: 7,
+                channel: 1,
+                channel_generation: 4,
+            },
+            AUD,
+            NOW,
+        )
+        .unwrap();
+        let statement = lobby.sign_admission_request(&request).unwrap();
+        let verified = lobby_keys
+            .verify_admission_request(statement.as_bytes(), NOW)
+            .unwrap();
+        assert_eq!(verified.cgen, 4);
+        assert_eq!(
+            director_keys.verify_admission_request(statement.as_bytes(), NOW),
+            Err(TokenError::UnknownKey)
+        );
+        assert_eq!(
+            lobby_keys.verify_ticket(statement.as_bytes(), NOW),
+            Err(TokenError::InvalidClaims)
+        );
+        let ticket_claims = AdmissionTicketClaims::issue(&verified, NOW).unwrap();
+        let ticket = director.sign_admission_ticket(&ticket_claims).unwrap();
+        let admitted = director_keys
+            .verify_admission_ticket(ticket.as_bytes(), NOW)
+            .unwrap();
+        assert_eq!(admitted.chr, 7);
+        assert_eq!(admitted.sid, request.sid);
+        assert_ne!(admitted.jti, request.nonce);
+        assert_eq!(
+            lobby_keys.verify_admission_ticket(ticket.as_bytes(), NOW),
+            Err(TokenError::UnknownKey)
+        );
+        assert_eq!(
+            director_keys.verify_ticket(ticket.as_bytes(), NOW),
+            Err(TokenError::InvalidClaims)
         );
     }
 }

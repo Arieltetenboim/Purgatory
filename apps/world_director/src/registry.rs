@@ -291,6 +291,7 @@ fn status_of(entry: &Entry, now: Instant) -> ChannelStatus {
         players: beat.players,
         capacity: beat.capacity,
         reserved,
+        generation: beat.generation,
         status,
     }
 }

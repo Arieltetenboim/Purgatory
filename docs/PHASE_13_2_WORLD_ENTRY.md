@@ -1,6 +1,6 @@
 # Phase 13.2 — World entry and channel separation
 
-**Status: L0–L3 roster and creation are implemented on `phase13/continue-from-dev`. L4 is design only. L5–L7 are not started. Root `VERSION` stays `13.1.1`. `PHASE` stays `13`. Gameplay `PROTOCOL_VERSION` stays 39. Lobby `LOBBY_API_VERSION` stays 2. Migration `0011_credential_kind.sql` stores whether an occupancy credential is `development` or `password_session`. Migration `0012_gameplay_authority.sql` stores the World Session that admitted a character. Neither starts L4.**
+**Status: L0–L3 roster and creation are implemented on `phase13/continue-from-dev`. L4 admission tickets are implemented on the server: the Lobby requests one, the Director signs it, and the channel verifies and admits it. The ordinary client still enters through the channel-hosted frontend. L5–L7 are not started. Root `VERSION` stays `13.1.1`. `PHASE` stays `13`. Gameplay `PROTOCOL_VERSION` is 40. Lobby `LOBBY_API_VERSION` stays 2. Migration `0011_credential_kind.sql` stores whether an occupancy credential is `development` or `password_session`. Migration `0012_gameplay_authority.sql` stores the World Session that admitted a character. Those migrations are not the admission ticket.**
 
 This document is the Phase 13.2 design. ADR-0089 is the decision. L5–L7 are not authorization to continue.
 
@@ -94,13 +94,15 @@ One active gameplay character per account stays mandatory. The Lobby must not ac
 
 Two tickets, one signing envelope (`pgt1`, Ed25519, ADR-0079 / ADR-0083). Different `typ` values. Channels verify with the Director's public keys. The Lobby never holds the Director signing key.
 
-**Admission ticket** (`typ` = `admission_ticket`, L4, not minted in this pass). Initial entry. The character has no live gameplay holder. Claims bind destination channel, character id, account id (0 for a development login), login, expiry, `jti`, and the target channel generation observed when the ticket was signed. Replay is one use (`jti` stored on the destination, same idea as `consumed_session_tokens`). A generation change on the destination invalidates the ticket. Failure before the destination commits admission leaves no lease. Failure after the destination has committed is the existing lease expiry / ADR-0087 settlement path, not a Lobby rollback. Lost acknowledgements retry the same ticket until expiry. A second concurrent admission for the same character loses the compare-and-set.
+**Admission ticket** (`typ` = `admission_ticket`, L4). The Director mints it when the Lobby presents a signed admission request. The ordinary client does not request one yet. Initial entry. The character has no live gameplay holder. Claims bind destination channel, character id, account id (0 for a development login), login, expiry, `jti`, and the target channel generation observed when the ticket was signed. Replay is one use (`jti` stored on the destination, same idea as `consumed_session_tokens`). A generation change on the destination invalidates the ticket. Failure before the destination commits admission leaves no lease. Failure after the destination has committed is the existing lease expiry / ADR-0087 settlement path, not a Lobby rollback. Lost acknowledgements retry the same ticket until expiry. A second concurrent admission for the same character loses the compare-and-set.
 
 **Transfer ticket** (`typ` = `channel_ticket`, already shipped). Moves an existing live lease (ADR-0083, ADR-0086). The source already holds gameplay authority. The Director advances the generation and the destination admits that generation. This is not an admission ticket and must not be minted by the Lobby.
 
 The Lobby never takes a character lease in order to transfer it.
 
-### L4 sequence (design only, not implemented)
+### L4 sequence
+
+The server path below is implemented. The ordinary client still enters through the channel-hosted frontend, so it does not call Enter World or send this ticket. Retiring the Lobby connection is L5.
 
 The Lobby does not mint the ticket and does not hold the Director signing key or the Director service token. The destination channel is the verifier. Gameplay authority stays on that channel. This sequence is the initial-admission design. It is not a transfer.
 
@@ -122,7 +124,7 @@ sequenceDiagram
     Client->>Lobby: Retire the Lobby connection
 ```
 
-Ownership is the account's character, checked before a ticket exists. Destination binding is the channel id, registered address, and channel generation inside the ticket. A ticket for channel A is refused by channel B. Replay protection is one `jti` consumed by the destination when the lease commits, not when the ticket is parsed. Expiry is inside the ticket. A capacity race after the ticket is signed is resolved at the channel: the reservation is temporary, and a failed compare-and-set admits nobody. The Lobby does not reserve a gameplay slot.
+Ownership is the account's character, checked before a ticket exists. Destination binding is the channel id, registered address, and channel generation inside the ticket. A ticket for channel A is refused by channel B. Replay protection is one `jti` consumed by the destination when the lease commits, not when the ticket is parsed. Expiry is inside the ticket. A capacity race after the ticket is signed is resolved at the channel: the reservation is temporary, and a failed compare-and-set admits nobody. The Lobby does not reserve a gameplay slot. This pass does not add a reservation table. The destination checks capacity and commits the lease in one transaction. The Lobby's one in-flight admission is the outstanding ticket, and a second Enter World during that window is refused.
 
 Lost Welcome: the client retries the same ticket until it expires. If the channel already committed, it returns the existing admission for that `jti` and does not create a second lease. Unknown outcome (timeout with no Welcome and no refusal) is the same retry. It is not a new ticket and not a second gameplay connection. After Welcome, the Lobby connection closes. A Lobby restart drops in-memory sessions and does not drop a channel lease. A channel restart invalidates tickets bound to the old generation; a committed lease follows the existing channel recovery, not a Lobby rollback.
 
@@ -135,7 +137,7 @@ Authentication
 → ExclusiveAccountSession
 → Lobby
 → Character selection
-→ Admission pending          (L4, not implemented)
+→ Admission pending          (L4 server path; the ordinary client does not enter this state yet)
 → Gameplay
 → Channel transfer           (preserves the occupancy; changes gameplay authority)
 → Character selection
@@ -168,7 +170,9 @@ Auth to Lobby is a continuation of the same session credential. The Lobby replac
 | Channel process restarts | Old-generation tickets die | Committed lease uses channel recovery |
 | Player returns to character selection | Channel lease released by the channel | Lobby does not keep gameplay authority |
 
-### L4 admission authorization (design only, not implemented)
+### L4 admission authorization
+
+The server checks below are implemented. The ordinary client is unchanged.
 
 The Lobby authenticates the frontend session and checks account and character ownership in PostgreSQL. The Director remains the only process that mints `admission_ticket`. The destination channel validates that ticket and admits the character. The Lobby never receives the Director signing key and never receives the general Director administrative service token.
 
@@ -217,7 +221,7 @@ A Lobby session is not a gameplay lease. Population is the channel heartbeat `pl
 | Lobby session expires or disconnects during admission | Outstanding ticket expires. A committed lease stays with the channel. | Lobby does not release a lease |
 | In-game transfer | Stays on `channel_ticket` and the source lease. | Not an admission and not the Lobby key |
 | Single Server | One directory row. Same ticket rules. Hub Single Server keeps the channel-hosted frontend until L5. | No second gameplay connection |
-| Gameplay protocol | Admission needs a new client message and a `PROTOCOL_VERSION` bump when L4 is implemented. This pass does not add that message. Protocol stays 39. | No ticket on the wire |
+| Gameplay protocol | Hello credential kind `4` is the admission ticket. `PROTOCOL_VERSION` is 40. The ordinary client still sends a session token, a development login, or a transfer ticket. | Kind `4` is refused before version 40 |
 
 The Lobby still does not receive the Director signing key or the administrative service token. The enrolled Lobby key signs only the admission-request statement.
 
@@ -264,7 +268,7 @@ The Developer Hub's `127.0.0.1` port map is the development profile it passes in
 
 ## Lobby wire
 
-`LOBBY_API_VERSION = 2` is an HTTP/JSON contract on the Lobby process. It is not `PROTOCOL_VERSION`. Version 2 adds `GET /v1/sessions/{id}/roster` and `POST /v1/sessions/{id}/characters`. Gameplay Hello, Welcome, replication, and transfer messages stay at protocol 39 until a gameplay change requires otherwise. Clients speak to the Lobby only on the pre-gameplay path. They do not receive the Director service token. The Lobby reads `GET /v1/channels`, which is already public on the Director (ADR-0082).
+`LOBBY_API_VERSION = 2` is an HTTP/JSON contract on the Lobby process. It is not `PROTOCOL_VERSION`. Version 2 adds `GET /v1/sessions/{id}/roster` and `POST /v1/sessions/{id}/characters`. Gameplay Hello accepts an admission ticket at protocol 40. Welcome, replication, and transfer messages are unchanged. Clients speak to the Lobby only on the pre-gameplay path. They do not receive the Director service token. The Lobby reads `GET /v1/channels`, which is already public on the Director (ADR-0082).
 
 L2 routes on that contract: `POST /v1/sessions` (development login or an existing session token), `GET /v1/sessions/{id}/directory`, `POST /v1/sessions/{id}/intent`, `POST /v1/sessions/{id}/reconnect`, and `DELETE /v1/sessions/{id}`. A directory row copies the channel `address` and `server_name`. Intent stores a channel id and does not reserve a slot or mint a ticket. A mismatched generation returns `stale_session` and leaves the current session unchanged. Verifying an account token does not consume its `jti`; channel admission still owns that.
 
@@ -277,7 +281,7 @@ L2 routes on that contract: `POST /v1/sessions` (development login or an existin
 | L2 | Frontend session and directory, no lease and no roster | Yes |
 | S5 | Shared official character presentation | Yes |
 | L3 | Character roster and creation move to the Lobby | Implemented through the restricted character frontend. Admission is not. |
-| L4 | Admission tickets | No |
+| L4 | Admission tickets | Server path only. The ordinary client is unchanged. |
 | L5 | Client cutover to Lobby-then-channel | No |
 | L6 | Remove the channel-hosted frontend | No |
 | L7 | Final acceptance | No |
@@ -373,9 +377,9 @@ A channel hello does not accept a password session until the Lobby holds that oc
 
 There is no channel-change cancel message. A source whose `clear_transfer` returns `StillHeld` thaws, publishes the player online, and rejects the change, so the character stays in play. The connection task awaits `change_channel` through the Director call. Closing the client during that wait does not cancel the call. If the call then commits, the source stops and the next login recovers the destination, which is the same recovery as the lost reply above. That disconnect path is the connection loop. This pass did not run a separate soak that closed the client in the middle of the call.
 
-The automated H1 scenarios above are complete. Native visual acceptance is the remaining mandatory blocker. Headless results are not that acceptance. This checklist has not been performed.
+The automated H1 scenarios above are complete. Native visual acceptance was the remaining mandatory blocker. Owner Ariel confirmed on 2026-12-17 that the seven native rows below passed on revision `ff0e00d6`, before admission tickets changed the wire. H1 is accepted for that revision. Headless results alone were not that acceptance.
 
-Launch, from the repository root, on a build whose `git rev-parse HEAD` is `d2f595dc` or a descendant that has not changed login, Lobby entry, or channel change. Do not use port 5432 or the database `purgatory_dev`. Do not print the database URL, the runtime role URL, the signing key, or the Director token.
+Launch, from the repository root, on revision `ff0e00d6` or a descendant that has not changed login, Lobby entry, or channel change. The accepted run used `ff0e00d6`. Do not use port 5432 or the database `purgatory_dev`. Do not print the database URL, the runtime role URL, the signing key, or the Director token.
 
 1. Start a disposable cluster with `scripts/isolated_postgres.ps1 -Action start`. Put its URL, unread, into `PURGATORY_DATABASE_URL` and `PURGATORY_TEST_DATABASE_URL`. Set `PURGATORY_DATABASE_SCHEMA` and `PURGATORY_DEPLOYMENT_ID` to the same new `p12a_` name.
 2. Bootstrap that schema with `cargo test --offline -p purgatory-server --test postgres_startup bootstrap_disposable_schema_for_channel_soak -- --ignored --exact`. Grant a `p12a_rt_` runtime role with `cargo test --offline -p purgatory-persistence --lib soak_role::grant_soak_runtime_role_on_an_existing_schema -- --ignored --exact`, using `PURGATORY_SOAK_RUNTIME_ROLE` and `PURGATORY_SOAK_RUNTIME_URL_FILE` as `scripts/h1.ps1` does. Point `PURGATORY_DATABASE_URL` at that role file. The role is not a superuser.
@@ -392,7 +396,21 @@ Play from the Developer Hub. Ordinary launch keeps one client on `Global\Purgato
 | Close during a move | Start Change Channel and close the client before the result is shown. Log in again with the same password. | One character. It is on the destination if the move committed, and on the source if the source still holds the lease. | Two characters, or the character on both channels. |
 | Record | Write the revision, what each step showed, and any inconclusive strike. | The four rows above are passes, or a row is explicitly inconclusive only where this table allows it. | A fail row, or a skipped row recorded as a pass. |
 
-Stop the world with Ctrl-C in `start_world.sh`, then `scripts/isolated_postgres.ps1 -Action stop`. Wave 5 stays blocked until this table is filled in and the rest of this section still matches the build.
+Stop the world with Ctrl-C in `start_world.sh`, then `scripts/isolated_postgres.ps1 -Action stop`.
+
+Owner acceptance, 2026-12-17, revision `ff0e00d6`:
+
+| Row | Result |
+|---|---|
+| Full channel on the Lobby screen | Pass |
+| Escape opens Settings | Pass |
+| Move, with the same health, worn equipment, and cooldown | Pass |
+| Close during a move | Pass |
+| Disconnect and reconnect | Pass |
+| Return to character selection | Pass |
+| Test Mode slots: four clients, close one, launch again | Pass |
+
+Wave 5 was not started with this acceptance. L4 is the server admission ticket and does not replace the client path these rows exercised.
 
 ## Recorded for later waves
 

@@ -6787,6 +6787,73 @@ fn renewal_cost_is_measured_without_combining_transactions() {
     });
 }
 
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn an_admission_ticket_commits_once_and_replays_without_a_second_lease() {
+    use crate::{AcquireOccupancy, SessionAdmission};
+    with_db(|dir, settings| {
+        let mut channel = open(dir, settings);
+        let generation = claimed(&mut channel, 1);
+        let alice = login("alice");
+        let credential = "ab".repeat(16);
+        let entry = channel.create_character(&alice, "Ada").unwrap();
+        let grant = channel
+            .acquire_account_occupancy(&alice, &credential, &credential, "lobby:entry", true)
+            .unwrap();
+        let AcquireOccupancy::Granted(_) = grant else {
+            panic!("lobby occupancy was not granted");
+        };
+        let jti = "cd".repeat(16);
+        let first = channel
+            .admit_entry(
+                &alice,
+                entry.character_id,
+                &jti,
+                &credential,
+                "channel:entry",
+            )
+            .unwrap();
+        let SessionAdmission::Granted {
+            authority: Some(authority),
+            ..
+        } = first.admission
+        else {
+            panic!("admission did not commit: {:?}", first.admission);
+        };
+        assert_eq!(authority.generation, 1);
+        assert!(first.occupancy_generation.is_some());
+        let replay = channel
+            .admit_entry(
+                &alice,
+                entry.character_id,
+                &jti,
+                &credential,
+                "channel:entry",
+            )
+            .unwrap();
+        let SessionAdmission::Granted {
+            authority: Some(again),
+            ..
+        } = replay.admission
+        else {
+            panic!("replay did not return the lease");
+        };
+        assert_eq!(again.generation, authority.generation);
+        let other = channel
+            .admit_entry(
+                &alice,
+                entry.character_id,
+                &"ef".repeat(16),
+                &credential,
+                "channel:entry",
+            )
+            .unwrap();
+        assert!(matches!(other.admission, SessionAdmission::Held));
+        assert!(other.occupancy_generation.is_none());
+        let _ = generation;
+    });
+}
+
 struct KillOnDrop(std::process::Child);
 
 impl Drop for KillOnDrop {
