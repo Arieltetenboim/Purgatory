@@ -68,8 +68,9 @@ pub use map_environment_authoring::{
     compile_map_environment, resolve_png_asset_folder, serialize_map_environment_pretty,
 };
 pub use map_gameplay_authoring::{
-    FootholdKind, FootholdPath, GameplayRestore, GameplaySpawnPoint,
-    MAP_GAMEPLAY_AUTHORING_SCHEMA_VERSION, MapGameplayAuthoring,
+    FOOTHOLD_SURFACE_TOLERANCE, FootholdKind, FootholdPath, GameplayRestore, GameplaySpawnPoint,
+    MAP_GAMEPLAY_AUTHORING_SCHEMA_VERSION, MapGameplayAuthoring, foothold_surface_ys_at,
+    is_foothold_floor_contact, is_inside_solid_wall,
 };
 pub use map_presentation::{
     MAP_PRESENTATION_SCHEMA_VERSION, MapPresentation, PresentationAsset, PresentationLayer,
