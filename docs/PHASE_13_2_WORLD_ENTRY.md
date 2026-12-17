@@ -298,13 +298,13 @@ More channel processes, each with its own simulation, remain the scale unit (ADR
 
 ## Gameplay authority binding
 
-Migration `0012_gameplay_authority.sql` adds `authority_credential_id`, `authority_occupancy_generation`, and `authority_holder` to `character_leases`. Capacity, transfer identity, and admission-result columns are not in this migration. Those wait for a later migration.
+Migration `0012_gameplay_authority.sql` adds `authority_credential_id`, `authority_occupancy_generation`, and `authority_holder` to `character_leases`. Migration `0013_admission_capacity.sql` adds `channel_generations.capacity` (default 200, the `PURGATORY_CHANNEL_CAPACITY` backfill) plus nullable `character_leases.pending_transfer_id` and `admission_jti`. A claim writes the running server's cap. There is no reservation table.
 
 The binding is the occupancy credential, occupancy generation, and occupancy holder copied under a row lock at gameplay admission. `holder_process_id` stays the gameplay writer. The two strings are not compared. Lease generation and occupancy generation are not required to be equal.
 
 Current admission paths write it in the same transaction as the lease change: development and password Hello admission, destination transfer admission, and reconnect supersede. A password credential must be a live session of that account. A mismatch refuses the transition. An admission with no World Session clears the columns so a stale binding cannot survive.
 
-Lock order for recovery is the character lease, then that login's occupancy. The channel generation lock is already held by the claim or renewal. The character row is not locked. Acquire and continuation already lock the lease before the occupancy. `move_lease` is unchanged.
+Lock order for recovery is the character lease, then that login's occupancy. The channel generation lock is already held by the claim or renewal. The character row is not locked. Acquire and continuation already lock the lease before the occupancy. `move_lease` locks the destination channel generation first, then the lease, and updates the row only while `pending_transfer_id` still equals the request. It does not lock the source channel row. Admission onto a channel also requires this process's claimed generation to be the live one, and refuses when the locked live-or-settled count is already at capacity.
 
 Settlement of an ADR-0087 orphan and release of the matching occupancy commit together. A failure before commit leaves both as they were. The binding is cleared only after that release. A binding that does not match is left until the next admission overwrites it. Repeating recovery after a successful release finds null columns and changes nothing.
 
@@ -317,23 +317,27 @@ Clean logout still releases that generation and revokes only that account's pass
 | Source | Consumer | Why it remains | Replacement | Remove when | Milestone | Check |
 |---|---|---|---|---|---|---|
 | `acquire_legacy_occupancy` | channel Hello before the Lobby cutover | the playable channel frontend is still the default client path | Lobby session continuation | the client no longer logs in through the channel | L6 | existing Hello tests |
-| `adopt_account` before character admission | session-token Hello and channel ticket | admission still adopts the World Session before the lease write | adoption inside the admission transaction | Wave 2 changes that order | Wave 2 | not this wave |
+| `adopt_account` before character admission | session-token Hello and channel ticket | Hello moves the holder onto the channel so character select can renew, and leaves `phase = authenticated` until the lease commits | gameplay phase is written in the admission transaction with the authority binding | the Lobby cutover no longer needs a channel Hello before enter | L6 | failed admit does not revoke; uninstalled admission returns `authenticated` |
 | null `authority_*` columns | leases written before `0012`, and admissions with no World Session | a missing binding is not proof of which session to release | occupancy deadline or explicit logout; the next admission overwrites it | no remaining null gameplay bindings need automatic release | until those rows age out | B18 |
 | unsigned Hub multiplayer grant | development client feature | it is not server authorization and L3R-B is separate | signed Hub grant | L3R-B | L3R-B | unchanged |
 | `PURGATORY_AUTH_CHANNELS` | local auth when no Director list is configured | the documented fallback | keep | not scheduled | keep | existing auth tests |
 | `cfg(test)` lease and recovery hooks | persistence tests | they do not ship | keep | not scheduled | keep | postgres tests |
-| `consumed_session_tokens` | one-use channel tickets | replay protection stays | Wave 2 must not weaken it when it adds admission-result recovery | not removed | keep | existing ticket tests |
+| `consumed_session_tokens` | one-use channel tickets | a password ticket is still recorded once before gameplay admission | the same `admission_jti` may return the stored result; a different jti cannot take the lease | not removed | keep | `the_same_ticket_does_not_create_a_second_lease` |
 | `auto_settle_orphaned_channel_leases` | channel claim and renewal | ADR-0087 settlement is still required | the occupancy sweep that followed it is gone; binding release follows settlement | settlement stays | keep | B4, B8, B10 |
+
+## Admission and transfer (Wave 2)
+
+Hello may adopt the World Session holder before character enter. That adoption does not set `phase = gameplay`. The admission transaction writes the lease, the authority binding, and gameplay phase together. A full channel writes no lease and does not revoke the password session. If runtime install fails, `abandon_uninstalled` settles that exact generation and returns `authenticated` when the binding still matches. It does not revoke the credential or bump the occupancy generation. `Enter` that finds the character already installed on this process does not abandon the lease.
+
+A source stores `pending_transfer_id` only while it still holds that live generation, then calls the Director without a database lock. `move_lease` commits only when that id is still stored, then clears it. A refusal, timeout, or unknown result clears the id only when this process still holds the generation, and only then thaws. If the clear updates nothing, source gameplay stops. A database error during that proof retries and does not thaw. Renewing the lease is not proof.
+
+`admit_transfer` stores `admission_jti`. The same id, on a lease this process already made live for that character and generation, returns the same restore and does not take another slot. A different id does not replace that result. A restarted destination can consume a still-valid reservation when its claimed generation is the live row. The process that still names the old generation cannot. The reservation is already in the slot count, so consuming it does not require a free extra slot.
+
+Displayed population stays the runtime player count. Heartbeat `reserved` is the database slot count minus that displayed count. The Director marks `full` when players plus reserved reach capacity. The gameplay directory row did not gain a field. `TransferRequest.transfer_id` is required on the Director JSON of this revision; a channel and Director from different revisions fail that request closed. `PROTOCOL_VERSION` and `LOBBY_API_VERSION` are unchanged.
 
 ## Recorded for later waves
 
 These are not implemented here.
-
-Wave 2 lost Welcome: a password channel ticket is checked by `admit_session_token` and `consumed_session_tokens` before gameplay admission. A legitimate retry of an admission result must not be rejected by that one-use check. A consumed ticket must not authorize another gameplay writer or replace an unrelated client.
-
-Wave 2 destination restart: a restarted destination may consume a still-valid reservation only when the new process proves it holds the current channel generation, the reservation is for the same World Session and character, and capacity stays correct. Test the old and new process at the same time.
-
-Wave 2 reservation consumption: a destination that already counted its own reservation must not reject itself because free capacity is zero. Count that consumption separately from a new reservation.
 
 Wave 3 Director recovery: one accepted heartbeat is not enough. Require the current channel generation, a successful registration or reconciliation, membership and capacity reconciliation, and stable communication. The starting recommendation is three consecutive successful heartbeats plus that reconciliation. A connection that flickers must not keep resetting the sustained-outage deadline.
 

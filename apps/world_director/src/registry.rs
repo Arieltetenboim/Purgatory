@@ -1,8 +1,7 @@
 //! In-memory channel registry, rebuilt from heartbeats (ADR-0082).
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 
-use purgatory_persistence::TRANSFER_ARRIVAL_WINDOW;
 use purgatory_world_link::{CHANNEL_DOWN_AFTER, ChannelHeartbeat, ChannelState, ChannelStatus};
 use tokio::time::Instant;
 
@@ -10,8 +9,6 @@ use tokio::time::Instant;
 struct Entry {
     heartbeat: ChannelHeartbeat,
     seen: Instant,
-    /// Arrivals granted and not yet reflected in a heartbeat.
-    granted: VecDeque<Instant>,
 }
 
 #[derive(Debug, Default)]
@@ -33,13 +30,8 @@ impl Registry {
                 HeartbeatOutcome::Stale
             }
             Some(entry) => {
-                if heartbeat.generation != entry.heartbeat.generation {
-                    entry.granted.clear();
-                }
                 entry.heartbeat = heartbeat;
                 entry.seen = now;
-                // The heartbeat counts players who already arrived.
-                entry.granted.clear();
                 HeartbeatOutcome::Accepted
             }
             None => {
@@ -48,7 +40,6 @@ impl Registry {
                     Entry {
                         heartbeat,
                         seen: now,
-                        granted: VecDeque::new(),
                     },
                 );
                 HeartbeatOutcome::Accepted
@@ -68,30 +59,14 @@ impl Registry {
             .map(|entry| status_of(entry, now))
             .collect()
     }
-
-    /// Count a granted arrival against the target's cap until its next
-    /// heartbeat (or the arrival window passes).
-    pub fn note_granted(&mut self, channel: u32, now: Instant) {
-        if let Some(entry) = self.channels.get_mut(&channel) {
-            entry.granted.push_back(now);
-        }
-    }
 }
 
-fn status_of(entry: &mut Entry, now: Instant) -> ChannelStatus {
-    while entry
-        .granted
-        .front()
-        .is_some_and(|at| now.duration_since(*at) > TRANSFER_ARRIVAL_WINDOW)
-    {
-        entry.granted.pop_front();
-    }
+fn status_of(entry: &Entry, now: Instant) -> ChannelStatus {
     let beat = &entry.heartbeat;
-    let pending = u32::try_from(entry.granted.len()).unwrap_or(u32::MAX);
-    let players = beat.players.saturating_add(pending);
+    let reserved = beat.reserved;
     let status = if now.duration_since(entry.seen) > CHANNEL_DOWN_AFTER {
         ChannelState::Down
-    } else if players >= beat.capacity {
+    } else if beat.players.saturating_add(reserved) >= beat.capacity {
         ChannelState::Full
     } else {
         ChannelState::Up
@@ -101,8 +76,9 @@ fn status_of(entry: &mut Entry, now: Instant) -> ChannelStatus {
         name: beat.name.clone(),
         address: beat.address.clone(),
         server_name: beat.server_name.clone(),
-        players,
+        players: beat.players,
         capacity: beat.capacity,
+        reserved,
         status,
     }
 }
@@ -121,11 +97,12 @@ mod tests {
             generation,
             players,
             capacity: 2,
+            reserved: 0,
         }
     }
 
     #[test]
-    fn channels_go_down_without_heartbeats_and_fill_with_arrivals() {
+    fn channels_go_down_without_heartbeats_and_fill_with_reservations() {
         let start = Instant::now();
         let mut registry = Registry::default();
         assert_eq!(
@@ -133,16 +110,19 @@ mod tests {
             HeartbeatOutcome::Accepted
         );
         assert_eq!(registry.status(1, start).unwrap().status, ChannelState::Up);
-        registry.note_granted(1, start);
-        registry.note_granted(1, start);
+        let mut reserved = beat(1, 1, 0);
+        reserved.reserved = 2;
+        registry.heartbeat(reserved, start);
+        let full = registry.status(1, start).unwrap();
+        assert_eq!(full.status, ChannelState::Full);
         assert_eq!(
-            registry.status(1, start).unwrap().status,
-            ChannelState::Full
+            full.players, 0,
+            "reservations stay out of the displayed count"
         );
-        let later = start + TRANSFER_ARRIVAL_WINDOW + Duration::from_secs(1);
-        // Still beating (simulate) but grants aged out.
-        registry.heartbeat(beat(1, 1, 1), later);
-        assert_eq!(registry.status(1, later).unwrap().status, ChannelState::Up);
+        assert_eq!(full.reserved, 2);
+        registry.heartbeat(beat(1, 1, 1), start);
+        assert_eq!(registry.status(1, start).unwrap().status, ChannelState::Up);
+        let later = start;
         let dead = later + CHANNEL_DOWN_AFTER + Duration::from_millis(1);
         assert_eq!(registry.status(1, dead).unwrap().status, ChannelState::Down);
         assert!(registry.status(2, dead).is_none());

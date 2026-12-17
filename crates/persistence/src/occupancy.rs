@@ -1125,8 +1125,15 @@ pub(crate) fn adopt_gameplay_tx(
     if credential_id.is_some_and(|credential| credential != stored_credential) {
         return Ok(AcquireOccupancy::Refused(OccupancyRefusal::AlreadyLoggedIn));
     }
+    // Gameplay phase is written with the lease, not at Hello. A live lease
+    // means this row is already playing, so the holder move keeps that phase.
+    let playing = live_gameplay_lease(tx, login)?;
     if stored_holder == holder {
-        gameplay_expiry(tx, login)?;
+        if playing {
+            gameplay_expiry(tx, login)?;
+        } else {
+            keep_authenticated(tx, login)?;
+        }
         return Ok(AcquireOccupancy::Granted(OccupancyGrant {
             credential_id: stored_credential,
             generation: u64::try_from(generation).unwrap_or(u64::MAX),
@@ -1142,15 +1149,36 @@ pub(crate) fn adopt_gameplay_tx(
         return Ok(AcquireOccupancy::Refused(OccupancyRefusal::AlreadyLoggedIn));
     }
     let next = generation.saturating_add(1);
-    tx.execute(
-        "UPDATE account_occupancy
-         SET generation = $2, holder_process_id = $3, phase = 'gameplay',
-             expires_at = clock_timestamp() + make_interval(secs => $4),
-             liveness_expires_at = clock_timestamp() + make_interval(secs => $4)
-         WHERE owner_login = $1",
-        &[&login.as_str(), &next, &holder, &idle_secs()],
-    )
-    .map_err(map_sql_pub)?;
+    if playing {
+        tx.execute(
+            "UPDATE account_occupancy
+             SET generation = $2, holder_process_id = $3, phase = 'gameplay',
+                 expires_at = clock_timestamp() + make_interval(secs => $4),
+                 liveness_expires_at = clock_timestamp() + make_interval(secs => $4)
+             WHERE owner_login = $1",
+            &[&login.as_str(), &next, &holder, &idle_secs()],
+        )
+        .map_err(map_sql_pub)?;
+    } else {
+        tx.execute(
+            "UPDATE account_occupancy
+             SET generation = $2, holder_process_id = $3, phase = 'authenticated',
+                 expires_at = LEAST(
+                     clock_timestamp() + make_interval(secs => $4),
+                     created_at + make_interval(secs => $5)),
+                 liveness_expires_at = clock_timestamp() + make_interval(secs => $6)
+             WHERE owner_login = $1",
+            &[
+                &login.as_str(),
+                &next,
+                &holder,
+                &idle_secs(),
+                &absolute_secs(),
+                &recovery_secs(),
+            ],
+        )
+        .map_err(map_sql_pub)?;
+    }
     Ok(AcquireOccupancy::Granted(OccupancyGrant {
         credential_id: stored_credential,
         generation: u64::try_from(next).unwrap_or(u64::MAX),
@@ -1478,6 +1506,8 @@ pub(crate) fn write_gameplay_binding(
             &[&login.as_str()],
         )
         .map_err(map_sql_pub)?;
+        // A granted lease is gameplay even when there is no World Session to copy.
+        gameplay_expiry(tx, login)?;
         return Ok(());
     };
     let expected = i64::try_from(bind.generation).unwrap_or(i64::MAX);
@@ -1530,6 +1560,44 @@ pub(crate) fn write_gameplay_binding(
             "gameplay authority has no character lease",
         ));
     }
+    gameplay_expiry(tx, login)?;
+    Ok(())
+}
+
+fn live_gameplay_lease(tx: &mut Transaction<'_>, login: &DevLogin) -> Result<bool, PersistError> {
+    let live: bool = tx
+        .query_one(
+            "SELECT EXISTS(
+                SELECT 1 FROM character_leases
+                WHERE owner_login = $1
+                  AND continuity = 'live'
+                  AND expires_at > clock_timestamp()
+             )",
+            &[&login.as_str()],
+        )
+        .map_err(map_sql_pub)?
+        .get(0);
+    Ok(live)
+}
+
+/// Character select stays authenticated. The lease transaction is what enters gameplay.
+fn keep_authenticated(tx: &mut Transaction<'_>, login: &DevLogin) -> Result<(), PersistError> {
+    tx.execute(
+        "UPDATE account_occupancy
+         SET phase = 'authenticated',
+             expires_at = LEAST(
+                 clock_timestamp() + make_interval(secs => $2),
+                 created_at + make_interval(secs => $3)),
+             liveness_expires_at = clock_timestamp() + make_interval(secs => $4)
+         WHERE owner_login = $1",
+        &[
+            &login.as_str(),
+            &idle_secs(),
+            &absolute_secs(),
+            &recovery_secs(),
+        ],
+    )
+    .map_err(map_sql_pub)?;
     Ok(())
 }
 

@@ -277,8 +277,13 @@ async fn run(config: ServerEndpointConfig) -> Result<(), String> {
         println!("DEV_ADMIN not built (feature dev-admin is off)");
     }
     let channel_live = Arc::new(AtomicBool::new(true));
-    let held_channel =
-        claim_startup_channel(&persist, &channel_live, i64::from(channel.id)).await?;
+    let held_channel = claim_startup_channel(
+        &persist,
+        &channel_live,
+        i64::from(channel.id),
+        channel.capacity,
+    )
+    .await?;
     let (stop_channel_tx, stop_channel_rx) = tokio::sync::watch::channel(false);
     if let Some((_, generation, _)) = &held_channel {
         channel.set_generation(*generation);
@@ -286,6 +291,7 @@ async fn run(config: ServerEndpointConfig) -> Result<(), String> {
             channel.clone(),
             channel_live.clone(),
             stop_channel_rx.clone(),
+            persist.clone(),
         );
     }
     let mut owner = gameplay::GameplayOwner::new();
@@ -619,6 +625,7 @@ async fn claim_startup_channel(
     persist: &persist::PersistenceHandle,
     channel_live: &AtomicBool,
     channel_id: i64,
+    capacity: u32,
 ) -> Result<Option<(i64, u64, lease_clock::LocalLeaseDeadline)>, String> {
     if purgatory_persistence::PostgresSettings::from_env()
         .map_err(|err| format!("postgresql settings: {err}"))?
@@ -628,7 +635,7 @@ async fn claim_startup_channel(
     }
     let sent = tokio::time::Instant::now();
     match persist
-        .claim_channel(channel_id)
+        .claim_channel(channel_id, capacity)
         .await
         .map_err(|err| format!("channel claim: {err}"))?
     {

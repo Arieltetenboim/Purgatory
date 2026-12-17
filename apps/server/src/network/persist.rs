@@ -154,6 +154,7 @@ enum PersistCmd {
         generation: u64,
         channel: i64,
         occupancy: Option<purgatory_persistence::OccupancyBind>,
+        admission_jti: Option<String>,
         reply: tokio::sync::oneshot::Sender<
             Result<purgatory_persistence::TransferAdmission, PersistError>,
         >,
@@ -177,14 +178,31 @@ enum PersistCmd {
         account_holder: Option<String>,
         reply: tokio::sync::oneshot::Sender<Result<AccountRenewal, PersistError>>,
     },
-    ReleaseLease {
+    ClaimChannel {
+        channel_id: i64,
+        capacity: u32,
+        reply:
+            tokio::sync::oneshot::Sender<Result<purgatory_persistence::ChannelClaim, PersistError>>,
+    },
+    BeginTransfer {
+        authority: purgatory_persistence::LeaseAuthority,
+        transfer_id: String,
+        reply: tokio::sync::oneshot::Sender<Result<bool, PersistError>>,
+    },
+    ClearTransfer {
+        authority: purgatory_persistence::LeaseAuthority,
+        transfer_id: String,
+        reply: tokio::sync::oneshot::Sender<
+            Result<purgatory_persistence::TransferProof, PersistError>,
+        >,
+    },
+    AbandonUninstalled {
         authority: purgatory_persistence::LeaseAuthority,
         reply: tokio::sync::oneshot::Sender<Result<(), PersistError>>,
     },
-    ClaimChannel {
+    ChannelSlotCount {
         channel_id: i64,
-        reply:
-            tokio::sync::oneshot::Sender<Result<purgatory_persistence::ChannelClaim, PersistError>>,
+        reply: tokio::sync::oneshot::Sender<Result<i64, PersistError>>,
     },
     RenewChannel {
         channel_id: i64,
@@ -574,7 +592,7 @@ pub struct ScriptedDurableCalls {
     rx: tokio::sync::mpsc::Receiver<PersistCmd>,
 }
 
-/// A scripted call of a channel change (save, lease renewal).
+/// A scripted call of a channel change (save, transfer id, transfer proof).
 #[cfg(test)]
 pub enum ScriptedLinkCall {
     Save {
@@ -583,8 +601,13 @@ pub enum ScriptedLinkCall {
             Result<purgatory_persistence::SnapshotSaveOutcome, PersistError>,
         >,
     },
-    Renew {
-        reply: tokio::sync::oneshot::Sender<Result<AccountRenewal, PersistError>>,
+    Begin {
+        reply: tokio::sync::oneshot::Sender<Result<bool, PersistError>>,
+    },
+    Clear {
+        reply: tokio::sync::oneshot::Sender<
+            Result<purgatory_persistence::TransferProof, PersistError>,
+        >,
     },
 }
 
@@ -632,7 +655,8 @@ impl ScriptedDurableCalls {
                 revision: snapshot.persistence_revision,
                 reply,
             },
-            PersistCmd::RenewLease { reply, .. } => ScriptedLinkCall::Renew { reply },
+            PersistCmd::BeginTransfer { reply, .. } => ScriptedLinkCall::Begin { reply },
+            PersistCmd::ClearTransfer { reply, .. } => ScriptedLinkCall::Clear { reply },
             _ => panic!("unexpected persistence command"),
         }
     }
@@ -1007,6 +1031,7 @@ fn run_worker(
                 generation,
                 channel,
                 occupancy,
+                admission_jti,
                 reply,
             } => {
                 let _ = reply.send(service.admit_transfer_bound(
@@ -1015,6 +1040,7 @@ fn run_worker(
                     generation,
                     channel,
                     occupancy.as_ref(),
+                    admission_jti.as_deref(),
                 ));
             }
             PersistCmd::Supersede {
@@ -1067,15 +1093,37 @@ fn run_worker(
                 };
                 let _ = reply.send(outcome);
             }
-            PersistCmd::ReleaseLease { authority, reply } => {
+            PersistCmd::ClaimChannel {
+                channel_id,
+                capacity,
+                reply,
+            } => {
+                service.set_channel_capacity(i64::from(capacity));
+                let _ = reply.send(service.claim_channel(channel_id, None));
+            }
+            PersistCmd::BeginTransfer {
+                authority,
+                transfer_id,
+                reply,
+            } => {
+                let _ = reply.send(service.begin_transfer(&authority, &transfer_id));
+            }
+            PersistCmd::ClearTransfer {
+                authority,
+                transfer_id,
+                reply,
+            } => {
+                let _ = reply.send(service.clear_transfer(&authority, &transfer_id));
+            }
+            PersistCmd::AbandonUninstalled { authority, reply } => {
                 #[cfg(test)]
                 {
                     worker_shared.release_calls.fetch_add(1, Ordering::SeqCst);
                 }
-                let _ = reply.send(service.release_lease(&authority));
+                let _ = reply.send(service.abandon_uninstalled(&authority));
             }
-            PersistCmd::ClaimChannel { channel_id, reply } => {
-                let _ = reply.send(service.claim_channel(channel_id, None));
+            PersistCmd::ChannelSlotCount { channel_id, reply } => {
+                let _ = reply.send(service.channel_slot_count(channel_id));
             }
             PersistCmd::RenewChannel {
                 channel_id,
@@ -1807,6 +1855,7 @@ impl PersistenceHandle {
         generation: u64,
         channel: i64,
         occupancy: Option<purgatory_persistence::OccupancyBind>,
+        admission_jti: Option<String>,
     ) -> Result<purgatory_persistence::TransferAdmission, PersistError> {
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.tx
@@ -1816,21 +1865,12 @@ impl PersistenceHandle {
                 generation,
                 channel,
                 occupancy,
+                admission_jti,
                 reply,
             })
             .await
             .map_err(|_| worker_closed())?;
         rx.await.map_err(|_| worker_closed())?
-    }
-
-    pub async fn renew_lease(
-        &self,
-        authority: purgatory_persistence::LeaseAuthority,
-    ) -> Result<(), PersistError> {
-        match self.renew_lease_fenced(authority, None, None).await? {
-            AccountRenewal::Continued | AccountRenewal::OccupancyStorage => Ok(()),
-            AccountRenewal::AccountLost => Err(PersistError::LeaseLost),
-        }
     }
 
     pub async fn renew_lease_fenced(
@@ -1871,25 +1911,73 @@ impl PersistenceHandle {
         rx.await.map_err(|_| worker_closed())?
     }
 
-    pub async fn release_lease(
+    pub async fn claim_channel(
         &self,
-        authority: purgatory_persistence::LeaseAuthority,
-    ) -> Result<(), PersistError> {
+        channel_id: i64,
+        capacity: u32,
+    ) -> Result<purgatory_persistence::ChannelClaim, PersistError> {
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.tx
-            .send(PersistCmd::ReleaseLease { authority, reply })
+            .send(PersistCmd::ClaimChannel {
+                channel_id,
+                capacity,
+                reply,
+            })
             .await
             .map_err(|_| worker_closed())?;
         rx.await.map_err(|_| worker_closed())?
     }
 
-    pub async fn claim_channel(
+    pub async fn begin_transfer(
         &self,
-        channel_id: i64,
-    ) -> Result<purgatory_persistence::ChannelClaim, PersistError> {
+        authority: purgatory_persistence::LeaseAuthority,
+        transfer_id: String,
+    ) -> Result<bool, PersistError> {
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.tx
-            .send(PersistCmd::ClaimChannel { channel_id, reply })
+            .send(PersistCmd::BeginTransfer {
+                authority,
+                transfer_id,
+                reply,
+            })
+            .await
+            .map_err(|_| worker_closed())?;
+        rx.await.map_err(|_| worker_closed())?
+    }
+
+    pub async fn clear_transfer(
+        &self,
+        authority: purgatory_persistence::LeaseAuthority,
+        transfer_id: String,
+    ) -> Result<purgatory_persistence::TransferProof, PersistError> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(PersistCmd::ClearTransfer {
+                authority,
+                transfer_id,
+                reply,
+            })
+            .await
+            .map_err(|_| worker_closed())?;
+        rx.await.map_err(|_| worker_closed())?
+    }
+
+    pub async fn abandon_uninstalled(
+        &self,
+        authority: purgatory_persistence::LeaseAuthority,
+    ) -> Result<(), PersistError> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(PersistCmd::AbandonUninstalled { authority, reply })
+            .await
+            .map_err(|_| worker_closed())?;
+        rx.await.map_err(|_| worker_closed())?
+    }
+
+    pub async fn channel_slot_count(&self, channel_id: i64) -> Result<i64, PersistError> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(PersistCmd::ChannelSlotCount { channel_id, reply })
             .await
             .map_err(|_| worker_closed())?;
         rx.await.map_err(|_| worker_closed())?

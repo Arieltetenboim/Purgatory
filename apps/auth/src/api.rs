@@ -1249,6 +1249,7 @@ mod tests {
             server_name: "localhost".into(),
             players,
             capacity,
+            reserved: 0,
             status,
         };
         let ordered = placement_order(vec![

@@ -54,6 +54,10 @@ const MIGRATIONS: &[(i32, &str)] = &[
         12,
         include_str!("../migrations/0012_gameplay_authority.sql"),
     ),
+    (
+        13,
+        include_str!("../migrations/0013_admission_capacity.sql"),
+    ),
 ];
 const IMPORT_LOCK_KEY: i64 = 0x120A_0001;
 /// Reserved readiness login. It is not inserted into `dev_users` and it is not
@@ -248,6 +252,9 @@ pub(crate) struct PostgresStore {
     /// The channel this process serves (its last claim). Leases it admits
     /// name it as their holder (ADR-0083).
     holder_channel: Option<i64>,
+    /// Written onto `channel_generations.capacity` at claim. Matches the
+    /// server's `PURGATORY_CHANNEL_CAPACITY` when the server set it.
+    channel_capacity: i64,
     #[cfg(test)]
     lease_barrier: Option<LeaseBarrier>,
     /// Disposable-schema test hook: next character snapshot write fails closed.
@@ -911,12 +918,16 @@ impl PostgresStore {
         for _ in 0..2 {
             let mut barrier = self.take_barrier();
             let mut tx = self.client.transaction().map_err(map_sql)?;
+            let channel_generation = self
+                .holder_channel
+                .and_then(|channel| self.channels.get(&channel).copied());
             match lifecycle::admit(
                 &mut tx,
                 login,
                 character_id,
                 &process_id,
                 self.holder_channel,
+                channel_generation,
                 &mut barrier,
             ) {
                 Ok(admission) => {
@@ -1106,9 +1117,11 @@ impl PostgresStore {
         generation: u64,
         channel: i64,
         bind: Option<&crate::OccupancyBind>,
+        admission_jti: Option<&str>,
     ) -> Result<lifecycle::TransferAdmission, PersistError> {
         self.ensure_connection()?;
         let mut barrier = self.take_barrier();
+        let channel_generation = self.channels.get(&channel).copied();
         let mut tx = self.client.transaction().map_err(map_sql)?;
         match lifecycle::admit_transfer(
             &mut tx,
@@ -1116,7 +1129,11 @@ impl PostgresStore {
             character_id,
             generation,
             channel,
-            &self.process_id,
+            lifecycle::TransferAdmit {
+                process_id: &self.process_id,
+                admission_jti,
+                channel_generation,
+            },
             &mut barrier,
         ) {
             Ok(admission @ lifecycle::TransferAdmission::Granted { .. }) => {
@@ -1133,6 +1150,75 @@ impl PostgresStore {
                 Err(err)
             }
         }
+    }
+
+    pub(crate) fn set_channel_capacity(&mut self, capacity: i64) {
+        if capacity > 0 {
+            self.channel_capacity = capacity;
+        }
+    }
+
+    pub(crate) fn begin_transfer(
+        &mut self,
+        authority: &lifecycle::LeaseAuthority,
+        transfer_id: &str,
+    ) -> Result<bool, PersistError> {
+        self.ensure_connection()?;
+        let process_id = self.process_id.clone();
+        let mut tx = self.client.transaction().map_err(map_sql)?;
+        match lifecycle::begin_transfer(&mut tx, authority, transfer_id, &process_id) {
+            Ok(begun) => {
+                tx.commit().map_err(map_sql)?;
+                Ok(begun)
+            }
+            Err(err) => {
+                let _ = tx.rollback();
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn clear_transfer(
+        &mut self,
+        authority: &lifecycle::LeaseAuthority,
+        transfer_id: &str,
+    ) -> Result<lifecycle::TransferProof, PersistError> {
+        self.ensure_connection()?;
+        let process_id = self.process_id.clone();
+        let mut tx = self.client.transaction().map_err(map_sql)?;
+        match lifecycle::clear_transfer(&mut tx, authority, transfer_id, &process_id) {
+            Ok(proof) => {
+                tx.commit().map_err(map_sql)?;
+                Ok(proof)
+            }
+            Err(err) => {
+                let _ = tx.rollback();
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn abandon_uninstalled(
+        &mut self,
+        authority: &lifecycle::LeaseAuthority,
+    ) -> Result<(), PersistError> {
+        self.ensure_connection()?;
+        let mut tx = self.client.transaction().map_err(map_sql)?;
+        match lifecycle::abandon_uninstalled(&mut tx, authority) {
+            Ok(()) => tx.commit().map_err(map_sql),
+            Err(err) => {
+                let _ = tx.rollback();
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn channel_slot_count(&mut self, channel_id: i64) -> Result<i64, PersistError> {
+        self.ensure_connection()?;
+        let mut tx = self.client.transaction().map_err(map_sql)?;
+        let count = lifecycle::channel_slot_count(&mut tx, channel_id)?;
+        tx.commit().map_err(map_sql)?;
+        Ok(count)
     }
 
     /// Who holds `login`'s lease now (presence).
@@ -1181,7 +1267,13 @@ impl PostgresStore {
         let recovery_pause = self.take_recovery_pause();
         let recovery_fail = self.take_recovery_failure();
         let mut tx = self.client.transaction().map_err(map_sql)?;
-        match lifecycle::claim_channel(&mut tx, channel_id, retire_limit, &mut barrier) {
+        match lifecycle::claim_channel(
+            &mut tx,
+            channel_id,
+            retire_limit,
+            self.channel_capacity,
+            &mut barrier,
+        ) {
             Ok(claim) => {
                 let mut released = 0u64;
                 let settled = if matches!(claim, ChannelClaim::Claimed { .. }) {
@@ -1369,6 +1461,11 @@ impl PostgresStore {
     #[cfg(test)]
     pub(crate) fn remember_channel_for_test(&mut self, channel_id: i64, generation: u64) {
         self.channels.insert(channel_id, generation);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_holder_channel_for_test(&mut self, channel_id: i64) {
+        self.holder_channel = Some(channel_id);
     }
 
     pub(crate) fn expire_lease_for_test(&mut self, login: &DevLogin) -> Result<(), PersistError> {
@@ -1871,6 +1968,7 @@ fn store_from_client(client: Client, settings: &PostgresSettings) -> PostgresSto
         reconnect_failures_remaining: 0,
         channels: std::collections::BTreeMap::new(),
         holder_channel: None,
+        channel_capacity: lifecycle::CHANNEL_CAPACITY_DEFAULT,
         #[cfg(test)]
         lease_barrier: None,
         fail_next_snapshot_save: false,

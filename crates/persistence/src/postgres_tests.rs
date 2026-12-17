@@ -2245,6 +2245,7 @@ fn randomized_lease_steps_keep_one_authority() {
                             authority = None;
                         }
                         SessionAdmission::NotOwned => panic!("owned character was refused"),
+                        SessionAdmission::Full => panic!("open channel refused for capacity"),
                         SessionAdmission::Granted {
                             authority: None, ..
                         } => {
@@ -3378,7 +3379,17 @@ fn lease_move(lease: &LeaseAuthority, from: i64, to: i64) -> crate::LeaseMove {
         generation: lease.generation,
         from_channel: from,
         to_channel: to,
+        transfer_id: "pending-transfer-test".into(),
     }
+}
+
+fn arm_transfer(source: &mut PersistenceService, lease: &LeaseAuthority) {
+    assert!(
+        source
+            .begin_transfer(lease, "pending-transfer-test")
+            .unwrap(),
+        "source no longer holds the live generation"
+    );
 }
 
 #[test]
@@ -3425,6 +3436,7 @@ fn a_moved_lease_fences_the_source_and_admits_the_target_once() {
             LeaseMoveOutcome::Refused(LeaseMoveRefusal::TargetDown)
         );
         source.renew_lease(&lease).unwrap();
+        arm_transfer(&mut source, &lease);
         let LeaseMoveOutcome::Moved { generation } =
             director.move_lease(&lease_move(&lease, 1, 2)).unwrap()
         else {
@@ -3503,6 +3515,7 @@ fn a_moved_lease_fences_the_source_and_admits_the_target_once() {
             .unwrap();
         assert_eq!(committed.revisions, vec![(entry.character_id, 3)]);
         // The new holder can move it on again.
+        arm_transfer(&mut target, &authority);
         assert!(matches!(
             director.move_lease(&lease_move(&authority, 2, 1)).unwrap(),
             LeaseMoveOutcome::Moved { .. }
@@ -3523,6 +3536,7 @@ fn an_unclaimed_arrival_expires_and_the_character_logs_in_anywhere() {
         let alice = login("alice");
         let entry = source.create_character(&alice, "Alpha").unwrap();
         let (lease, _) = granted(source.admit(&alice, entry.character_id).unwrap());
+        arm_transfer(&mut source, &lease);
         let LeaseMoveOutcome::Moved { generation } =
             director.move_lease(&lease_move(&lease, 1, 2)).unwrap()
         else {
@@ -3571,6 +3585,7 @@ fn concurrent_moves_of_one_lease_admit_exactly_one() {
         let alice = login("alice");
         let entry = source.create_character(&alice, "Alpha").unwrap();
         let (lease, _) = granted(source.admit(&alice, entry.character_id).unwrap());
+        arm_transfer(&mut source, &lease);
         let mut handles = Vec::new();
         for to in [2, 3, 2, 3] {
             let settings = settings.clone();
@@ -3614,6 +3629,7 @@ fn the_runtime_role_can_move_and_admit_leases() {
         claimed(&mut target, 2);
         let entry = source.create_character(&alice, "Alpha").unwrap();
         let (lease, _) = granted(source.admit(&alice, entry.character_id).unwrap());
+        arm_transfer(&mut source, &lease);
         let LeaseMoveOutcome::Moved { generation } =
             director.move_lease(&lease_move(&lease, 1, 2)).unwrap()
         else {
@@ -5061,7 +5077,7 @@ fn credential_kind_migration_preserves_rows_and_aborts_when_ambiguous() {
             .query_one("SELECT max(version) FROM schema_migrations", &[])
             .unwrap()
             .get(0);
-        assert_eq!(version, 12);
+        assert_eq!(version, 13);
         let unbound: bool = client
             .query_one(
                 "SELECT authority_credential_id IS NULL
@@ -5409,7 +5425,7 @@ fn gameplay_authority_binding_releases_only_the_matching_world_session() {
             .query_one("SELECT max(version) FROM schema_migrations", &[])
             .unwrap()
             .get(0);
-        assert_eq!(version, 12, "binding migration");
+        assert_eq!(version, 13, "admission capacity migration");
 
         // B1. Settled CH1 lease, newer occupancy held for a different channel.
         let (alice_lease, alice_grant, alice_channel) =
@@ -5950,6 +5966,7 @@ fn gameplay_authority_binding_releases_only_the_matching_world_session() {
         let (quinn_lease, quinn_grant, _) = dev_play(&mut home, "quinn", 17, "channel:src-17");
         let _dest_channel = claimed(&mut home, 18);
         let credential_before = quinn_grant.credential_id.clone();
+        arm_transfer(&mut home, &quinn_lease);
         let moved = home.move_lease(&lease_move(&quinn_lease, 17, 18)).unwrap();
         let LeaseMoveOutcome::Moved {
             generation: moved_generation,
@@ -5987,6 +6004,7 @@ fn gameplay_authority_binding_releases_only_the_matching_world_session() {
                     generation: adopted.generation,
                     holder: adopted.holder.clone(),
                 }),
+                None,
             )
             .unwrap();
         assert!(matches!(admitted, TransferAdmission::Granted { .. }), "B17");
@@ -6184,6 +6202,471 @@ fn gameplay_authority_binding_releases_only_the_matching_world_session() {
         );
         eprintln!("PURGATORY recovery plan: {plan}");
         let _ = (zed_channel, other);
+    });
+}
+
+fn claim_with_capacity(service: &mut PersistenceService, channel: i64, capacity: i64) -> u64 {
+    service.set_channel_capacity(capacity);
+    claimed(service, channel)
+}
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn login_versus_login_on_the_last_slot() {
+    use crate::SessionAdmission;
+    with_db(|_dir, settings| {
+        let mut home = open(_dir, settings);
+        let generation = claim_with_capacity(&mut home, 1, 1);
+        let settings = settings.clone();
+        let alice = login("alice");
+        let bob = login("bob");
+        let alpha = home.create_character(&alice, "Alpha").unwrap();
+        let beta = home.create_character(&bob, "Beta").unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for (who, character) in [(alice, alpha.character_id), (bob, beta.character_id)] {
+            let settings = settings.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let mut store = PersistenceService::open_postgresql(&settings).unwrap();
+                store.set_holder_channel_for_test(1);
+                store.remember_channel_for_test(1, generation);
+                barrier.wait();
+                store.admit(&who, character).unwrap()
+            }));
+        }
+        let outcomes: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let granted = outcomes
+            .iter()
+            .filter(|admission| matches!(admission, SessionAdmission::Granted { .. }))
+            .count();
+        let full = outcomes
+            .iter()
+            .filter(|admission| matches!(admission, SessionAdmission::Full))
+            .count();
+        assert_eq!((granted, full), (1, 1), "{outcomes:?}");
+    });
+}
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn transfer_versus_transfer_on_the_last_slot() {
+    use crate::LeaseMoveOutcome;
+    with_db(|dir, settings| {
+        let mut source_a = open(dir, settings);
+        let mut source_b = open(dir, settings);
+        claim_with_capacity(&mut source_a, 1, 1);
+        claim_with_capacity(&mut source_b, 2, 1);
+        let mut target = open(dir, settings);
+        claim_with_capacity(&mut target, 3, 1);
+        let alice = login("alice");
+        let bob = login("bob");
+        let alpha = source_a.create_character(&alice, "Alpha").unwrap();
+        let beta = source_b.create_character(&bob, "Beta").unwrap();
+        let (alice_lease, _) = granted(source_a.admit(&alice, alpha.character_id).unwrap());
+        let (bob_lease, _) = granted(source_b.admit(&bob, beta.character_id).unwrap());
+        arm_transfer(&mut source_a, &alice_lease);
+        arm_transfer(&mut source_b, &bob_lease);
+        let settings = settings.clone();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for (lease, from) in [(alice_lease, 1), (bob_lease, 2)] {
+            let settings = settings.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            let request = lease_move(&lease, from, 3);
+            handles.push(std::thread::spawn(move || {
+                let mut director = PersistenceService::open_postgresql(&settings).unwrap();
+                barrier.wait();
+                director.move_lease(&request).unwrap()
+            }));
+        }
+        let outcomes: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let moved = outcomes
+            .iter()
+            .filter(|outcome| matches!(outcome, LeaseMoveOutcome::Moved { .. }))
+            .count();
+        let full = outcomes
+            .iter()
+            .filter(|outcome| {
+                matches!(
+                    outcome,
+                    LeaseMoveOutcome::Refused(crate::LeaseMoveRefusal::ChannelFull)
+                )
+            })
+            .count();
+        assert_eq!((moved, full), (1, 1), "{outcomes:?}");
+    });
+}
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn transfer_versus_ordinary_login_on_the_last_slot() {
+    use crate::{LeaseMoveOutcome, SessionAdmission};
+    with_db(|dir, settings| {
+        let mut source = open(dir, settings);
+        let mut target = open(dir, settings);
+        claim_with_capacity(&mut source, 1, 4);
+        let target_generation = claim_with_capacity(&mut target, 2, 1);
+        let alice = login("alice");
+        let bob = login("bob");
+        let alpha = source.create_character(&alice, "Alpha").unwrap();
+        let beta = target.create_character(&bob, "Beta").unwrap();
+        let (lease, _) = granted(source.admit(&alice, alpha.character_id).unwrap());
+        arm_transfer(&mut source, &lease);
+        let settings = settings.clone();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let move_settings = settings.clone();
+        let move_barrier = std::sync::Arc::clone(&barrier);
+        let request = lease_move(&lease, 1, 2);
+        let mover = std::thread::spawn(move || {
+            let mut director = PersistenceService::open_postgresql(&move_settings).unwrap();
+            move_barrier.wait();
+            director.move_lease(&request).unwrap()
+        });
+        let login_barrier = barrier;
+        let login_settings = settings;
+        let joiner = std::thread::spawn(move || {
+            let mut store = PersistenceService::open_postgresql(&login_settings).unwrap();
+            store.set_holder_channel_for_test(2);
+            store.remember_channel_for_test(2, target_generation);
+            login_barrier.wait();
+            store.admit(&bob, beta.character_id).unwrap()
+        });
+        let moved = mover.join().unwrap();
+        let joined = joiner.join().unwrap();
+        let move_won = matches!(moved, LeaseMoveOutcome::Moved { .. });
+        let login_won = matches!(joined, SessionAdmission::Granted { .. });
+        assert!(move_won ^ login_won, "move={moved:?} login={joined:?}");
+    });
+}
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn opposite_direction_transfers_both_commit() {
+    use crate::LeaseMoveOutcome;
+    with_db(|dir, settings| {
+        let mut left = open(dir, settings);
+        let mut right = open(dir, settings);
+        claimed(&mut left, 1);
+        claimed(&mut right, 2);
+        let alice = login("alice");
+        let bob = login("bob");
+        let alpha = left.create_character(&alice, "Alpha").unwrap();
+        let beta = right.create_character(&bob, "Beta").unwrap();
+        let (alice_lease, _) = granted(left.admit(&alice, alpha.character_id).unwrap());
+        let (bob_lease, _) = granted(right.admit(&bob, beta.character_id).unwrap());
+        arm_transfer(&mut left, &alice_lease);
+        arm_transfer(&mut right, &bob_lease);
+        let settings = settings.clone();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for (lease, from, to) in [(alice_lease, 1, 2), (bob_lease.clone(), 2, 1)] {
+            let settings = settings.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            let request = lease_move(&lease, from, to);
+            handles.push(std::thread::spawn(move || {
+                let mut director = PersistenceService::open_postgresql(&settings).unwrap();
+                barrier.wait();
+                director.move_lease(&request).unwrap()
+            }));
+        }
+        let outcomes: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert!(
+            outcomes
+                .iter()
+                .all(|outcome| matches!(outcome, LeaseMoveOutcome::Moved { .. })),
+            "{outcomes:?}"
+        );
+    });
+}
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn reservation_expiry_cancel_and_a_late_move_change_nothing() {
+    use crate::{
+        LeaseMoveOutcome, LeaseMoveRefusal, TransferAdmission, TransferProof, TransferRefusal,
+    };
+    with_db(|dir, settings| {
+        let mut source = open(dir, settings);
+        let mut target = open(dir, settings);
+        let mut director = open(dir, settings);
+        claimed(&mut source, 1);
+        claimed(&mut target, 2);
+        let alice = login("alice");
+        let entry = source.create_character(&alice, "Alpha").unwrap();
+        let (lease, _) = granted(source.admit(&alice, entry.character_id).unwrap());
+        assert_eq!(
+            director.move_lease(&lease_move(&lease, 1, 1)).unwrap(),
+            LeaseMoveOutcome::Refused(LeaseMoveRefusal::SameChannel)
+        );
+        arm_transfer(&mut source, &lease);
+        assert_eq!(
+            source
+                .clear_transfer(&lease, "pending-transfer-test")
+                .unwrap(),
+            TransferProof::StillHeld
+        );
+        assert_eq!(
+            director.move_lease(&lease_move(&lease, 1, 2)).unwrap(),
+            LeaseMoveOutcome::Refused(LeaseMoveRefusal::LeaseLost)
+        );
+        source.renew_lease(&lease).unwrap();
+        arm_transfer(&mut source, &lease);
+        let LeaseMoveOutcome::Moved { generation } =
+            director.move_lease(&lease_move(&lease, 1, 2)).unwrap()
+        else {
+            panic!("reservation was not created");
+        };
+        assert_eq!(target.channel_slot_count(2).unwrap(), 1);
+        director.expire_lease_for_test(&alice).unwrap();
+        assert_eq!(
+            target
+                .admit_transfer(&alice, entry.character_id, generation, 2)
+                .unwrap(),
+            TransferAdmission::Refused(TransferRefusal::Expired)
+        );
+        assert!(matches!(
+            source.renew_lease(&lease),
+            Err(PersistError::LeaseLost)
+        ));
+    });
+}
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn a_restarted_destination_consumes_the_reservation_and_the_old_process_cannot() {
+    use crate::{LeaseMoveOutcome, TransferAdmission, TransferRefusal};
+    with_db(|dir, settings| {
+        let mut source = open(dir, settings);
+        let mut old_destination = open(dir, settings);
+        let mut restarted = open(dir, settings);
+        let mut director = open(dir, settings);
+        claimed(&mut source, 1);
+        let old_generation = claimed(&mut old_destination, 2);
+        let alice = login("alice");
+        let entry = source.create_character(&alice, "Alpha").unwrap();
+        let (lease, _) = granted(source.admit(&alice, entry.character_id).unwrap());
+        arm_transfer(&mut source, &lease);
+        let LeaseMoveOutcome::Moved { generation } =
+            director.move_lease(&lease_move(&lease, 1, 2)).unwrap()
+        else {
+            panic!("reservation was not created");
+        };
+        director.expire_channel_for_test(2).unwrap();
+        let new_generation = claimed(&mut restarted, 2);
+        assert!(new_generation > old_generation);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let old_barrier = std::sync::Arc::clone(&barrier);
+        let alice_old = alice.clone();
+        let character = entry.character_id;
+        let old = std::thread::spawn(move || {
+            old_barrier.wait();
+            old_destination
+                .admit_transfer(&alice_old, character, generation, 2)
+                .unwrap()
+        });
+        let new_barrier = barrier;
+        let alice_new = alice.clone();
+        let new = std::thread::spawn(move || {
+            new_barrier.wait();
+            restarted
+                .admit_transfer(&alice_new, character, generation, 2)
+                .unwrap()
+        });
+        let old_result = old.join().unwrap();
+        let new_result = new.join().unwrap();
+        assert_eq!(
+            old_result,
+            TransferAdmission::Refused(TransferRefusal::StaleAuthority)
+        );
+        assert!(matches!(new_result, TransferAdmission::Granted { .. }));
+    });
+}
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn the_same_ticket_does_not_create_a_second_lease() {
+    use crate::{LeaseMoveOutcome, TransferAdmission};
+    with_db(|dir, settings| {
+        let mut source = open(dir, settings);
+        let mut target = open(dir, settings);
+        let mut director = open(dir, settings);
+        claimed(&mut source, 1);
+        claimed(&mut target, 2);
+        let alice = login("alice");
+        let entry = source.create_character(&alice, "Alpha").unwrap();
+        let (lease, _) = granted(source.admit(&alice, entry.character_id).unwrap());
+        arm_transfer(&mut source, &lease);
+        let LeaseMoveOutcome::Moved { generation } =
+            director.move_lease(&lease_move(&lease, 1, 2)).unwrap()
+        else {
+            panic!("reservation was not created");
+        };
+        let first = target
+            .admit_transfer_bound(
+                &alice,
+                entry.character_id,
+                generation,
+                2,
+                None,
+                Some("ticket-jti-0001"),
+            )
+            .unwrap();
+        let TransferAdmission::Granted { authority, .. } = first else {
+            panic!("first arrival refused: {first:?}");
+        };
+        let second = target
+            .admit_transfer_bound(
+                &alice,
+                entry.character_id,
+                generation,
+                2,
+                None,
+                Some("ticket-jti-0001"),
+            )
+            .unwrap();
+        let TransferAdmission::Granted {
+            authority: again, ..
+        } = second
+        else {
+            panic!("same ticket was refused: {second:?}");
+        };
+        assert_eq!(again.generation, authority.generation);
+        assert_eq!(target.channel_slot_count(2).unwrap(), 1);
+        let other = target
+            .admit_transfer_bound(
+                &alice,
+                entry.character_id,
+                generation,
+                2,
+                None,
+                Some("ticket-jti-0002"),
+            )
+            .unwrap();
+        assert!(matches!(other, TransferAdmission::Refused(_)));
+        assert_eq!(target.channel_slot_count(2).unwrap(), 1);
+        // The consumed ticket id must not block the next reservation.
+        let mut next = open(dir, settings);
+        claimed(&mut next, 3);
+        arm_transfer(&mut target, &authority);
+        let LeaseMoveOutcome::Moved { generation: hopped } =
+            director.move_lease(&lease_move(&authority, 2, 3)).unwrap()
+        else {
+            panic!("second reservation was not created");
+        };
+        let hopped_in = next
+            .admit_transfer_bound(
+                &alice,
+                entry.character_id,
+                hopped,
+                3,
+                None,
+                Some("ticket-jti-0003"),
+            )
+            .unwrap();
+        assert!(matches!(hopped_in, TransferAdmission::Granted { .. }));
+    });
+}
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn a_full_channel_does_not_admit_or_revoke_the_password_session() {
+    use crate::accounts::{AccountStore, PostgresAccounts, RegisterOutcome};
+    use crate::{AcquireOccupancy, RenewOccupancy, SessionAdmission};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    with_db(|dir, settings| {
+        let mut home = open(dir, settings);
+        claim_with_capacity(&mut home, 1, 1);
+        let bob = login("bob");
+        let bob_character = home.create_character(&bob, "Beta").unwrap();
+        assert!(matches!(
+            home.admit(&bob, bob_character.character_id).unwrap(),
+            SessionAdmission::Granted { .. }
+        ));
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut auth = PostgresAccounts::open(settings).unwrap();
+        let account_id = match auth
+            .register(&login("carol"), crate::accounts::contract::HASH, now)
+            .unwrap()
+        {
+            RegisterOutcome::Created { account_id } => account_id,
+            other => panic!("carol account: {other:?}"),
+        };
+        let session = [0x44; 16];
+        auth.open_session(account_id, session, [9; 32], now)
+            .unwrap();
+        let credential = crate::hex_id(&session);
+        let carol = login("carol");
+        let held = home
+            .acquire_account_occupancy(&carol, &credential, &credential, "channel:wave2", false)
+            .unwrap();
+        let AcquireOccupancy::Granted(grant) = held else {
+            panic!("password occupancy: {held:?}");
+        };
+        let character = home.create_character(&carol, "Alpha").unwrap();
+        assert_eq!(
+            home.admit(&carol, character.character_id).unwrap(),
+            SessionAdmission::Full
+        );
+        assert_eq!(
+            home.renew_account_occupancy(&carol, grant.generation, &grant.holder)
+                .unwrap(),
+            RenewOccupancy::Renewed
+        );
+        assert_eq!(
+            home.account_occupancy_generation(&carol).unwrap(),
+            Some(grant.generation)
+        );
+    });
+}
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn an_uninstalled_admission_returns_authenticated_without_revoking() {
+    use crate::{AcquireOccupancy, RenewOccupancy};
+    with_db(|dir, settings| {
+        let mut home = open(dir, settings);
+        claimed(&mut home, 1);
+        let alice = login("alice");
+        let entry = home.create_character(&alice, "Alpha").unwrap();
+        let held = home
+            .acquire_account_occupancy(
+                &alice,
+                "attempt-wave2-install",
+                "cred-wave2-install",
+                "channel:wave2",
+                true,
+            )
+            .unwrap();
+        let AcquireOccupancy::Granted(grant) = held else {
+            panic!("occupancy: {held:?}");
+        };
+        let (lease, _) = granted(
+            home.admit_bound(
+                &alice,
+                entry.character_id,
+                Some(&crate::OccupancyBind {
+                    generation: grant.generation,
+                    holder: grant.holder.clone(),
+                }),
+            )
+            .unwrap(),
+        );
+        home.abandon_uninstalled(&lease).unwrap();
+        assert_eq!(
+            home.renew_account_occupancy(&alice, grant.generation, &grant.holder)
+                .unwrap(),
+            RenewOccupancy::Renewed
+        );
+        assert_eq!(
+            home.account_occupancy_generation(&alice).unwrap(),
+            Some(grant.generation)
+        );
+        let (again, _) = granted(home.admit(&alice, entry.character_id).unwrap());
+        assert!(again.generation > lease.generation);
     });
 }
 

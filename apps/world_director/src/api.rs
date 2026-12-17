@@ -202,12 +202,16 @@ async fn transfer(
         ChannelState::Full => return Err(ApiError::conflict(transfer_error::CHANNEL_FULL)),
         ChannelState::Up => {}
     }
+    if request.transfer_id.len() < 8 || request.transfer_id.len() > 80 {
+        return Err(ApiError::bad_request());
+    }
     let move_request = LeaseMove {
         login: login.clone(),
         character_id: CharacterId::from_raw(request.character_id),
         generation: request.generation,
         from_channel: i64::from(request.from_channel),
         to_channel: i64::from(request.to_channel),
+        transfer_id: request.transfer_id.clone(),
     };
     let started = std::time::Instant::now();
     let outcome = state
@@ -227,6 +231,7 @@ async fn transfer(
                 LeaseMoveRefusal::LeaseLost => transfer_error::LEASE_LOST,
                 LeaseMoveRefusal::WrongHolder => transfer_error::WRONG_HOLDER,
                 LeaseMoveRefusal::TargetDown => transfer_error::CHANNEL_DOWN,
+                LeaseMoveRefusal::ChannelFull => transfer_error::CHANNEL_FULL,
             };
             tracing::info!(
                 target: "purgatory_director",
@@ -238,9 +243,6 @@ async fn transfer(
             return Err(ApiError::conflict(code));
         }
     };
-    state
-        .registry()
-        .note_granted(request.to_channel, Instant::now());
     let grant = ChannelTicketGrant {
         account_id: request.account_id,
         login: login.as_str().to_string(),
@@ -436,7 +438,8 @@ mod tests {
     fn transfer_body(to: u32, generation: u64) -> serde_json::Value {
         serde_json::json!({
             "login": "alice", "account_id": 0, "session_id": "", "character_id": 7,
-            "generation": generation, "from_channel": 1, "to_channel": to
+            "generation": generation, "from_channel": 1, "to_channel": to,
+            "transfer_id": "transfer-director-test"
         })
     }
 

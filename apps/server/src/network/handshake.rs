@@ -712,7 +712,7 @@ async fn activate_owned_character(
     requested_channel: u32,
     channel_live: &std::sync::atomic::AtomicBool,
     sessions: &Arc<std::sync::Mutex<super::session::SessionTable>>,
-    arrival: Option<(u64, i64)>,
+    arrival: Option<(u64, i64, String)>,
     occupancy: Option<purgatory_persistence::OccupancyBind>,
 ) -> Result<
     (
@@ -740,7 +740,7 @@ async fn activate_owned_character(
     let admission = match arrival {
         // A channel ticket: take over the lease the Director moved here
         // (ADR-0083). Single use: the generation moves on.
-        Some((generation, channel)) => {
+        Some((generation, channel, jti)) => {
             use purgatory_persistence::{TransferAdmission, TransferRefusal};
             match worker
                 .admit_transfer_bound(
@@ -749,6 +749,7 @@ async fn activate_owned_character(
                     generation,
                     channel,
                     occupancy.clone(),
+                    Some(jti),
                 )
                 .await
                 .map_err(|_| R::StorageFailure)?
@@ -784,6 +785,10 @@ async fn activate_owned_character(
                 row.holder_process_id,
                 row.expired
             );
+            return Err(R::Occupied);
+        }
+        SessionAdmission::Full => {
+            eprintln!("PURGATORY persist admit refused because the channel is full");
             return Err(R::Occupied);
         }
         SessionAdmission::Held => {
@@ -924,7 +929,8 @@ async fn activate_owned_character(
             Ok((drain, wake, rx, leased))
         }
         Ok(Err(EnterError::Occupied | EnterError::Pending)) => {
-            release_unused_lease(worker, authority).await;
+            // Another connection on this process already has the character.
+            // Releasing the lease would take that writer's authority.
             Err(R::Occupied)
         }
         Ok(Err(EnterError::AuthorityLost)) => {
@@ -950,9 +956,9 @@ async fn release_unused_lease(
     authority: Option<purgatory_persistence::LeaseAuthority>,
 ) {
     if let Some(authority) = authority
-        && let Err(err) = worker.release_lease(authority).await
+        && let Err(err) = worker.abandon_uninstalled(authority).await
     {
-        eprintln!("PURGATORY persist unused lease release failed: {err}");
+        eprintln!("PURGATORY persist unused admission was not settled: {err}");
     }
 }
 
@@ -1299,10 +1305,11 @@ async fn serve_connection(live: LiveSession) {
                             match (&persist, &gameplay) {
                                 (Some(worker), Some(tx)) => {
                                     // A ticket admits only its own character, once.
-                                    let ticket = arrival
-                                        .filter(|a| a.character_id == character_id)
-                                        .map(|a| (a.generation, i64::from(channel.id)));
-                                    if ticket.is_some() {
+                                    let ticket = arrival.as_ref().filter(|a| a.character_id == character_id).map(
+                                        |a| (a.generation, i64::from(channel.id), a.jti.clone()),
+                                    );
+                                    let ticketed = ticket.is_some();
+                                    if ticketed {
                                         arrival = None;
                                     }
                                     match activate_owned_character(
@@ -1328,7 +1335,7 @@ async fn serve_connection(live: LiveSession) {
                                     .await
                                     {
                                         Ok((drain, wake, rx, leased)) => {
-                                            if ticket.is_some() {
+                                            if ticketed {
                                                 channel.transfers_in.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                                 channel_change_after = tokio::time::Instant::now() + super::channel::CHANNEL_CHANGE_COOLDOWN;
                                             }

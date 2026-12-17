@@ -12,7 +12,8 @@ use crate::identity::{CharacterFrontendCard, CharacterRosterEntry};
 use crate::lifecycle::LeaseBarrier;
 use crate::lifecycle::{
     Admission, ChannelClaim, CrashRecoveryRequest, LeaseAuthority, LeaseHolder, LeaseMove,
-    LeaseMoveOutcome, OwnedRestore, RecoveryAuthority, TransferAdmission, UnresolvedLease,
+    LeaseMoveOutcome, OwnedRestore, RecoveryAuthority, TransferAdmission, TransferProof,
+    UnresolvedLease,
 };
 use crate::memory::MemoryStore;
 use crate::postgres::{PostgresSettings, PostgresStore};
@@ -29,6 +30,8 @@ pub enum SessionAdmission {
     NotOwned,
     /// Unresolved continuity blocks ordinary admit. Not crash-recovery authority.
     Unresolved(UnresolvedLease),
+    /// The channel cap was already full. The lease was not written.
+    Full,
 }
 
 /// Single-threaded owner of development users and character state.
@@ -462,6 +465,7 @@ impl PersistenceService {
                 Admission::Held => SessionAdmission::Held,
                 Admission::NotOwned => SessionAdmission::NotOwned,
                 Admission::Unresolved(row) => SessionAdmission::Unresolved(row),
+                Admission::Full => SessionAdmission::Full,
             }),
             Backend::Fixture(store) => match store.admit(login, character_id)? {
                 Some(restore) => Ok(SessionAdmission::Granted {
@@ -507,7 +511,7 @@ impl PersistenceService {
         generation: u64,
         channel: i64,
     ) -> Result<TransferAdmission, PersistError> {
-        self.admit_transfer_bound(login, character_id, generation, channel, None)
+        self.admit_transfer_bound(login, character_id, generation, channel, None, None)
     }
 
     pub fn admit_transfer_bound(
@@ -517,11 +521,59 @@ impl PersistenceService {
         generation: u64,
         channel: i64,
         bind: Option<&crate::OccupancyBind>,
+        admission_jti: Option<&str>,
     ) -> Result<TransferAdmission, PersistError> {
         match &mut self.backend {
-            Backend::Postgres(store) => {
-                store.admit_transfer_bound(login, character_id, generation, channel, bind)
-            }
+            Backend::Postgres(store) => store.admit_transfer_bound(
+                login,
+                character_id,
+                generation,
+                channel,
+                bind,
+                admission_jti,
+            ),
+            Backend::Fixture(_) => Err(fixture_has_no_durable_store("character leases")),
+        }
+    }
+
+    pub fn set_channel_capacity(&mut self, capacity: i64) {
+        if let Backend::Postgres(store) = &mut self.backend {
+            store.set_channel_capacity(capacity);
+        }
+    }
+
+    pub fn begin_transfer(
+        &mut self,
+        authority: &LeaseAuthority,
+        transfer_id: &str,
+    ) -> Result<bool, PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => store.begin_transfer(authority, transfer_id),
+            Backend::Fixture(_) => Err(fixture_has_no_durable_store("character leases")),
+        }
+    }
+
+    pub fn clear_transfer(
+        &mut self,
+        authority: &LeaseAuthority,
+        transfer_id: &str,
+    ) -> Result<TransferProof, PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => store.clear_transfer(authority, transfer_id),
+            Backend::Fixture(_) => Err(fixture_has_no_durable_store("character leases")),
+        }
+    }
+
+    pub fn abandon_uninstalled(&mut self, authority: &LeaseAuthority) -> Result<(), PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => store.abandon_uninstalled(authority),
+            Backend::Fixture(_) => Err(fixture_has_no_durable_store("character leases")),
+        }
+    }
+
+    pub fn channel_slot_count(&mut self, channel_id: i64) -> Result<i64, PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => store.channel_slot_count(channel_id),
             Backend::Fixture(_) => Err(fixture_has_no_durable_store("character leases")),
         }
     }
@@ -713,6 +765,13 @@ impl PersistenceService {
         match &mut self.backend {
             Backend::Postgres(store) => store.leave_unissued_item_gap_for_test(next),
             Backend::Fixture(_) => Err(fixture_has_no_durable_store("durable item ids")),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn set_holder_channel_for_test(&mut self, channel_id: i64) {
+        if let Backend::Postgres(store) = &mut self.backend {
+            store.set_holder_channel_for_test(channel_id);
         }
     }
 

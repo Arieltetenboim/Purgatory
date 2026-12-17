@@ -272,6 +272,7 @@ pub(crate) fn spawn_heartbeat(
     channel: Arc<ChannelRuntime>,
     channel_live: Arc<AtomicBool>,
     stop: tokio::sync::watch::Receiver<bool>,
+    persist: PersistenceHandle,
 ) -> Option<tokio::task::JoinHandle<()>> {
     let director = channel.director.clone()?;
     Some(tokio::spawn(heartbeat_loop(
@@ -280,6 +281,7 @@ pub(crate) fn spawn_heartbeat(
         move || channel.population.load(Ordering::Relaxed),
         channel_live,
         stop,
+        Some(persist),
     )))
 }
 
@@ -289,6 +291,7 @@ async fn heartbeat_loop(
     players: impl Fn() -> usize,
     channel_live: Arc<AtomicBool>,
     mut stop: tokio::sync::watch::Receiver<bool>,
+    persist: Option<PersistenceHandle>,
 ) {
     let mut interval = tokio::time::interval(HEARTBEAT_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -311,14 +314,32 @@ async fn heartbeat_loop(
             break;
         }
         let players = players();
+        let shown = u32::try_from(players).unwrap_or(u32::MAX);
+        let slots = match &persist {
+            Some(persist) => match persist.channel_slot_count(i64::from(channel.id)).await {
+                Ok(count) => count,
+                Err(err) => {
+                    eprintln!(
+                        "PURGATORY director heartbeat could not count reservations channel={}: {err}",
+                        channel.id
+                    );
+                    // An unknown count must not make a full channel look open.
+                    i64::from(channel.capacity)
+                }
+            },
+            None => 0,
+        };
         let heartbeat = ChannelHeartbeat {
             channel_id: channel.id,
             name: channel.name.clone(),
             address: channel.public_addr.clone(),
             server_name: channel.server_name.clone(),
             generation: channel.generation.load(Ordering::Relaxed),
-            players: u32::try_from(players).unwrap_or(u32::MAX),
+            players: shown,
             capacity: channel.capacity,
+            reserved: u32::try_from(slots)
+                .unwrap_or(u32::MAX)
+                .saturating_sub(shown),
         };
         match director.heartbeat(&heartbeat).await {
             Ok(()) if failing => {
@@ -423,7 +444,31 @@ pub(crate) async fn change_channel(
         thaw(tx, id, None).await;
         return ChangeOutcome::Rejected(R::StorageFailure);
     }
-    // 3. The Director moves the lease (compare-and-set) and signs a ticket.
+    // 3. Record the transfer id, then ask the Director. The database lock is
+    // not held across that call. The move commits only if this id is still set.
+    let transfer_id = match purgatory_auth_token::random_id_hex() {
+        Ok(id) => id,
+        Err(_) => {
+            thaw(tx, id, Some(saved)).await;
+            return ChangeOutcome::Rejected(R::StorageFailure);
+        }
+    };
+    match worker
+        .begin_transfer(authority.clone(), transfer_id.clone())
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            let _ = tx.complete_transfer_stop(id, true, None).await;
+            channel.transfers_lost.fetch_add(1, Ordering::Relaxed);
+            return ChangeOutcome::Lost;
+        }
+        Err(err) => {
+            eprintln!("PURGATORY channel change could not record the transfer: {err}");
+            thaw(tx, id, Some(saved)).await;
+            return ChangeOutcome::Rejected(R::StorageFailure);
+        }
+    }
     let request = TransferRequest {
         login: mover.login.as_str().to_string(),
         account_id: mover.account_id,
@@ -432,6 +477,7 @@ pub(crate) async fn change_channel(
         generation: authority.generation,
         from_channel: channel.id,
         to_channel: target,
+        transfer_id: transfer_id.clone(),
     };
     match director.transfer(&request).await {
         Ok(grant) => {
@@ -450,37 +496,98 @@ pub(crate) async fn change_channel(
             channel.transfers_lost.fetch_add(1, Ordering::Relaxed);
             ChangeOutcome::Lost
         }
-        Err(LinkError::Rejected { status, code }) if status != 503 => {
-            let reason = match code.as_str() {
-                transfer_error::SAME_CHANNEL => R::SameChannel,
-                transfer_error::UNKNOWN_CHANNEL => R::UnknownChannel,
-                transfer_error::CHANNEL_DOWN => R::ChannelDown,
-                transfer_error::CHANNEL_FULL => R::ChannelFull,
-                transfer_error::LEASE_LOST | transfer_error::WRONG_HOLDER => R::StorageFailure,
-                _ => R::Unavailable,
-            };
-            thaw(tx, id, Some(saved)).await;
-            ChangeOutcome::Rejected(reason)
-        }
         Err(err) => {
-            // The move may have committed. Our own lease answers it: a renew
-            // that succeeds proves it did not.
-            eprintln!(
-                "PURGATORY channel change: no clear Director answer ({err}); checking the lease"
+            // A renew does not prove the lease stayed: it does not change the
+            // generation, so a late move could still match. Clear the id only
+            // when this process still holds that generation.
+            let clear_refusal = matches!(
+                &err,
+                LinkError::Rejected { status, code }
+                    if *status != 503
+                        && !matches!(
+                            code.as_str(),
+                            transfer_error::LEASE_LOST | transfer_error::WRONG_HOLDER
+                        )
             );
-            match worker.renew_lease(authority).await {
-                Ok(()) => {
-                    thaw(tx, id, Some(saved)).await;
-                    ChangeOutcome::Rejected(R::DirectorUnavailable)
-                }
-                Err(_) => {
-                    let _ = tx.complete_transfer_stop(id, true, None).await;
-                    channel.transfers_lost.fetch_add(1, Ordering::Relaxed);
-                    ChangeOutcome::Lost
+            let reason = match &err {
+                LinkError::Rejected { code, .. } => match code.as_str() {
+                    transfer_error::SAME_CHANNEL => R::SameChannel,
+                    transfer_error::UNKNOWN_CHANNEL => R::UnknownChannel,
+                    transfer_error::CHANNEL_DOWN => R::ChannelDown,
+                    transfer_error::CHANNEL_FULL => R::ChannelFull,
+                    _ => R::Unavailable,
+                },
+                _ => R::DirectorUnavailable,
+            };
+            if !clear_refusal {
+                eprintln!(
+                    "PURGATORY channel change: no proof the move was refused ({err}); checking the transfer"
+                );
+            }
+            prove_transfer_and_finish(TransferProofAttempt {
+                channel,
+                worker,
+                tx,
+                id,
+                authority,
+                transfer_id: &transfer_id,
+                saved,
+                reason,
+            })
+            .await
+        }
+    }
+}
+
+struct TransferProofAttempt<'a> {
+    channel: &'a ChannelRuntime,
+    worker: &'a PersistenceHandle,
+    tx: &'a GameplayTx,
+    id: ConnectionId,
+    authority: purgatory_persistence::LeaseAuthority,
+    transfer_id: &'a str,
+    saved: u64,
+    reason: ChangeChannelRejection,
+}
+
+/// Clear the pending transfer when this process still holds the generation.
+/// A storage failure is retried briefly and does not thaw: a late move must
+/// not find the id still set, and a move that already won must not be undone.
+async fn prove_transfer_and_finish(attempt: TransferProofAttempt<'_>) -> ChangeOutcome {
+    use purgatory_persistence::TransferProof;
+    for try_index in 0..3 {
+        match attempt
+            .worker
+            .clear_transfer(attempt.authority.clone(), attempt.transfer_id.to_string())
+            .await
+        {
+            Ok(TransferProof::StillHeld) => {
+                thaw(attempt.tx, attempt.id, Some(attempt.saved)).await;
+                return ChangeOutcome::Rejected(attempt.reason);
+            }
+            Ok(TransferProof::Lost) => {
+                let _ = attempt
+                    .tx
+                    .complete_transfer_stop(attempt.id, true, None)
+                    .await;
+                attempt
+                    .channel
+                    .transfers_lost
+                    .fetch_add(1, Ordering::Relaxed);
+                return ChangeOutcome::Lost;
+            }
+            Err(err) => {
+                eprintln!(
+                    "PURGATORY channel change could not prove the transfer (attempt {}): {err}",
+                    try_index + 1
+                );
+                if try_index < 2 {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
                 }
             }
         }
     }
+    ChangeOutcome::Rejected(ChangeChannelRejection::DirectorUnavailable)
 }
 
 async fn thaw(tx: &GameplayTx, id: ConnectionId, saved_revision: Option<u64>) {
@@ -699,20 +806,24 @@ mod tests {
                         }))
                         .unwrap();
                 }
-                ScriptedLinkCall::Renew { .. } => panic!("renewal before the save"),
+                _ => panic!("expected the handoff save"),
+            }
+            match calls.recv_link().await {
+                ScriptedLinkCall::Begin { reply } => reply.send(Ok(true)).unwrap(),
+                _ => panic!("expected the transfer id"),
             }
             match renew {
                 Renew::NotAsked => {}
                 Renew::Renewed | Renew::Lost => match calls.recv_link().await {
-                    ScriptedLinkCall::Renew { reply } => {
+                    ScriptedLinkCall::Clear { reply } => {
                         let answer = if matches!(renew, Renew::Renewed) {
-                            Ok(crate::network::persist::AccountRenewal::Continued)
+                            Ok(purgatory_persistence::TransferProof::StillHeld)
                         } else {
-                            Err(purgatory_persistence::PersistError::LeaseLost)
+                            Ok(purgatory_persistence::TransferProof::Lost)
                         };
                         reply.send(answer).unwrap();
                     }
-                    ScriptedLinkCall::Save { .. } => panic!("a second save"),
+                    _ => panic!("expected the transfer proof"),
                 },
             }
         });
@@ -749,7 +860,8 @@ mod tests {
         let (outcome, channel, seen) = run_change(
             &mut owner,
             vec![Reply::Json(409, r#"{"error":"channel_full"}"#)],
-            Renew::NotAsked,
+            // The refusal still has to clear the transfer id before the thaw.
+            Renew::Renewed,
         )
         .await;
         assert!(
@@ -846,6 +958,7 @@ mod tests {
             || 0,
             lost,
             stop_rx.clone(),
+            None,
         ));
         tokio::time::timeout(Duration::from_secs(5), quiet)
             .await
@@ -861,6 +974,7 @@ mod tests {
             || 1,
             live.clone(),
             stop_rx,
+            None,
         ));
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while seen.lock().unwrap().is_empty() {

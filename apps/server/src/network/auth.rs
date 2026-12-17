@@ -69,10 +69,12 @@ pub(crate) struct Identity {
 }
 
 /// The lease a channel ticket moved to this channel.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Arrival {
     pub character_id: purgatory_common::CharacterId,
     pub generation: u64,
+    /// Ticket id. A replay of this id returns the admission already stored.
+    pub jti: String,
 }
 
 /// Director public keys from `PURGATORY_DIRECTOR_PUBLIC_KEYS`, for this
@@ -278,7 +280,10 @@ pub(crate) async fn resolve(
                     keep_until: claims.exp.saturating_add(CLOCK_SKEW_SECS),
                 };
                 match worker.admit_session_token(request, now).await {
-                    Ok(TokenAdmission::Admitted) => {}
+                    // A replay is not a second writer. Gameplay admission accepts
+                    // it only when this ticket's id is already the stored result,
+                    // or when the reservation is still unconsumed.
+                    Ok(TokenAdmission::Admitted | TokenAdmission::Replayed) => {}
                     Ok(refused) => return Err(unauthenticated(refused.as_str())),
                     Err(err) => return Err(Refusal::StorageUnavailable(err.to_string())),
                 }
@@ -298,6 +303,7 @@ pub(crate) async fn resolve(
                 arrival: Some(Arrival {
                     character_id: purgatory_common::CharacterId::from_raw(claims.chr),
                     generation: claims.generation,
+                    jti: claims.jti,
                 }),
                 release_generation: Some(generation),
             })

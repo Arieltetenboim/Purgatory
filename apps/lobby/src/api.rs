@@ -965,6 +965,7 @@ mod tests {
                         server_name: "channel-1.example".into(),
                         players: 1,
                         capacity: 1,
+                        reserved: 0,
                         status: ChannelState::Full,
                     },
                     ChannelStatus {
@@ -974,6 +975,7 @@ mod tests {
                         server_name: "channel-7.example".into(),
                         players: 1,
                         capacity: 1,
+                        reserved: 0,
                         status: ChannelState::Full,
                     },
                 ],

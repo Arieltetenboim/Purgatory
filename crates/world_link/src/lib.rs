@@ -41,8 +41,13 @@ pub struct ChannelHeartbeat {
     pub server_name: String,
     /// The process's `channel_generations` generation.
     pub generation: u64,
+    /// Characters installed in the channel. Reservations are not included.
     pub players: u32,
     pub capacity: u32,
+    /// Slots held in the database that are not part of `players`.
+    /// Missing on an older heartbeat means zero.
+    #[serde(default)]
+    pub reserved: u32,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -72,6 +77,9 @@ pub struct ChannelStatus {
     pub server_name: String,
     pub players: u32,
     pub capacity: u32,
+    /// Capacity slots that are not included in `players`. Older lists omit it.
+    #[serde(default)]
+    pub reserved: u32,
     pub status: ChannelState,
 }
 
@@ -94,6 +102,10 @@ pub struct TransferRequest {
     pub generation: u64,
     pub from_channel: u32,
     pub to_channel: u32,
+    /// The source's pending transfer id. A director that does not know this
+    /// field rejects the request. Channel and Director of this revision move
+    /// together. This is not a client protocol change.
+    pub transfer_id: String,
 }
 
 /// A granted move. The ticket is a bearer credential: never log it.
@@ -497,6 +509,7 @@ mod tests {
             generation: 3,
             players: 4,
             capacity: 200,
+            reserved: 0,
         };
         let json = serde_json::to_string(&heartbeat).unwrap();
         assert_eq!(
