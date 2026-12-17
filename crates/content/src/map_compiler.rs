@@ -912,6 +912,51 @@ mod tests {
     }
 
     #[test]
+    fn map4_world_units_reject_floating_monster_point_near_upper_platform() {
+        // Map 4 uses world units (1 tile = 1 world unit at 20px/tile compile).
+        // At x=10.93: solid floor y=4.08 and one-way platform y=6.48.
+        // Proposed local-only placement (10.93, 6.8) floats above the platform.
+        let gameplay_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../content/authoring/maps/map.map4.gameplay.json");
+        let gameplay: crate::MapGameplayAuthoring =
+            serde_json::from_str(&fs::read_to_string(gameplay_path).expect("map4 gameplay"))
+                .expect("map4 gameplay json");
+        let surfaces = crate::foothold_surface_ys_at(&gameplay.foothold_paths, 10.93);
+        assert!(
+            surfaces.iter().any(|y| (*y - 6.48).abs() < 1e-3),
+            "expected one-way floor 6.48 at x=10.93, got {surfaces:?}"
+        );
+        assert!(
+            surfaces.iter().any(|y| (*y - 4.08).abs() < 1e-3),
+            "expected solid floor 4.08 at x=10.93, got {surfaces:?}"
+        );
+        assert!(!crate::is_foothold_floor_contact(
+            &gameplay.foothold_paths,
+            [10.93, 6.8],
+            crate::FOOTHOLD_SURFACE_TOLERANCE,
+        ));
+        assert!(crate::is_foothold_floor_contact(
+            &gameplay.foothold_paths,
+            [10.93, 6.48],
+            crate::FOOTHOLD_SURFACE_TOLERANCE,
+        ));
+        let placements_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../content/server/placements/map.map4.json");
+        let placements: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(placements_path).expect("map4 placements"))
+                .expect("map4 placements json");
+        let has_mob_001 = placements["placements"]
+            .as_array()
+            .expect("placements")
+            .iter()
+            .any(|p| p["id"].as_str() == Some("placement.mob_001"));
+        assert!(
+            !has_mob_001,
+            "placement.mob_001 must remain absent until committed at a valid ground-contact point"
+        );
+    }
+
+    #[test]
     fn new_platform_maps_compile_from_sidecars() {
         let authoring = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../content/authoring/maps");
         for name in [
