@@ -26,7 +26,7 @@ This task writes planning docs only. It does **not** implement Phase 7, does **n
 | Source                                                                                                                                            | What “Phase 7” means                                              |
 | ------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
 | [PURGATORY_CURSOR_MASTER_EXECUTION_PLAN.md](PURGATORY_CURSOR_MASTER_EXECUTION_PLAN.md) §14 and [docs/ROADMAP.md](docs/ROADMAP.md) **table** row 7 | Client prediction/reconciliation — **already shipped as 5.3–5.5** |
-| 6G notes, [docs/PHASE_6G_REPORT.md](docs/PHASE_6G_REPORT.md), [docs/PHASE_6_EXIT_REVIEW.md](docs/PHASE_6_EXIT_REVIEW.md), ADR-0051                | Next gameplay phase = **MOB / combat AI** — **not started**       |
+| 6G notes, [docs/PHASE_6G_REPORT.md](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_6G_REPORT.md), [docs/PHASE_6_EXIT_REVIEW.md](docs/PHASE_6_EXIT_REVIEW.md), ADR-0051                | Next gameplay phase = **MOB / combat AI** — **not started**       |
 | Master plan §15–16 / ROADMAP rows 8–9                                                                                                             | Content foundation, then combat core                              |
 
 
@@ -369,7 +369,7 @@ Also close or consciously waive: 6B E-interact, 6C portal, 6E login manuals if 7
 - **Create** [docs/PHASE_7_PLAN.md](docs/PHASE_7_PLAN.md) — canonical Phase 7 design (this document’s substance). Status: **planned, not started**.
 - **Update** [docs/ROADMAP.md](docs/ROADMAP.md) table: replace “Phase 7 client reconciliation complete” with the new purpose + `planned (blocked on 6G GREEN)`; add a note that rows 8–17 are stale vs Phase 6 work; keep 6G notes historically intact including “do not begin Phase 7” until 6G closes.
 - **Update** [docs/TEST_GATES.md](docs/TEST_GATES.md) later-gates line to point at `PHASE_7_PLAN.md` and keep “do not begin until 6G GREEN.”
-- **Do not** change root `PHASE`, [docs/PHASE_6G_REPORT.md](docs/PHASE_6G_REPORT.md), [docs/PHASE_6_EXIT_REVIEW.md](docs/PHASE_6_EXIT_REVIEW.md), prediction/AOI source, or master-plan historical §14.
+- **Do not** change root `PHASE`, [docs/PHASE_6G_REPORT.md](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_6G_REPORT.md), [docs/PHASE_6_EXIT_REVIEW.md](docs/PHASE_6_EXIT_REVIEW.md), prediction/AOI source, or master-plan historical §14.
 
 No Phase 7 ADRs until implementation chooses a protocol bump.
 

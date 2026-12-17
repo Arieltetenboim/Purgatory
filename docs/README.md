@@ -1,6 +1,6 @@
 # PURGATORY docs — current authority
 
-Current phase status rebaseline: **2026-12-14** (DEV).
+Use the [roadmap](ROADMAP.md) on the branch you are reviewing. [Historical documents](HISTORY.md) are indexed by their preserved revision.
 
 This directory contains both current contracts and historical development evidence.
 Do not treat every old Phase report as a statement about current `master`.
@@ -44,7 +44,7 @@ Examples include:
 - `PHASE_*_REPORT.md`
 - older `PHASE_*_PLAN.md` documents
 - dated verification/acceptance records
-- `archive/`
+- [Archived branch material](HISTORY.md#branch-archive)
 - the root `PURGATORY_CURSOR_MASTER_EXECUTION_PLAN.md`
 
 When historical text conflicts with the current snapshot, current code/tests and the canonical documents above win.
@@ -78,4 +78,4 @@ Still-true practices carried onto the integration line without merging those PRs
 - **Carried from #128 intent:** keep current authority separate from historical phase prose; prefer live `PHASE` / `VERSION` / `PROTOCOL.md` over hardcoded markers in orientation pages; evidence order above; Item Lab closeout remains manual/explicit.
 - **Already present before salvage:** `ARCHITECTURE.md` current-state banner; this index’s evidence order and historical/reference rule; Phase 13 status on `ROADMAP.md` / root `PHASE`.
 - **Dropped from #128:** hardcoded `12.12C` / `0.12.A` / protocol-at-time-of-writing rewrites (they were already stale).
-- **Dropped from #129 entirely:** mass deletion of `docs/` into the GitHub Wiki and compatibility-redirect-only tree. Repository docs remain the durable source of truth; `WIKI.md` stays a compact orientation pointer.
+- **Rejected in the original #129 review:** mass deletion of `docs/` into the GitHub Wiki and compatibility-redirect-only tree. Repository docs remain the durable source of truth; `WIKI.md` stays a compact orientation pointer.
