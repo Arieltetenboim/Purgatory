@@ -209,7 +209,7 @@ SELECT encode(c.character_id,'hex')||' '||coalesce(k.ability_content_id::text,'-
 FROM characters c
 LEFT JOIN character_ability_cooldowns k ON k.character_id = c.character_id
 WHERE starts_with(c.owner_login, '$PREFIX.')
-ORDER BY 1, 2;"
+ORDER BY c.character_id, k.ability_content_id;"
 COUNTS_SQL="SET search_path TO $SCHEMA;
 SELECT 'live_total', count(*) FROM item_instances WHERE state='live'
 UNION ALL SELECT 'live_owned_by_soak', count(*) FROM item_instances i JOIN characters c ON c.character_id=i.owner_character_id WHERE i.state='live' AND starts_with(c.owner_login, '$PREFIX.')
@@ -322,16 +322,20 @@ start_channel() { # id
   local file="$RUN_DIR/shutdown-channel-$n"
   rm -f "$file"
   CHANNEL_STOP[$n]="$file"
-  local capacity_env=()
+  # env(1) parses NAME=value even when the word came from a quoted array.
+  # A quoted assignment in front of the binary is a command, not an environment prefix.
+  local -a launch=(
+    env
+    "PURGATORY_CHANNEL_ID=$n"
+    "PURGATORY_BIND_ADDR=127.0.0.1:$port"
+    "PURGATORY_METRICS_PORT=$((port + 1))"
+    "PURGATORY_SHUTDOWN_FILE=$(win_path "$file")"
+  )
   if [[ -n "$CAPACITY" ]]; then
-    capacity_env=(PURGATORY_CHANNEL_CAPACITY="$CAPACITY")
+    launch+=("PURGATORY_CHANNEL_CAPACITY=$CAPACITY")
   fi
-  PURGATORY_CHANNEL_ID="$n" \
-  PURGATORY_BIND_ADDR="127.0.0.1:$port" \
-  PURGATORY_METRICS_PORT="$((port + 1))" \
-  PURGATORY_SHUTDOWN_FILE="$(win_path "$file")" \
-  "${capacity_env[@]}" \
-    "$BIN/purgatory-server" >>"$RUN_DIR/channel-$n.log" 2>&1 &
+  launch+=("$BIN/purgatory-server")
+  "${launch[@]}" >>"$RUN_DIR/channel-$n.log" 2>&1 &
   CHANNEL_PIDS[$n]=$!
   PIDS+=($!)
 }
@@ -588,7 +592,15 @@ if scenario not in ("spam", "orphan") and s["equip_accepted"] == 0:
 if ledger_items == 0:
     problems.append("the ledger before the soak is empty (no live items)")
 
-ALLOWED_LOGIN = {"enter_Occupied", "quic_timeout", "quic_failed"}
+# A killed process does not release its account occupancy. Reconnects during
+# that fence are refused as already connected; that is the fence, and it is
+# allowed only inside the kill window below.
+ALLOWED_LOGIN = {
+    "enter_Occupied",
+    "quic_timeout",
+    "quic_failed",
+    "hello_already connected",
+}
 events = s.get("error_events") or []
 xfer_events = s.get("transfer_fail_events") or []
 failed_transfers = int(s["change_requests"]) - int(s["transfers"])

@@ -1,9 +1,14 @@
-# H1: two real-process scenarios on one disposable PostgreSQL cluster.
-# valid waits 6-9s (outside the 5s cooldown) and must complete at least 10
-# transfers. spam waits 2-4s and must be refused by that cooldown. The
-# cooldown refusal stays a failure in valid. Neither scenario force-kills
-# the world; --kill-channel remains the crash path inside channel_soak.sh.
+# H1 harness on one disposable PostgreSQL cluster.
+# valid waits 6-9s and must complete at least 10 transfers.
+# spam waits 2-4s and must be refused by the 5s cooldown.
+# full uses capacity 1. orphan force-kills one channel.
+# director restarts the Director across the notice band.
+# nine starts nine channels. -From resumes at one scenario.
 # The database URL is never printed.
+param(
+    [ValidateSet('valid', 'spam', 'full', 'orphan', 'director', 'nine')]
+    [string]$From = 'valid'
+)
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root
@@ -56,29 +61,26 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw "schema bootstrap exited $LASTEXITCODE"
     }
-    & $bash 'scripts/channel_soak.sh' --scenario valid --hold-min 6s --hold-max 9s --duration 180s --bots 1 --channels 2 --prefix h1 --debug --scratch-database
-    if ($LASTEXITCODE -ne 0) {
-        throw "valid scenario exited $LASTEXITCODE"
+    $ran = 0
+    function Invoke-H1Step([string]$Name, [scriptblock]$Step) {
+        $order = @('valid', 'spam', 'full', 'orphan', 'director', 'nine')
+        if ([array]::IndexOf($order, $Name) -lt [array]::IndexOf($order, $From)) {
+            return
+        }
+        & $Step
+        if ($LASTEXITCODE -ne 0) {
+            throw "$Name scenario exited $LASTEXITCODE"
+        }
+        $script:ran++
     }
-    & $bash 'scripts/channel_soak.sh' --scenario spam --hold-min 2s --hold-max 4s --duration 30s --bots 1 --channels 2 --prefix h1s --debug --no-build --scratch-database
-    if ($LASTEXITCODE -ne 0) {
-        throw "spam scenario exited $LASTEXITCODE"
-    }
-    & $bash 'scripts/channel_soak.sh' --scenario full --capacity 1 --hold-min 6s --hold-max 9s --duration 45s --bots 2 --channels 2 --prefix h1f --debug --no-build --scratch-database
-    if ($LASTEXITCODE -ne 0) {
-        throw "full scenario exited $LASTEXITCODE"
-    }
-    & $bash 'scripts/channel_soak.sh' --scenario orphan --hold-min 6s --hold-max 9s --duration 110s --bots 4 --channels 2 --prefix h1k --kill-channel 1 --kill-at 5 --debug --no-build --scratch-database
-    if ($LASTEXITCODE -ne 0) {
-        throw "orphan scenario exited $LASTEXITCODE"
-    }
-    & $bash 'scripts/channel_soak.sh' --scenario director --hold-min 6s --hold-max 9s --duration 70s --bots 1 --channels 2 --prefix h1d --restart-director 15 --debug --no-build --scratch-database
-    if ($LASTEXITCODE -ne 0) {
-        throw "director scenario exited $LASTEXITCODE"
-    }
-    & $bash 'scripts/channel_soak.sh' --scenario gate --hold-min 6s --hold-max 9s --duration 40s --bots 1 --channels 9 --prefix h1n --debug --no-build --scratch-database
-    if ($LASTEXITCODE -ne 0) {
-        throw "nine-channel scenario exited $LASTEXITCODE"
+    Invoke-H1Step 'valid' { & $bash 'scripts/channel_soak.sh' --scenario valid --hold-min 6s --hold-max 9s --duration 180s --bots 1 --channels 2 --prefix h1 --debug --scratch-database }
+    Invoke-H1Step 'spam' { & $bash 'scripts/channel_soak.sh' --scenario spam --hold-min 2s --hold-max 4s --duration 30s --bots 1 --channels 2 --prefix h1s --debug --no-build --scratch-database }
+    Invoke-H1Step 'full' { & $bash 'scripts/channel_soak.sh' --scenario full --capacity 1 --hold-min 6s --hold-max 9s --duration 45s --bots 2 --channels 2 --prefix h1f --debug --no-build --scratch-database }
+    Invoke-H1Step 'orphan' { & $bash 'scripts/channel_soak.sh' --scenario orphan --hold-min 6s --hold-max 9s --duration 110s --bots 4 --channels 2 --prefix h1k --kill-channel 1 --kill-at 5 --debug --no-build --scratch-database }
+    Invoke-H1Step 'director' { & $bash 'scripts/channel_soak.sh' --scenario director --hold-min 6s --hold-max 9s --duration 70s --bots 1 --channels 2 --prefix h1d --restart-director 15 --debug --no-build --scratch-database }
+    Invoke-H1Step 'nine' { & $bash 'scripts/channel_soak.sh' --scenario gate --hold-min 6s --hold-max 9s --duration 40s --bots 1 --channels 9 --prefix h1n --debug --no-build --scratch-database }
+    if ($script:ran -lt 1) {
+        throw "no H1 scenario ran from $From"
     }
     Write-Output 'h1 harness scenarios passed'
 }
