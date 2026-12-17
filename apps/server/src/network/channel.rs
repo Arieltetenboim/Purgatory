@@ -70,6 +70,9 @@ struct DirectorLink {
     reconciled_generation: Option<u64>,
     last_band: u8,
     needs_reconcile: bool,
+    /// Publication order for this process's current channel generation.
+    /// Zero is the empty baseline. Each local membership change adds one.
+    membership_epoch: u64,
     members: BTreeMap<String, LocalMember>,
 }
 
@@ -83,8 +86,14 @@ impl DirectorLink {
             reconciled_generation: None,
             last_band: 0,
             needs_reconcile,
+            membership_epoch: 0,
             members: BTreeMap::new(),
         }
+    }
+
+    fn next_epoch(&mut self) -> u64 {
+        self.membership_epoch = self.membership_epoch.saturating_add(1);
+        self.membership_epoch
     }
 
     fn transfers_blocked(&self) -> bool {
@@ -104,8 +113,16 @@ impl DirectorLink {
         self.needs_reconcile = true;
     }
 
-    fn note_heartbeat_accepted(&mut self, generation: u64) {
+    /// `occupancy_known` is false when the slot count failed. That heartbeat
+    /// still happened, but it is not evidence the channel's occupancy is
+    /// valid, so it cannot continue or complete recovery. It does not start
+    /// an incident and it does not move one that is already open.
+    fn note_heartbeat_accepted(&mut self, generation: u64, occupancy_known: bool) {
         if generation == 0 {
+            return;
+        }
+        if !occupancy_known {
+            self.consecutive = 0;
             return;
         }
         if self.heartbeat_generation != Some(generation) {
@@ -209,6 +226,16 @@ fn lost_channel_generation(err: &LinkError) -> bool {
     matches!(
         err,
         LinkError::Rejected { code, .. } if code == membership_error::STALE_GENERATION
+    )
+}
+
+/// A publication the Director rejected because it is older or has a gap.
+/// The next snapshot repairs it. This is not a Director outage.
+fn membership_needs_reconcile(err: &LinkError) -> bool {
+    matches!(
+        err,
+        LinkError::Rejected { code, .. }
+            if code == membership_error::STALE_MEMBERSHIP || code == membership_error::INCONSISTENT
     )
 }
 
@@ -356,6 +383,8 @@ impl ChannelRuntime {
             return;
         }
         let mut link = self.link.lock().unwrap_or_else(|err| err.into_inner());
+        link.members.clear();
+        link.membership_epoch = 0;
         if self.director.is_some() {
             link.needs_reconcile = true;
         }
@@ -419,6 +448,7 @@ impl ChannelRuntime {
                 channel_id: self.id,
                 channel_generation: generation,
                 membership_generation: member.membership_generation,
+                epoch: link.next_epoch(),
                 login: login.to_string(),
                 character_id: member.character_id,
                 state: MembershipState::Left,
@@ -445,7 +475,7 @@ impl ChannelRuntime {
         if generation == 0 {
             return;
         }
-        {
+        let epoch = {
             let mut link = self.link.lock().unwrap_or_else(|err| err.into_inner());
             link.members.insert(
                 login.to_string(),
@@ -455,11 +485,13 @@ impl ChannelRuntime {
                     state,
                 },
             );
-        }
+            link.next_epoch()
+        };
         self.post_membership(MembershipEvent {
             channel_id: self.id,
             channel_generation: generation,
             membership_generation,
+            epoch,
             login: login.to_string(),
             character_id,
             state,
@@ -478,6 +510,17 @@ impl ChannelRuntime {
                     "PURGATORY director membership refused a lost channel generation channel={}: {err}",
                     self.id
                 );
+            }
+            Err(err) if membership_needs_reconcile(&err) => {
+                eprintln!(
+                    "PURGATORY director membership is behind channel={}: {err}",
+                    self.id
+                );
+                let mut link = self
+                    .link
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                link.needs_reconcile = true;
             }
             Err(err) if director_link_outage(&err) => {
                 eprintln!(
@@ -509,6 +552,7 @@ impl ChannelRuntime {
         MembershipSnapshot {
             channel_id: self.id,
             generation,
+            epoch: link.membership_epoch,
             capacity: self.capacity,
             members: link
                 .members
@@ -526,6 +570,14 @@ impl ChannelRuntime {
     #[cfg(test)]
     fn open_incident_for_test(&self) {
         self.note_director_failure();
+    }
+
+    #[cfg(test)]
+    fn mark_membership_current_for_test(&self) {
+        self.link
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .needs_reconcile = false;
     }
 
     pub(crate) fn summary(&self) -> String {
@@ -675,19 +727,20 @@ async fn heartbeat_loop(
         }
         let players = players();
         let shown = u32::try_from(players).unwrap_or(u32::MAX);
-        let slots = match &persist {
+        let (slots, occupancy_known) = match &persist {
             Some(persist) => match persist.channel_slot_count(i64::from(channel.id)).await {
-                Ok(count) => count,
+                Ok(count) => (count, true),
                 Err(err) => {
                     eprintln!(
                         "PURGATORY director heartbeat could not count reservations channel={}: {err}",
                         channel.id
                     );
                     // An unknown count must not make a full channel look open.
-                    i64::from(channel.capacity)
+                    // It also must not be counted as a successful recovery beat.
+                    (i64::from(channel.capacity), false)
                 }
             },
-            None => 0,
+            None => (0, true),
         };
         let heartbeat = ChannelHeartbeat {
             channel_id: channel.id,
@@ -702,7 +755,7 @@ async fn heartbeat_loop(
                 .saturating_sub(shown),
         };
         match director.heartbeat(&heartbeat).await {
-            Ok(()) => {
+            Ok(director_reconcile) => {
                 if failing {
                     failing = false;
                     println!(
@@ -713,7 +766,10 @@ async fn heartbeat_loop(
                 let generation = heartbeat.generation;
                 let reconcile = {
                     let mut link = channel.link.lock().unwrap_or_else(|err| err.into_inner());
-                    link.note_heartbeat_accepted(generation);
+                    link.note_heartbeat_accepted(generation, occupancy_known);
+                    if director_reconcile {
+                        link.needs_reconcile = true;
+                    }
                     if let Some(band) = link.observe_band(std::time::Instant::now()) {
                         log_director_band(channel.id, band);
                     }
@@ -1401,9 +1457,9 @@ mod tests {
     #[tokio::test]
     async fn heartbeats_stop_once_the_channel_generation_is_lost() {
         let (url, seen) = fake_director(vec![
-            Reply::Json(200, "{}"),
-            Reply::Json(200, "{}"),
-            Reply::Json(200, "{}"),
+            Reply::Json(200, r#"{"reconcile":false}"#),
+            Reply::Json(200, r#"{"channels":[]}"#),
+            Reply::Json(200, r#"{"reconcile":false}"#),
         ])
         .await;
         let channel = Arc::new(linked_channel(&url));
@@ -1522,7 +1578,7 @@ mod tests {
         );
         let start = std::time::Instant::now();
         link.note_director_failure(start);
-        link.note_heartbeat_accepted(4);
+        link.note_heartbeat_accepted(4, true);
         link.note_reconciled(4);
         assert!(link.transfers_blocked());
         assert_eq!(link.started, Some(start));
@@ -1530,8 +1586,8 @@ mod tests {
         assert_eq!(link.started, Some(start));
         assert!(link.reconciled_generation.is_none());
         assert_eq!(link.consecutive, 0);
-        link.note_heartbeat_accepted(4);
-        link.note_heartbeat_accepted(4);
+        link.note_heartbeat_accepted(4, true);
+        link.note_heartbeat_accepted(4, true);
         link.note_reconciled(4);
         assert!(
             link.transfers_blocked(),
@@ -1543,7 +1599,7 @@ mod tests {
         assert_eq!(link.band_at(start + Duration::from_secs(120)), 3);
         assert_eq!(link.started, Some(start));
         assert!(link.transfers_blocked());
-        link.note_heartbeat_accepted(4);
+        link.note_heartbeat_accepted(4, true);
         assert!(!link.transfers_blocked());
         assert!(link.started.is_none());
     }
@@ -1560,21 +1616,61 @@ mod tests {
         );
         let start = std::time::Instant::now();
         link.note_director_failure(start);
-        link.note_heartbeat_accepted(7);
-        link.note_heartbeat_accepted(7);
-        link.note_heartbeat_accepted(7);
+        link.note_heartbeat_accepted(7, true);
+        link.note_heartbeat_accepted(7, true);
+        link.note_heartbeat_accepted(7, true);
         assert!(
             link.transfers_blocked(),
             "heartbeats alone do not clear grace"
         );
         link.note_reconciled(6);
         assert!(link.transfers_blocked());
-        link.note_heartbeat_accepted(8);
-        link.note_heartbeat_accepted(8);
+        link.note_heartbeat_accepted(8, true);
+        link.note_heartbeat_accepted(8, true);
         link.note_reconciled(8);
         assert!(link.transfers_blocked());
-        link.note_heartbeat_accepted(8);
+        link.note_heartbeat_accepted(8, true);
         assert!(!link.transfers_blocked());
+    }
+
+    #[test]
+    fn unknown_occupancy_does_not_certify_recovery() {
+        let mut link = DirectorLink::new(
+            [
+                Duration::from_secs(10),
+                Duration::from_secs(30),
+                Duration::from_secs(120),
+            ],
+            false,
+        );
+        let start = std::time::Instant::now();
+        link.note_heartbeat_accepted(4, false);
+        assert!(link.started.is_none());
+        assert_eq!(link.consecutive, 0);
+
+        link.note_director_failure(start);
+        link.note_reconciled(4);
+        link.note_heartbeat_accepted(4, false);
+        link.note_heartbeat_accepted(4, false);
+        link.note_heartbeat_accepted(4, false);
+        assert_eq!(link.started, Some(start));
+        assert_eq!(link.consecutive, 0);
+        assert_eq!(link.reconciled_generation, Some(4));
+        assert!(link.transfers_blocked());
+
+        // A known count is valid evidence whether the channel is empty or full.
+        link.note_heartbeat_accepted(4, true);
+        link.note_heartbeat_accepted(4, true);
+        link.note_heartbeat_accepted(4, false);
+        assert_eq!(link.started, Some(start));
+        assert_eq!(link.consecutive, 0);
+        assert!(link.transfers_blocked());
+        link.note_heartbeat_accepted(4, true);
+        link.note_heartbeat_accepted(4, true);
+        assert!(link.transfers_blocked());
+        link.note_heartbeat_accepted(4, true);
+        assert!(!link.transfers_blocked());
+        assert!(link.started.is_none());
     }
 
     #[test]
@@ -1593,6 +1689,18 @@ mod tests {
         assert!(!director_link_outage(&LinkError::Rejected {
             status: 409,
             code: "stale_generation".into(),
+        }));
+        assert!(membership_needs_reconcile(&LinkError::Rejected {
+            status: 409,
+            code: "stale_membership".into(),
+        }));
+        assert!(membership_needs_reconcile(&LinkError::Rejected {
+            status: 409,
+            code: "inconsistent".into(),
+        }));
+        assert!(!membership_needs_reconcile(&LinkError::Rejected {
+            status: 503,
+            code: "storage_failure".into(),
         }));
         let link = DirectorLink::new(
             [
@@ -1709,5 +1817,88 @@ mod tests {
             ]
         );
         assert!(!channel.transfers_blocked());
+    }
+
+    #[tokio::test]
+    async fn a_restarted_director_requests_reconciliation_without_a_failed_call() {
+        let (url, seen) = fake_director(vec![
+            Reply::Json(200, r#"{"reconcile":true}"#),
+            Reply::Json(204, ""),
+            Reply::Json(200, r#"{"channels":[]}"#),
+        ])
+        .await;
+        let channel = Arc::new(linked_channel(&url));
+        channel.set_generation(3);
+        channel.mark_membership_current_for_test();
+        let live = Arc::new(AtomicBool::new(true));
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let beating = tokio::spawn(heartbeat_loop(
+            channel.clone(),
+            channel.director.clone().unwrap(),
+            || 1,
+            live,
+            stop_rx,
+            None,
+        ));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while seen.lock().unwrap().len() < 3 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a reconcile request was ignored"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let _ = stop_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(5), beating)
+            .await
+            .expect("heartbeat stops")
+            .unwrap();
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            [
+                "/v1/channels/heartbeat".to_string(),
+                "/v1/membership/reconcile".to_string(),
+                "/v1/channels".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_steady_heartbeat_does_not_send_a_snapshot() {
+        let (url, seen) = fake_director(vec![
+            Reply::Json(200, r#"{"reconcile":false}"#),
+            Reply::Json(200, r#"{"channels":[]}"#),
+        ])
+        .await;
+        let channel = Arc::new(linked_channel(&url));
+        channel.set_generation(3);
+        channel.mark_membership_current_for_test();
+        let live = Arc::new(AtomicBool::new(true));
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let beating = tokio::spawn(heartbeat_loop(
+            channel.clone(),
+            channel.director.clone().unwrap(),
+            || 0,
+            live,
+            stop_rx,
+            None,
+        ));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while seen.lock().unwrap().len() < 2 {
+            assert!(std::time::Instant::now() < deadline, "no heartbeat");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let _ = stop_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(5), beating)
+            .await
+            .expect("heartbeat stops")
+            .unwrap();
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            [
+                "/v1/channels/heartbeat".to_string(),
+                "/v1/channels".to_string(),
+            ]
+        );
     }
 }

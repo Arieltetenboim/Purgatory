@@ -24,9 +24,9 @@ use purgatory_persistence::{
     LeaseHolder, LeaseMove, LeaseMoveOutcome, LeaseMoveRefusal, PersistError, PersistenceService,
 };
 use purgatory_world_link::{
-    ChannelHeartbeat, ChannelList, ChannelState, ErrorBody, MembershipEvent, MembershipSnapshot,
-    Presence, RoutablePresence, TransferGrant, TransferRequest, membership_error, token_matches,
-    transfer_error,
+    ChannelHeartbeat, ChannelList, ChannelState, ErrorBody, HeartbeatAck, MembershipEvent,
+    MembershipSnapshot, Presence, RoutablePresence, TransferGrant, TransferRequest,
+    membership_error, token_matches, transfer_error,
 };
 use tokio::time::Instant;
 
@@ -155,7 +155,7 @@ async fn heartbeat(
     State(state): State<DirectorState>,
     headers: HeaderMap,
     Json(beat): Json<ChannelHeartbeat>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<Json<HeartbeatAck>, ApiError> {
     state.authorize(&headers)?;
     if !channel_ok(beat.channel_id)
         || !field_ok(&beat.name)
@@ -169,7 +169,7 @@ async fn heartbeat(
     let id = beat.channel_id;
     let outcome = state.registry().heartbeat(beat, Instant::now());
     match outcome {
-        HeartbeatOutcome::Accepted => Ok(StatusCode::NO_CONTENT),
+        HeartbeatOutcome::Accepted { reconcile } => Ok(Json(HeartbeatAck { reconcile })),
         HeartbeatOutcome::Stale => {
             tracing::warn!(target: "purgatory_director", channel = id, "stale channel generation heartbeat refused");
             Err(ApiError::new(
@@ -560,7 +560,7 @@ mod tests {
                 &app,
                 "POST",
                 "/v1/membership",
-                Some(membership_body(MembershipState::Online, 1)),
+                Some(membership_body(MembershipState::Online, 1, 1)),
                 token,
             )
             .await;
@@ -587,7 +587,7 @@ mod tests {
                 Some(TOKEN),
             )
             .await;
-            assert_eq!(status, StatusCode::NO_CONTENT);
+            assert_eq!(status, StatusCode::OK);
         }
         let (status, json) = call(&app, "GET", "/v1/channels", None, None).await;
         assert_eq!(status, StatusCode::OK);
@@ -753,11 +753,12 @@ mod tests {
         );
     }
 
-    fn membership_body(state: MembershipState, generation: u64) -> serde_json::Value {
+    fn membership_body(state: MembershipState, generation: u64, epoch: u64) -> serde_json::Value {
         serde_json::json!({
             "channel_id": 1,
             "channel_generation": 1,
             "membership_generation": generation,
+            "epoch": epoch,
             "login": "alice",
             "character_id": 7,
             "state": match state {
@@ -791,7 +792,7 @@ mod tests {
             &app,
             "POST",
             "/v1/membership",
-            Some(membership_body(MembershipState::Online, 3)),
+            Some(membership_body(MembershipState::Online, 3, 1)),
             Some(TOKEN),
         )
         .await;
@@ -803,7 +804,7 @@ mod tests {
             &app,
             "POST",
             "/v1/membership",
-            Some(membership_body(MembershipState::Transferring, 4)),
+            Some(membership_body(MembershipState::Transferring, 4, 2)),
             Some(TOKEN),
         )
         .await;
@@ -855,6 +856,7 @@ mod tests {
         let snapshot = serde_json::json!({
             "channel_id": 1,
             "generation": 2,
+            "epoch": 5,
             "capacity": 10,
             "members": [{
                 "login": "alice",
@@ -877,6 +879,7 @@ mod tests {
         let stale = serde_json::json!({
             "channel_id": 1,
             "generation": 1,
+            "epoch": 1,
             "capacity": 10,
             "members": []
         });

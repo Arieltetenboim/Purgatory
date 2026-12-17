@@ -174,12 +174,14 @@ pub enum MembershipState {
 
 /// One membership change from the channel that holds the character.
 /// `membership_generation` is that character's lease generation.
+/// `epoch` is this channel generation's publication order. It starts at 1.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MembershipEvent {
     pub channel_id: u32,
     pub channel_generation: u64,
     pub membership_generation: u64,
+    pub epoch: u64,
     pub login: String,
     pub character_id: u64,
     pub state: MembershipState,
@@ -197,13 +199,26 @@ pub struct MembershipMember {
 
 /// The channel's whole membership for its current generation. The roster is
 /// not attached to the heartbeat. `capacity` must match the heartbeat.
+/// `epoch` is the publication order the roster was captured at. Zero is the
+/// empty baseline. A later epoch replaces an earlier one; an earlier epoch
+/// changes nothing.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MembershipSnapshot {
     pub channel_id: u32,
     pub generation: u64,
+    pub epoch: u64,
     pub capacity: u32,
     pub members: Vec<MembershipMember>,
+}
+
+/// Answer to `POST /v1/channels/heartbeat`. `reconcile` is true when this
+/// Director has no membership for the channel: a new registration, or a
+/// generation that just advanced. A same-generation refresh is false.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HeartbeatAck {
+    pub reconcile: bool,
 }
 
 /// `GET /v1/routable/{login}`. Present only when the member is online on a
@@ -323,15 +338,26 @@ impl DirectorClient {
         self
     }
 
-    pub async fn heartbeat(&self, heartbeat: &ChannelHeartbeat) -> Result<(), LinkError> {
-        self.call(
-            Method::POST,
-            "/v1/channels/heartbeat",
-            Some(heartbeat),
-            true,
-        )
-        .await
-        .map(|_| ())
+    /// `Ok(true)` means this Director needs a membership snapshot. An empty
+    /// body is that request: an older Director that answered with no content
+    /// cannot prove it still holds the roster. A body that is not the ack is
+    /// a broken link, not a reason to skip the roster.
+    pub async fn heartbeat(&self, heartbeat: &ChannelHeartbeat) -> Result<bool, LinkError> {
+        let bytes = self
+            .call(
+                Method::POST,
+                "/v1/channels/heartbeat",
+                Some(heartbeat),
+                true,
+            )
+            .await?;
+        if bytes.is_empty() {
+            return Ok(true);
+        }
+        match serde_json::from_slice::<HeartbeatAck>(&bytes) {
+            Ok(ack) => Ok(ack.reconcile),
+            Err(_) => Err(LinkError::Unavailable("heartbeat reply".into())),
+        }
     }
 
     pub async fn channels(&self) -> Result<ChannelList, LinkError> {
@@ -625,6 +651,7 @@ mod tests {
             channel_id: 1,
             channel_generation: 3,
             membership_generation: 8,
+            epoch: 2,
             login: "alice".into(),
             character_id: 7,
             state: MembershipState::Transferring,
@@ -633,6 +660,14 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<MembershipEvent>(&json).unwrap(),
             event
+        );
+        assert!(
+            serde_json::from_str::<MembershipEvent>(&json.replace(",\"epoch\":2", "")).is_err()
+        );
+        let ack = HeartbeatAck { reconcile: false };
+        assert_eq!(
+            serde_json::from_str::<HeartbeatAck>("{\"reconcile\":false}").unwrap(),
+            ack
         );
         assert!(
             serde_json::from_str::<MembershipEvent>(&json.replace('}', ",\"extra\":1}")).is_err()
