@@ -180,7 +180,7 @@ It must be possible to:
 
 # 6B — Interaction + UI Runtime
 
-> **Executed as:** authoritative `Interactable` + `InteractionSession` + protocol v5 + client `UIRuntimeState`. See [`docs/PHASE_6B_REPORT.md`](PHASE_6B_REPORT.md). Mouse picking, Entity Inspector, and `WindowManager` in the sections below remain **later client UI work**, not the 6B gate that closed.
+> **Executed as:** authoritative `Interactable` + `InteractionSession` + protocol v5 + client `UIRuntimeState`. See [`docs/PHASE_6B_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_6B_REPORT.md). Mouse picking, Entity Inspector, and `WindowManager` in the sections below remain **later client UI work**, not the 6B gate that closed.
 
 ## Objective
 
@@ -460,7 +460,7 @@ The first implementation is a **World-owned uniform grid** per live `WorldAddres
 
 AOI enter/leave rectangles are **server interest policy** (`[16, 9]` wu half-extents + `2` wu leave margin), not client 16:9. Hysteresis lives in `ObserverReplicationState` only.
 
-Protocol **v8** sends `ReplicationFrame` (Enter/Update/Leave) on the existing one-uni-stream transport. See ADR-0038, ADR-0039, and [`docs/PHASE_6D_REPORT.md`](PHASE_6D_REPORT.md).
+Protocol **v8** sends `ReplicationFrame` (Enter/Update/Leave) on the existing one-uni-stream transport. See ADR-0038, ADR-0039, and [`docs/PHASE_6D_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_6D_REPORT.md).
 
 The important requirement is that callers depend on the **query interface**, not the implementation.
 
@@ -512,7 +512,7 @@ This allows future distance/region-based visibility without rewriting replicatio
 
 Interaction, replication and future gameplay systems must request world candidates through shared APIs rather than performing independent unbounded world scans.
 
-Automated verification for this repository's 6D implementation is recorded in [`docs/PHASE_6D_REPORT.md`](PHASE_6D_REPORT.md) and [`docs/TEST_GATES.md`](TEST_GATES.md). Load characterization: [`docs/PHASE_6D_PERFORMANCE.md`](PHASE_6D_PERFORMANCE.md). Manual runtime check remains required. Do not begin 6E until that check is done.
+Automated verification for this repository's 6D implementation is recorded in [`docs/PHASE_6D_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_6D_REPORT.md) and [`docs/TEST_GATES.md`](TEST_GATES.md). Load characterization: [`docs/PHASE_6D_PERFORMANCE.md`](PHASE_6D_PERFORMANCE.md). Manual runtime check remains required. Do not begin 6E until that check is done.
 
 ---
 

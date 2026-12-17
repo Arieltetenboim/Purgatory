@@ -2,6 +2,12 @@
 
 A compact orientation to the project. For authoritative current status, start at [docs/README.md](README.md).
 
+## Development focus
+
+[Phase 13](PHASE_13_ENTRY.md) covers world entry and recovery, player presence, shared window interactions and basic chat. Use the [acceptance matrix](PHASE_13_ACCEPTANCE.md) for outstanding checks. [Phase 14](PHASE_13_CHARACTER_SYSTEMS.md) owns attributes, combat formulas, skills and Skill Lab.
+
+The [published Wiki](https://github.com/Arieltetenboim/Purgatory/wiki) provides navigation and guides. Check each page's source revision. Use [historical documents](HISTORY.md) for older evidence.
+
 ## What it is
 
 PURGATORY is a custom-built native **2D side-scrolling MMORPG** written in Rust. It does not use a general-purpose game engine.

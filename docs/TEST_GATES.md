@@ -289,156 +289,156 @@ Owner Phase 0 clarifications:
 - Status: **GREEN**
 - Command/test: `./scripts/check.ps1`
 - Date: 2026-08-29
-- Notes: `WorldAddress`, identity separation, lifecycle, query, `World::relevance_for(RuntimeEntityId)`, replication metadata (no scheduler). Protocol v4 unchanged. ADR-0034. Report: [`docs/PHASE_60_REPORT.md`](PHASE_60_REPORT.md). Phase 6A may begin.
+- Notes: `WorldAddress`, identity separation, lifecycle, query, `World::relevance_for(RuntimeEntityId)`, replication metadata (no scheduler). Protocol v4 unchanged. ADR-0034. Report: [`docs/PHASE_60_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_60_REPORT.md). Phase 6A may begin.
 
 ## Gate 6A — Runtime model
 
 - Status: **GREEN**
 - Command/test: `./scripts/check.ps1`
 - Date: 2026-08-29
-- Notes: Optional capabilities on the existing slot-vector `World` (not an ECS). `Transform` is optional. Per-domain dirty flags. `RuntimeSpawnRequest`. Protocol v4 unchanged. No scheduler. Report: [`docs/PHASE_6A_REPORT.md`](PHASE_6A_REPORT.md). Phase 6B may begin.
+- Notes: Optional capabilities on the existing slot-vector `World` (not an ECS). `Transform` is optional. Per-domain dirty flags. `RuntimeSpawnRequest`. Protocol v4 unchanged. No scheduler. Report: [`docs/PHASE_6A_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_6A_REPORT.md). Phase 6B may begin.
 
 ## Gate 6B — Interaction + UI runtime
 
 - Status: **GREEN**
 - Command/test: `./scripts/check.ps1`
 - Date: 2026-08-29
-- Notes: Server-authoritative interaction. `InteractionSession` is domain state, not a UI window. Protocol **v5**. Client nearest-target is advisory. Replica interactables are the only client draw source (no local-World visual substitute). Automated gate GREEN; **manual E/overlay interaction check is still required**. Report: [`docs/PHASE_6B_REPORT.md`](PHASE_6B_REPORT.md). Stop before 6C.
+- Notes: Server-authoritative interaction. `InteractionSession` is domain state, not a UI window. Protocol **v5**. Client nearest-target is advisory. Replica interactables are the only client draw source (no local-World visual substitute). Automated gate GREEN; **manual E/overlay interaction check is still required**. Report: [`docs/PHASE_6B_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_6B_REPORT.md). Stop before 6C.
 
 ## Gate 6C — World + content runtime
 
 - Status: **GREEN (automated).** Manual Map A ↔ Map B portal check is **still required**.
 - Command/test: `./scripts/check.ps1` (includes `purgatory-content-validator`)
 - Date: 2026-08-29
-- Notes: Authored-string `ContentId`. Shared vs server-only content. Registry-assigned `MapId`. Protocol **v7** observer address, `ReplicatedKind::Portal`, and `PortalActivate`. Content-driven linked portal travel. E excludes portals; Up Arrow uses the activation zone. Client fails clearly on missing MapId. Report: [`docs/PHASE_6C_REPORT.md`](PHASE_6C_REPORT.md).
+- Notes: Authored-string `ContentId`. Shared vs server-only content. Registry-assigned `MapId`. Protocol **v7** observer address, `ReplicatedKind::Portal`, and `PortalActivate`. Content-driven linked portal travel. E excludes portals; Up Arrow uses the activation zone. Client fails clearly on missing MapId. Report: [`docs/PHASE_6C_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_6C_REPORT.md).
 
 ## Gate 6D — Runtime query, AOI, and replication relevance
 
 - Status: **GREEN (automated).** Manual runtime check is **still required**. Final status: `CAMERA DEAD-ZONE SMOOTH FOLLOW READY FOR USER CHECK` / `TRANSITION BLACKOUT COMMIT FIX READY FOR USER CHECK` / `LOCAL PLAYER CAMERA JITTER READY FOR USER CHECK` / `TRANSITION INPUT BARRIER READY FOR USER CHECK`.
 - Command/test: `./scripts/check.ps1` (includes `purgatory-content-validator`)
 - Date: 2026-08-30
-- Notes: World-owned spatial grid. Server interest-policy AOI. Protocol **v9** (`ReplicationFrame` tag 16 plus DEV `DevSetChannel` tag 17). Epoch purge after queue-commit. `write_all` failure tears down the session. Load metrics schema **2**. Channel transition: same MapId, live `RuntimeEntityId`, spatial relocate, observer epoch reset. Presentation is **readiness-gated** (ADR-0041): map `DestinationReady`, membership `MembershipReady`; FadeIn is not timer-revealed; visible presentation commits only at fully black. **Transition gameplay input barrier** (ADR-0042): server-neutralized held input + tick-gated idle apply; client lock until FadeIn. Client camera is Dead Zone + exponential follow (presentation only; not AOI). Local player draw and camera follow share one finalized presentation pose; small reconcile corrections are absorbed into a decaying visual offset. **WorldAddress boundary ≠ social identity boundary** (`AddressChanged` closes world-bound `InteractionSession` only; server emits Closed on Channel change). Overlay: categorized inspector; Observer AOI Map/Channel/Instance; DEV Channel `[0] [1]`; transition banners; `INPUT:` gate chip; camera Dead Zone gizmo. Automated gate GREEN; **manual two-client Channel + portal fade + held-input barrier + camera-feel check is still required**. Report: [`docs/PHASE_6D_REPORT.md`](PHASE_6D_REPORT.md).
+- Notes: World-owned spatial grid. Server interest-policy AOI. Protocol **v9** (`ReplicationFrame` tag 16 plus DEV `DevSetChannel` tag 17). Epoch purge after queue-commit. `write_all` failure tears down the session. Load metrics schema **2**. Channel transition: same MapId, live `RuntimeEntityId`, spatial relocate, observer epoch reset. Presentation is **readiness-gated** (ADR-0041): map `DestinationReady`, membership `MembershipReady`; FadeIn is not timer-revealed; visible presentation commits only at fully black. **Transition gameplay input barrier** (ADR-0042): server-neutralized held input + tick-gated idle apply; client lock until FadeIn. Client camera is Dead Zone + exponential follow (presentation only; not AOI). Local player draw and camera follow share one finalized presentation pose; small reconcile corrections are absorbed into a decaying visual offset. **WorldAddress boundary ≠ social identity boundary** (`AddressChanged` closes world-bound `InteractionSession` only; server emits Closed on Channel change). Overlay: categorized inspector; Observer AOI Map/Channel/Instance; DEV Channel `[0] [1]`; transition banners; `INPUT:` gate chip; camera Dead Zone gizmo. Automated gate GREEN; **manual two-client Channel + portal fade + held-input barrier + camera-feel check is still required**. Report: [`docs/PHASE_6D_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_6D_REPORT.md).
 
 ## Gate 6E — Character + persistence
 
 - Status: **GREEN (automated).** Manual first-connect / reconnect / restart / duplicate-login / sentinel replica check is **still required**.
 - Command/test: `./scripts/check.ps1` (includes `purgatory-content-validator`)
 - Date: 2026-08-30
-- Notes: Protocol **v10** `Hello.dev_login`. Server-minted `CharacterId` (not `PersistentId`). File-backed identity + character store. RestoreIntent ≠ WorldAddress. Welcome after bind. Report: [`docs/PHASE_6E_REPORT.md`](PHASE_6E_REPORT.md).
+- Notes: Protocol **v10** `Hello.dev_login`. Server-minted `CharacterId` (not `PersistentId`). File-backed identity + character store. RestoreIntent ≠ WorldAddress. Welcome after bind. Report: [`docs/PHASE_6E_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_6E_REPORT.md).
 
 ## Gate 6F — Runtime gameplay readiness
 
 - Status: **GREEN (automated).** Manual two-client dirty/AOI, overlay Enter/Update/Leave, and opt-in `PURGATORY_RUNTIME_PROBE` check is **still required**.
 - Command/test: `./scripts/check.ps1` (includes `purgatory-content-validator`)
 - Date: 2026-08-30
-- Notes: No protocol bump (v10). Simulation-time scheduler (Critical ceiling 1024, Deferred budget 32, capacity 4096). Lean Action storage (`Active` + terminal). `InputGateReason` absorbed as `ActionDenialReason::TransitionLocked`. Staged events, not a bus. Dirty/delta = `DomainRevs` per observer. Load metrics schema **3**. Probe is opt-in. Report: [`docs/PHASE_6F_REPORT.md`](PHASE_6F_REPORT.md). Stop before the next phase.
+- Notes: No protocol bump (v10). Simulation-time scheduler (Critical ceiling 1024, Deferred budget 32, capacity 4096). Lean Action storage (`Active` + terminal). `InputGateReason` absorbed as `ActionDenialReason::TransitionLocked`. Staged events, not a bus. Dirty/delta = `DomainRevs` per observer. Load metrics schema **3**. Probe is opt-in. Report: [`docs/PHASE_6F_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_6F_REPORT.md). Stop before the next phase.
 
 ## Gate 6G — Runtime hardening and Phase 6 exit
 
 - Status: **GREEN (automated).** Architecture closed in 6G.7C. Official Mixed soak recorded in Gate 6G.2. Residual 6B–6F two-client presentation manuals remain evidence debt, not 6G reopeners.
 - Command/test: `./scripts/check.ps1` (includes `purgatory-content-validator`)
 - Date: 2026-08-31
-- Notes: Protocol stays v10. Runtime metrics contract stays schema **3**. `PURGATORY_LOAD_VALIDATION` is load-mode-only. Isolated persist / failure injection never uses `%LOCALAPPDATA%\Purgatory`. MixedRuntime is the canonical workload: persistent real QUIC baseline + independent churn + in-zone portal transition + AOI/replication over the soak (not timer `PortalActivate`, not “duration after all bots disconnected”). Soak duration is configurable. Gate re-run after the harness tick-path spawn / replica-lag portal walk fix (see [`docs/PHASE_6G_REPORT.md`](PHASE_6G_REPORT.md)). Reports: [`docs/PHASE_6G_REPORT.md`](PHASE_6G_REPORT.md), [`docs/PHASE_6_EXIT_REVIEW.md`](PHASE_6_EXIT_REVIEW.md), [`docs/PHASE_6G_QUEUE_INVENTORY.md`](PHASE_6G_QUEUE_INVENTORY.md). Closing chain: [`docs/PHASE_6G7C_REPORT.md`](PHASE_6G7C_REPORT.md). Local-player standing jitter / falling remainder-Y clip were corrected on the presentation path (see 6G report). The previously observed ~128-client load stall is **not** an established server bottleneck (6G.2 did not reproduce a server-domain hang; 6G.7B/C showed cheap replication at 128). Phase 7 is planned separately ([`docs/PHASE_7_PLAN.md`](PHASE_7_PLAN.md)).
+- Notes: Protocol stays v10. Runtime metrics contract stays schema **3**. `PURGATORY_LOAD_VALIDATION` is load-mode-only. Isolated persist / failure injection never uses `%LOCALAPPDATA%\Purgatory`. MixedRuntime is the canonical workload: persistent real QUIC baseline + independent churn + in-zone portal transition + AOI/replication over the soak (not timer `PortalActivate`, not “duration after all bots disconnected”). Soak duration is configurable. Gate re-run after the harness tick-path spawn / replica-lag portal walk fix (see [`docs/PHASE_6G_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_6G_REPORT.md)). Reports: [`docs/PHASE_6G_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_6G_REPORT.md), [`docs/PHASE_6_EXIT_REVIEW.md`](PHASE_6_EXIT_REVIEW.md), [`docs/PHASE_6G_QUEUE_INVENTORY.md`](PHASE_6G_QUEUE_INVENTORY.md). Closing chain: [`docs/PHASE_6G7C_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_6G7C_REPORT.md). Local-player standing jitter / falling remainder-Y clip were corrected on the presentation path (see 6G report). The previously observed ~128-client load stall is **not** an established server bottleneck (6G.2 did not reproduce a server-domain hang; 6G.7B/C showed cheap replication at 128). Phase 7 is planned separately ([`docs/PHASE_7_PLAN.md`](PHASE_7_PLAN.md)).
 
 ## Gate 6G.2 — Capacity characterization (Pass 1)
 
 - Status: **Pass 1 characterization recorded 2026-09-01 — stop for owner review (no 6G.3 redesign)**
 - Command/test: `./scripts/check.ps1` (PASS); Release ladder via `scripts/capacity_ladder.ps1`; official soak `--preset soak --duration 30m`
 - Date: 2026-09-01
-- Notes: Root `PHASE` = `6G.2`. Adopted live `PURGSTAT` contract is **schema 3** (schema 4 execution totals were inventoried/deferred; **domain timings stay in run artifacts**, ADR-0053). Freeze + ladder + soak: [`docs/MMO_RUNTIME_BASELINE.md`](MMO_RUNTIME_BASELINE.md). Report: [`docs/PHASE_6G2_REPORT.md`](PHASE_6G2_REPORT.md). Artifacts: `logs/load/capacity_6g2/`. **AOI dominant in this Pass 1 snapshot** (idle@256 tick p99 ≈ 16 ms, AOI ≈ 13 ms ≈ 79%) — not the post-6G.7C bottleneck claim. High-N ramp disconnects observed. 128-load hang **not reproduced**. Official soak **COMPLETE** 1800s (`logs/load/20260901_050045_8bots_soak_seed4242_r10925bfd`; capacity `.../20260901_080043_soak_official`); 1 overrun; summary tick p99 14.4 ms / max 101.9 ms; handoff_dropped=0. Windows Stop-then-replace evidence recorded. **No architectural optimization in this gate.**
+- Notes: Root `PHASE` = `6G.2`. Adopted live `PURGSTAT` contract is **schema 3** (schema 4 execution totals were inventoried/deferred; **domain timings stay in run artifacts**, ADR-0053). Freeze + ladder + soak: [`docs/MMO_RUNTIME_BASELINE.md`](MMO_RUNTIME_BASELINE.md). Report: [`docs/PHASE_6G2_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_6G2_REPORT.md). Artifacts: `logs/load/capacity_6g2/`. **AOI dominant in this Pass 1 snapshot** (idle@256 tick p99 ≈ 16 ms, AOI ≈ 13 ms ≈ 79%) — not the post-6G.7C bottleneck claim. High-N ramp disconnects observed. 128-load hang **not reproduced**. Official soak **COMPLETE** 1800s (`logs/load/20260901_050045_8bots_soak_seed4242_r10925bfd`; capacity `.../20260901_080043_soak_official`); 1 overrun; summary tick p99 14.4 ms / max 101.9 ms; handoff_dropped=0. Windows Stop-then-replace evidence recorded. **No architectural optimization in this gate.**
 
 ## Gate 6G.3 — Targeted AOI fan-out optimization
 
 - Status: **recorded 2026-09-01** (idle high-N win; motion AOI remaining limit)
 - Command/test: `./scripts/check.ps1` (PASS); Release idle/hotspot ladder via `scripts/capacity_ladder.ps1`
 - Date: 2026-09-01
-- Notes: Root `PHASE` = `6G.3`. Skip classify while `World::interest_generation` unchanged; one unsorted `spatial_candidates` when classifying. Idle@256: tick p99 16.0→7.95 ms, AOI p99 12.7→5.80 ms. Hotspot/motion: no reliable AOI win (generation churn). Report: [`docs/PHASE_6G3_REPORT.md`](PHASE_6G3_REPORT.md). No pending-cap raise, no replication redesign, no Phase 7.
+- Notes: Root `PHASE` = `6G.3`. Skip classify while `World::interest_generation` unchanged; one unsorted `spatial_candidates` when classifying. Idle@256: tick p99 16.0→7.95 ms, AOI p99 12.7→5.80 ms. Hotspot/motion: no reliable AOI win (generation churn). Report: [`docs/PHASE_6G3_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_6G3_REPORT.md). No pending-cap raise, no replication redesign, no Phase 7.
 
 ## Gate 6G.4 — Motion / capacity gate (measure only)
 
 - Status: **recorded 2026-09-01 — classification A: GREEN WITH KNOWN LIMIT**
 - Command/test: Release `scripts/capacity_ladder.ps1` distributed + hotspot @ 64/128/256 (seed 4242, ramp 50)
 - Date: 2026-09-01
-- Notes: Root `PHASE` = `6G.4`. No AOI redesign. 128 motion COMPLETE with tick p99 ≈ 13–18 ms domain (hotspot summary peak p99 ≈ 27 ms). 256 = characterized limit (distributed ramp disconnects; hotspot AOI/tick saturation p99 ≈ 50 ms). Report: [`docs/PHASE_6G4_REPORT.md`](PHASE_6G4_REPORT.md). Artifacts: `logs/load/capacity_6g4/20260901_140001/`. Do not begin Phase 7 from this gate alone.
+- Notes: Root `PHASE` = `6G.4`. No AOI redesign. 128 motion COMPLETE with tick p99 ≈ 13–18 ms domain (hotspot summary peak p99 ≈ 27 ms). 256 = characterized limit (distributed ramp disconnects; hotspot AOI/tick saturation p99 ≈ 50 ms). Report: [`docs/PHASE_6G4_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_6G4_REPORT.md). Artifacts: `logs/load/capacity_6g4/20260901_140001/`. Do not begin Phase 7 from this gate alone.
 
 ## Gate 6G.5 — Incremental AOI invalidation
 
 - Status: **recorded 2026-09-01 — implemented + measured — stop for owner review (do not close all of 6G)**
 - Command/test: `./scripts/check.ps1` components PASS; Release motion ladder distributed + hotspot @ 64/128/256; locality unit tests
 - Date: 2026-09-01
-- Notes: Root `PHASE` = `6G.5`. Per-observer dirty + spatial influence (`AOI_INFLUENCE_HALF_EXTENTS`); global `interest_generation` removed. Locality tests prove unrelated observers are not reclassified. vs 6G.4: hotspot@256 AOI/tick improved materially; distributed FOOTNOTE still dense under leave influence. Report: [`docs/PHASE_6G5_REPORT.md`](PHASE_6G5_REPORT.md). Design: [`docs/PHASE_6G5_DESIGN.md`](PHASE_6G5_DESIGN.md). Artifacts: `logs/load/capacity_6g5/20260901_161031/`. No pending-cap raise, no replication redesign, no Phase 7.
+- Notes: Root `PHASE` = `6G.5`. Per-observer dirty + spatial influence (`AOI_INFLUENCE_HALF_EXTENTS`); global `interest_generation` removed. Locality tests prove unrelated observers are not reclassified. vs 6G.4: hotspot@256 AOI/tick improved materially; distributed FOOTNOTE still dense under leave influence. Report: [`docs/PHASE_6G5_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_6G5_REPORT.md). Design: [`docs/PHASE_6G5_DESIGN.md`](PHASE_6G5_DESIGN.md). Artifacts: `logs/load/capacity_6g5/20260901_161031/`. No pending-cap raise, no replication redesign, no Phase 7.
 
 ## Gate 6G.6 — AOI locality + relevance replication characterization
 
 - Status: **recorded 2026-09-01 — characterization only — recommendation D — stop for owner review (do not close all of 6G)**
 - Command/test: `phase6g6` locality tests; capacity ladder with `aoi_locality.json`; replication/code audit
 - Date: 2026-09-01
-- Notes: Root `PHASE` = `6G.6`. Tiny same-cell move: influence dirties observers while exact leave-XOR set is empty. Replication: DomainRevs change-driven payloads exist, but no entity→interested fan-out or relationship domain policy. Report: [`docs/PHASE_6G6_REPORT.md`](PHASE_6G6_REPORT.md). Artifacts: `logs/load/capacity_6g6/`. No Phase 7, no cap raise, no large redesign.
+- Notes: Root `PHASE` = `6G.6`. Tiny same-cell move: influence dirties observers while exact leave-XOR set is empty. Replication: DomainRevs change-driven payloads exist, but no entity→interested fan-out or relationship domain policy. Report: [`docs/PHASE_6G6_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_6G6_REPORT.md). Artifacts: `logs/load/capacity_6g6/`. No Phase 7, no cap raise, no large redesign.
 
 ## Gate 6G.7A — Exact incremental AOI invalidation
 
 - Status: **recorded 2026-09-01 — implemented + validated — accepted; closed for 6G.7A scope (do not close all of 6G)**
 - Command/test: `phase6g7a` proofs; Release motion ladder @64/128/256; replication tests
 - Date: 2026-09-01
-- Notes: Root `PHASE` was `6G.7A`. Enter/leave XOR after influence prefilter; tiny-move ⇒ mover-only dirty. Ladder dirtied/move ≈1.5–1.8 vs ~35–45 influence-set (6G.6). Report: [`docs/PHASE_6G7A_REPORT.md`](PHASE_6G7A_REPORT.md). Design: [`docs/PHASE_6G7A_DESIGN.md`](PHASE_6G7A_DESIGN.md). Artifacts: `logs/load/capacity_6g7a/`. Next: 6G.7B replication relevance (authorized). No Phase 7, no cap raise.
+- Notes: Root `PHASE` was `6G.7A`. Enter/leave XOR after influence prefilter; tiny-move ⇒ mover-only dirty. Ladder dirtied/move ≈1.5–1.8 vs ~35–45 influence-set (6G.6). Report: [`docs/PHASE_6G7A_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_6G7A_REPORT.md). Design: [`docs/PHASE_6G7A_DESIGN.md`](PHASE_6G7A_DESIGN.md). Artifacts: `logs/load/capacity_6g7a/`. Next: 6G.7B replication relevance (authorized). No Phase 7, no cap raise.
 
 ## Gate 6G.7B — Dirty-driven replication fan-out foundation
 
 - Status: **recorded 2026-09-01 — accepted/closed for fan-out scope (do not close all of 6G)**
 - Command/test: replication fan-out unit tests; Release capacity ladder idle/distributed/hotspot @64/128/256; `replication_fanout.json`
 - Date: 2026-09-01
-- Notes: Root `PHASE` was `6G.7B`. Idle Known scan=0; motion scanned/update ≈1.3. Report: [`docs/PHASE_6G7B_REPORT.md`](PHASE_6G7B_REPORT.md).
+- Notes: Root `PHASE` was `6G.7B`. Idle Known scan=0; motion scanned/update ≈1.3. Report: [`docs/PHASE_6G7B_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_6G7B_REPORT.md).
 
 ## Gate 6G.7C — Relationship / density / budget policy foundation
 
 - Status: **recorded 2026-09-01 — accepted; closes 6G architecture (GREEN)**
 - Command/test: replication + policy unit tests; Release hotspot baseline vs selective @64/128/256; `replication_fanout.json` schema 2
 - Date: 2026-09-01
-- Notes: Root `PHASE` = `6G`. Same protocol; selective ≈3× fewer Updates / ≈½ bytes on hotspot (primarily stranger transform cadence coalesce). Owner checklist (correctness / savings attribution / pressure) in report. **6G = GREEN — architecture closed, production policy tuning deferred.** Report: [`docs/PHASE_6G7C_REPORT.md`](PHASE_6G7C_REPORT.md). Design: [`docs/PHASE_6G7C_DESIGN.md`](PHASE_6G7C_DESIGN.md). Artifacts: `logs/load/capacity_6g7c/`. Phase 7 not started. No cap raise.
+- Notes: Root `PHASE` = `6G`. Same protocol; selective ≈3× fewer Updates / ≈½ bytes on hotspot (primarily stranger transform cadence coalesce). Owner checklist (correctness / savings attribution / pressure) in report. **6G = GREEN — architecture closed, production policy tuning deferred.** Report: [`docs/PHASE_6G7C_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_6G7C_REPORT.md). Design: [`docs/PHASE_6G7C_DESIGN.md`](PHASE_6G7C_DESIGN.md). Artifacts: `logs/load/capacity_6g7c/`. Phase 7 not started. No cap raise.
 
 ## Gate 7.1 — Capacity instrumentation and work ownership
 
 - Status: **closed 2026-09-01 — complete.** 7.1F harness issuance deferred to **7.3**.
 - Command/test: `./scripts/check.ps1` **PASS** 2026-09-01 (`PURGATORY quality gate OK`); Release `scripts/capacity_71_validate.ps1` + longer 384 admission-wall diagnostic via `scripts/capacity_ladder.ps1`; 7.1F `scripts/capacity_71f_ramp.ps1`
 - Date: 2026-09-01
-- Notes: Root `PHASE` advanced to `7.2` after close. File-schema tick owners + remainder + `unknown_unattributed` default; live UDP `PURGSTAT` not bumped. `dominant_owner` is mean share over 120 samples. CPU raw vs normalized-per-logical. `write_drain` is write/backpressure latency, not QUIC CPU. 384-count run is an **admission-wall diagnostic** (admission stays 256) and **did not fill the wall**; class stayed `unknown_unattributed` (honest). **7.1F:** `connection_ramp.json` on hotspot@384/60s: 384 requested, harness issued **114** attempts (`controller_ticks=114`); attainment 29.7%; statement *“384 were requested, but the harness only created 114 connection attempts within the run window.”* Harness COMPLETE/exit 0 is not attainment. 128/256 30 s cells reached ~62 sessions, not N. Report: [`docs/PHASE_71_REPORT.md`](PHASE_71_REPORT.md). Artifacts: `logs/load/capacity_71/`. No cap raise. Do not fix harness issuance in 7.2.
+- Notes: Root `PHASE` advanced to `7.2` after close. File-schema tick owners + remainder + `unknown_unattributed` default; live UDP `PURGSTAT` not bumped. `dominant_owner` is mean share over 120 samples. CPU raw vs normalized-per-logical. `write_drain` is write/backpressure latency, not QUIC CPU. 384-count run is an **admission-wall diagnostic** (admission stays 256) and **did not fill the wall**; class stayed `unknown_unattributed` (honest). **7.1F:** `connection_ramp.json` on hotspot@384/60s: 384 requested, harness issued **114** attempts (`controller_ticks=114`); attainment 29.7%; statement *“384 were requested, but the harness only created 114 connection attempts within the run window.”* Harness COMPLETE/exit 0 is not attainment. 128/256 30 s cells reached ~62 sessions, not N. Report: [`docs/PHASE_71_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_71_REPORT.md). Artifacts: `logs/load/capacity_71/`. No cap raise. Do not fix harness issuance in 7.2.
 
 ## Gate 7.2 — Representative gameplay workload
 
 - Status: **closed 2026-09-01 — complete.** Do not begin 7.3 until instructed.
 - Command/test: `cargo fmt --check` + `cargo check` + `cargo clippy --workspace --all-targets --all-features -- -D warnings` + `cargo test --workspace` **PASS**; Release `scripts/capacity_72_validate.ps1` (light@4 / mixed@8 / dense@8)
 - Date: 2026-09-01
-- Notes: Root `PHASE` remains `7.2`. Protocol **v11** (`ReplicatedKind::Npc`). NPC runtime + Strike/Health/Pulse/lifecycle; `npc_activity` tick leaf; `gameplay_workload.json` file artifact; live UDP `PURGSTAT` schema 3 unchanged. Representative presets canonical for 7.3. Measure only — no ladder optimization, no 7.1F harness fix. Short smokes: mixed/dense dominant_owner `npc_activity`; deaths/respawns 0 (unit-tested). Report: [`docs/PHASE_72_REPORT.md`](PHASE_72_REPORT.md). Artifacts: `logs/load/capacity_72/`.
+- Notes: Root `PHASE` remains `7.2`. Protocol **v11** (`ReplicatedKind::Npc`). NPC runtime + Strike/Health/Pulse/lifecycle; `npc_activity` tick leaf; `gameplay_workload.json` file artifact; live UDP `PURGSTAT` schema 3 unchanged. Representative presets canonical for 7.3. Measure only — no ladder optimization, no 7.1F harness fix. Short smokes: mixed/dense dominant_owner `npc_activity`; deaths/respawns 0 (unit-tested). Report: [`docs/PHASE_72_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_72_REPORT.md). Artifacts: `logs/load/capacity_72/`.
 
 ## Gate 7.3 — Capacity ladder & bottleneck isolation
 
 - Status: **closed 2026-09-01 — complete.**
 - Command/test: Release `scripts/capacity_73a_issuance_proof.ps1` (7.3A); `scripts/capacity_73_ladder.ps1` (lifecycle + player/NPC/activity/dense + soak). Merged summary `logs/load/capacity_73/summary_20260901_213932/phase73_summary_merged.json`.
-- Notes: Root `PHASE` = `7.3`. Funnel schema 2; issuance 100% through mixed@128 / dense@64. Envelope ends **before server saturation** (tick util ≤~5.4%, overruns 0). Harness `snapshot_starvation` / portal FAILED recorded separately — not server capacity. Lifecycle proof deaths/respawns > 0. Report: [`docs/PHASE_73_REPORT.md`](PHASE_73_REPORT.md).
+- Notes: Root `PHASE` = `7.3`. Funnel schema 2; issuance 100% through mixed@128 / dense@64. Envelope ends **before server saturation** (tick util ≤~5.4%, overruns 0). Harness `snapshot_starvation` / portal FAILED recorded separately — not server capacity. Lifecycle proof deaths/respawns > 0. Report: [`docs/PHASE_73_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_73_REPORT.md).
 
 ## Gate 7.4 — Network throughput & backpressure
 
 - Status: **closed 2026-09-01 — complete.**
 - Command/test: Release `scripts/capacity_74_ladder.ps1` (baseline/budget/cadence/slow/dense/candidate/soak). Summary under `logs/load/capacity_74/summary_*/phase74_summary.json`.
-- Notes: Root `PHASE` advanced through 7.4. `network_pressure.json` schema 2 outbound path. Soft budget binds near 1024 on mixed@64; writer queue never filled (depth max 1). Localhost slow-drain did not produce transport saturation. Candidate policy documented (provisional). Report: [`docs/PHASE_74_REPORT.md`](PHASE_74_REPORT.md).
+- Notes: Root `PHASE` advanced through 7.4. `network_pressure.json` schema 2 outbound path. Soft budget binds near 1024 on mixed@64; writer queue never filled (depth max 1). Localhost slow-drain did not produce transport saturation. Candidate policy documented (provisional). Report: [`docs/PHASE_74_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_74_REPORT.md).
 
 ## Gate 7.5 — CPU / owner scaling & measured optimization
 
 - Status: **closed 2026-09-01 — complete.**
 - Command/test: Release `scripts/capacity_75_ladder.ps1` (audit/player/npc/activity/dense/overlap/canonical). `./scripts/check.ps1` **PASS**. Summaries under `logs/load/capacity_75/summary_*/phase75_summary.json`.
-- Notes: Root `PHASE` advanced through 7.5. Instant accounting close (enqueue commit + outer glue + begin_tick). Unattributed ~23–25% residual (timer noise). Dominant growth owner `replication_policy`. Peak util ≲11% through mixed@128 / dense@64. **No CPU owner optimization accepted** (headroom). Parallelism verdict: **No**. Report: [`docs/PHASE_75_REPORT.md`](PHASE_75_REPORT.md).
+- Notes: Root `PHASE` advanced through 7.5. Instant accounting close (enqueue commit + outer glue + begin_tick). Unattributed ~23–25% residual (timer noise). Dominant growth owner `replication_policy`. Peak util ≲11% through mixed@128 / dense@64. **No CPU owner optimization accepted** (headroom). Parallelism verdict: **No**. Report: [`docs/PHASE_75_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_75_REPORT.md).
 
 ## Gate 7.6 — Single-server capacity model
 
 - Status: **closed 2026-09-02 — complete.**
 - Command/test: `scripts/capacity_76_model.ps1` (fit/validate/project); Release `scripts/capacity_76_falsify.ps1` (4 challenge cells). Artifacts under `logs/load/capacity_76/`.
-- Notes: Root `PHASE` advanced through 7.6. Policy ~ scanned_per_tick; npc ~ updates_per_tick; whole-tick holdout MAPE ~22%. Sensitivity: players > overlap > NPC. No production player cap. No redesign. Report: [`docs/PHASE_76_REPORT.md`](PHASE_76_REPORT.md).
+- Notes: Root `PHASE` advanced through 7.6. Policy ~ scanned_per_tick; npc ~ updates_per_tick; whole-tick holdout MAPE ~22%. Sensitivity: players > overlap > NPC. No production player cap. No redesign. Report: [`docs/PHASE_76_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_76_REPORT.md).
 
 ## Gate 7.7 — Scaling architecture decision & readiness
 
 - Status: **closed 2026-09-02 — complete.**
 - Command/test: Docs/ADR only — `./scripts/check.ps1`. No capacity ladder required (decision phase; no scaling implementation).
-- Notes: Root `PHASE` advanced through 7.7. **Remain single-process** (ADR-0056). Triggers, evolutionary path, ownership, replication-parallelism feasibility, channels/instances readiness, decision matrix, readiness backlog in report. No multithreading/sharding/handoff. Report: [`docs/PHASE_77_REPORT.md`](PHASE_77_REPORT.md).
+- Notes: Root `PHASE` advanced through 7.7. **Remain single-process** (ADR-0056). Triggers, evolutionary path, ownership, replication-parallelism feasibility, channels/instances readiness, decision matrix, readiness backlog in report. No multithreading/sharding/handoff. Report: [`docs/PHASE_77_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_77_REPORT.md).
 
 ## Gate 7.8 — Production performance gate
 
@@ -456,111 +456,111 @@ Owner Phase 0 clarifications:
 
 - Status: **closed 2026-09-02 — complete (GREEN).**
 - Command/test: `./scripts/check.ps1` **PASS**. `cargo test -p purgatory-simulation --lib equipment` (9); `cargo test -p purgatory-simulation --lib phase8a_tests` (12).
-- Notes: Root `PHASE` = `8A`. Optional `EquipmentState` on World entities. Six fixed slots of `Option<ContentId>`. Slot dirty `u8`. Full/delta encode is a measurement codec, not a wire message. Report: [`docs/PHASE_8A_REPORT.md`](PHASE_8A_REPORT.md).
+- Notes: Root `PHASE` = `8A`. Optional `EquipmentState` on World entities. Six fixed slots of `Option<ContentId>`. Slot dirty `u8`. Full/delta encode is a measurement codec, not a wire message. Report: [`docs/PHASE_8A_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_8A_REPORT.md).
 
 ## Gate 8B — Equipment content schema + validation
 
 - Status: **closed 2026-09-02 — complete (GREEN).**
 - Command/test: `./scripts/check.ps1` **PASS**. `cargo test -p purgatory-content --lib` (50). Validator: `equipment=8 defs=15`.
-- Notes: Root `PHASE` = `8B`. Gameplay + presentation JSON under `content/shared/equipment/` and `content/shared/equipment_presentation/`. Schema/semantic validation in `purgatory-content`. Protocol **v11** unchanged. Report: [`docs/PHASE_8B_REPORT.md`](PHASE_8B_REPORT.md).
+- Notes: Root `PHASE` = `8B`. Gameplay + presentation JSON under `content/shared/equipment/` and `content/shared/equipment_presentation/`. Schema/semantic validation in `purgatory-content`. Protocol **v11** unchanged. Report: [`docs/PHASE_8B_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_8B_REPORT.md).
 
 ## Gate 8C — Authoritative equip / unequip flow
 
 - Status: **closed 2026-09-02 — complete (GREEN).**
 - Command/test: `./scripts/check.ps1` **PASS**. Focused: `two_clients_converge_on_authoritative_equipment`; `reconnect_reconstructs_remote_equipment_from_baseline` (12 server 8C tests). Validator: `equipment=8 defs=15`.
 - Date: 2026-09-02
-- Notes: Root `PHASE` = `8C`. Protocol **v12**. Gameplay-only authorize. Slot-delta replication + observer `CommittedRevs.equipment`. Report: [`docs/PHASE_8C_REPORT.md`](PHASE_8C_REPORT.md).
+- Notes: Root `PHASE` = `8C`. Protocol **v12**. Gameplay-only authorize. Slot-delta replication + observer `CommittedRevs.equipment`. Report: [`docs/PHASE_8C_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_8C_REPORT.md).
 
 ## Gate 8D — Character presentation bridge
 
 - Status: **closed 2026-09-02 — complete (GREEN).**
 - Command/test: `./scripts/check.ps1` **PASS**. Focused: `character_presentation` (15) + skeleton `humanoid_v0_labels` / `skeleton_manifest`. Validator: `equipment=8 defs=15`.
 - Date: 2026-09-02
-- Notes: Root `PHASE` = `8D`. Protocol **v12** unchanged. Client `CharacterPresentationState` + shared SkeletonInput path. Report: [`docs/PHASE_8D_REPORT.md`](PHASE_8D_REPORT.md).
+- Notes: Root `PHASE` = `8D`. Protocol **v12** unchanged. Client `CharacterPresentationState` + shared SkeletonInput path. Report: [`docs/PHASE_8D_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_8D_REPORT.md).
 
 ## Gate 8E — Equipment attachment composition + debug placeholders
 
 - Status: **closed 2026-09-02 — complete (GREEN).**
 - Command/test: `./scripts/check.ps1` **PASS**. Focused: `character_presentation` 8E tests (resolve/compose/hide/cache) + skeleton `presentation_anchors` / placeholder hide. Validator: `equipment=8 defs=15`.
 - Date: 2026-09-02
-- Notes: Root `PHASE` = `8E`. Protocol **v12** unchanged. Bound attachments + CharacterPresentationSet debug draw. Report: [`docs/PHASE_8E_REPORT.md`](PHASE_8E_REPORT.md).
+- Notes: Root `PHASE` = `8E`. Protocol **v12** unchanged. Bound attachments + CharacterPresentationSet debug draw. Report: [`docs/PHASE_8E_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_8E_REPORT.md).
 
 ## Gate 8F-A — Character presentation draw-order contract
 
 - Status: **closed 2026-09-03 — complete (GREEN).**
 - Command/test: `./scripts/check.ps1`. Focused: `character_presentation` 8F-A draw-order tests.
 - Date: 2026-09-03
-- Notes: Root `PHASE` = `8F.A`. Protocol **v13** unchanged. Semantic layers; attachments follow bone layer. Report: [`docs/PHASE_8F_A_REPORT.md`](PHASE_8F_A_REPORT.md).
+- Notes: Root `PHASE` = `8F.A`. Protocol **v13** unchanged. Semantic layers; attachments follow bone layer. Report: [`docs/PHASE_8F_A_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_8F_A_REPORT.md).
 
 ## Gate 8F-B — Front/Back visibility
 
 - Status: **closed 2026-09-03 — complete (GREEN).**
 - Command/test: workspace fmt/check/clippy/test **PASS** excluding in-progress `purgatory-animation-lab` (official `./scripts/check.ps1` blocked on that crate's missing `tests.rs` at gate time). Focused: `character_presentation` 8F-B visibility tests.
 - Date: 2026-09-03
-- Notes: Root `PHASE` = `8F.B`. Protocol **v13** unchanged. Same `PresentationLayer` table; attachments inherit bone-layer visibility. Report: [`docs/PHASE_8F_B_REPORT.md`](PHASE_8F_B_REPORT.md).
+- Notes: Root `PHASE` = `8F.B`. Protocol **v13** unchanged. Same `PresentationLayer` table; attachments inherit bone-layer visibility. Report: [`docs/PHASE_8F_B_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_8F_B_REPORT.md).
 
 ## Gate 8F-C — Activity → PresentationView
 
 - Status: **closed 2026-09-03 — complete (GREEN).**
 - Command/test: `./scripts/check.ps1`. Focused: `character_presentation` 8F-C activity→view tests.
 - Date: 2026-09-03
-- Notes: Root `PHASE` = `8F.C`. Protocol **v13** unchanged. `ClimbBack` → `PresentationView::Back`. Force Back remains draw-only. Report: [`docs/PHASE_8F_C_REPORT.md`](PHASE_8F_C_REPORT.md).
+- Notes: Root `PHASE` = `8F.C`. Protocol **v13** unchanged. `ClimbBack` → `PresentationView::Back`. Force Back remains draw-only. Report: [`docs/PHASE_8F_C_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_8F_C_REPORT.md).
 
 ## Gate 8F-D — ClimbBack animation clip wiring
 
 - Status: **closed 2026-09-04 — complete (GREEN).**
 - Command/test: `./scripts/check.ps1`. Focused: `climb_back_clip` + `character_presentation` 8F-D clip-selection tests.
 - Date: 2026-09-04
-- Notes: Root `PHASE` = `8F.D`. Protocol **v13** unchanged. `ClimbBack` → `climb_back.anim` (not Idle). Missing file fails compile; invalid parse is bind/no-animation. Report: [`docs/PHASE_8F_D_REPORT.md`](PHASE_8F_D_REPORT.md).
+- Notes: Root `PHASE` = `8F.D`. Protocol **v13** unchanged. `ClimbBack` → `climb_back.anim` (not Idle). Missing file fails compile; invalid parse is bind/no-animation. Report: [`docs/PHASE_8F_D_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_8F_D_REPORT.md).
 
 ## Gate 8F-E — Equipment Side/Back visual selection
 
 - Status: **closed 2026-09-04 — complete (GREEN).**
 - Command/test: `./scripts/check.ps1`. Focused: `character_presentation` 8F-E visual-key tests + content `ViewVisuals::key_for`.
 - Date: 2026-09-04
-- Notes: Root `PHASE` = `8F.E`. Protocol **v13** unchanged. `PresentationView` selects Side/Back visual keys. Missing Back is omitted, not Side. Report: [`docs/PHASE_8F_E_REPORT.md`](PHASE_8F_E_REPORT.md).
+- Notes: Root `PHASE` = `8F.E`. Protocol **v13** unchanged. `PresentationView` selects Side/Back visual keys. Missing Back is omitted, not Side. Report: [`docs/PHASE_8F_E_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_8F_E_REPORT.md).
 
 ## Gate 8F-F — 8F closeout / audit
 
 - Status: **closed 2026-09-04 — complete (GREEN).** **8F CLOSE.** Do not start Phase 9.
 - Command/test: `./scripts/check.ps1`. Focused: `character_presentation` 8F-F closeout lock tests.
 - Date: 2026-09-04
-- Notes: Root `PHASE` = `8F`. Protocol **v14** unchanged by 8F. Canonical path audited; identity `playback_activity()` remap removed. Report: [`docs/PHASE_8F_F_REPORT.md`](PHASE_8F_F_REPORT.md).
+- Notes: Root `PHASE` = `8F`. Protocol **v14** unchanged by 8F. Canonical path audited; identity `playback_activity()` remap removed. Report: [`docs/PHASE_8F_F_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_8F_F_REPORT.md).
 
 ## Gate 8.closeout — Phase 8 closeout
 
 - Status: **closed 2026-09-04 — complete (GREEN).** **Phase 8 CLOSE.** Do not start Phase 9.
 - Command/test: `./scripts/check.ps1` **PASS**. Focused: ClimbBack duration from authored clip; `cargo test -p purgatory-client` DEV **587** / shipping **523**; clippy `-D warnings` DEV and `--no-default-features`.
 - Date: 2026-09-04
-- Notes: Root `PHASE` = `8.closeout`. Protocol **v14** unchanged. ClimbBack duration derived from `climb_back.anim` (removed duplicated `CLIMB_BACK_CLIP_DURATION`). Report: [`docs/PHASE_8_CLOSEOUT_REPORT.md`](PHASE_8_CLOSEOUT_REPORT.md).
+- Notes: Root `PHASE` = `8.closeout`. Protocol **v14** unchanged. ClimbBack duration derived from `climb_back.anim` (removed duplicated `CLIMB_BACK_CLIP_DURATION`). Report: [`docs/PHASE_8_CLOSEOUT_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_8_CLOSEOUT_REPORT.md).
 
 ## Gate 9A — Ability foundation contracts
 
 - Status: **closed 2026-09-05 — complete (GREEN).**
 - Command/test: focused `cargo test -p purgatory-simulation --lib phase9a`; `cargo test -p purgatory-simulation --lib ability::`; `cargo clippy -p purgatory-simulation --all-targets -- -D warnings`.
 - Date: 2026-09-05
-- Notes: Root `PHASE` was `9A`. Protocol **v14** unchanged. Action Runtime owns ability lifecycle. `AbilityDefinition` + `AbilityEffect::Damage`. Report: [`docs/PHASE_9A_REPORT.md`](PHASE_9A_REPORT.md).
+- Notes: Root `PHASE` was `9A`. Protocol **v14** unchanged. Action Runtime owns ability lifecycle. `AbilityDefinition` + `AbilityEffect::Damage`. Report: [`docs/PHASE_9A_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_9A_REPORT.md).
 
 ## Gate 9B — Basic Attack executable path
 
 - Status: **closed 2026-09-05 — complete (GREEN).**
 - Command/test: focused `cargo test -p purgatory-simulation --lib phase9a`; `cargo test -p purgatory-simulation --lib phase9b`; `cargo test -p purgatory-simulation --lib ability::`; `cargo test -p purgatory-content --lib pack_loads_basic_strike`; `cargo clippy -p purgatory-simulation -p purgatory-content --all-targets -- -D warnings`.
 - Date: 2026-09-05
-- Notes: Root `PHASE` was `9B`. Protocol **v14** unchanged. `skill.basic.strike` JSON + Independent activation + forward query at Active. No client/network. Report: [`docs/PHASE_9B_REPORT.md`](PHASE_9B_REPORT.md).
+- Notes: Root `PHASE` was `9B`. Protocol **v14** unchanged. `skill.basic.strike` JSON + Independent activation + forward query at Active. No client/network. Report: [`docs/PHASE_9B_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_9B_REPORT.md).
 
 ## Gate 9C — Ability command path
 
 - Status: **closed 2026-09-05 — complete (GREEN).** Do not start 9D until instructed.
-- Command/test: focused protocol/simulation/server/client tests plus `cargo clippy -p purgatory-protocol -p purgatory-simulation -p purgatory-server -p purgatory-client --all-targets -- -D warnings`. See [`docs/PHASE_9C_REPORT.md`](PHASE_9C_REPORT.md).
+- Command/test: focused protocol/simulation/server/client tests plus `cargo clippy -p purgatory-protocol -p purgatory-simulation -p purgatory-server -p purgatory-client --all-targets -- -D warnings`. See [`docs/PHASE_9C_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_9C_REPORT.md).
 - Date: 2026-09-05
-- Notes: Root `PHASE` was `9C`. Protocol **v15**. Client intent → grant/activation validation → `request_ability`. Live player Health + Basic Strike grant. 7.2 Strike still skips players. Report: [`docs/PHASE_9C_REPORT.md`](PHASE_9C_REPORT.md).
+- Notes: Root `PHASE` was `9C`. Protocol **v15**. Client intent → grant/activation validation → `request_ability`. Live player Health + Basic Strike grant. 7.2 Strike still skips players. Report: [`docs/PHASE_9C_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_9C_REPORT.md).
 
 ## Gate 9D — Ability → Character Presentation
 
 - Status: **closed 2026-09-05 — complete (GREEN).** Do not start 9E until instructed.
 - Command/test: focused `cargo test -p purgatory-simulation --lib phase9`; server `ability` tests; client Dead/oneshot tests; `cargo clippy -p purgatory-simulation -p purgatory-server -p purgatory-client --all-targets -- -D warnings`.
 - Date: 2026-09-05
-- Notes: Root `PHASE` = `9D`. Protocol **v15** unchanged. Attack on ability execute; Hurt on damage; Dead from Health. Report: [`docs/PHASE_9D_REPORT.md`](PHASE_9D_REPORT.md).
+- Notes: Root `PHASE` = `9D`. Protocol **v15** unchanged. Attack on ability execute; Hurt on damage; Dead from Health. Report: [`docs/PHASE_9D_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_9D_REPORT.md).
 
 ## Gate A7.0 — Animation Lab Core (presentation authoring; not a gameplay phase)
 
@@ -662,7 +662,7 @@ Owner Phase 0 clarifications:
 - Status: **closed 2026-09-07 — complete (GREEN).** **Phase 11 CLOSE.** Do not start Phase 12 from this closeout.
 - Command/test: No automated workspace validation rerun; this was a documentation/marker closeout and no runtime code changed. Phase 11A–11E were already GREEN.
 - Date: 2026-09-07
-- Notes: Manual normal client/server proof passed: visible real world Item drop; `E` pickup; owned Inventory Item; DEV selection by real `ItemInstanceId`; equip and sword presentation; equipment-granted attack ability; unequip returning the same Item to Inventory; and removal of the equipment-derived ability. Production Inventory UI, Phase 12 persistence, advanced stacking, trading, currency, and economy remain deferred. Temporary/dev presentation or diagnostics rough edges do not reopen Phase 11. Report: [`docs/PHASE_11_CLOSEOUT_REPORT.md`](PHASE_11_CLOSEOUT_REPORT.md).
+- Notes: Manual normal client/server proof passed: visible real world Item drop; `E` pickup; owned Inventory Item; DEV selection by real `ItemInstanceId`; equip and sword presentation; equipment-granted attack ability; unequip returning the same Item to Inventory; and removal of the equipment-derived ability. Production Inventory UI, Phase 12 persistence, advanced stacking, trading, currency, and economy remain deferred. Temporary/dev presentation or diagnostics rough edges do not reopen Phase 11. Report: [`docs/PHASE_11_CLOSEOUT_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_11_CLOSEOUT_REPORT.md).
 
 ## Gate 12.entry — Character Continuity design entry
 
@@ -794,7 +794,7 @@ Legacy Gate 7 (client reconciliation / input replay) already shipped as Phase 5.
 
 **Phase 6 architecture is closed** (Gate 6G.7C GREEN). Residual 6B–6F two-client presentation manuals are evidence debt, not 6G reopeners. Official Mixed soak was recorded in Gate 6G.2. Production replication-policy **tuning** is deferred to Phase 7.4; the replication **architecture** is not reopened.
 
-Phase 7 (capacity, parallelism & production scaling) is **7.closeout complete — Phase 7 complete + closeout**. Sub-stage gates (7.1–7.8) are defined in [`docs/PHASE_7_PLAN.md`](PHASE_7_PLAN.md). Canonical regression command: `./scripts/phase_78_gate.ps1`. Closeout: Hub Phase 7 Stats + [`docs/PHASE_7_WEAK_CLIENT_AUTHORITY_AUDIT.md`](PHASE_7_WEAK_CLIENT_AUTHORITY_AUDIT.md). Post-7 **Phase 8** is Character Presentation + Equipment Runtime. **8A** is the equipment data model. **8B** is the equipment content schema. **8C** is authoritative equip/unequip (protocol v12). **8D** is the character presentation bridge. **8E** is attachment composition + debug placeholders. **8F-A** is the Character Presentation draw-order contract. **8F-B** is Front/Back visibility. **8F-C** is activity → PresentationView. **8F-D** is ClimbBack clip wiring. **8F-E** is equipment Side/Back visual keys. **8F-F** is the 8F closeout/audit. **8F is complete + closed.** **Phase 8 closeout complete** ([`docs/PHASE_8_CLOSEOUT_REPORT.md`](PHASE_8_CLOSEOUT_REPORT.md)). **Phase 9A complete** ([`docs/PHASE_9A_REPORT.md`](PHASE_9A_REPORT.md)). **Phase 9B complete** ([`docs/PHASE_9B_REPORT.md`](PHASE_9B_REPORT.md)). Do not begin **9C**. Standing jitter is **closed** (presentation-path fix; quiet-play Δx not observed; owner visual confirmation 2026-09-01). Floor-clip / landing is **closed** (falling extra holds tick Y; owner confirmation 2026-08-31 landing no longer sinks; Y lerp is the jump-smooth follow-up already in tree). Duration overlay (`timeout >= duration`) is **closed** in CLI tests. The previously observed ~128-client load stall is **not** an unresolved server bottleneck; later 6G.7B/C evidence showed cheap replication at 128 and healthy server-side 256 under the validated workload. Higher-load timeouts remain unattributed unless 7.1 classification has exclusive evidence (`simulation_tick` / `server_transport_backpressure` / `harness_client`); otherwise the class is `unknown_unattributed`. 7.1F harness issuance (114/384) is addressed in **7.3A**. A 30-minute soak is **not** required for every Phase 7 sub-stage. Do not invent capacity targets here.
+Phase 7 (capacity, parallelism & production scaling) is **7.closeout complete — Phase 7 complete + closeout**. Sub-stage gates (7.1–7.8) are defined in [`docs/PHASE_7_PLAN.md`](PHASE_7_PLAN.md). Canonical regression command: `./scripts/phase_78_gate.ps1`. Closeout: Hub Phase 7 Stats + [`docs/PHASE_7_WEAK_CLIENT_AUTHORITY_AUDIT.md`](PHASE_7_WEAK_CLIENT_AUTHORITY_AUDIT.md). Post-7 **Phase 8** is Character Presentation + Equipment Runtime. **8A** is the equipment data model. **8B** is the equipment content schema. **8C** is authoritative equip/unequip (protocol v12). **8D** is the character presentation bridge. **8E** is attachment composition + debug placeholders. **8F-A** is the Character Presentation draw-order contract. **8F-B** is Front/Back visibility. **8F-C** is activity → PresentationView. **8F-D** is ClimbBack clip wiring. **8F-E** is equipment Side/Back visual keys. **8F-F** is the 8F closeout/audit. **8F is complete + closed.** **Phase 8 closeout complete** ([`docs/PHASE_8_CLOSEOUT_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_8_CLOSEOUT_REPORT.md)). **Phase 9A complete** ([`docs/PHASE_9A_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_9A_REPORT.md)). **Phase 9B complete** ([`docs/PHASE_9B_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_9B_REPORT.md)). Do not begin **9C**. Standing jitter is **closed** (presentation-path fix; quiet-play Δx not observed; owner visual confirmation 2026-09-01). Floor-clip / landing is **closed** (falling extra holds tick Y; owner confirmation 2026-08-31 landing no longer sinks; Y lerp is the jump-smooth follow-up already in tree). Duration overlay (`timeout >= duration`) is **closed** in CLI tests. The previously observed ~128-client load stall is **not** an unresolved server bottleneck; later 6G.7B/C evidence showed cheap replication at 128 and healthy server-side 256 under the validated workload. Higher-load timeouts remain unattributed unless 7.1 classification has exclusive evidence (`simulation_tick` / `server_transport_backpressure` / `harness_client`); otherwise the class is `unknown_unattributed`. 7.1F harness issuance (114/384) is addressed in **7.3A**. A 30-minute soak is **not** required for every Phase 7 sub-stage. Do not invent capacity targets here.
 
 Phase 5 is GREEN; Phase 6.0 / 6A / 6B / 6C / 6D / 6E / 6F / 6G are GREEN (architecture closed).
 

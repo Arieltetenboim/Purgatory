@@ -79,7 +79,7 @@ Goal: establish the first complete item loop without redesigning the already-pro
 Phase 11 is closed. At closeout, the report recorded the successful normal
 client/server runtime proof and deferred production Inventory UI, persistence,
 advanced stacking, trading, currency, and economy work:
-[`PHASE_11_CLOSEOUT_REPORT.md`](PHASE_11_CLOSEOUT_REPORT.md).
+[`PHASE_11_CLOSEOUT_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_11_CLOSEOUT_REPORT.md).
 
 The later parallel **Production UI I1** foundation implements the first read-only
 Inventory window without reopening Phase 11 or starting Phase 12. Currency
@@ -195,7 +195,7 @@ Opened 2026-12-13. The owner revised the scope on 2026-12-17. Preserve the exist
 | 13E–13G | HUD, Attributes and Skills; HUD Art Kit V1 (13E.2) | branch implementation reported; native visual acceptance open |
 | Corrective pass | F1–F4, UI ownership and presentation fixes | automated branch pass recorded; integration acceptance open |
 | Existing gameplay stabilization | Reproduce and resolve or explicitly defer #146–#149 and other in-scope acceptance defects | #146–#149/#154 fixed on `phase13/continue-from-dev`; native confirm still open |
-| 13.2 World entry | Complete Waves 1–5 and verify the [world entry lifecycle](PHASE_13_2_WORLD_ENTRY.md) across processes. | L0–L3 implemented on the working branch, acceptance pending. Wave 3 Director recovery authorized. L4 remains design only. |
+| 13.2 World entry | Complete Waves 1–5 and verify the [world entry lifecycle](PHASE_13_2_WORLD_ENTRY.md) across processes. | L0–L3 implemented on the working branch, acceptance pending. Wave 3 Director recovery and corrections implemented through `d7ec4879`. Native checks remain open. L4 remains design only. |
 | 13.3 Presence | Verify visibility, motion and appearance across maps and channels. | planned |
 | 13.4 Windows | Share interaction rules across existing windows. | planned |
 | 13.5 Chat | Local and channel delivery with focused text input. | planned |

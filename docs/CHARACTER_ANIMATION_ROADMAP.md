@@ -2,7 +2,7 @@
 
 Status: **A0–A6 complete. A7.0 complete. A7.1 complete.** Do **not** start A7.2 until instructed. Root `PHASE` is independent of this track (do not change it here). **8E is complete; do not modify/reopen/extend it.** Not S3, not Slot construction. Do **not** mark global A7 complete.
 
-Architecture: [`CHARACTER_ANIMATION_ARCHITECTURE.md`](CHARACTER_ANIMATION_ARCHITECTURE.md). Skeleton: [`CHARACTER_SKELETON_ARCHITECTURE.md`](CHARACTER_SKELETON_ARCHITECTURE.md), [`HUMANOID_RIG_SPEC.md`](HUMANOID_RIG_SPEC.md). Phase 8 presentation: [`PHASE_8D_REPORT.md`](PHASE_8D_REPORT.md).
+Architecture: [`CHARACTER_ANIMATION_ARCHITECTURE.md`](CHARACTER_ANIMATION_ARCHITECTURE.md). Skeleton: [`CHARACTER_SKELETON_ARCHITECTURE.md`](CHARACTER_SKELETON_ARCHITECTURE.md), [`HUMANOID_RIG_SPEC.md`](HUMANOID_RIG_SPEC.md). Phase 8 presentation: [`PHASE_8D_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_8D_REPORT.md).
 
 Each slice is a stop boundary. Do not pre-build later slices.
 
