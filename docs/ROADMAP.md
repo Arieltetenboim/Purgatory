@@ -8,8 +8,8 @@ The root [`PHASE`](../PHASE) file is the exact gameplay-phase marker. Parallel t
 
 - **ERA II — Combat & First Playable Loop**
 - **Phase 12 — Character Continuity: formally closed for engineering development**
-- **Phase 13 — Player Experience & Character Systems Foundation: active on DEV; integrated foundation acceptance and character-system design/implementation open** ([entry](PHASE_13_ENTRY.md), [#145](https://github.com/Arieltetenboim/Purgatory/issues/145))
-- **Root `PHASE`: `13`** (13A–13G and F1–F4 integrated via #159; acceptance still open; character systems not yet implemented as this phase's extension)
+- **Phase 13 — Multiplayer & Client Foundations** is active. See [scope and acceptance](PHASE_13_ENTRY.md) and [#145](https://github.com/Arieltetenboim/Purgatory/issues/145).
+- **Root `PHASE` is `13`**. #159 integrated 13A–13G and F1–F4. Acceptance remains open.
 - **Version:** `13.1.1` (root [`VERSION`](../VERSION)). `13.0.0` remains the Phase 13 DEV baseline, not Phase 13 completion. PROD `master` remains `12.0.0` until a later owner cut. See [`PHASE_13_PLAYER_EXPERIENCE.md`](PHASE_13_PLAYER_EXPERIENCE.md) and [`VERSIONING.md`](VERSIONING.md).
 - **FORGE M:** M4 implementation merged; #75 remains open for manual two-Monster visual/runtime acceptance evidence before final M4/M5 closeout
 - **Character Lab:** current Hub-launched Template V1 / visual-pack authoring path is integrated
@@ -182,9 +182,9 @@ synchronized until the retained outcomes and current inventory and ability
 baselines are delivered. A further outcome while that slot is occupied stops
 the session instead of discarding a retained outcome.
 
-## 13 — Player Experience & Character Systems Foundation — active; acceptance pending
+## 13 — Multiplayer & Client Foundations
 
-Officially opened 2026-12-13 under owner instruction. Build a usable normal-player foundation on the accepted Phase 12 engineering foundation. The 2026-12-14 owner-approved scope extension adds authoritative attributes, modifiers, combat formulas, equipment effects and skills; detailed design is in [`PHASE_13_CHARACTER_SYSTEMS.md`](PHASE_13_CHARACTER_SYSTEMS.md). Scope, non-goals and acceptance: [`PHASE_13_ENTRY.md`](PHASE_13_ENTRY.md). Tracking: [#145](https://github.com/Arieltetenboim/Purgatory/issues/145).
+Opened 2026-12-13. The owner revised the scope on 2026-12-17. Preserve the existing foundation and complete the following work in order. Slice labels do not promote versions or authorize later implementation. See [entry and acceptance](PHASE_13_ENTRY.md).
 
 | Slice | Scope | Status |
 |---|---|---|
@@ -195,15 +195,17 @@ Officially opened 2026-12-13 under owner instruction. Build a usable normal-play
 | 13E–13G | HUD, Attributes and Skills; HUD Art Kit V1 (13E.2) | branch implementation reported; native visual acceptance open |
 | Corrective pass | F1–F4, UI ownership and presentation fixes | automated branch pass recorded; integration acceptance open |
 | Existing gameplay stabilization | Reproduce and resolve or explicitly defer #146–#149 and other in-scope acceptance defects | #146–#149/#154 fixed on `phase13/continue-from-dev`; native confirm still open |
-| Character systems (slice IDs pending design) | Attributes, derived values/modifiers, defense/attack formulas, equipment effects, skills/points and minimum authoritative UI/persistence integration | design in progress; implementation pending |
-| Exit | Native verification, character-system behavior proofs, relevant integration checks and owner approval | open |
-| 13.2 world entry (proposed) | Lobby separated from the gameplay channel (ADR-0089). L0–L2 and shared character presentation are the authorized pass. L3–L7 are not started. Human-facing `13.2.0` waits for owner acceptance of the full migration. Design: [`PHASE_13_2_WORLD_ENTRY.md`](PHASE_13_2_WORLD_ENTRY.md). | design accepted; `VERSION` stays `13.1.1` |
+| 13.2 World entry | Complete Waves 1–5 and verify the [world entry lifecycle](PHASE_13_2_WORLD_ENTRY.md) across processes. | L0–L3 implemented on the working branch, acceptance pending. Wave 3 Director recovery authorized. L4 remains design only. |
+| 13.3 Presence | Verify visibility, motion and appearance across maps and channels. | planned |
+| 13.4 Windows | Share interaction rules across existing windows. | planned |
+| 13.5 Chat | Local and channel delivery with focused text input. | planned |
+| 13.6 Integration | Native multi-client acceptance, failures, load and sustained operation. | open |
 
-The original 13A–13G and F1–F4 foundation was merged into `DEV` by [#159](https://github.com/Arieltetenboim/Purgatory/pull/159) at `0b9d08f`. [Branch evidence](PHASE_13_PLAYER_EXPERIENCE.md) is historical implementation evidence, not current acceptance. **Owner visual acceptance remains pending**. New slice IDs and implementation order must follow the approved character-system design; no automatic 13H or phase promotion. The historical master execution plan used Phase 13 for a scalability harness; that numbering is superseded.
+[#159](https://github.com/Arieltetenboim/Purgatory/pull/159) integrated the [original foundation](PHASE_13_PLAYER_EXPERIENCE.md) into DEV at `0b9d08f`. Owner visual acceptance remains open. The earlier scalability harness numbering is superseded.
 
-## 14 — Player UI / Interaction Foundation — candidate, not active
+## 14 — Character & Gameplay Foundations — planned
 
-Owner suggested moving the larger UI work here once Phase 13 establishes authoritative character values and skills. Preserve 13A–13G as the existing foundation, fix in-scope defects now, and include the minimal UI needed to prove each Phase 13 system. A possible Phase 14 would build on that foundation: consistent window/interaction contracts, functional HUD and character/skill/equipment interfaces, information presentation and input/focus behavior. This is a proposed sequence, not authorization, final scope, or visual-finishing milestone. Chat and other UI surfaces requiring unbuilt gameplay systems remain separately scoped. No Phase 14 implementation or version promotion is authorized.
+Preserve the [character design record](PHASE_13_CHARACTER_SYSTEMS.md) under its original filename. Plan attributes, derived values, equipment requirements, combat formulas, skills and Skill Lab here. Defer deeper progression, durability, economy and trade to 14 or later. No Phase 14 implementation is authorized.
 
 ---
 

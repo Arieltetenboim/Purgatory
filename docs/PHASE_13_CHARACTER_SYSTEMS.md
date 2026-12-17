@@ -1,6 +1,6 @@
-# Phase 13 — Character systems design record
+# Phase 14 — Character systems design record
 
-Status: scope approved 2026-12-14; design in progress. Not implementation evidence.
+Status: deferred to Phase 14 by owner decision on 2026-12-17. The original filename preserves links. Earlier design decisions remain available for review.
 Canonical phase scope: [entry](PHASE_13_ENTRY.md); [roadmap](ROADMAP.md); [#145](https://github.com/Arieltetenboim/Purgatory/issues/145).
 
 ## Decisions recovered from the owner discussion (2026-12-12 to 2026-12-14)
@@ -145,4 +145,4 @@ Continuous equipment requirements can disable items that themselves contribute a
 4. Connect actual authoritative values and eligible skill/point actions to the current UI; define durable state and prove reconnect/restart continuity where required. No fabricated live values.
 5. Keep 13A–13G/F1–F4 acceptance open until verified. Assign new slice IDs only after design/dependencies are approved. **No automatic 13H.**
 
-Candidate Phase 14 is a broader functional player UI/interaction foundation, not an active phase. Phase 13 still includes the UI needed to verify current systems; the larger follow-up must not discard or rebuild working UI without evidence.
+Phase 13 owns shared window interactions. Phase 14 connects authoritative character behavior to the existing windows after separate approval.
