@@ -1,10 +1,9 @@
 //! Channel-change soak (MMO overhaul Phase 3, ADR-0081).
 //!
-//! Each bot is its own task: log in on a channel with a development login,
-//! enter its character, then keep asking for a channel change. A granted
-//! change (`TransferTo`) is followed by a reconnect with the ticket to the
-//! named channel; the time from `ChangeChannel` to the target's `Welcome` is
-//! the transfer latency. While waiting, bots equip and unequip an item so
+//! Each bot is its own task: enter through the Lobby, then keep asking for a
+//! channel change. A granted change (`TransferTo`) is followed by a reconnect
+//! with the transfer ticket to the named channel; the time from `ChangeChannel`
+//! to the target's `Welcome` is the transfer latency. While waiting, bots equip and unequip an item so
 //! durable item commands overlap channel changes. A bot whose transfer fails
 //! (a killed channel, a refused ticket) logs in again with its development
 //! login on another channel and records how long that took.
@@ -381,26 +380,6 @@ async fn http_post(base: &str, path: &str, body: &str) -> Result<(String, String
     Ok((status, response))
 }
 
-async fn lobby_continue(config: &SoakConfig, token: &[u8]) -> Result<(), String> {
-    let Some(lobby) = &config.lobby_url else {
-        return Err("lobby_unconfigured".into());
-    };
-    if token
-        .iter()
-        .any(|byte| *byte == b'"' || *byte == b'\\' || *byte < 0x20)
-    {
-        return Err("lobby_token".into());
-    }
-    let text = std::str::from_utf8(token).map_err(|_| "lobby_token".to_string())?;
-    let body = format!(r#"{{"kind":"account","token":"{text}"}}"#);
-    let (status, _) = http_post(lobby, "/v1/sessions", &body).await?;
-    if status == "200" {
-        Ok(())
-    } else {
-        Err(format!("lobby_{status}"))
-    }
-}
-
 async fn refresh_password(
     config: &SoakConfig,
     login: &str,
@@ -431,34 +410,6 @@ async fn refresh_password(
     }
     *token = next.as_bytes().to_vec();
     Ok(())
-}
-
-/// The Lobby holds the password session for a channel hello. Logout revokes
-/// that session, so a refused continuation logs in once and tries the Lobby again.
-async fn prepare_password_entry(
-    config: &SoakConfig,
-    login: &str,
-    token: &mut Vec<u8>,
-    force_login: bool,
-) -> Result<(), String> {
-    if force_login {
-        refresh_password(config, login, token).await?;
-    }
-    match lobby_continue(config, token).await {
-        Ok(()) => Ok(()),
-        // 409 is the Lobby's already-seated answer: the channel hello is the
-        // authority check. 401 means this session was revoked, so log in once.
-        Err(err) if err == "lobby_409" => Ok(()),
-        Err(err) if err == "lobby_401" && !force_login => {
-            refresh_password(config, login, token).await?;
-            match lobby_continue(config, token).await {
-                Ok(()) => Ok(()),
-                Err(err) if err == "lobby_409" => Ok(()),
-                Err(err) => Err(err),
-            }
-        }
-        Err(err) => Err(err),
-    }
 }
 
 /// One basic-strike intent. A seeded cooldown must reject it; a character
@@ -514,11 +465,11 @@ async fn bot_loop(
     // Set when a transfer failed: recovery clock.
     let mut recovering: Option<Instant> = None;
     while tokio::time::Instant::now() < deadline {
-        if matches!(credential, Credential::Session(_))
+        if force_login
+            && matches!(credential, Credential::Session(_))
             && let Some(token) = session_bytes.as_mut()
         {
-            if let Err(err) = prepare_password_entry(config, &login, token, force_login).await {
-                force_login = err.starts_with("auth_") || err == "lobby_401";
+            if let Err(err) = refresh_password(config, &login, token).await {
                 record(stats, |s| {
                     s.login_failures += 1;
                     s.error(&err);
@@ -536,7 +487,7 @@ async fn bot_loop(
             &login,
             &credential,
             known_character,
-            channel,
+            (channel, config.lobby_url.as_deref()),
         )
         .await;
         let mut live = match entered {
@@ -554,7 +505,7 @@ async fn bot_loop(
                 if pending.take().is_some() || ticket {
                     recovering.get_or_insert_with(Instant::now);
                 }
-                if err.contains("unauthenticated") {
+                if err.contains("unauthenticated") || err == "lobby_401" {
                     force_login = true;
                 }
                 // Log in again with the development login on another channel.
@@ -625,6 +576,24 @@ async fn bot_loop(
     }
 }
 
+fn lobby_status(err: &str) -> String {
+    let Some(rest) = err.strip_prefix("lobby ") else {
+        return err.to_string();
+    };
+    let Some(code) = rest
+        .split_whitespace()
+        .nth(1)
+        .and_then(|word| word.strip_suffix(':'))
+    else {
+        return err.to_string();
+    };
+    if code.chars().all(|ch| ch.is_ascii_digit()) {
+        format!("lobby_{code}")
+    } else {
+        err.to_string()
+    }
+}
+
 async fn enter(
     endpoint: &Endpoint,
     address: SocketAddr,
@@ -632,8 +601,80 @@ async fn enter(
     login: &str,
     credential: &Credential,
     known_character: Option<CharacterId>,
-    channel: u32,
+    place: (u32, Option<&str>),
 ) -> Result<Live, String> {
+    let (channel, lobby_url) = place;
+    if let Credential::Ticket(ticket) = credential {
+        return enter_channel(
+            endpoint,
+            address,
+            server_name,
+            login,
+            HelloCredential::TransferTicket(ticket.clone()),
+            known_character,
+            (0, channel),
+        )
+        .await;
+    }
+    let Some(url) = lobby_url else {
+        return Err("lobby_unconfigured".into());
+    };
+    let (host, port) =
+        crate::lobby_entry::parse_loopback(url).ok_or_else(|| "lobby_unconfigured".to_string())?;
+    let admitted = match credential {
+        Credential::Dev => {
+            crate::lobby_entry::admit_development_at(&host, port, login, channel).await
+        }
+        Credential::Session(token) => {
+            let text = std::str::from_utf8(token).map_err(|_| "lobby_token".to_string())?;
+            crate::lobby_entry::admit_account(&host, port, text, login, channel).await
+        }
+        Credential::Ticket(_) => {
+            unreachable!("transfer tickets stay on the channel hello")
+        }
+    };
+    let grant = match admitted {
+        Ok(grant) => grant,
+        Err(err) => return Err(lobby_status(&err)),
+    };
+    let mut tries = 0u8;
+    let result = loop {
+        match enter_channel(
+            endpoint,
+            grant.address,
+            &grant.server_name,
+            login,
+            HelloCredential::AdmissionTicket(grant.ticket.clone()),
+            Some(CharacterId::from_raw(grant.character_id)),
+            (grant.channel, grant.channel),
+        )
+        .await
+        {
+            Ok(live) => break Ok(live),
+            Err(err)
+                if crate::lobby_entry::same_ticket_retry(tries, &err)
+                    == crate::lobby_entry::TicketRetry::Again =>
+            {
+                tries += 1;
+                continue;
+            }
+            Err(err) => break Err(err),
+        }
+    };
+    grant.close().await;
+    result
+}
+
+async fn enter_channel(
+    endpoint: &Endpoint,
+    address: SocketAddr,
+    server_name: &str,
+    login: &str,
+    credential: HelloCredential,
+    known_character: Option<CharacterId>,
+    channels: (u32, u32),
+) -> Result<Live, String> {
+    let (enter_on, live_channel) = channels;
     let connecting = endpoint
         .connect(address, server_name)
         .map_err(|e| format!("connect: {e}"))?;
@@ -645,11 +686,6 @@ async fn enter(
         .open_bi()
         .await
         .map_err(|_| "open_bi".to_string())?;
-    let credential = match credential {
-        Credential::Dev => HelloCredential::DevLogin(login.to_string()),
-        Credential::Session(token) => HelloCredential::SessionToken(token.clone()),
-        Credential::Ticket(ticket) => HelloCredential::TransferTicket(ticket.clone()),
-    };
     write_client_control(
         &mut send,
         &ClientControl::Hello(Hello {
@@ -664,22 +700,23 @@ async fn enter(
         ServerControl::Disconnect(reason) => return Err(format!("hello_{}", reason.code)),
         _ => return Err("hello_unexpected".into()),
     };
-    let character_id = match known_character
-        .filter(|id| ready.roster.iter().any(|c| c.character_id == *id))
-        .or_else(|| ready.roster.first().map(|c| c.character_id))
-    {
-        Some(id) => id,
-        None => {
-            let hash = login.bytes().fold(0xcbf29ce484222325_u64, |h, b| {
-                (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
-            });
-            let name = format!("S{:011}", hash % 100_000_000_000);
-            write_client_control(&mut send, &ClientControl::CreateCharacter { name }).await?;
-            match read_handshake(&mut recv).await? {
-                ServerControl::CreateCharacterResult(
-                    purgatory_protocol::CreateCharacterResult::Created { roster },
-                ) => roster.first().ok_or("empty_roster")?.character_id,
-                _ => return Err("create_failed".into()),
+    let character_id = if let Some(id) = known_character {
+        id
+    } else {
+        match ready.roster.first().map(|c| c.character_id) {
+            Some(id) => id,
+            None => {
+                let hash = login.bytes().fold(0xcbf29ce484222325_u64, |h, b| {
+                    (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+                });
+                let name = format!("S{:011}", hash % 100_000_000_000);
+                write_client_control(&mut send, &ClientControl::CreateCharacter { name }).await?;
+                match read_handshake(&mut recv).await? {
+                    ServerControl::CreateCharacterResult(
+                        purgatory_protocol::CreateCharacterResult::Created { roster },
+                    ) => roster.first().ok_or("empty_roster")?.character_id,
+                    _ => return Err("create_failed".into()),
+                }
             }
         }
     };
@@ -687,7 +724,7 @@ async fn enter(
         &mut send,
         &ClientControl::EnterCharacter {
             character_id,
-            channel: 0,
+            channel: enter_on,
         },
     )
     .await?;
@@ -726,7 +763,7 @@ async fn enter(
         connection,
         send,
         control,
-        channel,
+        channel: live_channel,
         character_id,
         item: ItemState::Unknown,
         seq: 0,

@@ -132,23 +132,35 @@ impl BotSession {
         })?;
         let grant = crate::lobby_entry::admit_development(dev_login, channel).await?;
         let character = purgatory_common::CharacterId::from_raw(grant.character_id);
-        let result = self
-            .connect_session(
-                endpoint,
-                dev_login,
-                ChannelHello {
-                    server: grant.address,
-                    server_name: grant.server_name.clone(),
-                    credential: HelloCredential::AdmissionTicket(grant.ticket.clone()),
-                    enter_character: Some(character),
-                    channel: grant.channel,
-                    frontend_only: false,
-                },
-            )
-            .await;
-        if result.is_ok() {
-            crate::lobby_entry::retire(&grant.session).await;
-        }
+        let mut tries = 0u8;
+        let result = loop {
+            match self
+                .connect_session(
+                    endpoint,
+                    dev_login,
+                    ChannelHello {
+                        server: grant.address,
+                        server_name: grant.server_name.clone(),
+                        credential: HelloCredential::AdmissionTicket(grant.ticket.clone()),
+                        enter_character: Some(character),
+                        channel: grant.channel,
+                        frontend_only: false,
+                    },
+                )
+                .await
+            {
+                Ok(()) => break Ok(()),
+                Err(err)
+                    if crate::lobby_entry::same_ticket_retry(tries, &err)
+                        == crate::lobby_entry::TicketRetry::Again =>
+                {
+                    tries += 1;
+                    continue;
+                }
+                Err(err) => break Err(err),
+            }
+        };
+        grant.close().await;
         result
     }
 

@@ -8,6 +8,7 @@ use tokio::net::TcpStream;
 
 const LOBBY_URL_ENV: &str = "PURGATORY_LOBBY_URL";
 
+#[derive(Clone, Debug)]
 pub struct LobbySession {
     host: String,
     port: u16,
@@ -15,6 +16,7 @@ pub struct LobbySession {
     generation: u64,
 }
 
+#[derive(Debug)]
 pub struct GrantedEntry {
     pub address: SocketAddr,
     pub server_name: String,
@@ -22,6 +24,91 @@ pub struct GrantedEntry {
     pub ticket: Vec<u8>,
     pub character_id: u64,
     pub session: LobbySession,
+    open: bool,
+}
+
+/// One lost Welcome may reuse the same ticket. A refusal must not.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TicketRetry {
+    Again,
+    Stop,
+}
+
+#[must_use]
+pub fn same_ticket_retry(tries: u8, error: &str) -> TicketRetry {
+    if tries >= 1 {
+        return TicketRetry::Stop;
+    }
+    const LOST: &[&str] = &[
+        "Welcome timeout",
+        "entry timeout",
+        "QUIC connect timeout",
+        "QUIC connect failed",
+        "connect error",
+        "handshake_timeout",
+        "quic_timeout",
+        "quic_failed",
+    ];
+    if LOST.iter().any(|part| error.contains(part)) {
+        TicketRetry::Again
+    } else {
+        TicketRetry::Stop
+    }
+}
+
+impl GrantedEntry {
+    /// Retire the Lobby session after Welcome or after the ticket is abandoned.
+    pub async fn close(mut self) {
+        if self.open {
+            retire(&self.session).await;
+            self.open = false;
+        }
+    }
+}
+
+impl Drop for GrantedEntry {
+    fn drop(&mut self) {
+        if !self.open {
+            return;
+        }
+        self.open = false;
+        let session = self.session.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                retire(&session).await;
+            });
+        }
+    }
+}
+
+/// Closes the browsing session if admission never produces a grant.
+struct OpenedSession {
+    session: LobbySession,
+    armed: bool,
+}
+
+impl OpenedSession {
+    async fn close(mut self) {
+        if self.armed {
+            retire(&self.session).await;
+            self.armed = false;
+        }
+    }
+}
+
+impl Drop for OpenedSession {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        let session = self.session.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                retire(&session).await;
+            });
+        }
+    }
 }
 
 /// Hub channel `n` listens on `5001 + 10 * (n - 1)`.
@@ -60,16 +147,61 @@ pub fn parse_loopback(url: &str) -> Option<(String, u16)> {
 /// Development login, one character, and one admission ticket for `channel`.
 pub async fn admit_development(login: &str, channel: u32) -> Result<GrantedEntry, String> {
     let (host, port) = lobby_from_env()?;
+    admit_development_at(&host, port, login, channel).await
+}
+
+pub async fn admit_development_at(
+    host: &str,
+    port: u16,
+    login: &str,
+    channel: u32,
+) -> Result<GrantedEntry, String> {
     if login.contains(['"', '\\']) {
         return Err("development login is not usable".into());
     }
     let body = format!(r#"{{"kind":"dev","login":"{login}"}}"#);
-    let (status, text) = http(&host, port, "POST", "/v1/sessions", Some(&body)).await?;
+    admit_opened(host, port, &body, login, channel).await
+}
+
+pub async fn admit_account(
+    host: &str,
+    port: u16,
+    token: &str,
+    login: &str,
+    channel: u32,
+) -> Result<GrantedEntry, String> {
+    if token.contains(['"', '\\']) || token.chars().any(char::is_control) {
+        return Err("lobby_token".into());
+    }
+    let body = format!(r#"{{"kind":"account","token":"{token}"}}"#);
+    admit_opened(host, port, &body, login, channel).await
+}
+
+async fn admit_opened(
+    host: &str,
+    port: u16,
+    body: &str,
+    login: &str,
+    channel: u32,
+) -> Result<GrantedEntry, String> {
+    let (status, text) = http(host, port, "POST", "/v1/sessions", Some(body)).await?;
     if status != 200 {
         return Err(format!("lobby session {status}: {}", error_code(&text)));
     }
-    let session = session_from_open(&host, port, &text)?;
-    finish_admission(&session, channel, login).await
+    let mut opened = OpenedSession {
+        session: session_from_open(host, port, &text)?,
+        armed: true,
+    };
+    match finish_admission(&opened.session, channel, login).await {
+        Ok(grant) => {
+            opened.armed = false;
+            Ok(grant)
+        }
+        Err(err) => {
+            opened.close().await;
+            Err(err)
+        }
+    }
 }
 
 async fn finish_admission(
@@ -220,12 +352,8 @@ fn parse_grant(
         channel,
         ticket: ticket.into_bytes(),
         character_id,
-        session: LobbySession {
-            host: session.host.clone(),
-            port: session.port,
-            id: session.id.clone(),
-            generation: session.generation,
-        },
+        session: session.clone(),
+        open: true,
     })
 }
 
@@ -317,6 +445,72 @@ mod tests {
         assert_eq!(
             error_code(r#"{"error":"not_development_login"}"#),
             "not_development_login"
+        );
+    }
+
+    #[test]
+    fn a_lost_welcome_retries_the_same_ticket_once() {
+        assert_eq!(same_ticket_retry(0, "Welcome timeout"), TicketRetry::Again);
+        assert_eq!(same_ticket_retry(0, "quic_timeout"), TicketRetry::Again);
+        assert_eq!(
+            same_ticket_retry(0, "QUIC connect failed"),
+            TicketRetry::Again
+        );
+        assert_eq!(same_ticket_retry(1, "Welcome timeout"), TicketRetry::Stop);
+        assert_eq!(
+            same_ticket_retry(0, "lobby admission 409: channel_full"),
+            TicketRetry::Stop
+        );
+        assert_eq!(
+            same_ticket_retry(0, "server rejected the hello"),
+            TicketRetry::Stop
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_admission_closes_the_lobby_session() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = seen.clone();
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok(Ok((mut sock, _))) =
+                    tokio::time::timeout(Duration::from_secs(2), listener.accept()).await
+                else {
+                    break;
+                };
+                let mut buf = vec![0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let text = String::from_utf8_lossy(&buf[..n]).to_string();
+                let line = text.lines().next().unwrap_or("").to_string();
+                record.lock().expect("seen").push(line);
+                let (status, body) = if text.starts_with("POST /v1/sessions ") {
+                    (200, r#"{"session_id":"s1","generation":1}"#)
+                } else if text.starts_with("DELETE ") {
+                    (200, "{}")
+                } else {
+                    (403, r#"{"error":"unregistered"}"#)
+                };
+                let response = format!(
+                    "HTTP/1.1 {status} OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(response.as_bytes()).await;
+            }
+        });
+        let err = admit_development_at("127.0.0.1", port, "l6c.bot", 1)
+            .await
+            .expect_err("intent must fail");
+        assert!(err.contains("unregistered"), "{err}");
+        server.abort();
+        let lines = seen.lock().expect("seen").clone();
+        assert!(
+            lines.iter().any(|line| line.starts_with("DELETE ")),
+            "{lines:?}"
         );
     }
 

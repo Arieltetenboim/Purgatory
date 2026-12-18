@@ -208,16 +208,16 @@ if (( BUILD )); then
   # Two commands: a `--bin` filter applies to every `-p` package, so one
   # command would build only the soak bot and leave stale server binaries.
   if [[ "$PROFILE" == release ]]; then
-    cargo build --release -p purgatory-server -p purgatory-world-director
+    cargo build --release -p purgatory-server -p purgatory-world-director -p purgatory-lobby
     cargo build --release -p purgatory-bot-client --bin purgatory-channel-soak
     if (( AUTH )); then
-      cargo build --release -p purgatory-auth -p purgatory-lobby
+      cargo build --release -p purgatory-auth
     fi
   else
-    cargo build -p purgatory-server -p purgatory-world-director
+    cargo build -p purgatory-server -p purgatory-world-director -p purgatory-lobby
     cargo build -p purgatory-bot-client --bin purgatory-channel-soak
     if (( AUTH )); then
-      cargo build -p purgatory-auth -p purgatory-lobby
+      cargo build -p purgatory-auth
     fi
   fi
 fi
@@ -235,6 +235,16 @@ export PURGATORY_DIRECTOR_SERVICE_TOKEN
 export PURGATORY_DIRECTOR_URL="http://127.0.0.1:7790"
 PUBLIC_LINE="$("$BIN/purgatory-world-director" --public-key)"
 export PURGATORY_DIRECTOR_PUBLIC_KEYS="${PUBLIC_LINE#PURGATORY_DIRECTOR_PUBLIC_KEYS=}"
+LOBBY_KEY="$RUN_DIR/lobby-admission-key.pem"
+if [[ ! -f "$LOBBY_KEY" ]]; then
+  "$BIN/purgatory-world-director" --generate-key "$(win_path "$LOBBY_KEY")" --key-id l1 >/dev/null
+fi
+lobby_line="$(PURGATORY_DIRECTOR_SIGNING_KEY_FILE="$(win_path "$LOBBY_KEY")" PURGATORY_DIRECTOR_KEY_ID=l1 "$BIN/purgatory-world-director" --public-key)"
+export PURGATORY_LOBBY_PUBLIC_KEYS="${lobby_line#PURGATORY_DIRECTOR_PUBLIC_KEYS=}"
+PURGATORY_LOBBY_PUBLIC_KEYS="${PURGATORY_LOBBY_PUBLIC_KEYS//$'\r'/}"
+PURGATORY_LOBBY_PUBLIC_KEYS="${PURGATORY_LOBBY_PUBLIC_KEYS//$'\n'/}"
+export PURGATORY_LOBBY_PUBLIC_KEYS
+[[ -n "$PURGATORY_LOBBY_PUBLIC_KEYS" && "$PURGATORY_LOBBY_PUBLIC_KEYS" != "$lobby_line" ]] || die "lobby admission public key was empty"
 
 sql() { "$PSQL" "$SQL_URL" -v ON_ERROR_STOP=1 -qAt -F' ' "$@"; }
 
@@ -517,29 +527,33 @@ if (( AUTH )); then
   SESSION_FILE="$RUN_DIR/session-0.token"
   SOAK+=(--session-token-file "$SESSION_FILE")
   # An environment value is not rewritten by Git Bash. A http:// argument would be.
-  export PURGATORY_SOAK_LOBBY_URL="http://127.0.0.1:7770"
   export PURGATORY_SOAK_AUTH_URL="$AUTH_URL"
   export PURGATORY_SOAK_PASSWORD="soak-pass-10"
   if [[ "$SCENARIO" == password ]]; then
     register_password "lobby.browser" "$RUN_DIR/lobby.token"
   fi
-  LOBBY_STOP="$RUN_DIR/shutdown-lobby"
-  rm -f "$LOBBY_STOP"
-  PURGATORY_LOBBY_BIND="127.0.0.1:7770" \
-  PURGATORY_SHUTDOWN_FILE="$(win_path "$LOBBY_STOP")" \
-    "$BIN/purgatory-lobby" >"$RUN_DIR/lobby.log" 2>&1 &
-  LOBBY_PID=$!
-  PIDS+=($!)
-  lobby_up=0
-  for _ in $(seq 1 50); do
-    if curl -fsS "http://127.0.0.1:7770/health" >/dev/null 2>&1; then
-      lobby_up=1
-      break
-    fi
-    sleep 0.2
-  done
-  (( lobby_up )) || die "lobby did not come up; see $RUN_DIR/lobby.log"
 fi
+export PURGATORY_SOAK_LOBBY_URL="http://127.0.0.1:7770"
+LOBBY_STOP="$RUN_DIR/shutdown-lobby"
+rm -f "$LOBBY_STOP"
+PURGATORY_LOBBY_BIND="127.0.0.1:7770" \
+PURGATORY_LOBBY_SIGNING_KEY_FILE="$(win_path "$LOBBY_KEY")" \
+PURGATORY_LOBBY_KEY_ID="l1" \
+PURGATORY_DIRECTOR_URL="http://127.0.0.1:7790" \
+PURGATORY_SHUTDOWN_FILE="$(win_path "$LOBBY_STOP")" \
+  env -u PURGATORY_DIRECTOR_SERVICE_TOKEN -u PURGATORY_DIRECTOR_SIGNING_KEY_FILE -u PURGATORY_DIRECTOR_SIGNING_KEY \
+  "$BIN/purgatory-lobby" >"$RUN_DIR/lobby.log" 2>&1 &
+LOBBY_PID=$!
+PIDS+=($!)
+lobby_up=0
+for _ in $(seq 1 50); do
+  if curl -fsS "http://127.0.0.1:7770/health" >/dev/null 2>&1; then
+    lobby_up=1
+    break
+  fi
+  sleep 0.2
+done
+(( lobby_up )) || die "lobby did not come up; see $RUN_DIR/lobby.log"
 if (( DROP_REPLIES > 0 )); then
   rm -f "$RUN_DIR/drop.armed"
   python3 "$ROOT/scripts/h1_director_drop.py" 127.0.0.1 7789 127.0.0.1 7790 "$DROP_REPLIES" "$RUN_DIR/drop.armed" \
@@ -813,6 +827,7 @@ if ledger_items == 0:
 # allowed only inside the kill window below.
 ALLOWED_LOGIN = {
     "enter_Occupied",
+    "lobby_409",
     "quic_timeout",
     "quic_failed",
     "hello_already connected",
@@ -896,13 +911,13 @@ elif kill_channel == 0 and scenario == "cooldown":
     if xfer_events:
         problems.append(f"transfer_fail_events: {xfer_events[:8]!r}")
 elif kill_channel == 0 and scenario == "slot":
-    occupied = [e for e in events if e.get("kind") == "enter_Occupied"]
+    occupied = [e for e in events if e.get("kind") in ("enter_Occupied", "lobby_409")]
     if not occupied:
-        problems.append("slot scenario had no enter_Occupied admission refusal")
-    other_login = [e for e in events if e.get("kind") != "enter_Occupied"]
+        problems.append("slot scenario had no full-channel admission refusal")
+    other_login = [e for e in events if e.get("kind") not in ("enter_Occupied", "lobby_409")]
     if other_login:
-        problems.append(f"slot scenario had a login failure other than Occupied: {other_login[:8]!r}")
-    full_log = False
+        problems.append(f"slot scenario had a login failure other than a full channel: {other_login[:8]!r}")
+    full_log = any(e.get("kind") == "lobby_409" for e in occupied)
     run_dir = os.path.dirname(evidence_path)
     try:
         for name in os.listdir(run_dir):

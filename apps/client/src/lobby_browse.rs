@@ -79,7 +79,11 @@ pub(crate) enum LobbyError {
     ChannelUnavailable,
     NotOwned,
     AuthRejected,
+    AuthNameTaken,
+    AuthNameInvalid,
+    AuthPasswordRejected,
     AuthUnavailable,
+    AdmissionUnconfigured,
     /// `PURGATORY_LOBBY_URL` is missing or not a loopback address.
     NotConfigured,
     Other,
@@ -133,7 +137,15 @@ impl LobbyError {
             }
             Self::NotOwned => "That character is not on this account.",
             Self::AuthRejected => "The account name or password was rejected.",
+            Self::AuthNameTaken => "That account name is already registered.",
+            Self::AuthNameInvalid => {
+                "That account name is not allowed. Use lowercase letters, digits, '_' or '.'."
+            }
+            Self::AuthPasswordRejected => "That password does not meet the account rules.",
             Self::AuthUnavailable => "The account service is not reachable.",
+            Self::AdmissionUnconfigured => {
+                "The Lobby cannot sign an admission ticket. Restart the world from the Hub."
+            }
             Self::Other => "The Lobby rejected the request.",
         }
     }
@@ -856,15 +868,29 @@ fn account_session(
     let (host, port) = auth_loopback()?;
     let body = serde_json::json!({ "username": username, "password": password }).to_string();
     if register {
-        let (status, text) = http(&host, port, "POST", "/v1/register", Some(&body))
-            .map_err(|_| LobbyError::AuthUnavailable)?;
+        let (status, text) = http_wait(
+            &host,
+            port,
+            "POST",
+            "/v1/register",
+            Some(&body),
+            AUTH_HTTP_WAIT,
+        )
+        .map_err(|_| LobbyError::AuthUnavailable)?;
         if status != 200 && status != 201 {
             let json = serde_json::from_str::<serde_json::Value>(&text).unwrap_or_default();
             return Err(auth_error(&json));
         }
     }
-    let (status, text) = http(&host, port, "POST", "/v1/login", Some(&body))
-        .map_err(|_| LobbyError::AuthUnavailable)?;
+    let (status, text) = http_wait(
+        &host,
+        port,
+        "POST",
+        "/v1/login",
+        Some(&body),
+        AUTH_HTTP_WAIT,
+    )
+    .map_err(|_| LobbyError::AuthUnavailable)?;
     let json = serde_json::from_str::<serde_json::Value>(&text).unwrap_or_default();
     if status != 200 {
         return Err(auth_error(&json));
@@ -901,10 +927,18 @@ fn session_from_open(json: &serde_json::Value) -> Result<OpenSession, LobbyError
 fn auth_error(json: &serde_json::Value) -> LobbyError {
     match json["error"].as_str() {
         Some("account_already_logged_in") => LobbyError::AccountAlreadyLoggedIn,
+        Some("invalid_credentials" | "locked" | "rate_limited") => LobbyError::AuthRejected,
+        Some("username_taken" | "login_taken") => LobbyError::AuthNameTaken,
+        Some("invalid_username") => LobbyError::AuthNameInvalid,
         Some(
-            "invalid_credentials" | "locked" | "rate_limited" | "login_taken" | "weak_password",
-        ) => LobbyError::AuthRejected,
-        _ => LobbyError::AuthUnavailable,
+            "password_too_short"
+            | "password_too_long"
+            | "password_matches_username"
+            | "password_control_character"
+            | "weak_password",
+        ) => LobbyError::AuthPasswordRejected,
+        Some("unavailable" | "busy") | None => LobbyError::AuthUnavailable,
+        Some(_) => LobbyError::AuthRejected,
     }
 }
 
@@ -1161,10 +1195,15 @@ fn error_code(json: &serde_json::Value) -> LobbyError {
             | "no_intent",
         ) => LobbyError::ChannelUnavailable,
         Some("not_owned") => LobbyError::NotOwned,
-        Some("admission_unconfigured") => LobbyError::AuthUnavailable,
+        Some("admission_unconfigured") => LobbyError::AdmissionUnconfigured,
         _ => LobbyError::Other,
     }
 }
+
+const LOBBY_HTTP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Registration hashes the password before it answers. Five seconds reports a
+/// live account service as unreachable.
+const AUTH_HTTP_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 fn http(
     host: &str,
@@ -1173,12 +1212,22 @@ fn http(
     path: &str,
     body: Option<&str>,
 ) -> Result<(u16, String), String> {
+    http_wait(host, port, method, path, body, LOBBY_HTTP_WAIT)
+}
+
+fn http_wait(
+    host: &str,
+    port: u16,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+    wait: std::time::Duration,
+) -> Result<(u16, String), String> {
     let mut stream = std::net::TcpStream::connect((host, port)).map_err(|_| {
         "The Lobby is not reachable. Start the world from the Hub and try again.".to_string()
     })?;
-    stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-        .ok();
+    stream.set_read_timeout(Some(wait)).ok();
+    stream.set_write_timeout(Some(wait)).ok();
     let body = body.unwrap_or("");
     let request = format!(
         "{method} {path} HTTP/1.1\r\nHost: {host}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -1219,6 +1268,40 @@ mod tests {
         assert_eq!(
             lobby_endpoint(Some("http://127.0.0.1:7770")).unwrap(),
             ("127.0.0.1".to_string(), 7770)
+        );
+    }
+
+    #[test]
+    fn account_rejections_are_not_an_unreachable_service() {
+        assert_eq!(
+            auth_error(&serde_json::json!({"error": "username_taken"})),
+            LobbyError::AuthNameTaken
+        );
+        assert!(
+            LobbyError::AuthNameTaken
+                .notice()
+                .contains("already registered")
+        );
+        assert_eq!(
+            auth_error(&serde_json::json!({"error": "invalid_username"})),
+            LobbyError::AuthNameInvalid
+        );
+        assert_eq!(
+            auth_error(&serde_json::json!({"error": "password_too_short"})),
+            LobbyError::AuthPasswordRejected
+        );
+        assert_eq!(
+            auth_error(&serde_json::json!({"error": "unavailable"})),
+            LobbyError::AuthUnavailable
+        );
+        assert_eq!(
+            error_code(&serde_json::json!({"error": "admission_unconfigured"})),
+            LobbyError::AdmissionUnconfigured
+        );
+        assert!(
+            !LobbyError::AdmissionUnconfigured
+                .notice()
+                .contains("account service")
         );
     }
 
