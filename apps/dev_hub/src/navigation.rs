@@ -12,6 +12,7 @@ pub enum HubPage {
     Content,
     Logs,
     Diagnostics,
+    Database,
     Settings,
 }
 
@@ -36,11 +37,12 @@ pub enum NavIcon {
     Content,
     Logs,
     Diagnostics,
+    Database,
     Settings,
 }
 
 impl HubPage {
-    pub const ALL: [HubPage; 11] = [
+    pub const ALL: [HubPage; 12] = [
         Self::Dashboard,
         Self::RuntimeServer,
         Self::RuntimeClients,
@@ -51,6 +53,7 @@ impl HubPage {
         Self::Phase7Stats,
         Self::Logs,
         Self::Diagnostics,
+        Self::Database,
         Self::Settings,
     ];
 
@@ -67,6 +70,7 @@ impl HubPage {
             Self::Content => "Content",
             Self::Logs => "Logs",
             Self::Diagnostics => "Diagnostics",
+            Self::Database => "Database",
             Self::Settings => "Settings",
         }
     }
@@ -84,6 +88,7 @@ impl HubPage {
             Self::Content => NavIcon::Content,
             Self::Logs => NavIcon::Logs,
             Self::Diagnostics => NavIcon::Diagnostics,
+            Self::Database => NavIcon::Database,
             Self::Settings => NavIcon::Settings,
         }
     }
@@ -95,7 +100,7 @@ impl HubPage {
             Self::RuntimeServer | Self::RuntimeClients => Some("Runtime"),
             Self::Validation | Self::Performance | Self::Phase7Stats => Some("Testing"),
             Self::World | Self::Content => Some("Authoring"),
-            Self::Logs | Self::Diagnostics | Self::Settings => Some("System"),
+            Self::Logs | Self::Diagnostics | Self::Database | Self::Settings => Some("System"),
         }
     }
 
@@ -111,6 +116,7 @@ impl HubPage {
             | Self::Phase7Stats
             | Self::Content
             | Self::Diagnostics
+            | Self::Database
             | Self::Settings => PageKind::Live,
             _ => PageKind::Placeholder,
         }
@@ -130,6 +136,9 @@ impl HubPage {
                 "Launch the standalone Animation Lab. Other content editors are not in A7.0."
             }
             Self::Diagnostics => "Environment health and structural development preflight.",
+            Self::Database => {
+                "Pinned Purgatory_dev connection checks, development users, and reset controls."
+            }
             Self::Settings => "Build profile and log level for newly launched processes.",
             _ => "",
         }
@@ -159,6 +168,7 @@ mod tests {
                 HubPage::Phase7Stats,
                 HubPage::Logs,
                 HubPage::Diagnostics,
+                HubPage::Database,
                 HubPage::Settings,
             ]
         );

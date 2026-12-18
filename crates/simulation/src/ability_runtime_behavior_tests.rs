@@ -412,6 +412,71 @@ fn dash_clears_horizontal_drive_when_support_ends() {
 }
 
 #[test]
+fn dash_stays_grounded_on_outer_edge_with_short_bound_slack() {
+    use crate::body::PLAYER_HALF_EXTENTS;
+    use crate::bounds::WorldBounds;
+
+    let mut world = World::new();
+    // Clamp line = max_x - half = 9.6. Floor ends 0.29 past that (Dash 0.3 clears
+    // it; walk 0.1 does not). #148: retry support after X clamp before falling.
+    world.set_bounds(WorldBounds {
+        min_x: 0.0,
+        max_x: 10.0,
+        min_y: -2.0,
+        max_y: 6.0,
+    });
+    let floor_end = 9.89;
+    let floor_half = floor_end * 0.5;
+    let floor = world.spawn_platform(
+        Transform::from_position([floor_half, 0.0]),
+        Platform::solid([floor_half, 0.5]),
+    );
+    let clamp_x = 10.0 - PLAYER_HALF_EXTENTS[0];
+    let (transform, player) = PlayerState::standing_on_at(floor, 0.5, clamp_x);
+    let actor = world.spawn_player(transform, player);
+    world.set_health(actor, Health::full(20.0));
+    world.note_player_horizontal_intent(actor, 1);
+    assert!(world.start_player_dash(actor, 9.0, 5));
+
+    world.tick_player(actor, 1.0 / 30.0, PlayerInput::idle());
+
+    let body = world.player_body_of(actor).unwrap();
+    assert!(
+        body.grounded,
+        "outer protected edge must keep support after Dash clamp retry"
+    );
+    assert!(
+        body.position[0] <= clamp_x + 1e-3,
+        "center must stay at/inside clamp line, got {}",
+        body.position[0]
+    );
+    assert_eq!(body.velocity[0], 0.0);
+    assert!(world.player_dash_of(actor).is_none());
+}
+
+#[test]
+fn dash_still_falls_from_interior_ledge() {
+    let mut world = World::new();
+    // Interior ledge well inside bounds: clamp does not recover support.
+    let floor = world.spawn_platform(
+        Transform::from_position([0.0, 0.0]),
+        Platform::solid([0.7, 0.5]),
+    );
+    let (transform, player) = PlayerState::standing_on_at(floor, 0.5, 0.5);
+    let actor = world.spawn_player(transform, player);
+    world.set_health(actor, Health::full(20.0));
+    world.note_player_horizontal_intent(actor, 1);
+    assert!(world.start_player_dash(actor, 9.0, 5));
+
+    world.tick_player(actor, 1.0 / 30.0, PlayerInput::idle());
+
+    let body = world.player_body_of(actor).unwrap();
+    assert!(!body.grounded);
+    assert_eq!(body.velocity[0], 0.0);
+    assert!(world.player_dash_of(actor).is_none());
+}
+
+#[test]
 fn actual_damage_interrupts_dash_action_and_movement() {
     let (mut world, actor) = dash_stage(false);
     let definition = dash_ability();
@@ -469,6 +534,30 @@ fn lethal_damage_interrupts_non_dash_ability_action() {
     assert!(world.apply_damage(actor, 20.0));
     assert!(world.health_of(actor).unwrap().is_dead());
     assert!(world.active_action(actor).is_none());
+}
+
+#[test]
+fn lethal_damage_resets_player_ability_cooldowns() {
+    let (mut world, actor) = dash_stage(false);
+    let definition = dash_ability();
+    world
+        .request_ability(
+            AbilityRequest {
+                actor,
+                selected: None,
+                definition: &definition,
+            },
+            ActionGateContext::in_world(),
+        )
+        .unwrap();
+    assert!(!world.ability_cooldown_ready(actor, definition.id));
+
+    assert!(world.apply_damage(actor, 20.0));
+    assert!(world.health_of(actor).unwrap().is_dead());
+    assert!(
+        world.ability_cooldown_ready(actor, definition.id),
+        "ADR-0088: death clears cooldowns; RespawnRecovery still gates use"
+    );
 }
 
 #[test]

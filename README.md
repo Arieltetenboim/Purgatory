@@ -10,9 +10,9 @@ This README is intentionally small. It is the project entry point, not the proje
 
 ## Current
 
-- **Version:** `13.0.0` (root [`VERSION`](VERSION); Phase 13 baseline on the integration line — not Phase 13 completion; see [`docs/VERSIONING.md`](docs/VERSIONING.md))
+- **Version:** `13.1.7` (root [`VERSION`](VERSION); Phase 13. `13.0.0` remains the DEV baseline, not Phase 13 completion; see [`docs/VERSIONING.md`](docs/VERSIONING.md))
 - **Branches:** `DEV` = newest development; `master` = PROD stable cut at `12.0.0` until a later owner-authorized promotion (see [`VERSIONING.md`](docs/VERSIONING.md))
-- **Phase:** Phase 13 — Player Experience Foundation **Active** on `integration/unified-mmo-foundation` ([scope and acceptance](docs/PHASE_13_ENTRY.md), [#145](https://github.com/Arieltetenboim/Purgatory/issues/145)). Root `PHASE` is `13`. Stages 13A–13E and corrective F1–F4 are implemented; **owner visual acceptance remains pending**. Phase 12 is engineering-closed, not production-certified.
+- **Phase 13 — Multiplayer & Client Foundations** is active. [Scope and acceptance](docs/PHASE_13_ENTRY.md) cover world entry, presence, shared window behavior and chat. #159 integrated 13A–13G and F1–F4. Native acceptance remains open. [Character systems](docs/PHASE_13_CHARACTER_SYSTEMS.md) move to Phase 14.
 - **FORGE M:** M4 implementation is merged; GitHub Issue #75 remains open for the recorded manual two-Monster visual smoke and final M4/M5 closeout evidence
 - **FORGE N:** NPC authoring/runtime N10a-N10f complete and merged
 - **Character Lab:** Hub launch, Humanoid v0 contract export, Template V1 (2048×2048) import/validation/conversion, and the current visual-pack/atlas path are present
@@ -92,7 +92,7 @@ The server listens on `127.0.0.1:5001` by default. Bootstrap the empty database 
 scripts/start_world.sh --channels 3 [--release] [--no-auth]
 ```
 
-Starts the World Director (`127.0.0.1:7790`), channels 1..N (channel N on `127.0.0.1:5001 + 10*(N-1)`) and, when `PURGATORY_AUTH_SIGNING_KEY_FILE` is set, the account service. It needs the same database settings as a single server (database migrated to `0008_channel_leases`). Stop it with Ctrl-C or SIGTERM. In game, `C` opens the channel picker (`PURGATORY_CLIENT_CHANNELS`, default 3). Channel settings: `PURGATORY_CHANNEL_ID`, `PURGATORY_CHANNEL_NAME`, `PURGATORY_CHANNEL_PUBLIC_ADDR`, `PURGATORY_CHANNEL_SERVER_NAME`, `PURGATORY_CHANNEL_CAPACITY`, `PURGATORY_DIRECTOR_URL`, `PURGATORY_DIRECTOR_SERVICE_TOKEN`, `PURGATORY_DIRECTOR_PUBLIC_KEYS` (the last two are required with the URL); Director: `PURGATORY_DIRECTOR_BIND`, `PURGATORY_DIRECTOR_SIGNING_KEY_FILE`, `PURGATORY_DIRECTOR_KEY_ID`, `PURGATORY_DIRECTOR_SERVICE_TOKEN`; auth: `PURGATORY_AUTH_DIRECTOR_URL`. See ADR-0081..0083 in [`docs/DECISIONS.md`](docs/DECISIONS.md). `scripts/channel_soak.sh --scratch-database` runs the Phase 3 channel-change soak with its item ledger against a scratch database (see the script header).
+Starts the World Director (`127.0.0.1:7790`), channels 1..N (channel N on `127.0.0.1:5001 + 10*(N-1)`) and, when `PURGATORY_AUTH_SIGNING_KEY_FILE` is set, the account service. It needs the same database settings as a single server (database migrated to `0008_channel_leases`). Stop it with Ctrl-C or SIGTERM. In game, `C` opens Attributes; channel change is under Settings (`PURGATORY_CLIENT_CHANNELS`, default 1 — set to N when Hub starts N channel processes). Channel settings: `PURGATORY_CHANNEL_ID`, `PURGATORY_CHANNEL_NAME`, `PURGATORY_CHANNEL_PUBLIC_ADDR`, `PURGATORY_CHANNEL_SERVER_NAME`, `PURGATORY_CHANNEL_CAPACITY`, `PURGATORY_DIRECTOR_URL`, `PURGATORY_DIRECTOR_SERVICE_TOKEN`, `PURGATORY_DIRECTOR_PUBLIC_KEYS` (the last two are required with the URL); Director: `PURGATORY_DIRECTOR_BIND`, `PURGATORY_DIRECTOR_SIGNING_KEY_FILE`, `PURGATORY_DIRECTOR_KEY_ID`, `PURGATORY_DIRECTOR_SERVICE_TOKEN`; auth: `PURGATORY_AUTH_DIRECTOR_URL`. See ADR-0081..0083 in [`docs/DECISIONS.md`](docs/DECISIONS.md). `scripts/channel_soak.sh --scratch-database` runs the Phase 3 channel-change soak with its item ledger against a scratch database (see the script header).
 
 To run the current Phase 12 gameplay with the local PostgreSQL database,
 follow [the Windows database runbook](docs/POSTGRESQL_LOCAL_RUN.md). It covers
@@ -175,7 +175,7 @@ Authoritative detail: [`docs/VERSIONING.md`](docs/VERSIONING.md) and ADR-0074.
 - `DEV` is the active development branch. Start feature/fix work from `DEV` and merge back into `DEV`.
 - `master` is PROD: the latest stable cut, advanced only by merging from `DEV` when accepted.
 - `master` trails `DEV` between stable cuts; it is not assumed to match `DEV`.
-- Root `VERSION` is the human-facing `MAJOR.MINOR.PATCH` label (currently `13.0.0`), shared by client and server builds. **MAJOR** = development Phase; **MINOR** = scoped Phase milestone; **PATCH** = in-minor progress/fixes.
+- Root `VERSION` is the human-facing `MAJOR.MINOR.PATCH` label (currently `13.1.7`), shared by client and server builds. **MAJOR** = development Phase; **MINOR** = scoped Phase milestone; **PATCH** = in-minor progress/fixes. Phase 13’s DEV baseline remains `13.0.0`.
 - Bump `VERSION` for capability merges, contract changes, important observable fixes, and PROD cuts — not for docs-only, formatting-only, or one-line mechanical edits. Opening a new Phase (**MAJOR**) needs an explicit owner decision.
 - Feature/fix/salvage branches are temporary. Delete them after useful work is on `DEV` or explicitly rejected.
 - Cargo package `version` fields remain technical SemVer (`0.1.0`) and stay independent of the human-facing label. Wire `PROTOCOL_VERSION` and Animation Lab `tools/animation_lab/VERSION` are independent of both.
@@ -193,6 +193,7 @@ Select a local quality gate by topic. For example, run `./scripts/check.ps1 char
 | [`docs/PROJECT_ENGINEERING_NOTES.md`](docs/PROJECT_ENGINEERING_NOTES.md) | Engineering context, manual observations, rejected hypotheses, tool constraints and deferred polish |
 | [`docs/QUALITY.md`](docs/QUALITY.md) | Repository quality, ownership and refactoring policy |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | System architecture |
+| [`docs/MULTIPLAYER_ENGINEERING_STANDARDS.md`](docs/MULTIPLAYER_ENGINEERING_STANDARDS.md) | Multiplayer ownership, failure, and verification expectations |
 | [`docs/DECISIONS.md`](docs/DECISIONS.md) | Architecture Decision Records (ADRs) and frozen decisions |
 | [`docs/PROTOCOL.md`](docs/PROTOCOL.md) | Network protocol contract |
 | [`docs/TEST_GATES.md`](docs/TEST_GATES.md) | Validation and test gates |

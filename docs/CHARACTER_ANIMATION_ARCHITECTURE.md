@@ -2,7 +2,7 @@
 
 Status: **A7.1 complete** (A7.0 lab + copy/paste, multi-select, snapping, mirror/transition preview, `depth_angle` foreshortening). Root `PHASE` is independent of this track (do not change it here). **8E is complete; do not modify/reopen/extend it.** Not S3, not Slot construction. A6 proof clips remain validated external assets with reserved timed markers (not dispatched). Do **not** mark global A7 complete. **A7.2 is next.**
 
-Companion documents: [`CHARACTER_ANIMATION_ROADMAP.md`](CHARACTER_ANIMATION_ROADMAP.md) (A1–A7.1 slices), [`CHARACTER_SKELETON_ARCHITECTURE.md`](CHARACTER_SKELETON_ARCHITECTURE.md) (Definition + local Pose → world Pose), [`HUMANOID_RIG_SPEC.md`](HUMANOID_RIG_SPEC.md) (Humanoid v0 bones / root vs pelvis / rigid-cutout policy), [`PHASE_8D_REPORT.md`](PHASE_8D_REPORT.md) (semantic `CharacterPresentationState`).
+Companion documents: [`CHARACTER_ANIMATION_ROADMAP.md`](CHARACTER_ANIMATION_ROADMAP.md) (A1–A7.1 slices), [`CHARACTER_SKELETON_ARCHITECTURE.md`](CHARACTER_SKELETON_ARCHITECTURE.md) (Definition + local Pose → world Pose), [`HUMANOID_RIG_SPEC.md`](HUMANOID_RIG_SPEC.md) (Humanoid v0 bones / root vs pelvis / rigid-cutout policy), [`PHASE_8D_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_8D_REPORT.md) (semantic `CharacterPresentationState`).
 
 Living budgets stay in [`PERFORMANCE_BUDGETS.md`](PERFORMANCE_BUDGETS.md). ADRs stay in [`DECISIONS.md`](DECISIONS.md). Do not copy volatile numbers here.
 

@@ -70,6 +70,15 @@ impl Default for ServerCommandsState {
 
 impl ServerCommandsState {
     pub fn show(&mut self, ui: &mut egui::Ui, snap: &HubSnapshot) {
+        self.show_inner(ui, snap, false);
+    }
+
+    /// Multi-channel world: do not treat missing single-server Alive as world offline.
+    pub fn show_for_world(&mut self, ui: &mut egui::Ui, snap: &HubSnapshot) {
+        self.show_inner(ui, snap, true);
+    }
+
+    fn show_inner(&mut self, ui: &mut egui::Ui, snap: &HubSnapshot, multi_world: bool) {
         self.token = snap.dev_admin_token.clone();
         self.poll();
         self.maybe_refresh(snap);
@@ -77,14 +86,29 @@ impl ServerCommandsState {
         let _ = hub_card(ui, "CMD", "Server Commands", |ui| {
             ui.horizontal(|ui| {
                 let connected = self.snapshot.is_some() && self.last_transport_error.is_none();
+                let world_ready = matches!(
+                    snap.server_state,
+                    ServerState::Ready | ServerState::Degraded
+                );
                 let (label, color) = if connected {
                     ("DEV ADMIN CONNECTED", theme::success())
+                } else if multi_world && world_ready {
+                    ("DEV ADMIN UNAVAILABLE", theme::warning())
                 } else if snap.process_alive {
                     ("DEV ADMIN UNAVAILABLE", theme::destructive())
+                } else if multi_world {
+                    ("DEV ADMIN IDLE", theme::muted())
                 } else {
                     ("SERVER OFFLINE", theme::muted())
                 };
                 ui.colored_label(color, RichText::new(label).strong());
+                if multi_world && !connected {
+                    ui.label(
+                        RichText::new("World status is above; this card is only the optional DEV admin plane.")
+                            .font(theme::subtitle_font())
+                            .color(theme::muted()),
+                    );
+                }
                 if ui
                     .add(btn_ghost("Refresh"))
                     .on_hover_text("Refresh active player connections and DEV command catalog.")

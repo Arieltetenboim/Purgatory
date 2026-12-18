@@ -1,0 +1,36 @@
+[package]
+name = "purgatory-lobby"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Pre-gameplay Lobby: frontend sessions and the channel directory (ADR-0089)."
+
+[[bin]]
+name = "purgatory-lobby"
+path = "src/main.rs"
+
+[features]
+default = ["dev-login"]
+dev-login = []
+
+[dependencies]
+purgatory-auth-token = { path = "../../crates/auth_token" }
+purgatory-common = { path = "../../crates/common" }
+purgatory-persistence = { path = "../../crates/persistence" }
+purgatory-world-link = { path = "../../crates/world_link" }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tokio = { workspace = true, features = ["test-util"] }
+tower = { version = "0.5", default-features = false, features = ["util"] }
+
+[lints]
+workspace = true

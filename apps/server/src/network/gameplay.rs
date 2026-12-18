@@ -10,13 +10,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use purgatory_common::{
-    ChannelId, CharacterId, ContentId, InstanceId, MAP1, MAP1_AUTHORED, MAP2, MAP2_AUTHORED,
-    RestoreIntent, WorldAddress,
+    ChannelId, CharacterId, ContentId, DEFAULT_RESTORE_POINT, InstanceId, MAP1, MAP1_AUTHORED,
+    MAP2, MAP2_AUTHORED, RestoreIntent, WorldAddress,
 };
 use purgatory_content::{
-    ContentRegistry, EquipmentAuthError, LoadMode, authorize_equip, default_content_root,
-    entity_spawn_request, load_registry, map_plan, monster_spawn_request, resolve_restore,
-    runtime_placement, spawn_point_position, world_address_for_map,
+    ContentRegistry, EquipmentAuthError, LoadMode, RestorePolicy, authorize_equip,
+    default_content_root, entity_spawn_request, load_registry, map_plan, monster_spawn_request,
+    resolve_restore, runtime_placement, spawn_point_position, world_address_for_map,
 };
 use purgatory_persistence::{PersistentCharacter, PersistentCharacterSnapshot};
 use purgatory_protocol::{
@@ -599,6 +599,7 @@ pub struct GameplayOwner {
     dialogues: DialogueRuntime,
     narrative: NarrativeRuntime,
     bindings: HashMap<ConnectionId, PlayerBinding>,
+    channel_capacity: usize,
     occupancy: HashMap<CharacterId, ConnectionId>,
     /// Set by a channel-generation stop. A binding created afterward must not
     /// enter `World`; the stop may already have been drained.
@@ -823,6 +824,7 @@ pub fn superseded_disconnect() -> ServerControl {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EnterError {
+    ChannelFull,
     Occupied,
     RestoreFailed,
     SpawnFailed,
@@ -1075,6 +1077,13 @@ pub enum InputUpdate {
     AbilityActivate {
         connection_id: ConnectionId,
         request: AbilityActivateRequest,
+    },
+    /// Rate-limiter dropped the activate before gameplay saw it. The gameplay
+    /// owner still answers so a consecutive drop consumes the seq (#149)
+    /// without replacing an older command's cached result.
+    AbilityActivateDropped {
+        connection_id: ConnectionId,
+        seq: u32,
     },
     Pickup {
         connection_id: ConnectionId,
@@ -1648,6 +1657,7 @@ impl GameplayOwner {
             dialogues: DialogueRuntime::default(),
             narrative: NarrativeRuntime::default(),
             bindings: HashMap::new(),
+            channel_capacity: usize::MAX,
             occupancy: HashMap::new(),
             admission_stopped: false,
             channel_deadline: None,
@@ -1923,6 +1933,14 @@ impl GameplayOwner {
         )
     }
 
+    pub(super) fn set_channel_capacity(&mut self, capacity: u32) {
+        self.channel_capacity = capacity as usize;
+    }
+
+    pub(super) fn population(&self) -> usize {
+        self.occupancy.len()
+    }
+
     fn enter_placed(
         &mut self,
         connection_id: ConnectionId,
@@ -1939,6 +1957,10 @@ impl GameplayOwner {
         let character_id = character.character_id;
         if self.occupancy.contains_key(&character_id) {
             return Err(EnterError::Occupied);
+        }
+        // Serialized with all other entries, before spawning or publishing a binding.
+        if self.population() >= self.channel_capacity {
+            return Err(EnterError::ChannelFull);
         }
         self.occupancy.insert(character_id, connection_id);
         let logical = resolve_restore(&self.registry, &character.restore);
@@ -2788,6 +2810,19 @@ impl GameplayOwner {
             return Err(EnterError::AuthorityLost);
         }
         self.sync_live_health(connection_id);
+        let safe_restore = {
+            let Some(binding) = self.bindings.get(&connection_id) else {
+                return Err(EnterError::Occupied);
+            };
+            let actor = binding.entity;
+            let Some(address) = self.world.address_of(actor) else {
+                return Err(EnterError::Occupied);
+            };
+            let Some(map) = self.registry.map_by_map_id(address.map) else {
+                return Err(EnterError::Occupied);
+            };
+            authored_safe_point_intent(&self.registry, &map.authored_id)
+        };
         let Some(binding) = self.bindings.get_mut(&connection_id) else {
             return Err(EnterError::Occupied);
         };
@@ -2797,6 +2832,9 @@ impl GameplayOwner {
         let Some(authority) = binding.authority.clone() else {
             return Err(EnterError::Occupied);
         };
+        // Channel transfer restores at the destination map Safe Point (owner
+        // decision). Do not carry exact source X/Y across membership.
+        binding.restore = safe_restore;
         let cooldowns = super::cooldown_continuity::capture_ability_cooldowns(
             &self.world,
             binding.entity,
@@ -3410,6 +3448,22 @@ fn logout_snapshot(
     })
 }
 
+/// Channel-transfer restore target: the map's authored Safe Point (or default).
+fn authored_safe_point_intent(registry: &ContentRegistry, map_authored: &str) -> RestoreIntent {
+    let point_id = registry
+        .map(map_authored)
+        .and_then(|map| match &map.restore {
+            Some(RestorePolicy::SafePoint { point_id }) => Some(point_id.as_str()),
+            _ => None,
+        })
+        .unwrap_or(DEFAULT_RESTORE_POINT);
+    RestoreIntent {
+        map_authored: map_authored.to_string(),
+        point_id: point_id.to_string(),
+        checkpoint_id: None,
+    }
+}
+
 fn durable_equipment_slot(slot: purgatory_persistence::DurableEquipmentSlot) -> EquipmentSlot {
     use purgatory_persistence::DurableEquipmentSlot as Slot;
     match slot {
@@ -3447,6 +3501,7 @@ impl GameplayOwner {
             | InputUpdate::DevResetPlayer { connection_id }
             | InputUpdate::Respawn { connection_id }
             | InputUpdate::AbilityActivate { connection_id, .. }
+            | InputUpdate::AbilityActivateDropped { connection_id, .. }
             | InputUpdate::Pickup { connection_id, .. }
             | InputUpdate::Drop { connection_id, .. } => *connection_id,
         })
@@ -3480,6 +3535,7 @@ impl GameplayOwner {
                 | InputUpdate::DevResetPlayer { .. }
                 | InputUpdate::Respawn { .. }
                 | InputUpdate::AbilityActivate { .. }
+                | InputUpdate::AbilityActivateDropped { .. }
                 | InputUpdate::Pickup { .. }
                 | InputUpdate::Drop { .. }
         ) {
@@ -3579,6 +3635,9 @@ impl GameplayOwner {
                     connection_id,
                     request,
                 } => self.handle_ability_activate(connection_id, request),
+                InputUpdate::AbilityActivateDropped { connection_id, seq } => {
+                    self.handle_ability_activate_dropped(connection_id, seq)
+                }
                 InputUpdate::Pickup {
                     connection_id,
                     request,
@@ -3667,6 +3726,7 @@ impl GameplayOwner {
             | InputUpdate::DevResetPlayer { .. }
             | InputUpdate::Respawn { .. }
             | InputUpdate::AbilityActivate { .. }
+            | InputUpdate::AbilityActivateDropped { .. }
             | InputUpdate::Pickup { .. }
             | InputUpdate::Drop { .. } => {
                 unreachable!(
@@ -4539,6 +4599,51 @@ impl GameplayOwner {
         }
         for event in events {
             self.send_ability_result(interact_tx.as_ref(), event);
+        }
+    }
+
+    fn handle_ability_activate_dropped(&mut self, connection_id: ConnectionId, seq: u32) {
+        let reply = {
+            let Some(binding) = self.bindings.get_mut(&connection_id) else {
+                return;
+            };
+            let tx = binding.interact.clone();
+            match SessionInput::classify(binding.last_ability_seq, seq) {
+                // The dropped command is the next legal seq. Consume it so the
+                // client's following seq is Accept, and cache this Busy result
+                // with that seq (#149).
+                SeqDecision::Accept => {
+                    let event = ServerAbility::Rejected {
+                        seq,
+                        reason: AbilityCommandReject::Busy,
+                    };
+                    binding.last_ability_seq = Some(seq);
+                    binding.last_ability_result = Some(event);
+                    Some((tx, event))
+                }
+                // Idempotent replay. A second copy must not replace the cached
+                // result of the command this seq already names.
+                SeqDecision::Duplicate => binding.last_ability_result.map(|event| (tx, event)),
+                // Gap and stale do not consume a seq. Leave the previous
+                // command's seq and cached result paired.
+                SeqDecision::Stale => Some((
+                    tx,
+                    ServerAbility::Rejected {
+                        seq,
+                        reason: AbilityCommandReject::StaleRequest,
+                    },
+                )),
+                SeqDecision::Gap | SeqDecision::Overflow | SeqDecision::OldEpoch => Some((
+                    tx,
+                    ServerAbility::Rejected {
+                        seq,
+                        reason: AbilityCommandReject::InvalidRequest,
+                    },
+                )),
+            }
+        };
+        if let Some((tx, event)) = reply {
+            self.send_ability_result(tx.as_ref(), event);
         }
     }
 
@@ -5604,7 +5709,11 @@ impl GameplayOwner {
             );
             return;
         }
-        let Some(map_def) = self.registry.map_by_map_id(dest.map) else {
+        let Some(map_authored) = self
+            .registry
+            .map_by_map_id(dest.map)
+            .map(|map| map.authored_id.clone())
+        else {
             self.reject_channel_change(
                 connection_id,
                 channel,
@@ -5614,7 +5723,7 @@ impl GameplayOwner {
             );
             return;
         };
-        let Ok(plan) = map_plan(&self.registry, &map_def.authored_id, dest) else {
+        let Ok(plan) = map_plan(&self.registry, &map_authored, dest) else {
             self.reject_channel_change(
                 connection_id,
                 channel,
@@ -5665,7 +5774,28 @@ impl GameplayOwner {
                 session.id.get()
             );
         }
-        if let Some(pos) = pose {
+        let placed_pose = if source == ChannelChangeSource::Production {
+            // Owner decision: production channel change restores to the map
+            // Safe Point. Dev membership probes may keep the current pose.
+            match self.place_actor_at_safe_point(actor, dest) {
+                Some(safe_pose) => {
+                    if let Some(binding) = self.bindings.get_mut(&connection_id) {
+                        binding.restore = authored_safe_point_intent(&self.registry, &map_authored);
+                    }
+                    Some(safe_pose)
+                }
+                None => {
+                    self.reject_channel_change(
+                        connection_id,
+                        channel,
+                        purgatory_protocol::ChangeChannelRejection::Unavailable,
+                        source,
+                        "safe_point",
+                    );
+                    return;
+                }
+            }
+        } else if let Some(pos) = pose {
             let floor_id = self
                 .world
                 .iter_platforms()
@@ -5682,7 +5812,10 @@ impl GameplayOwner {
             {
                 player.grounded_on = Some(floor_id);
             }
-        }
+            Some(pos)
+        } else {
+            None
+        };
         if let Some(binding) = self.bindings.get_mut(&connection_id) {
             self.interest_fanout.clear_observer(binding.entity);
             binding.interest.bump_epoch();
@@ -5709,9 +5842,46 @@ impl GameplayOwner {
             .unwrap_or(0);
         println!(
             "6D_CHANNEL transition actor={actor} from={current} to={dest} source={source:?} epoch={epoch_before}->{epoch} known_cleared={known_before} pose=({:.3},{:.3})",
-            pose.map(|p| p[0]).unwrap_or(f32::NAN),
-            pose.map(|p| p[1]).unwrap_or(f32::NAN)
+            placed_pose.map(|p| p[0]).unwrap_or(f32::NAN),
+            placed_pose.map(|p| p[1]).unwrap_or(f32::NAN)
         );
+    }
+
+    /// Place an already-addressed actor on the map's authored Safe Point.
+    fn place_actor_at_safe_point(
+        &mut self,
+        actor: EntityId,
+        dest: WorldAddress,
+    ) -> Option<[f32; 2]> {
+        let map = self.registry.map_by_map_id(dest.map)?;
+        let intent = authored_safe_point_intent(&self.registry, &map.authored_id);
+        let logical = resolve_restore(&self.registry, &intent);
+        let spawn_position =
+            spawn_point_position(&self.registry, &logical.map_authored, &logical.point_id)?;
+        let floor = self
+            .world
+            .iter_platforms()
+            .filter(|view| self.world.address_of(view.id) == Some(dest))
+            .filter_map(|view| {
+                let surface_y = view
+                    .platform
+                    .surface_y_at(view.transform, spawn_position[0])?;
+                let center_y = surface_y + PLAYER_HALF_EXTENTS[1];
+                Some(((center_y - spawn_position[1]).abs(), view, surface_y))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))?;
+        let (_, view, surface_y) = floor;
+        let (transform, state) = PlayerState::standing_on_at(view.id, surface_y, spawn_position[0]);
+        let placed = transform.position;
+        let previous = {
+            let (t, player) = self.world.player_parts_mut_for(actor)?;
+            let previous = t.position;
+            *t = transform;
+            *player = state;
+            previous
+        };
+        self.world.refresh_spatial(actor, previous);
+        Some(placed)
     }
 
     fn handle_change_channel(&mut self, connection_id: ConnectionId, channel: u32) {
@@ -7465,6 +7635,26 @@ mod tests {
     }
 
     #[test]
+    fn channel_capacity_counts_gameplay_and_reopens_on_detach() {
+        let mut owner = GameplayOwner::new();
+        owner.set_channel_capacity(1);
+        let a = ConnectionId::from_raw(1);
+        let b = ConnectionId::from_raw(2);
+        let player = |id| PersistentCharacter::new_default(CharacterId::from_raw(id));
+        assert_eq!(owner.population(), 0);
+        assert_eq!(owner.enter(a, player(7), None, None), Ok(()));
+        assert_eq!(
+            owner.enter(b, player(8), None, None),
+            Err(EnterError::ChannelFull)
+        );
+        assert!(owner.entity_of(b).is_none());
+        assert_eq!(owner.population(), 1);
+        owner.detach(a);
+        assert_eq!(owner.population(), 0);
+        assert_eq!(owner.enter(b, player(8), None, None), Ok(()));
+    }
+
+    #[test]
     fn character_occupancy_rejects_second_session_and_reconnect_gets_new_entity() {
         let mut owner = GameplayOwner::new();
         let character = PersistentCharacter::new_default(CharacterId::from_raw(7));
@@ -7632,6 +7822,37 @@ mod tests {
             superseded |= matches!(message, ServerControl::Disconnect(_));
         }
         assert!(superseded, "the old connection is told to close");
+    }
+
+    #[test]
+    fn transfer_freeze_forces_safe_point_restore_not_source_xy() {
+        let mut owner = GameplayOwner::new();
+        let mut character = PersistentCharacter::new_default(CharacterId::from_raw(17));
+        character.restore = RestoreIntent {
+            map_authored: MAP1_AUTHORED.into(),
+            point_id: "default".into(),
+            checkpoint_id: Some("would_be_checkpoint".into()),
+        };
+        let connection = ConnectionId::from_raw(17);
+        owner
+            .enter(connection, character.clone(), None, None)
+            .unwrap();
+        owner.set_authority(connection, test_lease(character.character_id, 1));
+        assert!(owner.set_player_x(connection, -8.0));
+        let (_, snapshot) = owner.freeze_for_transfer(connection).unwrap();
+        assert_eq!(snapshot.restore.map_authored, MAP1_AUTHORED);
+        assert_eq!(snapshot.restore.point_id, "default");
+        assert_eq!(
+            snapshot.restore.checkpoint_id, None,
+            "channel transfer must use Safe Point, not a checkpoint carry"
+        );
+        assert_eq!(
+            owner.bindings[&connection].restore.checkpoint_id, None,
+            "binding restore follows the transfer Safe Point intent"
+        );
+        owner
+            .complete_transfer_stop(connection, false, None)
+            .unwrap();
     }
 
     #[test]
@@ -9105,7 +9326,7 @@ mod tests {
     }
 
     #[test]
-    fn production_change_channel_isolates_then_rejoins_and_preserves_pose() {
+    fn production_change_channel_isolates_then_rejoins_at_safe_point() {
         let mut owner = GameplayOwner::new();
         let a = ConnectionId::from_raw(1);
         let b = ConnectionId::from_raw(2);
@@ -9126,8 +9347,9 @@ mod tests {
 
         let entity_a = owner.entity_of(a).unwrap();
         let entity_b = owner.entity_of(b).unwrap();
-        let pose_b = owner.world().transform_of(entity_b).unwrap().position;
+        let pose_before = owner.world().transform_of(entity_b).unwrap().position;
         let health_b = owner.world().health_of(entity_b).unwrap().current;
+        let safe = authored_default(&owner, MAP1_AUTHORED);
         owner.apply_input(InputUpdate::ChangeChannel {
             connection_id: b,
             channel: 1,
@@ -9136,9 +9358,14 @@ mod tests {
             owner.world().address_of(entity_b).unwrap().channel,
             ChannelId::from_raw(1)
         );
-        assert_eq!(
-            owner.world().transform_of(entity_b).unwrap().position,
-            pose_b
+        let pose_after = owner.world().transform_of(entity_b).unwrap().position;
+        assert!(
+            (pose_after[0] - safe[0]).abs() < 0.05 && (pose_after[1] - safe[1]).abs() < 0.05,
+            "production channel change must restore Safe Point, got {pose_after:?} expected {safe:?}"
+        );
+        assert!(
+            (pose_before[0] - pose_after[0]).abs() > 0.05,
+            "must not keep the displaced source pose across production channel change"
         );
         assert_eq!(owner.world().health_of(entity_b).unwrap().current, health_b);
 
@@ -9707,7 +9934,8 @@ mod tests {
     #[test]
     fn entity_e5_map1_runtime_proof() {
         use purgatory_common::{
-            MONSTER_MOSS_CRAB, MONSTER_SHROOM, content_catalog::NPC_WELCOME_GATE_WATCHMAN,
+            MONSTER_DEV_MIXED_DROPS, MONSTER_MOSS_CRAB, MONSTER_SHROOM,
+            content_catalog::NPC_WELCOME_GATE_WATCHMAN,
         };
         use std::collections::BTreeSet;
 
@@ -9807,13 +10035,43 @@ mod tests {
             .world()
             .entity_with_content_at(map1, MONSTER_SHROOM)
             .expect("authored Shroom");
-        let crab = owner
+        let mixed_drops: Vec<_> = owner
             .world()
-            .entity_with_content_at(map1, MONSTER_MOSS_CRAB)
-            .expect("authored Moss Crab");
-        assert_ne!(shroom, crab);
+            .iter()
+            .filter(|&id| {
+                owner.world().address_of(id) == Some(map1)
+                    && owner.world().content_id_of(id) == Some(MONSTER_DEV_MIXED_DROPS)
+            })
+            .collect();
+        assert_eq!(
+            mixed_drops.len(),
+            2,
+            "MAP1 keeps both authored mixed-drops placements"
+        );
         assert!(owner.world().equipment_of(shroom).is_none());
-        assert!(owner.world().equipment_of(crab).is_none());
+        for &mob in &mixed_drops {
+            assert!(owner.world().equipment_of(mob).is_none());
+        }
+        // Moss Crab is not on the approved map1 roster; prove distinct monster
+        // definitions through a controlled fixture instead of production content.
+        let spawn = owner
+            .world()
+            .transform_of(actor_a)
+            .expect("actor spawn")
+            .position;
+        let crab_request = monster_spawn_request(
+            &owner.registry,
+            MONSTER_MOSS_CRAB,
+            map1,
+            [spawn[0] + 4.0, spawn[1]],
+            42,
+            SimulationTick::from_count(owner.ticks()),
+        )
+        .expect("moss crab fixture request");
+        let crab = owner
+            .world_mut()
+            .spawn(crab_request)
+            .expect("moss crab fixture");
         let shroom_bounds = owner
             .world()
             .npc_of(shroom)
@@ -9830,10 +10088,15 @@ mod tests {
             shroom_bounds, crab_bounds,
             "two monster definitions stay distinct"
         );
+        assert!(owner.world_mut().despawn(crab));
         assert!(identities.contains(&(1, portal_content.token(), false)));
         assert!(identities.contains(&(2, NPC_WELCOME_GATE_WATCHMAN.token(), true)));
         assert!(identities.contains(&(2, MONSTER_SHROOM.token(), false)));
-        assert!(identities.contains(&(2, MONSTER_MOSS_CRAB.token(), false)));
+        assert!(identities.contains(&(2, MONSTER_DEV_MIXED_DROPS.token(), false)));
+        assert!(
+            !identities.contains(&(2, MONSTER_MOSS_CRAB.token(), false)),
+            "approved map1 roster does not place Moss Crab"
+        );
 
         let pipe_a = bind_pipe(&mut owner, client_a);
         let pipe_b = bind_pipe(&mut owner, client_b);
@@ -9889,7 +10152,9 @@ mod tests {
         assert!((owner.world().transform_of(actor_a).unwrap().position[0] - dest_x).abs() < 0.05);
         assert_eq!(owner.world().address_of(actor_b), Some(map1));
         assert!(owner.world().contains(shroom));
-        assert!(owner.world().contains(crab));
+        for &mob in &mixed_drops {
+            assert!(owner.world().contains(mob));
+        }
         assert!(owner.world().contains(npc));
 
         let mut restarted = GameplayOwner::new();
@@ -12982,6 +13247,215 @@ mod tests {
     }
 
     #[test]
+    fn ability_seq_gap_stale_and_drop_keep_one_cached_result_across_100_strikes() {
+        let mut owner = GameplayOwner::new();
+        let id = ConnectionId::from_raw(1);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        owner.attach(id);
+        owner.bindings.get_mut(&id).unwrap().interact = Some(tx);
+        let actor = owner.entity_of(id).unwrap();
+        let pos = owner.world().transform_of(actor).unwrap().position;
+        let address = owner.world().address_of(actor).unwrap();
+        let dummy = owner
+            .world_mut()
+            .spawn(
+                RuntimeSpawnRequest::transient_at(address)
+                    .with_transform(Transform::from_position([pos[0] + 1.0, pos[1]]))
+                    .with_health(Health::full(1_000.0))
+                    .visible(),
+            )
+            .expect("dummy");
+
+        let cached = |owner: &GameplayOwner| {
+            let binding = owner.bindings.get(&id).unwrap();
+            (binding.last_ability_seq, binding.last_ability_result)
+        };
+        let health = |owner: &GameplayOwner| owner.world().health_of(dummy).unwrap().current;
+
+        for seq in 1..=4 {
+            activate_strike(&mut owner, id, seq, None);
+            assert_eq!(recv_ability(&mut rx), ServerAbility::Accepted { seq });
+            tick_ability(&mut owner, 16);
+            assert_eq!(
+                cached(&owner),
+                (Some(seq), Some(ServerAbility::Accepted { seq }))
+            );
+        }
+        let health_after_four = health(&owner);
+        assert!((health_after_four - 980.0).abs() < 1e-3);
+
+        activate_strike(&mut owner, id, 7, None);
+        assert_eq!(
+            recv_ability(&mut rx),
+            ServerAbility::Rejected {
+                seq: 7,
+                reason: AbilityCommandReject::InvalidRequest,
+            }
+        );
+        assert_eq!(
+            cached(&owner),
+            (Some(4), Some(ServerAbility::Accepted { seq: 4 }))
+        );
+        assert!((health(&owner) - health_after_four).abs() < 1e-3);
+
+        activate_strike(&mut owner, id, 2, None);
+        assert_eq!(
+            recv_ability(&mut rx),
+            ServerAbility::Rejected {
+                seq: 2,
+                reason: AbilityCommandReject::StaleRequest,
+            }
+        );
+        assert_eq!(
+            cached(&owner),
+            (Some(4), Some(ServerAbility::Accepted { seq: 4 }))
+        );
+
+        activate_strike(&mut owner, id, 4, None);
+        assert_eq!(recv_ability(&mut rx), ServerAbility::Accepted { seq: 4 });
+        assert!((health(&owner) - health_after_four).abs() < 1e-3);
+
+        owner.apply_input(InputUpdate::AbilityActivateDropped {
+            connection_id: id,
+            seq: 9,
+        });
+        assert_eq!(
+            recv_ability(&mut rx),
+            ServerAbility::Rejected {
+                seq: 9,
+                reason: AbilityCommandReject::InvalidRequest,
+            }
+        );
+        assert_eq!(
+            cached(&owner),
+            (Some(4), Some(ServerAbility::Accepted { seq: 4 }))
+        );
+
+        owner.apply_input(InputUpdate::AbilityActivateDropped {
+            connection_id: id,
+            seq: 4,
+        });
+        assert_eq!(recv_ability(&mut rx), ServerAbility::Accepted { seq: 4 });
+        assert_eq!(
+            cached(&owner),
+            (Some(4), Some(ServerAbility::Accepted { seq: 4 }))
+        );
+
+        // Client walk: 7 was a gap, so the next probes are 6 then 5.
+        activate_strike(&mut owner, id, 6, None);
+        assert_eq!(
+            recv_ability(&mut rx),
+            ServerAbility::Rejected {
+                seq: 6,
+                reason: AbilityCommandReject::InvalidRequest,
+            }
+        );
+        assert_eq!(
+            cached(&owner),
+            (Some(4), Some(ServerAbility::Accepted { seq: 4 }))
+        );
+        activate_strike(&mut owner, id, 5, None);
+        assert_eq!(recv_ability(&mut rx), ServerAbility::Accepted { seq: 5 });
+        tick_ability(&mut owner, 16);
+        assert!((health(&owner) - (health_after_four - 5.0)).abs() < 1e-3);
+
+        owner.apply_input(InputUpdate::AbilityActivateDropped {
+            connection_id: id,
+            seq: 6,
+        });
+        assert_eq!(
+            recv_ability(&mut rx),
+            ServerAbility::Rejected {
+                seq: 6,
+                reason: AbilityCommandReject::Busy,
+            }
+        );
+        assert_eq!(
+            cached(&owner),
+            (
+                Some(6),
+                Some(ServerAbility::Rejected {
+                    seq: 6,
+                    reason: AbilityCommandReject::Busy,
+                })
+            )
+        );
+        let health_after_drop = health(&owner);
+
+        let mut accepts = 0_u32;
+        for seq in 7..=106 {
+            // Map contact can kill the actor during a long run. Restore health
+            // first so each iteration is a legal activation, not an ActorDead reject.
+            assert!(owner.world_mut().set_health(
+                actor,
+                Health {
+                    current: PLAYER_HEALTH_MAX,
+                    max: PLAYER_HEALTH_MAX,
+                },
+            ));
+            activate_strike(&mut owner, id, seq, None);
+            assert_eq!(recv_ability(&mut rx), ServerAbility::Accepted { seq });
+            tick_ability(&mut owner, 16);
+            while rx.try_recv().is_ok() {}
+            accepts = accepts.saturating_add(1);
+            assert_eq!(
+                cached(&owner),
+                (Some(seq), Some(ServerAbility::Accepted { seq }))
+            );
+        }
+        assert_eq!(accepts, 100);
+        let health_after_run = health(&owner);
+        assert!(health_after_run < health_after_drop);
+
+        activate_strike(&mut owner, id, 106, None);
+        assert_eq!(recv_ability(&mut rx), ServerAbility::Accepted { seq: 106 });
+        assert!((health(&owner) - health_after_run).abs() < 1e-3);
+        assert_eq!(
+            cached(&owner),
+            (Some(106), Some(ServerAbility::Accepted { seq: 106 }))
+        );
+
+        assert!(owner.world_mut().set_health(
+            actor,
+            Health {
+                current: 0.0,
+                max: PLAYER_HEALTH_MAX,
+            },
+        ));
+        activate_strike(&mut owner, id, 107, None);
+        assert_eq!(
+            recv_ability(&mut rx),
+            ServerAbility::Rejected {
+                seq: 107,
+                reason: AbilityCommandReject::ActorDead,
+            }
+        );
+        assert_eq!(
+            cached(&owner),
+            (
+                Some(107),
+                Some(ServerAbility::Rejected {
+                    seq: 107,
+                    reason: AbilityCommandReject::ActorDead,
+                })
+            )
+        );
+        assert!(owner.world_mut().set_health(
+            actor,
+            Health {
+                current: PLAYER_HEALTH_MAX,
+                max: PLAYER_HEALTH_MAX,
+            },
+        ));
+        activate_strike(&mut owner, id, 108, None);
+        assert_eq!(recv_ability(&mut rx), ServerAbility::Accepted { seq: 108 });
+        assert_eq!(
+            cached(&owner),
+            (Some(108), Some(ServerAbility::Accepted { seq: 108 }))
+        );
+    }
+
+    #[test]
     fn dash_waits_for_its_input_anchor_and_uses_same_tick_direction() {
         let mut owner = GameplayOwner::new();
         let id = ConnectionId::from_raw(1);
@@ -13823,7 +14297,7 @@ mod tests {
     }
 
     #[test]
-    fn respawn_preserves_ability_cooldowns() {
+    fn death_resets_ability_cooldowns_and_respawn_keeps_them_clear() {
         let mut owner = GameplayOwner::new();
         let id = ConnectionId::from_raw(1);
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
@@ -13840,20 +14314,33 @@ mod tests {
                 reason: AbilityCommandReject::OnCooldown,
             }
         );
-        assert!(owner.world_mut().set_health(
-            actor,
-            Health {
-                current: 0.0,
-                max: PLAYER_HEALTH_MAX,
-            },
-        ));
-
-        owner.handle_respawn(id);
-
         assert!(
             !owner
                 .world()
                 .ability_cooldown_ready(actor, basic_strike_id())
+        );
+        // Authoritative lethal damage (bypass post-strike immunity frames).
+        assert!(owner.world_mut().apply_damage_with_immunity(
+            None,
+            actor,
+            PLAYER_HEALTH_MAX,
+            purgatory_simulation::DamageImmunityPolicy::Bypass,
+        ));
+        assert!(owner.world().health_of(actor).unwrap().is_dead());
+        assert!(
+            owner
+                .world()
+                .ability_cooldown_ready(actor, basic_strike_id()),
+            "ADR-0088: death must clear ability cooldowns"
+        );
+
+        owner.handle_respawn(id);
+
+        assert!(
+            owner
+                .world()
+                .ability_cooldown_ready(actor, basic_strike_id()),
+            "respawn must not restore pre-death cooldowns"
         );
     }
 

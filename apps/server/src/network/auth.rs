@@ -62,13 +62,30 @@ pub(crate) struct Identity {
     pub session_id: String,
     /// A channel ticket's moved lease, taken over at `EnterCharacter`.
     pub arrival: Option<Arrival>,
+    /// Set only when this Hello created the occupancy row. Disconnect releases
+    /// that generation. A session token and a channel ticket continue a row
+    /// another process already holds, so they leave this empty.
+    pub release_generation: Option<u64>,
 }
 
-/// The lease a channel ticket moved to this channel.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Arrival {
-    pub character_id: purgatory_common::CharacterId,
-    pub generation: u64,
+/// A ticket presented at Hello. The lease is taken at `EnterCharacter`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Arrival {
+    /// A channel ticket moved an existing lease here.
+    Transfer {
+        character_id: purgatory_common::CharacterId,
+        generation: u64,
+        /// Ticket id. A replay of this id returns the admission already stored.
+        jti: String,
+    },
+    /// An admission ticket. No lease exists until enter commits it.
+    Admission {
+        character_id: purgatory_common::CharacterId,
+        channel_generation: u64,
+        jti: String,
+        /// Lobby occupancy credential. Adopted in the admission transaction.
+        credential_id: String,
+    },
 }
 
 /// Director public keys from `PURGATORY_DIRECTOR_PUBLIC_KEYS`, for this
@@ -93,6 +110,8 @@ pub(crate) fn ticket_keys_from_env() -> Result<Option<Arc<VerifyingKeys>>, Strin
 pub(crate) struct TicketCheck<'a> {
     pub keys: &'a VerifyingKeys,
     pub channel_id: u32,
+    /// This process's claimed channel generation. `0` has not claimed one.
+    pub channel_generation: u64,
 }
 
 /// A refusal: the reason sent to the client, and whether storage failed
@@ -118,6 +137,65 @@ fn parse_hex16(text: &str) -> Option<[u8; 16]> {
         *byte = u8::from_str_radix(text.get(index * 2..index * 2 + 2)?, 16).ok()?;
     }
     Some(out)
+}
+
+async fn adopt_account(
+    worker: &PersistenceHandle,
+    login: &DevLogin,
+    credential: Option<String>,
+) -> Result<u64, Refusal> {
+    let holder = purgatory_persistence::stable_process_holder("channel");
+    match worker
+        .adopt_account_occupancy(login.clone(), credential, holder)
+        .await
+    {
+        Ok(purgatory_persistence::AcquireOccupancy::Granted(grant)) => Ok(grant.generation),
+        Ok(purgatory_persistence::AcquireOccupancy::Refused(
+            purgatory_persistence::OccupancyRefusal::NotContinuable,
+        )) => Err(unauthenticated("account occupancy is not live")),
+        Ok(purgatory_persistence::AcquireOccupancy::Refused(_)) => Err(account_occupied()),
+        Err(err) => Err(Refusal::StorageUnavailable(err.to_string())),
+    }
+}
+
+fn account_occupied() -> Refusal {
+    Refusal::Reject(DisconnectReason::new(
+        DisconnectReasonCode::AlreadyConnected,
+        "account",
+    ))
+}
+
+async fn acquire_legacy_occupancy(
+    worker: &PersistenceHandle,
+    login: &DevLogin,
+) -> Result<u64, Refusal> {
+    let attempt = purgatory_auth_token::random_id_hex()
+        .map_err(|_| Refusal::StorageUnavailable("attempt id".into()))?;
+    let holder = purgatory_persistence::stable_process_holder("channel");
+    match worker
+        .acquire_account_occupancy(login.clone(), attempt.clone(), attempt, holder, true)
+        .await
+    {
+        Ok(purgatory_persistence::AcquireOccupancy::Granted(grant)) if !grant.resumed => {
+            Ok(grant.generation)
+        }
+        Ok(purgatory_persistence::AcquireOccupancy::Granted(_)) => Err(account_occupied()),
+        Ok(purgatory_persistence::AcquireOccupancy::Refused(
+            purgatory_persistence::OccupancyRefusal::AlreadyLoggedIn
+            | purgatory_persistence::OccupancyRefusal::GameplayUnresolved,
+        )) => Err(account_occupied()),
+        Ok(purgatory_persistence::AcquireOccupancy::Refused(
+            purgatory_persistence::OccupancyRefusal::Unregistered,
+        )) => Err(Refusal::Reject(DisconnectReason::new(
+            DisconnectReasonCode::UnknownUser,
+            "dev_login",
+        ))),
+        Ok(purgatory_persistence::AcquireOccupancy::Refused(
+            purgatory_persistence::OccupancyRefusal::NotDevLogin,
+        )) => Err(unauthenticated("dev_login")),
+        Ok(purgatory_persistence::AcquireOccupancy::Refused(_)) => Err(account_occupied()),
+        Err(err) => Err(Refusal::StorageUnavailable(err.to_string())),
+    }
 }
 
 /// Decide who `hello` is. `hello` already passed `validate_hello`.
@@ -156,14 +234,19 @@ pub(crate) async fn resolve(
                 keep_until: claims.exp.saturating_add(CLOCK_SKEW_SECS),
             };
             match worker.admit_session_token(request, now).await {
-                Ok(TokenAdmission::Admitted) => Ok(Identity {
-                    login,
-                    readiness_probe: false,
-                    method: "session_token",
-                    account_id: claims.sub,
-                    session_id: claims.sid,
-                    arrival: None,
-                }),
+                Ok(TokenAdmission::Admitted) => {
+                    let generation =
+                        adopt_account(worker, &login, Some(claims.sid.clone())).await?;
+                    Ok(Identity {
+                        login,
+                        readiness_probe: false,
+                        method: "session_token",
+                        account_id: claims.sub,
+                        session_id: claims.sid,
+                        arrival: None,
+                        release_generation: Some(generation),
+                    })
+                }
                 Ok(refused) => Err(unauthenticated(refused.as_str())),
                 Err(err) => Err(Refusal::StorageUnavailable(err.to_string())),
             }
@@ -210,21 +293,79 @@ pub(crate) async fn resolve(
                     keep_until: claims.exp.saturating_add(CLOCK_SKEW_SECS),
                 };
                 match worker.admit_session_token(request, now).await {
-                    Ok(TokenAdmission::Admitted) => {}
+                    // A replay is not a second writer. Gameplay admission accepts
+                    // it only when this ticket's id is already the stored result,
+                    // or when the reservation is still unconsumed.
+                    Ok(TokenAdmission::Admitted | TokenAdmission::Replayed) => {}
                     Ok(refused) => return Err(unauthenticated(refused.as_str())),
                     Err(err) => return Err(Refusal::StorageUnavailable(err.to_string())),
                 }
             }
+            let credential = if claims.is_development() {
+                None
+            } else {
+                Some(claims.sid.clone())
+            };
+            let generation = adopt_account(worker, &login, credential).await?;
             Ok(Identity {
                 login,
                 readiness_probe: false,
                 method: "channel_ticket",
                 account_id: claims.sub,
                 session_id: claims.sid,
-                arrival: Some(Arrival {
+                arrival: Some(Arrival::Transfer {
                     character_id: purgatory_common::CharacterId::from_raw(claims.chr),
                     generation: claims.generation,
+                    jti: claims.jti,
                 }),
+                release_generation: Some(generation),
+            })
+        }
+        HelloCredential::AdmissionTicket(ticket) => {
+            let Some(check) = tickets else {
+                return Err(unauthenticated("admission tickets are not configured"));
+            };
+            if check.channel_generation == 0 {
+                return Err(unauthenticated("channel generation is not claimed"));
+            }
+            let now = unix_now();
+            let claims = check
+                .keys
+                .verify_admission_ticket(ticket, now)
+                .map_err(|err| unauthenticated(err.as_str()))?;
+            if claims.ch != check.channel_id || claims.cgen != check.channel_generation {
+                return Err(unauthenticated("ticket is for another channel"));
+            }
+            let login = DevLogin::parse(&claims.login).map_err(|_| unauthenticated("claims"))?;
+            let Some(worker) = persist else {
+                return Err(Refusal::StorageUnavailable(
+                    "admission tickets need the database".into(),
+                ));
+            };
+            if claims.is_development() {
+                if !abuse.allow_dev_login {
+                    return Err(unauthenticated("development login is disabled"));
+                }
+                match worker.dev_login_allowed(login.clone()).await {
+                    Ok(true) => {}
+                    Ok(false) => return Err(unauthenticated("dev_login")),
+                    Err(err) => return Err(Refusal::StorageUnavailable(err.to_string())),
+                }
+            }
+            // The occupancy row stays with the Lobby until enter commits.
+            Ok(Identity {
+                login,
+                readiness_probe: false,
+                method: "admission_ticket",
+                account_id: claims.sub,
+                session_id: claims.sid.clone(),
+                arrival: Some(Arrival::Admission {
+                    character_id: purgatory_common::CharacterId::from_raw(claims.chr),
+                    channel_generation: claims.cgen,
+                    jti: claims.jti,
+                    credential_id: claims.sid,
+                }),
+                release_generation: None,
             })
         }
         HelloCredential::DevLogin(text) => {
@@ -245,7 +386,7 @@ pub(crate) async fn resolve(
                     "dev_login",
                 )));
             }
-            if let Some(worker) = persist.filter(|_| !readiness_probe) {
+            let release_generation = if let Some(worker) = persist.filter(|_| !readiness_probe) {
                 match worker.dev_login_allowed(login.clone()).await {
                     Ok(true) => {}
                     Ok(false) => {
@@ -256,7 +397,10 @@ pub(crate) async fn resolve(
                     }
                     Err(err) => return Err(Refusal::StorageUnavailable(err.to_string())),
                 }
-            }
+                Some(acquire_legacy_occupancy(worker, &login).await?)
+            } else {
+                None
+            };
             Ok(Identity {
                 login,
                 readiness_probe,
@@ -268,6 +412,7 @@ pub(crate) async fn resolve(
                 account_id: 0,
                 session_id: String::new(),
                 arrival: None,
+                release_generation,
             })
         }
     }

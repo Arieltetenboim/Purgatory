@@ -44,7 +44,7 @@ Run with **Client A** and **Client B** observing each other.
 | 6 | Recovery window | A shows respawn recovery; movement/abilities gated briefly, then resume |
 | 7 | B observes A after respawn | B sees recovery then normal locomotion; HP bar shows ~50% |
 | 8 | Combat resume | A can strike B (and B can strike A) after recovery ends |
-| 9 | Cooldown | If A used an ability shortly before death, respawn does **not** refresh that cooldown (strike still on cooldown if it was before death) |
+| 9 | Cooldown | ADR-0088: authoritative death **resets** all ability cooldowns; after RespawnRecovery, abilities are available again (subject to grants). Map/channel/logout still preserve cooldowns |
 | 10 | Logout while Dead (optional) | A dies, **does not** respawn, logs out; on login A is still Dead with modal |
 | 11 | Persist respawn (optional) | A respawns to ~50%, logs out, logs in; HP still ~50% (not full, not zero) |
 

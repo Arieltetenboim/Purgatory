@@ -27,12 +27,14 @@ use winit::window::{Window, WindowId};
 use crate::camera_follow::{CameraCommit, CameraFollow};
 #[cfg(feature = "dev-diagnostics")]
 use crate::character_presentation::presentation_draw_with_assets_calib;
+#[cfg(not(feature = "dev-diagnostics"))]
+use crate::character_presentation::presentation_production_draw;
 use crate::character_presentation::{
     CharacterPresentationSet, DialogueAnimationRequest, Facing, LocalMotion, PresentationActivity,
     PresentationEntityKey, PresentationOneShotTable, PresentationView, RemoteMotion,
     SocialNpcMotion, apply_climb_back_overlay, apply_local_dialogue_facing,
     equipment_view_from_replica, from_local_with_presentation, from_remote_with_presentation,
-    from_social_npc, immunity_flash_visible, presentation_debug_quads_with_assets,
+    from_social_npc, immunity_flash_visible, submit_character_draw,
 };
 use crate::choice_bubble::layout_choice_bubble_in_column;
 #[cfg(feature = "dev-diagnostics")]
@@ -68,24 +70,26 @@ use crate::input::{ActionState, IntentNet};
 use crate::interp::{InterpolationBuffer, PresentationPose, interpolated_or_replica_pose};
 #[cfg(feature = "dev-diagnostics")]
 use crate::jitter_forensics::{CameraJitterMode, ForensicPush, ForensicTrace};
-use crate::lifecycle::{ClientLifecycle, ClientScreen};
+use crate::lifecycle::{ChannelAdmission, ClientLifecycle, ClientScreen};
 use crate::local_presentation::{
     FrameLocalPose, LocalPresentation, compose_local_render_pose, remainder_alpha,
 };
 use crate::map_fade::{
     DestinationReady, MapFade, MembershipReady, ReadinessFlags, TransitionKind,
-    TransitionTickEvent, pose_stable, world_interaction_cleared_for_membership,
+    TransitionTickEvent, pose_stable, presented_pose_seeded,
+    world_interaction_cleared_for_membership,
 };
 #[cfg(feature = "dev-diagnostics")]
 use crate::network::NetworkImpairmentConfig;
-use crate::network::{ClientEndpointConfig, NetworkCommand, NetworkHandle};
+use crate::network::{ClientEndpointConfig, LoginRequest, NetworkCommand, NetworkHandle};
 use crate::npc_presentation::{
     OverheadSheet, SpriteAnimationPlayer, SpriteSheet, base_activity, clip_name,
 };
 use crate::platform::{diagnostic_title, window_attributes};
 use crate::player_ui::{
-    AttributesLiveData, AttributesWindow, AttributesWindowFrame, DragDestination, DragResolution,
-    DragSource, EquipmentV2Assets, EquipmentWindow, EquipmentWindowFrame,
+    AttributesLiveData, AttributesWindow, AttributesWindowFrame, ChannelWindow,
+    ChannelWindowAction, ChannelWindowFrame, ChannelWindowLiveData, DragDestination,
+    DragResolution, DragSource, EquipmentV2Assets, EquipmentWindow, EquipmentWindowFrame,
     EquipmentWindowFrameInput, GameplayHud, GameplayHudAction, GameplayHudAssets, GameplayHudFrame,
     GameplayHudLiveData, InventoryV2Assets, InventoryWindow, InventoryWindowFrame,
     InventoryWindowFrameInput, SettingsAction, SettingsLauncher, SettingsLauncherFrame,
@@ -230,13 +234,15 @@ const SOLID_PLATFORM_COLOR: [f32; 4] = [0.45, 0.32, 0.18, 1.0];
 const ONEWAY_COLOR: [f32; 4] = [0.55, 0.62, 0.85, 1.0];
 const MARKER_COLOR: [f32; 4] = [0.91, 0.69, 0.19, 1.0];
 
-/// Source-map remotes/interactables/portals held until FadeOut is fully black.
-/// Authoritative replica may already be the destination epoch.
+/// Source-map remotes/interactables/portals/NPC sprites held until FadeOut is
+/// fully black. Authoritative replica may already be the destination epoch.
+/// Humanoid social NPCs stay coherent via deferred CharacterPresentationSet sync.
 #[derive(Clone, Debug, Default)]
 struct FrozenPresentation {
     remotes: Vec<PresentationPose>,
     interactable_quads: Vec<DrawQuad>,
     portal_quads: Vec<DrawQuad>,
+    npc_quads: Vec<DrawQuad>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -303,6 +309,7 @@ struct ClientApp {
     frontend_scene: crate::frontend_scene::FrontendScene,
     frontend_scene_texture: crate::renderer::SpriteTextureId,
     character_visual_pack: crate::character_assets::CharacterVisualPack,
+    preview_body_fit: Option<crate::frontend_ui::PreviewBodyFit>,
     diagnostic_arm_texture: crate::renderer::SpriteTextureId,
     neutral_arm_texture: crate::renderer::SpriteTextureId,
     anatomical_arm_texture: crate::renderer::SpriteTextureId,
@@ -310,6 +317,7 @@ struct ClientApp {
     smooth_skin_texture: crate::renderer::SpriteTextureId,
     smooth_sleeve_texture: crate::renderer::SpriteTextureId,
     frontend_base_preview: crate::character_presentation::FrontendCharacterPreview,
+    lobby: Option<crate::lobby_browse::LobbyBrowse>,
     #[cfg(feature = "dev-diagnostics")]
     debug: Option<DebugOverlay>,
     frontend_ui: FrontendUi,
@@ -350,11 +358,25 @@ struct ClientApp {
     equipment_window: EquipmentWindow,
     settings_window: SettingsWindow,
     pending_channel_change: Option<(u32, Instant)>,
+    /// Defer `reset_session_world` until membership FadeOut is fully black.
+    pending_membership_world_reset: bool,
+    /// Destination frames held until the source world is retired at full black.
+    /// Applying them earlier, then clearing the replica, drops the only baseline.
+    membership_held_frames: Vec<ReplicationFrame>,
+    /// When the last channel-list request was sent, and whether it is unanswered.
+    channel_list_sent_at: Option<Instant>,
+    channel_list_inflight: bool,
     pending_basic_attack_seq: Option<u32>,
+    /// Client-local Basic Strike cadence gate (ticks). Prevents control-rate
+    /// floods that silently drop AbilityActivate and permanently Gap the seq.
+    basic_attack_ready_at_tick: u64,
+    /// One-action buffer: edge while not ready fires once when cadence opens.
+    basic_attack_buffered: bool,
     pending_transition_failure: bool,
     gameplay_hud: GameplayHud,
     attributes_window: AttributesWindow,
     skills_window: SkillsWindow,
+    channel_window: ChannelWindow,
     settings_launcher: SettingsLauncher,
     normal_window_order: Vec<NormalWindowKind>,
     pointer_window: Option<NormalWindowKind>,
@@ -420,6 +442,15 @@ struct ClientApp {
     drop_seq: u32,
     display: DisplayController,
     dev_login: String,
+    /// Login retained while the previous frontend session is retired.
+    /// Connect is sent only after that attempt's terminal event, so the
+    /// live session cannot consume the command and a stale disconnect
+    /// cannot clear the destination.
+    pending_channel_login: Option<LoginRequest>,
+    /// Ticket already issued for this Lobby entry. Retried until Welcome.
+    pending_admission: Option<LoginRequest>,
+    admission_tries: u8,
+    admission_character: Option<purgatory_common::CharacterId>,
 
     #[cfg(feature = "dev-diagnostics")]
     rf_elapsed: f32,
@@ -436,6 +467,7 @@ enum NormalWindowKind {
     Settings,
     Attributes,
     Skills,
+    Channel,
 }
 
 fn reorder_normal_window(order: &mut Vec<NormalWindowKind>, kind: NormalWindowKind) {
@@ -580,7 +612,10 @@ fn topmost_normal_window(
 enum EscapeCloseTarget {
     None,
     Modal,
-    Window(NormalWindowKind),
+    /// Close every visible production player window, including Settings.
+    CloseAllWindows,
+    /// No player window was visible; open Settings (never on the same press that closed).
+    OpenSettings,
 }
 
 fn escape_close_target(
@@ -596,9 +631,11 @@ fn escape_close_target(
             EscapeCloseTarget::None
         };
     }
-    topmost_normal_window(order, visible)
-        .map(EscapeCloseTarget::Window)
-        .unwrap_or(EscapeCloseTarget::None)
+    if topmost_normal_window(order, visible).is_some() {
+        EscapeCloseTarget::CloseAllWindows
+    } else {
+        EscapeCloseTarget::OpenSettings
+    }
 }
 
 impl ClientApp {
@@ -694,6 +731,11 @@ impl ClientApp {
             )
             .map_err(|error| format!("PURGATORY frontend textbox skin: {error}"))?
         };
+        let preview_body_fit = crate::frontend_ui::PreviewBodyFit::from_rest(
+            &asset_runtime,
+            &character_visual_pack,
+            &registry,
+        );
         let frontend_ui_assets = FrontendUiAssets {
             logo,
             logo_aspect,
@@ -725,7 +767,9 @@ impl ClientApp {
             frontend_scene: crate::frontend_scene::FrontendScene::new(),
             frontend_scene_texture,
             frontend_base_preview: crate::character_presentation::FrontendCharacterPreview::new(),
+            lobby: crate::lobby_browse::LobbyBrowse::from_env(),
             character_visual_pack,
+            preview_body_fit,
             diagnostic_arm_texture,
             neutral_arm_texture,
             anatomical_arm_texture,
@@ -778,11 +822,18 @@ impl ClientApp {
             equipment_window: EquipmentWindow::default(),
             settings_window: SettingsWindow::default(),
             pending_channel_change: None,
+            pending_membership_world_reset: false,
+            membership_held_frames: Vec::new(),
+            channel_list_sent_at: None,
+            channel_list_inflight: false,
             pending_transition_failure: false,
             pending_basic_attack_seq: None,
+            basic_attack_ready_at_tick: 0,
+            basic_attack_buffered: false,
             gameplay_hud: GameplayHud::default(),
             attributes_window: AttributesWindow::default(),
             skills_window: SkillsWindow::default(),
+            channel_window: ChannelWindow::default(),
             settings_launcher: SettingsLauncher::default(),
             normal_window_order: vec![
                 NormalWindowKind::Inventory,
@@ -790,6 +841,7 @@ impl ClientApp {
                 NormalWindowKind::Settings,
                 NormalWindowKind::Attributes,
                 NormalWindowKind::Skills,
+                NormalWindowKind::Channel,
             ],
             pointer_window: None,
             message_dialog: MessageDialog::default(),
@@ -851,6 +903,10 @@ impl ClientApp {
             drop_seq: 0,
             display: DisplayController::new(),
             dev_login: purgatory_common::DEFAULT_DEV_LOGIN.to_string(),
+            pending_channel_login: None,
+            pending_admission: None,
+            admission_tries: 0,
+            admission_character: None,
 
             #[cfg(feature = "dev-diagnostics")]
             rf_elapsed: 0.0,
@@ -920,6 +976,11 @@ impl ClientApp {
                 self.skills_window
                     .contains_window(cursor, viewport, pixels_per_unit)
             }
+            NormalWindowKind::Channel => {
+                let live = self.channel_window_live_data();
+                self.channel_window
+                    .contains_window(&live, cursor, viewport, pixels_per_unit)
+            }
         }
     }
 
@@ -930,6 +991,7 @@ impl ClientApp {
             NormalWindowKind::Settings => self.settings_window.is_visible(),
             NormalWindowKind::Attributes => self.attributes_window.is_visible(),
             NormalWindowKind::Skills => self.skills_window.is_visible(),
+            NormalWindowKind::Channel => self.channel_window.is_visible(),
         }
     }
 
@@ -939,6 +1001,7 @@ impl ClientApp {
         self.settings_window.close();
         self.attributes_window.close();
         self.skills_window.close();
+        self.channel_window.close();
         self.pointer_window = None;
     }
 
@@ -949,6 +1012,7 @@ impl ClientApp {
             NormalWindowKind::Settings => self.settings_window.close(),
             NormalWindowKind::Attributes => self.attributes_window.close(),
             NormalWindowKind::Skills => self.skills_window.close(),
+            NormalWindowKind::Channel => self.channel_window.close(),
         }
         self.pointer_window = None;
     }
@@ -999,6 +1063,16 @@ impl ClientApp {
                 self.skills_window
                     .apply_pointer_button(state, cursor, viewport, pixels_per_unit)
             }
+            NormalWindowKind::Channel => {
+                let live = self.channel_window_live_data();
+                self.channel_window.apply_pointer_button(
+                    &live,
+                    state,
+                    cursor,
+                    viewport,
+                    pixels_per_unit,
+                )
+            }
         }
     }
 
@@ -1023,61 +1097,39 @@ impl ClientApp {
         let before = self.lifecycle.screen();
         let mut events = Vec::new();
         let mut dropped = 0;
+        let mut frames = Vec::new();
         if let Some(network) = &mut self.network {
             dropped = network.telemetry_dropped();
             self.snapshot_malformed = network.snapshot_malformed();
             network.poll(|event| events.push(event));
-            for frame in network.poll_frames() {
-                self.maybe_capture_source_presentation(&frame);
-                match self.replica.apply_frame(frame) {
-                    FrameDecision::IgnoredOlderEpoch => {}
-                    FrameDecision::Applied { epoch_reset } => {
-                        if epoch_reset {
-                            self.interp.clear();
-                            println!(
-                                "6D_POSE epoch_reset epoch={} tick={} seq={:?} replica_self={:?} pred_active={} last_observer={:?} new_observer={:?} world_pose={:?} replica_pose={:?}",
-                                self.replica.observer_epoch(),
-                                self.replica.last_server_tick(),
-                                self.replica.last_sequence(),
-                                self.replica.local_player(),
-                                self.prediction.active(),
-                                self.last_observer,
-                                self.replica.observer_address(),
-                                self.world.player_body().map(|b| b.position),
-                                self.replica.local_entity().map(|e| e.position),
-                            );
-                        }
-                        self.intent.set_epoch(self.replica.input_epoch());
-                        if let Err(err) = self.apply_observer_baseline_if_due() {
-                            eprintln!("{err}");
-                            self.fatal = Some(err);
-                            return;
-                        }
-                        if self.replica_matches_local_map() {
-                            let view = self.replica.to_snapshot_view();
-                            self.interp.push(&view);
-                            self.prediction.sync_from_replica(
-                                &self.replica,
-                                &mut self.world,
-                                self.clock.tick().get(),
-                            );
-                            self.apply_presentation_sync_hint();
-                            self.reconciled_this_frame = true;
-                            self.network_frames_this_frame =
-                                self.network_frames_this_frame.saturating_add(1);
-                            self.trace_replica_apply_once();
-                            self.note_replica_interactable_lifetime();
-                        }
-                    }
-                }
+            frames = network.poll_frames();
+        }
+        if let Some(channel) = events.iter().find_map(|event| match event {
+            crate::network::state::NetworkEvent::ChannelTransferStarted { channel, .. } => {
+                Some(*channel)
             }
-            if self.snapshot_malformed > 0 && !self.trace_malformed {
-                self.trace_malformed = true;
-                println!(
-                    "6B_TRACE snapshot_malformed count={}",
-                    self.snapshot_malformed
-                );
+            _ => None,
+        }) {
+            // Arm before this poll's frames so a fast local transfer cannot
+            // apply the destination baseline and then have the black reset
+            // discard it.
+            self.arm_membership_fade(channel);
+        }
+        for frame in frames {
+            if self.pending_membership_world_reset {
+                self.membership_held_frames.push(frame);
+                continue;
             }
+            if !self.ingest_replication_frame(frame) {
+                return;
+            }
+        }
+        if self.snapshot_malformed > 0 && !self.trace_malformed {
+            self.trace_malformed = true;
+            println!(
+                "6B_TRACE snapshot_malformed count={}",
+                self.snapshot_malformed
+            );
         }
         self.lifecycle.set_events_dropped(dropped);
         for event in events {
@@ -1147,10 +1199,25 @@ impl ClientApp {
                 }
                 match *event {
                     purgatory_protocol::ServerAbility::Accepted { seq }
-                    | purgatory_protocol::ServerAbility::Rejected { seq, .. }
                         if self.pending_basic_attack_seq == Some(seq) =>
                     {
                         self.pending_basic_attack_seq = None;
+                    }
+                    purgatory_protocol::ServerAbility::Rejected { seq, reason } => {
+                        if self.pending_basic_attack_seq == Some(seq) {
+                            self.pending_basic_attack_seq = None;
+                        }
+                        // A gap reject did not consume this seq. Stepping the
+                        // cursor down by one makes the next emit a lower seq.
+                        // Subtracting one and then adding one would retry the
+                        // same rejected seq forever (#149). Stale rejects keep
+                        // the cursor so the next emit walks upward.
+                        let recovered =
+                            ability_seq_after_sequencing_reject(self.ability_seq, seq, reason);
+                        if recovered != self.ability_seq {
+                            self.ability_seq = recovered;
+                            self.basic_attack_ready_at_tick = 0;
+                        }
                     }
                     _ => {}
                 }
@@ -1171,10 +1238,50 @@ impl ClientApp {
             if self.lifecycle.apply(event) {
                 use crate::network::state::NetworkEvent;
                 match frontend_event {
-                    NetworkEvent::FrontendSessionReady { ready, channel, .. } => self
+                    NetworkEvent::FrontendSessionReady { ready, channel, .. } => {
+                        self.frontend_runtime.session_ready(
+                            &ready.roster,
+                            channel,
+                            &mut self.frontend_scene,
+                        );
+                        // Frontend session may list channels before character admission.
+                        if self.frontend_runtime.begin_channel_discovery() {
+                            let sent = self
+                                .network
+                                .as_ref()
+                                .is_some_and(|net| net.request_list_channels());
+                            if sent {
+                                self.note_channel_list_request();
+                            } else {
+                                self.frontend_runtime.finish_channel_discovery();
+                            }
+                        }
+                    }
+                    NetworkEvent::AccountDirectory { directory, .. } => self
                         .frontend_runtime
-                        .session_ready(&ready.roster, channel, &mut self.frontend_scene),
-                    NetworkEvent::GameplayReady { .. } => self.frontend_runtime.gameplay_ready(),
+                        .account_directory_ready(directory, &mut self.frontend_scene),
+                    NetworkEvent::ChannelDirectory { directory, .. } => {
+                        if self.frontend_runtime.login_directory.is_none()
+                            || self.frontend_runtime.visible_stage()
+                                == Some(crate::frontend_runtime::FrontendStage::ChannelSelect)
+                        {
+                            self.frontend_runtime.login_directory = Some(directory.clone());
+                        }
+                        // DEV connects without a preferred channel; adopt the
+                        // process membership from the authoritative directory.
+                        if self.frontend_runtime.account_channel.is_none()
+                            && directory.current_channel != 0
+                            && purgatory_protocol::channel_id_valid(directory.current_channel)
+                        {
+                            self.frontend_runtime.account_channel = Some(directory.current_channel);
+                        }
+                        self.frontend_runtime.finish_channel_discovery();
+                        self.channel_list_inflight = false;
+                    }
+                    NetworkEvent::GameplayReady { .. } => {
+                        self.frontend_runtime.gameplay_ready();
+                        self.finish_lobby_admission();
+                    }
                     NetworkEvent::CharacterEnterRejected { reason, .. } => {
                         self.frontend_runtime.enter_rejected(reason)
                     }
@@ -1182,15 +1289,27 @@ impl ClientApp {
                         self.frontend_runtime.create_result(&result)
                     }
                     NetworkEvent::Disconnected { .. } | NetworkEvent::Rejected { .. } => {
+                        let failure = match &frontend_event {
+                            NetworkEvent::Disconnected { kind, .. } => *kind,
+                            NetworkEvent::Rejected { reason, .. } => {
+                                crate::network::NetworkFailureKind::from_disconnect(reason)
+                            }
+                            _ => crate::network::NetworkFailureKind::InternalNetworkError,
+                        };
                         self.close_channel_transfer_dialog();
-                        self.frontend_runtime.disconnected(&mut self.frontend_scene)
+                        self.pending_membership_world_reset = false;
+                        self.membership_held_frames.clear();
+                        if let Some(login) = self.pending_channel_login.take() {
+                            self.spawn_channel_admission(login);
+                        } else if self.retry_or_keep_admission(failure) {
+                        } else {
+                            self.frontend_runtime.disconnected(&mut self.frontend_scene);
+                        }
                     }
                     NetworkEvent::ChannelTransferStarted { channel, .. } => {
-                        self.pending_channel_change = None;
-                        // The old channel's world is gone; open windows stay.
-                        self.reset_session_world();
-                        // Any open dialog (a drop confirmation, a picker)
-                        // belongs to the old channel.
+                        // Already armed before this poll's frames. A second
+                        // call does not retire the source world again.
+                        self.arm_membership_fade(channel);
                         self.pending_drop = None;
                         if self.message_dialog.is_active() {
                             self.message_dialog.close();
@@ -1205,6 +1324,20 @@ impl ClientApp {
                     }
                     NetworkEvent::ChannelChangeRejected { reason, .. } => {
                         self.pending_channel_change = None;
+                        self.pending_membership_world_reset = false;
+                        // Rejection is before surrender. Frames held during
+                        // Fade Out still belong to the source session.
+                        let held = std::mem::take(&mut self.membership_held_frames);
+                        for frame in held {
+                            if !self.ingest_replication_frame(frame) {
+                                return;
+                            }
+                        }
+                        if !self.map_fade.is_idle()
+                            && self.map_fade.kind() == crate::map_fade::TransitionKind::Membership
+                        {
+                            self.map_fade = MapFade::default();
+                        }
                         let _ = self
                             .message_dialog
                             .open(crate::channel_ui::refused_dialog(reason));
@@ -1244,11 +1377,15 @@ impl ClientApp {
         self.equipment_window.cancel_pointer_interaction();
         self.attributes_window.cancel_pointer_interaction();
         self.skills_window.cancel_pointer_interaction();
+        self.channel_window.cancel_pointer_interaction();
         self.last_item_click = None;
         self.pending_basic_attack_seq = None;
+        self.basic_attack_ready_at_tick = 0;
+        self.basic_attack_buffered = false;
         self.pending_transition_failure = false;
         if self.lifecycle.screen() != ClientScreen::Game {
             self.pending_channel_change = None;
+            self.pending_membership_world_reset = false;
             self.map_fade = MapFade::default();
             self.close_all_normal_windows();
             self.reset_session_world();
@@ -1262,17 +1399,189 @@ impl ClientApp {
         }
     }
 
-    /// Open the channel picker (`C` in game).
-    fn open_channel_picker(&mut self) {
+    /// Open the player Channel window (Settings → Change Channel).
+    fn open_channel_window(&mut self) {
         if self.message_dialog.is_active() {
             return;
         }
-        let current = self.lifecycle.view().channel;
-        if let Some(request) =
-            crate::channel_ui::picker_dialog(current, crate::channel_ui::channel_count_from_env())
+        if self.channel_actions_blocked()
+            || self.pending_channel_change.is_some()
+            || self.lifecycle.view().transferring_to.is_some()
         {
-            let _ = self.message_dialog.open(request);
+            return;
         }
+        self.channel_window.open();
+        self.focus_normal_window(NormalWindowKind::Channel);
+        if let Some(network) = &self.network
+            && network.request_list_channels()
+        {
+            self.note_channel_list_request();
+        }
+    }
+
+    fn note_channel_list_request(&mut self) {
+        self.channel_list_sent_at = Some(Instant::now());
+        self.channel_list_inflight = true;
+    }
+
+    /// Refresh the authoritative channel list while a selector is on screen.
+    /// At most one request is outstanding, and not more often than every two
+    /// seconds. Closing the selector stops the timer. The frontend stage is
+    /// left alone.
+    fn refresh_visible_channel_directory(&mut self) {
+        let visible = self.channel_window.is_visible()
+            || self.frontend_runtime.visible_stage()
+                == Some(crate::frontend_runtime::FrontendStage::ChannelSelect);
+        if !should_refresh_channel_list(
+            visible,
+            self.channel_list_inflight,
+            self.channel_list_sent_at.map(|at| at.elapsed()),
+        ) {
+            return;
+        }
+        self.channel_list_inflight = false;
+        let sent = self
+            .network
+            .as_ref()
+            .is_some_and(|network| network.request_list_channels());
+        if sent {
+            self.note_channel_list_request();
+        }
+    }
+
+    fn apply_channel_window_actions(&mut self) {
+        if self.channel_actions_blocked() {
+            // Drop selects queued during the black hold so they cannot fire
+            // after the destination is revealed.
+            while let Some(action) = self.channel_window.take_action() {
+                if matches!(action, ChannelWindowAction::Cancel) {
+                    self.channel_window.close();
+                }
+            }
+            return;
+        }
+        while let Some(action) = self.channel_window.take_action() {
+            match action {
+                ChannelWindowAction::Cancel => {
+                    self.channel_window.close();
+                }
+                ChannelWindowAction::Select(channel) => {
+                    if self.pending_channel_change.is_some() {
+                        continue;
+                    }
+                    if let Some(network) = &self.network {
+                        if network.try_send_change_channel(channel) {
+                            self.pending_channel_change = Some((channel, Instant::now()));
+                            self.channel_window.close();
+                        } else {
+                            eprintln!(
+                                "PURGATORY channel change send failed (input channel full or closed)"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if !self.channel_window.is_visible() {
+            // Closed via chrome X — treat as cancel.
+        }
+    }
+
+    /// Apply one replication frame to the live replica. Returns false when the
+    /// observer baseline is fatal and the caller must stop the frame.
+    fn ingest_replication_frame(&mut self, frame: ReplicationFrame) -> bool {
+        self.maybe_capture_source_presentation(&frame);
+        match self.replica.apply_frame(frame) {
+            FrameDecision::IgnoredOlderEpoch => {}
+            FrameDecision::Applied { epoch_reset } => {
+                if epoch_reset {
+                    self.interp.clear();
+                    println!(
+                        "6D_POSE epoch_reset epoch={} tick={} seq={:?} replica_self={:?} pred_active={} last_observer={:?} new_observer={:?} world_pose={:?} replica_pose={:?}",
+                        self.replica.observer_epoch(),
+                        self.replica.last_server_tick(),
+                        self.replica.last_sequence(),
+                        self.replica.local_player(),
+                        self.prediction.active(),
+                        self.last_observer,
+                        self.replica.observer_address(),
+                        self.world.player_body().map(|b| b.position),
+                        self.replica.local_entity().map(|e| e.position),
+                    );
+                }
+                self.intent.set_epoch(self.replica.input_epoch());
+                if let Err(err) = self.apply_observer_baseline_if_due() {
+                    eprintln!("{err}");
+                    self.fatal = Some(err);
+                    return false;
+                }
+                if self.replica_matches_local_map() {
+                    let view = self.replica.to_snapshot_view();
+                    self.interp.push(&view);
+                    self.prediction.sync_from_replica(
+                        &self.replica,
+                        &mut self.world,
+                        self.clock.tick().get(),
+                    );
+                    self.apply_presentation_sync_hint();
+                    self.reconciled_this_frame = true;
+                    self.network_frames_this_frame =
+                        self.network_frames_this_frame.saturating_add(1);
+                    self.trace_replica_apply_once();
+                    self.note_replica_interactable_lifetime();
+                }
+            }
+        }
+        true
+    }
+
+    /// Start the membership fade once. Later calls in the same transfer do
+    /// not reset the source world again.
+    fn arm_membership_fade(&mut self, channel: u32) {
+        self.pending_channel_change = None;
+        if self.pending_membership_world_reset {
+            return;
+        }
+        if let Some(from) = self.last_observer {
+            let to = (from.0, channel, from.2);
+            let pose = self.presented_local_pose();
+            if self
+                .map_fade
+                .begin_transition(TransitionKind::Membership, from, to, pose)
+            {
+                println!("6D_CHANNEL transfer_fade_start from={from:?} to={to:?} pose={pose:?}");
+                self.pending_membership_world_reset = true;
+            }
+        } else {
+            self.reset_session_world();
+        }
+    }
+
+    /// Retire the source world once, at full black, then apply only the
+    /// destination frames that arrived during Fade Out.
+    fn commit_membership_source_reset(&mut self) -> bool {
+        if !self.pending_membership_world_reset || !self.map_fade.is_fully_black() {
+            return true;
+        }
+        self.pending_membership_world_reset = false;
+        let held = std::mem::take(&mut self.membership_held_frames);
+        let dest_channel = self.map_fade.dest_address().1;
+        let kept = retain_destination_membership_frames(dest_channel, held);
+        println!(
+            "6D_CHANNEL membership_reset dest_channel={dest_channel} kept_frames={}",
+            kept.len()
+        );
+        self.reset_session_world();
+        for frame in kept {
+            if !self.ingest_replication_frame(frame) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn channel_actions_blocked(&self) -> bool {
+        self.map_fade.kind() == TransitionKind::Membership && !self.map_fade.is_idle()
     }
 
     /// Drop everything that belongs to the current server session's world
@@ -1290,10 +1599,8 @@ impl ClientApp {
         self.choice_bubble_hits.clear();
         self.choice_click_edge = None;
         self.bubble_click_edge = false;
+        self.membership_held_frames.clear();
         {
-            if let Some(network) = &mut self.network {
-                let _ = network.poll_frames();
-            }
             let before = replica_interactable_count(&self.replica);
             self.replica.clear();
             self.interp.clear();
@@ -1304,6 +1611,9 @@ impl ClientApp {
             self.presentation_oneshots.clear();
             self.equipment_seq = 0;
             self.ability_seq = 0;
+            self.pending_basic_attack_seq = None;
+            self.basic_attack_ready_at_tick = 0;
+            self.basic_attack_buffered = false;
             self.pickup_seq = 0;
             self.drop_seq = 0;
             self.frame_local = FrameLocalPose::default();
@@ -1328,7 +1638,7 @@ impl ClientApp {
         self.last_observer == Some(self.replica.observer_address())
     }
 
-    /// Capture source remotes before a dest-epoch `apply_frame` clears them.
+    /// Capture source remotes/NPCs before a dest-epoch `apply_frame` clears them.
     /// Does not delay replica apply, simulation, or networking.
     fn maybe_capture_source_presentation(&mut self, frame: &ReplicationFrame) {
         if self.frozen_presentation.is_some() {
@@ -1340,7 +1650,26 @@ impl ClientApp {
         if self.last_observer != Some(self.replica.observer_address()) {
             return;
         }
-        self.frozen_presentation = Some(capture_source_presentation(&self.interp, &self.replica));
+        let local_pose = self.presented_local_pose();
+        let npc = npc_quads(
+            &self.replica,
+            &self.interp,
+            &self.presentation_oneshots,
+            &self.monster_sheets,
+            &mut self.npc_players,
+            &self.accept_sheet,
+            &self.turn_sheet,
+            &mut self.accept_player,
+            &mut self.turn_player,
+            local_pose,
+            0.0,
+            false,
+        );
+        self.frozen_presentation = Some(capture_source_presentation(
+            &self.interp,
+            &self.replica,
+            npc,
+        ));
     }
 
     fn release_frozen_presentation_if_committed(&mut self) {
@@ -1360,15 +1689,45 @@ impl ClientApp {
     }
 
     fn settings_session_state(&self) -> SettingsSessionState {
+        // Authoritative membership only — never invent Channel 1 from env.
+        let view = self.lifecycle.view();
+        let current = view.channel;
+        let max_channel = view
+            .channel_directory
+            .as_ref()
+            .map(|directory| {
+                directory
+                    .channels
+                    .iter()
+                    .map(|row| row.id)
+                    .max()
+                    .unwrap_or(0)
+            })
+            .or(current)
+            .unwrap_or(0);
         SettingsSessionState {
-            first_channel: u32::from(self.lifecycle.view().channel.is_some()),
-            current_channel: self.replica.observer_address().1,
+            first_channel: view
+                .channel_directory
+                .as_ref()
+                .and_then(|directory| directory.channels.first().map(|row| row.id))
+                .or(current)
+                .unwrap_or(0),
+            current_channel: current,
             pending_channel: self.pending_channel_change.map(|(channel, _)| channel),
-            max_channel: if self.lifecycle.view().channel.is_some() {
-                crate::channel_ui::channel_count_from_env()
-            } else {
-                purgatory_protocol::DEV_CHANNEL_MAX
-            },
+            max_channel,
+        }
+    }
+
+    fn channel_window_live_data(&self) -> ChannelWindowLiveData {
+        let view = self.lifecycle.view();
+        let waiting = self.channel_window.is_visible() && view.channel_directory.is_none();
+        let timed_out = waiting && self.channel_window.directory_wait_timed_out();
+        ChannelWindowLiveData {
+            membership: view.channel,
+            transferring_to: view.transferring_to,
+            directory: view.channel_directory.clone(),
+            loading: waiting && !timed_out,
+            timed_out,
         }
     }
 
@@ -1571,7 +1930,9 @@ impl ClientApp {
                 PresentationEntityKey::new(entity.entity_id.index, entity.entity_id.generation);
             let held = self.characters.facing_of(key);
             let equipment = equipment_view_from_replica(entity.equipment);
-            let mut oneshot = self.presentation_oneshots.activity_of(key, server_tick);
+            let active_oneshot = self.presentation_oneshots.active_of(key, server_tick);
+            let mut oneshot = active_oneshot.map(|(activity, _)| activity);
+            let mut oneshot_until_tick = active_oneshot.map(|(_, until)| until);
             if Some(entity.entity_id) == local_id
                 && self
                     .world
@@ -1579,8 +1940,11 @@ impl ClientApp {
                     .and_then(|id| self.world.player_dash_of(id))
                     .is_some()
                 && oneshot != Some(PresentationActivity::Hurt)
+                // #147: do not present predicted Dash during respawn recovery.
+                && oneshot != Some(PresentationActivity::RespawnRecovery)
             {
                 oneshot = Some(PresentationActivity::Dash);
+                oneshot_until_tick = None;
             }
             let dead = entity.health.is_some_and(|h| h.current <= 0.0);
             let climb_back = {
@@ -1657,7 +2021,13 @@ impl ClientApp {
                         authored_id,
                     })
                 });
-            items.push((key, state, dialogue_animation, horizontal_speed));
+            items.push((
+                key,
+                state,
+                dialogue_animation,
+                horizontal_speed,
+                oneshot_until_tick,
+            ));
         }
         self.characters
             .sync_with_dialogue_motion(items, &self.registry, frame_dt);
@@ -1825,19 +2195,6 @@ impl ClientApp {
                 let _ = self
                     .message_dialog
                     .open(crate::channel_ui::transfer_dialog(channel));
-                return;
-            }
-            if let Some(channel) = crate::channel_ui::picked_channel(result)
-                && self.pending_channel_change.is_none()
-                && let Some(network) = &self.network
-            {
-                if network.try_send_change_channel(channel) {
-                    self.pending_channel_change = Some((channel, Instant::now()));
-                } else {
-                    eprintln!(
-                        "PURGATORY channel change send failed (input channel full or closed)"
-                    );
-                }
             }
             return;
         }
@@ -2345,17 +2702,10 @@ impl ClientApp {
                     .presentation_loaded(MapId::from_raw(observer.0), &self.registry)
             })
             .unwrap_or(false);
-        let pose_ok = match (
-            self.map_fade.kind(),
-            self.map_fade.pose_at_start(),
-            local_pose,
-        ) {
-            (TransitionKind::Membership, Some(start), Some(now)) => pose_stable(start, now),
-            (TransitionKind::Map, _, Some(now)) => {
-                auth_pose.is_some_and(|auth| pose_stable(auth, now))
-            }
-            _ => local_pose.is_some(),
-        };
+        // Safe Point arrival is authoritative. Comparing with the Fade Out
+        // start pose leaves local_seeded false for the whole hold whenever
+        // the player was not already standing on that point.
+        let pose_ok = presented_pose_seeded(auth_pose, local_pose);
         ReadinessFlags {
             observer_accepted,
             epoch_applied: self.replica.last_sequence().is_some() && observer_accepted,
@@ -2462,15 +2812,336 @@ impl ClientApp {
         }
     }
 
+    fn sync_roster_preview(&mut self) {
+        use crate::character_presentation::{EquipmentView, equipment_view_from_pairs};
+        use crate::frontend_runtime::CharacterSlotState;
+        for (index, slot) in self
+            .frontend_runtime
+            .character_area
+            .slots
+            .iter()
+            .enumerate()
+        {
+            let view = match slot {
+                CharacterSlotState::Occupied { character_id, .. } => {
+                    equipment_view_from_pairs(self.frontend_runtime.appearance_pairs(*character_id))
+                }
+                CharacterSlotState::Empty => EquipmentView::empty_present(),
+            };
+            self.frontend_base_preview.set_roster_equipment(index, view);
+        }
+    }
+
+    fn poll_lobby(&mut self) {
+        use crate::frontend_runtime::CreationState;
+        use crate::lobby_browse::{CreateFollowup, LobbyError, LobbyEvent};
+        let Some(event) = self.lobby.as_mut().and_then(|lobby| lobby.poll()) else {
+            return;
+        };
+        match event {
+            LobbyEvent::SignedIn { directory } => {
+                let directory = directory.unwrap_or(purgatory_protocol::ChannelDirectory {
+                    availability: purgatory_protocol::ChannelDirectoryAvailability::Unavailable,
+                    current_channel: 0,
+                    channels: Vec::new(),
+                });
+                let unavailable = directory.channels.is_empty()
+                    && matches!(
+                        directory.availability,
+                        purgatory_protocol::ChannelDirectoryAvailability::Unavailable
+                    );
+                if let Some(lobby) = self.lobby.as_mut() {
+                    lobby.note_open();
+                    lobby.notice = if unavailable {
+                        "The channel directory is unavailable. This Lobby session is still signed in."
+                            .into()
+                    } else {
+                        "Choose a channel. This does not join it.".into()
+                    };
+                }
+                self.frontend_runtime
+                    .account_directory_ready(directory, &mut self.frontend_scene);
+            }
+            LobbyEvent::Directory(directory) => {
+                if let Some(lobby) = self.lobby.as_mut() {
+                    lobby.notice = "Choose a channel. This does not join it.".into();
+                }
+                self.frontend_runtime
+                    .account_directory_ready(directory, &mut self.frontend_scene);
+            }
+            LobbyEvent::Roster {
+                channel,
+                cards,
+                from_create,
+            } => {
+                let pending =
+                    self.frontend_runtime.character_area.creation == CreationState::Pending;
+                let before = self
+                    .lobby
+                    .as_ref()
+                    .map(|lobby| lobby.ids_before_create().to_vec())
+                    .unwrap_or_default();
+                if let Some(lobby) = self.lobby.as_mut() {
+                    lobby.note_roster_ids(
+                        &cards
+                            .iter()
+                            .map(|card| card.character_id.raw())
+                            .collect::<Vec<_>>(),
+                    );
+                }
+                let reconcile = self.lobby.as_mut().and_then(|lobby| lobby.take_reconcile());
+                let keep_pending = pending && !from_create && reconcile.is_none();
+                self.frontend_runtime.show_lobby_roster(
+                    &cards,
+                    channel,
+                    &mut self.frontend_scene,
+                    keep_pending,
+                );
+                if keep_pending {
+                    return;
+                }
+                let newcomers: Vec<_> = cards
+                    .iter()
+                    .filter(|card| !before.contains(&card.character_id.raw()))
+                    .map(|card| card.character_id)
+                    .collect();
+                let newcomer_ids: Vec<u64> = newcomers.iter().map(|id| id.raw()).collect();
+                if from_create {
+                    if crate::lobby_browse::select_created_character(true, &newcomer_ids).is_some()
+                    {
+                        let created = newcomers[0];
+                        self.frontend_runtime.character_area.selected_id = Some(created);
+                        self.frontend_runtime.character_area.selected_slot = self
+                            .frontend_runtime
+                            .character_area
+                            .slots
+                            .iter()
+                            .position(|slot| {
+                                matches!(
+                                    slot,
+                                    crate::frontend_runtime::CharacterSlotState::Occupied {
+                                        character_id,
+                                        ..
+                                    } if *character_id == created
+                                )
+                            })
+                            .map(|index| index as u8);
+                        if let Some(lobby) = self.lobby.as_mut() {
+                            lobby.notice =
+                                "Character created. Enter World is not connected.".into();
+                        }
+                    } else if from_create && !newcomers.is_empty() {
+                        if let Some(lobby) = self.lobby.as_mut() {
+                            lobby.notice = "Character created. Select it from the roster.".into();
+                        }
+                    } else {
+                        self.frontend_runtime.note_creation_unknown();
+                        if let Some(lobby) = self.lobby.as_mut() {
+                            lobby.notice =
+                                "Creation was not confirmed. Check the roster before trying again."
+                                    .into();
+                        }
+                    }
+                } else if reconcile == Some(LobbyError::OutcomeUnknown) {
+                    self.frontend_runtime.note_creation_unknown();
+                    if let Some(lobby) = self.lobby.as_mut() {
+                        lobby.notice =
+                            "Creation was not confirmed. Check the roster before trying again."
+                                .into();
+                    }
+                } else if let Some(lobby) = self.lobby.as_mut() {
+                    lobby.notice =
+                        "Roster loaded from the Lobby. Enter World is not connected.".into();
+                }
+            }
+            LobbyEvent::Committed { character_id } => {
+                let draft = self.frontend_runtime.character_area.draft.clone();
+                if let Some(draft) = draft {
+                    self.frontend_runtime.note_committed_character(
+                        purgatory_common::CharacterId::from_raw(character_id),
+                        draft.name,
+                        draft.slot,
+                    );
+                } else {
+                    self.frontend_runtime.character_area.creation = CreationState::Idle;
+                }
+                let channel = self.frontend_runtime.selected_channel();
+                if let Some(lobby) = self.lobby.as_mut() {
+                    lobby.notice =
+                        "Character created. The roster list could not be refreshed.".into();
+                    lobby.roster(channel);
+                }
+            }
+            LobbyEvent::Admitted {
+                channel,
+                address,
+                server_name,
+                ticket,
+            } => {
+                let Some(character_id) = self.admission_character else {
+                    if let Some(lobby) = self.lobby.as_mut() {
+                        lobby.notice = "Admission arrived without a selected character.".into();
+                    }
+                    self.frontend_runtime.enter_rejected(
+                        purgatory_protocol::CharacterEnterRejection::InvalidSelection,
+                    );
+                    return;
+                };
+                let login = LoginRequest::Admission {
+                    address,
+                    server_name,
+                    channel,
+                    ticket: ticket.into_bytes(),
+                    character_id,
+                };
+                self.pending_admission = Some(login.clone());
+                self.admission_tries = 0;
+                self.start_admission_connect(login);
+            }
+            LobbyEvent::Failed { error } => {
+                let pending = self.frontend_runtime.create_in_flight();
+                if error.ends_session() {
+                    if let Some(lobby) = self.lobby.as_mut() {
+                        lobby.notice = error.notice().to_string();
+                    }
+                    if pending {
+                        self.frontend_runtime.create_result(
+                            &purgatory_protocol::CreateCharacterResult::Rejected(
+                                error.create_rejection(),
+                            ),
+                        );
+                    }
+                    self.frontend_runtime.disconnected(&mut self.frontend_scene);
+                } else if pending
+                    && error
+                        .follow_create(self.lobby.as_ref().is_some_and(|lobby| lobby.reconciling()))
+                        == CreateFollowup::ReadOnce
+                {
+                    let channel = self.frontend_runtime.selected_channel();
+                    if let Some(lobby) = self.lobby.as_mut() {
+                        lobby.arm_reconcile(error);
+                        lobby.notice = error.notice().to_string();
+                        lobby.roster(channel);
+                    }
+                } else {
+                    if pending {
+                        self.frontend_runtime.create_result(
+                            &purgatory_protocol::CreateCharacterResult::Rejected(
+                                error.create_rejection(),
+                            ),
+                        );
+                    }
+                    if let Some(lobby) = self.lobby.as_mut() {
+                        lobby.notice = error.notice().to_string();
+                    }
+                    self.frontend_runtime.login_rejected();
+                    if self.admission_character.is_some() && self.pending_admission.is_none() {
+                        self.admission_character = None;
+                        self.frontend_runtime.enter_rejected(
+                            purgatory_protocol::CharacterEnterRejection::GameplayEnterFailure,
+                        );
+                    }
+                }
+            }
+            LobbyEvent::Closed => {}
+        }
+    }
+
+    fn lobby_frontend_action(&mut self, action: crate::frontend_runtime::FrontendAction) {
+        use crate::frontend_runtime::{CreationState, FrontendAction, FrontendSession};
+        if action == FrontendAction::EnterWorld {
+            self.frontend_runtime.act(action, &mut self.frontend_scene);
+            return;
+        }
+        if action == FrontendAction::ContinueFromLogin
+            && self.frontend_runtime.session != FrontendSession::Ready
+        {
+            if let Some((username, password, register)) =
+                self.frontend_ui.account_discover_request(&self.dev_login)
+            {
+                self.frontend_runtime.retire_account_operations();
+                if let Some(lobby) = self.lobby.as_mut() {
+                    lobby.abandon_create();
+                    lobby.open_account(username, password, register);
+                }
+                self.frontend_runtime.session = FrontendSession::Pending;
+                return;
+            }
+            if let Some(crate::network::state::LoginRequest::Dev { name, .. }) =
+                self.frontend_ui.take_login_request(&self.dev_login)
+            {
+                self.frontend_runtime.retire_account_operations();
+                if let Some(lobby) = self.lobby.as_mut() {
+                    lobby.abandon_create();
+                    lobby.open_dev(name);
+                }
+                self.frontend_runtime.session = FrontendSession::Pending;
+            }
+            return;
+        }
+        if action == FrontendAction::Back
+            && self.frontend_runtime.visible_stage()
+                == Some(crate::frontend_runtime::FrontendStage::ChannelSelect)
+        {
+            if let Some(lobby) = self.lobby.as_mut() {
+                lobby.close();
+            }
+            self.frontend_runtime.disconnected(&mut self.frontend_scene);
+            return;
+        }
+        let can_create = self.frontend_runtime.character_area.can_create();
+        let selected_before = self.frontend_runtime.selected_channel();
+        self.frontend_runtime.act(action, &mut self.frontend_scene);
+        if let FrontendAction::SelectChannel(channel) = action
+            && self.frontend_runtime.selected_channel() == Some(channel)
+            && selected_before != Some(channel)
+            && let Some(lobby) = self.lobby.as_mut()
+        {
+            lobby.roster(Some(channel));
+        }
+        if action == FrontendAction::RetryChannels
+            && let Some(lobby) = self.lobby.as_mut()
+        {
+            lobby.refresh_directory();
+        }
+        if action == FrontendAction::CreateCharacter
+            && can_create
+            && self.frontend_runtime.character_area.creation == CreationState::Pending
+        {
+            let name = self
+                .frontend_runtime
+                .character_area
+                .draft
+                .as_ref()
+                .map(|draft| draft.name.clone())
+                .unwrap_or_default();
+            let channel = self.frontend_runtime.selected_channel();
+            if let Some(lobby) = self.lobby.as_mut() {
+                lobby.create(channel, name);
+            }
+        }
+    }
+
     fn frontend_action(&mut self, action: crate::frontend_runtime::FrontendAction) {
         if self.frontend_runtime.handoff != crate::frontend_runtime::EnterHandoff::Idle {
             return;
         }
         use crate::frontend_runtime::{CreationState, FrontendAction, FrontendSession};
+        if self.lobby.is_some() {
+            self.lobby_frontend_action(action);
+            return;
+        }
         if action == FrontendAction::ContinueFromLogin
             && self.frontend_runtime.session != FrontendSession::Ready
         {
-            if purgatory_common::DevLogin::parse(&self.dev_login).is_ok() {
+            if self
+                .frontend_ui
+                .account_discover_request(&self.dev_login)
+                .is_some()
+            {
+                self.request_account_discover();
+            } else if purgatory_common::DevLogin::parse(&self.dev_login).is_ok() {
+                self.frontend_runtime.retire_account_operations();
                 self.request_connect();
             }
             return;
@@ -2483,7 +3154,31 @@ impl ClientApp {
             return;
         }
         let can_create = self.frontend_runtime.character_area.can_create();
+        let selected_before = self.frontend_runtime.selected_channel();
         self.frontend_runtime.act(action, &mut self.frontend_scene);
+        if let FrontendAction::SelectChannel(channel) = action {
+            let selected_now = self.frontend_runtime.selected_channel() == Some(channel);
+            if selected_now
+                && selected_before != Some(channel)
+                && (self.frontend_runtime.account_channel != Some(channel)
+                    || self.frontend_runtime.session != FrontendSession::Ready)
+            {
+                self.request_connect_selected_channel(channel);
+            }
+        }
+        if action == FrontendAction::RetryChannels
+            && self.frontend_runtime.begin_channel_discovery()
+        {
+            let sent = self
+                .network
+                .as_ref()
+                .is_some_and(|net| net.request_list_channels());
+            if sent {
+                self.note_channel_list_request();
+            } else {
+                self.frontend_runtime.finish_channel_discovery();
+            }
+        }
         if action == FrontendAction::CreateCharacter
             && can_create
             && self.frontend_runtime.character_area.creation == CreationState::Pending
@@ -2512,6 +3207,109 @@ impl ClientApp {
         }
     }
 
+    fn begin_lobby_entry(&mut self, character_id: purgatory_common::CharacterId) {
+        self.admission_character = Some(character_id);
+        if let Some(login) = self.pending_admission.clone() {
+            self.admission_tries = 0;
+            self.start_admission_connect(login);
+            return;
+        }
+        if let Some(lobby) = self.lobby.as_mut() {
+            lobby.enter(character_id.raw());
+        }
+    }
+
+    fn start_admission_connect(&mut self, login: LoginRequest) {
+        if !self.lifecycle.view().can_connect() {
+            return;
+        }
+        let Some(id) = self.lifecycle.try_begin_connect() else {
+            return;
+        };
+        self.frontend_runtime.session = crate::frontend_runtime::FrontendSession::Pending;
+        println!("PURGATORY admission connect attempt={id}");
+        let sent = self.network.as_ref().is_some_and(|net| {
+            net.try_send(NetworkCommand::Connect {
+                attempt_id: id,
+                login,
+            })
+        });
+        if !sent {
+            eprintln!("PURGATORY admission connect failed attempt={id} reason=command dropped");
+            self.lifecycle.fail_unsent_connect();
+            self.frontend_runtime
+                .enter_rejected(purgatory_protocol::CharacterEnterRejection::GameplayEnterFailure);
+        }
+    }
+
+    fn finish_lobby_admission(&mut self) {
+        if self.pending_admission.is_none() && self.admission_character.is_none() {
+            return;
+        }
+        self.pending_admission = None;
+        self.admission_character = None;
+        self.admission_tries = 0;
+        if let Some(lobby) = self.lobby.as_mut() {
+            lobby.close();
+        }
+    }
+
+    /// Keep the Lobby session. Retry the same ticket once after a lost reply.
+    /// A refusal drops the ticket so the next Enter World can ask for another.
+    fn retry_or_keep_admission(&mut self, kind: crate::network::NetworkFailureKind) -> bool {
+        use crate::network::NetworkFailureKind as Kind;
+        if self.pending_admission.is_none() && self.admission_character.is_none() {
+            return false;
+        }
+        if matches!(kind, Kind::ClientRequestedDisconnect | Kind::LocalShutdown) {
+            self.pending_admission = None;
+            self.admission_character = None;
+            self.admission_tries = 0;
+            return false;
+        }
+        let refused = matches!(
+            kind,
+            Kind::Unauthenticated
+                | Kind::ProtocolRejected
+                | Kind::VersionMismatch
+                | Kind::MalformedMessage
+                | Kind::UnexpectedMessage
+                | Kind::AlreadyConnected
+                | Kind::AccountAlreadyLoggedIn
+                | Kind::UnknownUser
+        );
+        if refused {
+            self.pending_admission = None;
+            self.admission_tries = 0;
+        }
+        let retryable = matches!(
+            kind,
+            Kind::ConnectFailed
+                | Kind::TransportLost
+                | Kind::HandshakeTimeout
+                | Kind::IdleTimeout
+                | Kind::InternalNetworkError
+        );
+        if retryable
+            && self.admission_tries < 1
+            && let Some(login) = self.pending_admission.clone()
+        {
+            self.admission_tries = self.admission_tries.saturating_add(1);
+            self.start_admission_connect(login);
+            return true;
+        }
+        self.frontend_runtime
+            .enter_rejected(purgatory_protocol::CharacterEnterRejection::GameplayEnterFailure);
+        if let Some(lobby) = self.lobby.as_mut() {
+            lobby.notice = if self.pending_admission.is_some() {
+                "The channel did not confirm entry. Enter World retries this admission.".into()
+            } else {
+                "The channel refused entry. The Lobby session is still open.".into()
+            };
+        }
+        true
+    }
+
     fn request_connect(&mut self) {
         if !self.lifecycle.view().can_connect() {
             return;
@@ -2537,7 +3335,130 @@ impl ClientApp {
         }
     }
 
+    fn request_account_discover(&mut self) {
+        if !self.lifecycle.view().can_connect() {
+            return;
+        }
+        let Some((username, password, register)) =
+            self.frontend_ui.account_discover_request(&self.dev_login)
+        else {
+            return;
+        };
+        let Some(id) = self.lifecycle.try_begin_connect() else {
+            return;
+        };
+        self.frontend_runtime.session = crate::frontend_runtime::FrontendSession::Pending;
+        self.frontend_runtime.login_directory = None;
+        let _ = self.frontend_runtime.begin_channel_discovery();
+        println!("PURGATORY account discover requested attempt={id}");
+        let sent = self.network.as_ref().is_some_and(|net| {
+            net.try_send(NetworkCommand::DiscoverAccount {
+                attempt_id: id,
+                username,
+                password,
+                register,
+            })
+        });
+        if !sent {
+            eprintln!("PURGATORY account discover failed attempt={id} reason=command dropped");
+            self.lifecycle.fail_unsent_connect();
+            self.frontend_runtime.disconnected(&mut self.frontend_scene);
+        }
+    }
+
+    fn request_connect_selected_channel(&mut self, channel: u32) {
+        if self.frontend_runtime.account_channel == Some(channel)
+            && self.frontend_runtime.session == crate::frontend_runtime::FrontendSession::Ready
+        {
+            self.frontend_runtime.request(
+                crate::frontend_runtime::FrontendStage::CharacterSelect,
+                &mut self.frontend_scene,
+            );
+            return;
+        }
+        if self.pending_channel_login.is_some() || self.lifecycle.channel_admission_blocked() {
+            eprintln!("PURGATORY channel {channel} not started reason=connection in progress");
+            return;
+        }
+        let Some(login) = self
+            .frontend_ui
+            .take_account_login_for_channel(&self.dev_login, channel)
+        else {
+            eprintln!("PURGATORY channel {channel} not started reason=login unavailable");
+            return;
+        };
+        match self.lifecycle.begin_channel_admission() {
+            ChannelAdmission::Retire(previous) => {
+                // Keep the destination until the retired attempt ends. Connect
+                // is queued only after that terminal event.
+                self.pending_channel_login = Some(login);
+                self.frontend_runtime.session = crate::frontend_runtime::FrontendSession::Pending;
+                self.frontend_runtime.login_directory = None;
+                println!("PURGATORY channel {channel} retiring attempt={previous}");
+                let sent = self
+                    .network
+                    .as_ref()
+                    .is_some_and(|net| net.try_send(NetworkCommand::Disconnect));
+                if !sent {
+                    eprintln!("PURGATORY channel {channel} failed reason=disconnect dropped");
+                    self.pending_channel_login = None;
+                    let _ = self.lifecycle.request_disconnect();
+                    self.frontend_runtime.disconnected(&mut self.frontend_scene);
+                }
+            }
+            ChannelAdmission::Begin(id) => self.send_channel_connect(id, login),
+            ChannelAdmission::Busy => {
+                eprintln!("PURGATORY channel {channel} not started reason=connection in progress");
+                self.frontend_runtime.disconnected(&mut self.frontend_scene);
+            }
+        }
+    }
+
+    fn spawn_channel_admission(&mut self, login: LoginRequest) {
+        match self.lifecycle.begin_channel_admission() {
+            ChannelAdmission::Begin(id) => self.send_channel_connect(id, login),
+            other => {
+                eprintln!("PURGATORY channel admission failed reason={other:?}");
+                self.frontend_runtime.disconnected(&mut self.frontend_scene);
+            }
+        }
+    }
+
+    fn send_channel_connect(
+        &mut self,
+        id: crate::network::state::ConnectionAttemptId,
+        login: LoginRequest,
+    ) {
+        let channel = match &login {
+            LoginRequest::Dev {
+                preferred_channel, ..
+            }
+            | LoginRequest::Account {
+                preferred_channel, ..
+            } => *preferred_channel,
+            LoginRequest::Admission { channel, .. } => Some(*channel),
+        };
+        self.frontend_runtime.session = crate::frontend_runtime::FrontendSession::Pending;
+        self.frontend_runtime.login_directory = None;
+        println!("PURGATORY connect channel={channel:?} attempt={id}");
+        let sent = self.network.as_ref().is_some_and(|net| {
+            net.try_send(NetworkCommand::Connect {
+                attempt_id: id,
+                login,
+            })
+        });
+        if !sent {
+            eprintln!("PURGATORY connection failed attempt={id} reason=command dropped");
+            self.lifecycle.fail_unsent_connect();
+            self.frontend_runtime.disconnected(&mut self.frontend_scene);
+        }
+    }
+
     fn request_disconnect(&mut self) {
+        self.pending_channel_login = None;
+        self.pending_admission = None;
+        self.admission_character = None;
+        self.admission_tries = 0;
         let before = self.lifecycle.screen();
         let should_send = self.lifecycle.request_disconnect();
         self.frontend_runtime.disconnected(&mut self.frontend_scene);
@@ -2561,11 +3482,36 @@ impl ClientApp {
             || (self.lifecycle.screen() == ClientScreen::Game && self.local_authoritative_dead())
     }
 
+    /// Authoritative respawn recovery oneshot is active for the local player.
+    #[must_use]
+    fn local_respawn_recovery_active(&self) -> bool {
+        let Some(local) = self.replica.local_player() else {
+            return false;
+        };
+        let key = PresentationEntityKey::new(local.index, local.generation);
+        self.presentation_oneshots
+            .activity_of(key, self.replica.last_server_tick())
+            == Some(PresentationActivity::RespawnRecovery)
+    }
+
     fn sample_tick_input(&mut self) -> PlayerInput {
         if self.gameplay_input_locked() {
             if self.local_authoritative_dead() {
                 self.actions.clear_held_locomotion();
+                self.actions.clear_ability_hold();
+                self.basic_attack_buffered = false;
+                self.basic_attack_ready_at_tick = 0;
+                self.pending_basic_attack_seq = None;
+                self.prediction.clear_ability_cooldowns_on_death();
             }
+            self.actions.discard_locked_edges();
+            if let Some((_, player)) = self.world.player_parts_mut() {
+                player.velocity = [0.0, 0.0];
+            }
+            PlayerInput::idle()
+        } else if self.local_respawn_recovery_active() {
+            // Server ignores locomotion for the recovery window. Keep held keys
+            // so the first post-recovery tick can send the held direction (#146).
             self.actions.discard_locked_edges();
             if let Some((_, player)) = self.world.player_parts_mut() {
                 player.velocity = [0.0, 0.0];
@@ -2821,17 +3767,66 @@ impl ClientApp {
         }
     }
 
-    fn next_ability_seq(&mut self) -> u32 {
-        self.ability_seq = self.ability_seq.saturating_add(1);
-        self.ability_seq
+    /// Peek the next ability seq without committing. Commit only after the
+    /// paired send succeeds so silent drops / enqueue failures cannot Gap the
+    /// server classifier (#149 lockout).
+    fn peek_ability_seq(&self) -> u32 {
+        self.ability_seq.saturating_add(1)
+    }
+
+    fn commit_ability_seq(&mut self, seq: u32) {
+        self.ability_seq = seq;
+    }
+
+    /// Timing of the equipped weapon's basic attack, when that ability is loaded.
+    /// Punch timing remains the fallback for unarmed attacks and unknown weapons.
+    fn equipped_weapon_basic_attack_timing(&self) -> Option<purgatory_simulation::AbilityTiming> {
+        let weapon = self.replica.local_entity().and_then(|entity| {
+            entity.equipment.and_then(|equipment| {
+                equipment.get(purgatory_simulation::EquipmentSlot::Weapon as u8)
+            })
+        })?;
+        let ability_id = purgatory_common::weapon_basic_attack(weapon)?;
+        self.registry
+            .ability_by_id(ability_id)
+            .map(|definition| definition.timing)
     }
 
     fn send_ability_for_tick(&mut self, command: InputCommand) {
         let dash_requested = self.actions.consume_dash_edge();
-        let strike_requested = self.actions.consume_ability_edge();
+        let strike_edge = self.actions.consume_ability_edge();
         if self.network.is_none() {
             return;
         }
+
+        // #147: during respawn recovery, consume Dash presses without predicting
+        // or arming client cooldown (server would Busy-reject anyway).
+        if self.local_respawn_recovery_active() {
+            self.basic_attack_buffered = false;
+            let _ = self
+                .network
+                .as_ref()
+                .expect("checked")
+                .try_send_input(command);
+            return;
+        }
+
+        let client_tick = self.clock.tick().get();
+        let ability_busy = self.prediction.ability_activation_locked(client_tick)
+            || self
+                .world
+                .player_id()
+                .is_some_and(|actor| self.world.player_dash_of(actor).is_some());
+        let strike_ready = client_tick >= self.basic_attack_ready_at_tick;
+        if strike_edge && !strike_ready {
+            // Bounded one-action buffer for Basic Attack only.
+            self.basic_attack_buffered = true;
+        }
+        // #149: held / buffered strike fire only on local cadence. Never spam
+        // AbilityActivate every tick — control rate silent-drops create Gaps.
+        let strike_requested = !ability_busy
+            && strike_ready
+            && (strike_edge || self.basic_attack_buffered || self.actions.ability_held());
 
         if !dash_requested && !strike_requested {
             let _ = self
@@ -2853,16 +3848,10 @@ impl ClientApp {
             return;
         }
 
-        let client_tick = self.clock.tick().get();
         // Dash owns the whole local ability window, not only the movement
-        // frames. Consume edges, but do not send/predict any Ability while the
-        // authored Dash active+recovery window is still live.
-        if self.prediction.ability_activation_locked(client_tick)
-            || self
-                .world
-                .player_id()
-                .is_some_and(|actor| self.world.player_dash_of(actor).is_some())
-        {
+        // frames. Do not send/predict any Ability while the authored Dash
+        // active+recovery window is still live.
+        if ability_busy {
             let _ = self
                 .network
                 .as_ref()
@@ -2917,11 +3906,19 @@ impl ClientApp {
             if dash.is_some() && !self.prediction.dash_prediction_ready(client_tick) {
                 continue;
             }
-            selected = Some((authored, definition.id, dash));
+            let strike_cadence = if authored == "skill.basic.strike" {
+                Some(basic_attack_cadence_ticks_for_loadout(
+                    definition.timing,
+                    self.equipped_weapon_basic_attack_timing(),
+                ))
+            } else {
+                None
+            };
+            selected = Some((authored, definition.id, dash, strike_cadence));
             break;
         }
 
-        let Some((authored, ability_id, dash)) = selected else {
+        let Some((authored, ability_id, dash, strike_cadence)) = selected else {
             let _ = self
                 .network
                 .as_ref()
@@ -2930,7 +3927,7 @@ impl ClientApp {
             return;
         };
 
-        let seq = self.next_ability_seq();
+        let seq = self.peek_ability_seq();
         let request = purgatory_protocol::AbilityActivateRequest {
             seq,
             input_epoch: command.input_epoch,
@@ -2938,12 +3935,10 @@ impl ClientApp {
             ability_id,
             selected: None,
         };
-        if authored == "skill.basic.strike" {
-            self.pending_basic_attack_seq = Some(seq);
-        }
 
         // Predict Dash before enqueueing so a local precondition failure does
         // not create a request that can only come back as a corrective reject.
+        // Do not commit ability_seq on predict failure (#149 Gap lockout).
         if authored == "skill.movement.dash"
             && let Some((speed, duration_ticks, cooldown_ticks, activation_lock_ticks)) = dash
             && !self.prediction.try_predict_dash(
@@ -2972,9 +3967,6 @@ impl ClientApp {
             .try_send_input_with_ability(command, request)
         {
             eprintln!("9C_ABILITY paired input send failed seq={seq}");
-            if authored == "skill.basic.strike" {
-                self.pending_basic_attack_seq = None;
-            }
             if authored == "skill.movement.dash" {
                 let _ = self.prediction.reject_predicted_ability(
                     seq,
@@ -2982,6 +3974,17 @@ impl ClientApp {
                     &mut self.world,
                     client_tick,
                 );
+            }
+            // Keep buffered strike; do not commit seq.
+            return;
+        }
+
+        self.commit_ability_seq(seq);
+        if authored == "skill.basic.strike" {
+            self.pending_basic_attack_seq = Some(seq);
+            self.basic_attack_buffered = false;
+            if let Some(cadence) = strike_cadence {
+                self.basic_attack_ready_at_tick = client_tick.saturating_add(cadence);
             }
         }
     }
@@ -3452,25 +4455,8 @@ impl ClientApp {
                     scale.percent()
                 );
             }
-            SettingsAction::ChangeChannel(channel) => {
-                if self.pending_channel_change.is_some() {
-                    // Keep a single outstanding request; do not spam retries.
-                } else if let Some(network) = &self.network
-                    && network.try_send_change_channel(channel)
-                {
-                    self.pending_channel_change = Some((channel, Instant::now()));
-                    println!("6D_CHANNEL send ChangeChannel channel={channel}");
-                } else {
-                    self.message_dialog.open(MessageDialogRequest {
-                        id: 13_000_302,
-                        title: "Channel Change Unavailable".to_string(),
-                        body: "The client could not send the channel change request.".to_string(),
-                        buttons: vec![DialogButton::new("OK", DialogAction::Confirm)],
-                        default_action: Some(DialogAction::Confirm),
-                        cancel_action: Some(DialogAction::Confirm),
-                        dismissible: true,
-                    });
-                }
+            SettingsAction::ChangeChannel(_channel) => {
+                self.open_channel_window();
             }
             #[cfg(feature = "dev-diagnostics")]
             SettingsAction::ReturnToLogin => {
@@ -3510,27 +4496,38 @@ impl ClientApp {
         }
     }
 
+    fn toggle_normal_window(&mut self, kind: NormalWindowKind) {
+        if self.normal_window_visible(kind) {
+            self.close_normal_window(kind);
+            return;
+        }
+        match kind {
+            NormalWindowKind::Inventory => self.inventory_window.open(),
+            NormalWindowKind::Equipment => self.equipment_window.open(),
+            NormalWindowKind::Settings => self.settings_window.open(),
+            NormalWindowKind::Attributes => self.attributes_window.open(),
+            NormalWindowKind::Skills => self.skills_window.open(),
+            NormalWindowKind::Channel => self.open_channel_window(),
+        }
+        if kind != NormalWindowKind::Channel {
+            self.focus_normal_window(kind);
+        }
+    }
+
     fn apply_gameplay_hud_action(&mut self, action: GameplayHudAction) {
         match action {
-            GameplayHudAction::OpenSkills => {
-                self.skills_window.open();
-                self.focus_normal_window(NormalWindowKind::Skills);
-            }
+            GameplayHudAction::OpenSkills => self.toggle_normal_window(NormalWindowKind::Skills),
             GameplayHudAction::OpenAttributes => {
-                self.attributes_window.open();
-                self.focus_normal_window(NormalWindowKind::Attributes);
+                self.toggle_normal_window(NormalWindowKind::Attributes)
             }
             GameplayHudAction::OpenInventory => {
-                self.inventory_window.open();
-                self.focus_normal_window(NormalWindowKind::Inventory);
+                self.toggle_normal_window(NormalWindowKind::Inventory)
             }
             GameplayHudAction::OpenEquipment => {
-                self.equipment_window.open();
-                self.focus_normal_window(NormalWindowKind::Equipment);
+                self.toggle_normal_window(NormalWindowKind::Equipment)
             }
             GameplayHudAction::OpenSettings => {
-                self.settings_window.open();
-                self.focus_normal_window(NormalWindowKind::Settings);
+                self.toggle_normal_window(NormalWindowKind::Settings)
             }
         }
         if let Some(window) = &self.window {
@@ -3540,6 +4537,17 @@ impl ClientApp {
 
     fn exit_application(&mut self, event_loop: &ActiveEventLoop) {
         println!("PURGATORY client closing");
+        if let Some(lobby) = self.lobby.as_mut() {
+            lobby.close();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2_000);
+            while std::time::Instant::now() < deadline {
+                match lobby.poll() {
+                    Some(crate::lobby_browse::LobbyEvent::Closed) => break,
+                    Some(_) => {}
+                    None => std::thread::sleep(std::time::Duration::from_millis(10)),
+                }
+            }
+        }
         if let Some(network) = &self.network {
             let _ = network.try_send(NetworkCommand::Shutdown);
         }
@@ -3677,6 +4685,8 @@ impl ClientApp {
         self.network_frames_this_frame = 0;
         self.last_ticks_executed = 0;
         self.poll_network();
+        self.refresh_visible_channel_directory();
+        self.frontend_runtime.poll_channel_discovery_timeout();
         self.resolve_drop_dialog();
         self.sync_death_respawn_modal();
         // Canonical client frame wall delta (same span historically used as fade_dt).
@@ -3691,7 +4701,9 @@ impl ClientApp {
                 .advance(frame_dt, &mut self.frontend_scene);
         }
         if let Some(character_id) = self.frontend_runtime.advance_handoff(frame_dt) {
-            if let Some(channel) = self.frontend_runtime.selected_channel().map(u32::from) {
+            if self.lobby.is_some() {
+                self.begin_lobby_entry(character_id);
+            } else if let Some(channel) = self.frontend_runtime.selected_channel() {
                 let sent = self.network.as_ref().is_some_and(|net| {
                     net.try_send(NetworkCommand::EnterCharacter {
                         attempt_id: self.lifecycle.view().active_attempt,
@@ -3758,6 +4770,9 @@ impl ClientApp {
             self.fatal = Some(err);
             return;
         }
+        if !self.commit_membership_source_reset() {
+            return;
+        }
         self.release_frozen_presentation_if_committed();
         if simulation_should_advance(self.lifecycle.screen()) {
             self.finalize_local_presentation(fade_dt);
@@ -3781,6 +4796,7 @@ impl ClientApp {
                 self.map_fade.kind()
             );
         }
+        self.poll_lobby();
         self.poll_escape_request();
         self.poll_bubble_click_request();
         self.poll_interact_request();
@@ -3791,6 +4807,7 @@ impl ClientApp {
         #[cfg(not(feature = "dev-diagnostics"))]
         let overlay_open = false;
         let on_connection = self.lifecycle.screen() == ClientScreen::Connection;
+        self.sync_roster_preview();
         self.frontend_base_preview.advance(
             on_connection && crate::frontend_ui::has_character_preview(&self.frontend_runtime),
             &self.registry,
@@ -3805,12 +4822,19 @@ impl ClientApp {
         };
 
         let mut quads = Vec::new();
-        #[cfg_attr(not(feature = "dev-diagnostics"), allow(unused_mut))]
-        let mut mesh_splices: Vec<crate::renderer::MeshSplice> = Vec::new();
+        let mut mesh_groups: Vec<Vec<crate::renderer::MeshSplice>> = Vec::new();
         let mut canonical_map_visuals = false;
+        let mut characters_seen = 0u32;
+        let mut characters_culled = 0u32;
         if !on_connection {
             self.interp.sample(Instant::now());
-            self.refresh_character_presentation(frame_dt);
+            // FadeOut may already have the destination replica applied. Keep the
+            // source CharacterPresentationSet until blackout so social NPCs and
+            // remotes from the destination map cannot appear mid-fade (#145/13B).
+            let hold_source_early = self.map_fade.holds_source_presentation();
+            if should_refresh_character_presentation(hold_source_early) {
+                self.refresh_character_presentation(frame_dt);
+            }
             let local_pose = self.frame_local.presented;
             let predicted_pose = self.frame_local.predicted;
             let active_map = self
@@ -4004,6 +5028,7 @@ impl ClientApp {
                     }
                 };
                 let bone_map = self.characters.bone_map();
+                let mut local_group = None;
                 for (key, entry) in self.characters.iter_draw_order() {
                     let replicated = self.replica.iter().find(|entity| {
                         entity.entity_id.index == key.index
@@ -4026,10 +5051,18 @@ impl ClientApp {
                         .replica
                         .local_player()
                         .is_some_and(|id| id.index == key.index && id.generation == key.generation);
-                    #[cfg(not(feature = "dev-diagnostics"))]
-                    let _ = is_local;
+                    characters_seen += 1;
+                    let on_screen = self.renderer.as_ref().is_none_or(|renderer| {
+                        renderer
+                            .camera()
+                            .contains_point_with_margin(entry.state().pose, 4.0)
+                    });
+                    if !is_local && !on_screen {
+                        characters_culled += 1;
+                        continue;
+                    }
                     #[cfg(feature = "dev-diagnostics")]
-                    {
+                    let draw = {
                         let params = if is_local {
                             self.debug
                                 .as_ref()
@@ -4075,61 +5108,56 @@ impl ClientApp {
                         } else {
                             crate::character_presentation::ArmPrototypeParams::default()
                         };
-                        if is_local && !params.is_passthrough() {
-                            let calib_snap = self
-                                .debug
-                                .as_ref()
-                                .map(|d| d.ui.attachment_calib.snapshot());
-                            let calib_ref = calib_snap.as_ref().filter(|s| s.enabled);
-                            let draw = presentation_draw_with_assets_calib(
-                                bone_map,
-                                entry,
-                                &self.asset_runtime,
-                                &self.character_visual_pack,
-                                preview_scale,
-                                true,
-                                view,
-                                headwear_cell,
-                                params,
-                                calib_ref,
-                            );
-                            let quad_base = quads.len();
-                            if let Some(mut mesh) = draw.mesh {
-                                mesh.before_quad += quad_base;
-                                mesh_splices.push(mesh);
-                            }
-                            for mut mesh in draw.extra_meshes {
-                                mesh.before_quad += quad_base;
-                                mesh_splices.push(mesh);
-                            }
-                            if let Some(debug) = self.debug.as_mut() {
-                                debug.ui.prototype_skin_us = draw.skin_us;
-                                debug.ui.prototype_correct_us = draw.correct_us;
-                                debug.ui.prototype_shade_us = draw.shade_us;
-                                debug.ui.prototype_elbow_retention = draw.metrics.elbow_width_ratio;
-                                debug.ui.prototype_outer_ratio = draw.metrics.outer_offset_ratio;
-                                debug.ui.prototype_inner_ratio = draw.metrics.inner_offset_ratio;
-                                debug.ui.prototype_wrist_error = draw.metrics.wrist_error;
-                                debug.ui.prototype_new_inversions = draw.metrics.new_inversions;
-                                debug.ui.prototype_prepare_us = draw.prepare_us;
-                                debug.ui.prototype_quads = draw.quads.len() as u32;
-                                debug.ui.prototype_mesh_vertices = draw.mesh_vertices;
-                                debug.ui.prototype_mesh_indices = draw.mesh_indices;
-                                debug.ui.prototype_mesh_skipped = draw.mesh_skipped;
-                                debug.ui.prototype_rigid_regions = draw.rigid_regions;
-                                debug.ui.prototype_smooth_regions = draw.smooth_regions;
-                                debug.ui.prototype_weighted_regions = draw.weighted_regions;
-                                debug.ui.prototype_draw_runs = draw.draw_runs_upper_bound;
-                                debug.ui.prototype_wireframe_skipped = draw.wireframe_skipped;
-                                debug.ui.prototype_wireframe_sampled = draw.wireframe_sampled;
-                                debug.ui.prototype_wireframe_shown = draw.wireframe_shown;
-                                debug.ui.prototype_wireframe_total = draw.wireframe_total;
-                            }
-                            quads.extend(draw.quads);
-                            continue;
+                        let calib_snap = is_local
+                            .then(|| {
+                                self.debug
+                                    .as_ref()
+                                    .map(|d| d.ui.attachment_calib.snapshot())
+                            })
+                            .flatten();
+                        let calib_ref = calib_snap.as_ref().filter(|s| s.enabled);
+                        let draw = presentation_draw_with_assets_calib(
+                            bone_map,
+                            entry,
+                            &self.asset_runtime,
+                            &self.character_visual_pack,
+                            preview_scale,
+                            true,
+                            view,
+                            headwear_cell,
+                            params,
+                            calib_ref,
+                        );
+                        if is_local
+                            && !params.is_passthrough()
+                            && let Some(debug) = self.debug.as_mut()
+                        {
+                            debug.ui.prototype_skin_us = draw.skin_us;
+                            debug.ui.prototype_correct_us = draw.correct_us;
+                            debug.ui.prototype_shade_us = draw.shade_us;
+                            debug.ui.prototype_elbow_retention = draw.metrics.elbow_width_ratio;
+                            debug.ui.prototype_outer_ratio = draw.metrics.outer_offset_ratio;
+                            debug.ui.prototype_inner_ratio = draw.metrics.inner_offset_ratio;
+                            debug.ui.prototype_wrist_error = draw.metrics.wrist_error;
+                            debug.ui.prototype_new_inversions = draw.metrics.new_inversions;
+                            debug.ui.prototype_prepare_us = draw.prepare_us;
+                            debug.ui.prototype_quads = draw.quads.len() as u32;
+                            debug.ui.prototype_mesh_vertices = draw.mesh_vertices;
+                            debug.ui.prototype_mesh_indices = draw.mesh_indices;
+                            debug.ui.prototype_mesh_skipped = draw.mesh_skipped;
+                            debug.ui.prototype_rigid_regions = draw.rigid_regions;
+                            debug.ui.prototype_smooth_regions = draw.smooth_regions;
+                            debug.ui.prototype_weighted_regions = draw.weighted_regions;
+                            debug.ui.prototype_draw_runs = draw.draw_runs_upper_bound;
+                            debug.ui.prototype_wireframe_skipped = draw.wireframe_skipped;
+                            debug.ui.prototype_wireframe_sampled = draw.wireframe_sampled;
+                            debug.ui.prototype_wireframe_shown = draw.wireframe_shown;
+                            debug.ui.prototype_wireframe_total = draw.wireframe_total;
                         }
-                    }
-                    quads.extend(presentation_debug_quads_with_assets(
+                        draw
+                    };
+                    #[cfg(not(feature = "dev-diagnostics"))]
+                    let draw = presentation_production_draw(
                         bone_map,
                         entry,
                         &self.asset_runtime,
@@ -4138,7 +5166,18 @@ impl ClientApp {
                         true,
                         view,
                         headwear_cell,
-                    ));
+                    );
+                    let group_index = mesh_groups.len();
+                    if submit_character_draw(&mut quads, &mut mesh_groups, draw) && is_local {
+                        local_group = Some(group_index);
+                    }
+                }
+                if let Some(index) = local_group
+                    && index != 0
+                    && index < mesh_groups.len()
+                {
+                    let group = mesh_groups.remove(index);
+                    mesh_groups.insert(0, group);
                 }
             }
             let replica_interactable_quads = visible_interactable_quads(
@@ -4153,40 +5192,48 @@ impl ClientApp {
                 replica_live,
                 &self.replica,
             );
-            let replica_npc_quads = if hold_source || !replica_live {
-                Vec::new()
-            } else {
-                npc_quads(
-                    &self.replica,
-                    &self.interp,
-                    &self.presentation_oneshots,
-                    &self.monster_sheets,
-                    &mut self.npc_players,
-                    &self.accept_sheet,
-                    &self.turn_sheet,
-                    &mut self.accept_player,
-                    &mut self.turn_player,
-                    local_pose,
-                    frame_dt,
-                    {
-                        #[cfg(feature = "dev-diagnostics")]
+            let replica_npc_quads = visible_npc_quads(
+                hold_source,
+                self.frozen_presentation.as_ref(),
+                replica_live,
+                || {
+                    npc_quads(
+                        &self.replica,
+                        &self.interp,
+                        &self.presentation_oneshots,
+                        &self.monster_sheets,
+                        &mut self.npc_players,
+                        &self.accept_sheet,
+                        &self.turn_sheet,
+                        &mut self.accept_player,
+                        &mut self.turn_player,
+                        local_pose,
+                        frame_dt,
                         {
-                            self.debug
-                                .as_ref()
-                                .map(|debug| debug.ui.show_overhead_animation_proofs)
-                                .unwrap_or(false)
-                        }
-                        #[cfg(not(feature = "dev-diagnostics"))]
-                        {
-                            false
-                        }
-                    },
-                )
-            };
+                            #[cfg(feature = "dev-diagnostics")]
+                            {
+                                self.debug
+                                    .as_ref()
+                                    .map(|debug| debug.ui.show_overhead_animation_proofs)
+                                    .unwrap_or(false)
+                            }
+                            #[cfg(not(feature = "dev-diagnostics"))]
+                            {
+                                false
+                            }
+                        },
+                    )
+                },
+            );
             let interactable_n = replica_interactable_quads.len() + replica_portal_quads.len();
             quads.extend(replica_interactable_quads);
             quads.extend(replica_portal_quads);
-            quads.extend(item_drop_quads(&self.replica, &self.ui_item_icon_assets));
+            quads.extend(visible_item_drop_quads(
+                hold_source,
+                replica_live,
+                &self.replica,
+                &self.ui_item_icon_assets,
+            ));
             quads.extend(replica_npc_quads);
             #[cfg(feature = "dev-diagnostics")]
             if replica_live
@@ -4373,6 +5420,7 @@ impl ClientApp {
         let mut settings_frame: Option<SettingsWindowFrame> = None;
         let mut attributes_frame: Option<AttributesWindowFrame> = None;
         let mut skills_frame: Option<SkillsWindowFrame> = None;
+        let mut channel_frame: Option<ChannelWindowFrame> = None;
         let mut gameplay_hud_frame: Option<GameplayHudFrame> = None;
         let mut settings_launcher_frame: Option<SettingsLauncherFrame> = None;
         let mut message_frame: Option<MessageDialogFrame> = None;
@@ -4470,6 +5518,19 @@ impl ClientApp {
                 )
                 .ok()
                 .flatten();
+            let channel_live = self.channel_window_live_data();
+            channel_frame = self
+                .channel_window
+                .frame(
+                    &self.settings_v2,
+                    &channel_live,
+                    viewport,
+                    pixels_per_unit,
+                    self.cursor_position,
+                )
+                .ok()
+                .flatten();
+            self.apply_channel_window_actions();
             if self.lifecycle.screen() == ClientScreen::Game {
                 let (hp_name, hp_health) = {
                     let live = self.gameplay_hud_live_data();
@@ -4550,7 +5611,12 @@ impl ClientApp {
                 FrontendView {
                     runtime: &self.frontend_runtime,
                     login: &self.dev_login,
-                    status: self.lifecycle.view().frontend_status(),
+                    status: self
+                        .lobby
+                        .as_ref()
+                        .map(|lobby| lobby.notice.as_str())
+                        .filter(|notice| !notice.is_empty())
+                        .unwrap_or_else(|| self.lifecycle.view().frontend_status()),
                     client_version: purgatory_common::version(),
                     server_version: purgatory_common::version(),
                 },
@@ -4562,13 +5628,16 @@ impl ClientApp {
                 self.frontend_ui_assets,
                 self.cursor_position,
             );
-            frame.add_previews(
-                &self.frontend_runtime,
-                viewport,
-                &self
-                    .frontend_base_preview
-                    .quads(&self.asset_runtime, &self.character_visual_pack),
-            );
+            if let Some(fit) = &self.preview_body_fit {
+                frame.add_previews(
+                    &self.frontend_runtime,
+                    viewport,
+                    &self
+                        .frontend_base_preview
+                        .slot_quads(&self.asset_runtime, &self.character_visual_pack),
+                    fit,
+                );
+            }
             frame
         });
         let mut ui_compositions = Vec::with_capacity(7);
@@ -4653,6 +5722,13 @@ impl ClientApp {
                         ui_compositions.push(skins);
                     }
                 }
+                NormalWindowKind::Channel => {
+                    if let Some(frame) = channel_frame.as_ref() {
+                        let mut skins = UiComposition::new(&[], &frame.rects, &frame.texts);
+                        skins.textured_quads = &frame.skin_quads;
+                        ui_compositions.push(skins);
+                    }
+                }
             }
         }
         let enter_overlay: Vec<UiRect> = viewport
@@ -4707,6 +5783,12 @@ impl ClientApp {
         #[cfg(feature = "dev-diagnostics")]
         let mut actions = Vec::new();
 
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.note_character_visibility(
+                characters_seen.saturating_sub(characters_culled),
+                characters_culled,
+            );
+        }
         let status = {
             let Some(renderer) = self.renderer.as_mut() else {
                 return;
@@ -4723,9 +5805,11 @@ impl ClientApp {
                 }
                 renderer.set_rf_ab_proof(show_ab.then_some(self.rf_ab_elapsed));
                 let overlay = self.debug.as_mut();
+                let mesh_group_slices: Vec<&[crate::renderer::MeshSplice]> =
+                    mesh_groups.iter().map(Vec::as_slice).collect();
                 renderer.render(
                     &quads,
-                    &mesh_splices,
+                    &mesh_group_slices,
                     &ui_compositions,
                     effective_pixels_per_point(
                         window.scale_factor() as f32,
@@ -4744,9 +5828,11 @@ impl ClientApp {
             #[cfg(not(feature = "dev-diagnostics"))]
             {
                 let _ = (&window, on_connection);
+                let mesh_group_slices: Vec<&[crate::renderer::MeshSplice]> =
+                    mesh_groups.iter().map(Vec::as_slice).collect();
                 renderer.render(
                     &quads,
-                    &mesh_splices,
+                    &mesh_group_slices,
                     &ui_compositions,
                     effective_pixels_per_point(
                         window.scale_factor() as f32,
@@ -4784,7 +5870,8 @@ impl ClientApp {
         #[cfg(feature = "dev-diagnostics")]
         if let (Some(renderer), Some(debug)) = (self.renderer.as_ref(), self.debug.as_mut()) {
             debug.ui.prototype_submit_us = renderer.last_submit_us();
-            if renderer.mesh_overflow_skips() > 0 {
+            let submit = renderer.last_submit_stats();
+            if submit.groups_skipped > 0 || renderer.mesh_overflow_skips() > 0 {
                 debug.ui.prototype_mesh_skipped = true;
             }
         }
@@ -5281,6 +6368,10 @@ impl ClientApp {
                 DebugCommand::Connect => self.request_connect(),
                 DebugCommand::Disconnect => self.request_disconnect(),
                 DebugCommand::SetChannel(channel) => {
+                    if self.channel_actions_blocked() {
+                        eprintln!("6D_CHANNEL change blocked during membership transition");
+                        continue;
+                    }
                     if let Some(network) = &self.network {
                         println!("6D_CHANNEL send ChangeChannel channel={channel}");
                         if !network.try_send_dev_set_channel(channel) {
@@ -5513,6 +6604,7 @@ fn remote_motion_probe(
 fn capture_source_presentation(
     interp: &crate::interp::InterpolationBuffer,
     replica: &crate::replica::ReplicatedWorld,
+    npc_quads: Vec<DrawQuad>,
 ) -> FrozenPresentation {
     let mut remotes = interp
         .poses()
@@ -5541,6 +6633,43 @@ fn capture_source_presentation(
         remotes,
         interactable_quads: interactable_quads(replica),
         portal_quads: portal_quads(replica),
+        npc_quads,
+    }
+}
+
+/// Visible FadeOut must not rebuild Master V1 / social NPC presentation from a
+/// destination replica that may already be applied (map transitions). Channel
+/// membership fades usually keep the same entities, which is why they looked fine.
+#[must_use]
+fn should_refresh_character_presentation(hold_source: bool) -> bool {
+    !hold_source
+}
+
+fn visible_npc_quads(
+    hold_source: bool,
+    frozen: Option<&FrozenPresentation>,
+    replica_live: bool,
+    live: impl FnOnce() -> Vec<DrawQuad>,
+) -> Vec<DrawQuad> {
+    if hold_source {
+        frozen.map(|f| f.npc_quads.clone()).unwrap_or_default()
+    } else if replica_live {
+        live()
+    } else {
+        Vec::new()
+    }
+}
+
+fn visible_item_drop_quads(
+    hold_source: bool,
+    replica_live: bool,
+    replica: &crate::replica::ReplicatedWorld,
+    icons: &UiItemIconAssets,
+) -> Vec<DrawQuad> {
+    if hold_source || !replica_live {
+        Vec::new()
+    } else {
+        item_drop_quads(replica, icons)
     }
 }
 
@@ -5870,6 +6999,38 @@ enum MapTransitionStep {
     WaitFade,
     SwapBaseline,
     RetargetAddress,
+}
+
+/// Keep destination-channel frames across the black reset. A zero destination
+/// means the fade has no address yet, so nothing is classified as stale.
+const CHANNEL_DIRECTORY_REFRESH: Duration = Duration::from_secs(2);
+
+/// One list request at a time, and not again until the interval has elapsed.
+fn should_refresh_channel_list(
+    visible: bool,
+    inflight: bool,
+    since_send: Option<Duration>,
+) -> bool {
+    if !visible {
+        return false;
+    }
+    if inflight && since_send.is_some_and(|elapsed| elapsed < CHANNEL_DIRECTORY_REFRESH) {
+        return false;
+    }
+    !since_send.is_some_and(|elapsed| elapsed < CHANNEL_DIRECTORY_REFRESH)
+}
+
+fn retain_destination_membership_frames(
+    dest_channel: u32,
+    frames: Vec<ReplicationFrame>,
+) -> Vec<ReplicationFrame> {
+    if dest_channel == 0 {
+        return frames;
+    }
+    frames
+        .into_iter()
+        .filter(|frame| frame.local_channel == dest_channel)
+        .collect()
 }
 
 fn map_transition_step(
@@ -6451,7 +7612,11 @@ impl ApplicationHandler for ClientApp {
                         |kind| self.normal_window_visible(kind),
                     ) {
                         EscapeCloseTarget::Modal => self.cancel_active_modal(),
-                        EscapeCloseTarget::Window(kind) => self.close_normal_window(kind),
+                        EscapeCloseTarget::CloseAllWindows => self.close_all_normal_windows(),
+                        EscapeCloseTarget::OpenSettings => {
+                            self.settings_window.open();
+                            self.focus_normal_window(NormalWindowKind::Settings);
+                        }
                         EscapeCloseTarget::None => {}
                     }
                     window.request_redraw();
@@ -6488,14 +7653,7 @@ impl ApplicationHandler for ClientApp {
                         window.request_redraw();
                         return;
                     }
-                    if event.state == ElementState::Pressed
-                        && !event.repeat
-                        && event.physical_key == PhysicalKey::Code(KeyCode::KeyC)
-                    {
-                        self.open_channel_picker();
-                        window.request_redraw();
-                        return;
-                    }
+                    // `C` is Attributes (13A contract). Channel change is Settings-only.
                     let inventory_key = self.inventory_window.apply_key(
                         event.physical_key,
                         event.state,
@@ -6576,6 +7734,7 @@ impl ApplicationHandler for ClientApp {
                     self.settings_window.cancel_pointer_interaction();
                     self.attributes_window.cancel_pointer_interaction();
                     self.skills_window.cancel_pointer_interaction();
+                    self.channel_window.cancel_pointer_interaction();
                     self.settings_launcher.cancel_pointer_interaction();
                     #[cfg(feature = "dev-diagnostics")]
                     {
@@ -6635,6 +7794,9 @@ impl ApplicationHandler for ClientApp {
                             )
                             || self
                                 .skills_window
+                                .pointer_moved(cursor, viewport, pixels_per_unit)
+                            || self
+                                .channel_window
                                 .pointer_moved(cursor, viewport, pixels_per_unit))
                     {
                         window.request_redraw();
@@ -6709,6 +7871,7 @@ impl ApplicationHandler for ClientApp {
                     self.settings_window.cancel_pointer_interaction();
                     self.attributes_window.cancel_pointer_interaction();
                     self.skills_window.cancel_pointer_interaction();
+                    self.channel_window.cancel_pointer_interaction();
                     self.settings_launcher.cancel_pointer_interaction();
                     #[cfg(feature = "dev-diagnostics")]
                     {
@@ -6861,6 +8024,32 @@ impl ApplicationHandler for ClientApp {
                     }
                     return;
                 }
+                if self.channel_window.is_visible() {
+                    let rows = match delta {
+                        winit::event::MouseScrollDelta::LineDelta(_, y) => {
+                            if y > 0.0 {
+                                -1
+                            } else if y < 0.0 {
+                                1
+                            } else {
+                                0
+                            }
+                        }
+                        winit::event::MouseScrollDelta::PixelDelta(pos) => {
+                            if pos.y > 0.0 {
+                                -1
+                            } else if pos.y < 0.0 {
+                                1
+                            } else {
+                                0
+                            }
+                        }
+                    };
+                    if rows != 0 {
+                        self.channel_window.scroll(rows);
+                        window.request_redraw();
+                    }
+                }
                 #[cfg(not(feature = "dev-diagnostics"))]
                 {
                     let _ = delta;
@@ -6900,6 +8089,93 @@ impl ApplicationHandler for ClientApp {
             window.request_redraw();
         }
     }
+}
+
+/// Local Basic Strike cadence: max(action span, cooldown), at least 1 tick.
+#[must_use]
+fn basic_attack_cadence_ticks(
+    windup_ticks: u64,
+    active_ticks: u64,
+    recovery_ticks: u64,
+    cooldown_ticks: u64,
+) -> u64 {
+    let action_span = windup_ticks
+        .saturating_add(active_ticks)
+        .saturating_add(recovery_ticks);
+    cooldown_ticks.max(action_span).max(1)
+}
+
+/// Cadence for the attack the server will actually resolve.
+/// Weapon timing wins when the equipped weapon maps to a loaded ability.
+#[must_use]
+fn basic_attack_cadence_ticks_for_loadout(
+    generic: purgatory_simulation::AbilityTiming,
+    weapon_attack: Option<purgatory_simulation::AbilityTiming>,
+) -> u64 {
+    let timing = weapon_attack.unwrap_or(generic);
+    basic_attack_cadence_ticks(
+        timing.windup_ticks,
+        timing.active_ticks,
+        timing.recovery_ticks,
+        timing.cooldown_ticks,
+    )
+}
+
+/// Local ability counter after a sequencing reject.
+///
+/// `ability_seq` is the last committed seq. The next emit is `ability_seq + 1`.
+/// Only a reject of that latest seq may move the cursor.
+///
+/// `InvalidRequest` is a gap: the server did not consume `rejected_seq`, and
+/// that seq is strictly above the authoritative cursor. The next emit must be
+/// `rejected_seq - 1`. Setting the counter to `rejected_seq - 1` would peek
+/// the same seq again and never resynchronize.
+///
+/// `StaleRequest` is below the cursor. The next emit (`rejected_seq + 1`)
+/// walks upward. Rewinding would retry the same stale seq.
+///
+/// Busy, cooldown, death, and other consumed rejects leave the counter alone
+/// so the following command stays consecutive (#149).
+#[must_use]
+fn ability_seq_after_sequencing_reject(
+    ability_seq: u32,
+    rejected_seq: u32,
+    reason: purgatory_protocol::AbilityCommandReject,
+) -> u32 {
+    if rejected_seq != ability_seq {
+        return ability_seq;
+    }
+    match reason {
+        purgatory_protocol::AbilityCommandReject::InvalidRequest if rejected_seq >= 2 => {
+            rejected_seq - 2
+        }
+        _ => ability_seq,
+    }
+}
+
+/// Simulate held Basic Attack eligibility over many ticks without network.
+/// Returns how many activations fire and whether the seq stays consecutive.
+#[cfg(test)]
+#[must_use]
+fn held_basic_attack_activation_plan(total_ticks: u64, cadence_ticks: u64) -> (u32, bool) {
+    let cadence = cadence_ticks.max(1);
+    let mut ready_at = 0_u64;
+    let mut activations = 0_u32;
+    let mut last_seq = 0_u32;
+    let mut consecutive = true;
+    for tick in 0..total_ticks {
+        if tick < ready_at {
+            continue;
+        }
+        let seq = last_seq.saturating_add(1);
+        if last_seq != 0 && seq != last_seq.saturating_add(1) {
+            consecutive = false;
+        }
+        last_seq = seq;
+        activations = activations.saturating_add(1);
+        ready_at = tick.saturating_add(cadence);
+    }
+    (activations, consecutive)
 }
 
 /// Focus loss must use HeldCancel when a Neutral command would be dropped
@@ -7013,6 +8289,190 @@ mod tests {
         assert!(super::focus_loss_uses_held_cancel(true, false));
         assert!(super::focus_loss_uses_held_cancel(true, true));
         assert!(!super::focus_loss_uses_held_cancel(false, true));
+    }
+
+    #[test]
+    fn basic_attack_cadence_matches_strike_definition() {
+        // Action span stays 9. Cooldown is the gap. Previous authored cooldown
+        // 12 was 400 ms; punch and practice sword are now 15 ticks (500 ms).
+        assert_eq!(super::basic_attack_cadence_ticks(3, 2, 4, 12), 12);
+        assert_eq!(super::basic_attack_cadence_ticks(3, 2, 4, 15), 15);
+        assert_eq!(super::basic_attack_cadence_ticks(3, 2, 4, 5), 9);
+        assert_eq!(super::basic_attack_cadence_ticks(0, 0, 0, 0), 1);
+    }
+
+    #[test]
+    fn held_basic_attack_plan_stays_under_control_rate_and_consecutive() {
+        // 100 activations at cadence 12 → 1200 ticks (~40s @ 30Hz).
+        let (count, consecutive) = super::held_basic_attack_activation_plan(100 * 12, 12);
+        assert!(consecutive);
+        assert!(
+            count >= 100,
+            "expected >=100 legal activations, got {count}"
+        );
+        // Under the old 8 control-msgs/s budget for the same wall time (~40s).
+        assert!(
+            count <= 8 * 40,
+            "cadence must stay under legacy 8/s control budget, got {count}"
+        );
+    }
+
+    #[test]
+    fn ability_seq_gap_steps_down_and_stale_walks_up() {
+        use purgatory_protocol::AbilityCommandReject;
+
+        // Server last = 4, client emitted 7. Rewind-by-one would emit 7 again.
+        let after_gap =
+            super::ability_seq_after_sequencing_reject(7, 7, AbilityCommandReject::InvalidRequest);
+        assert_eq!(after_gap.saturating_add(1), 6);
+
+        let after_stale =
+            super::ability_seq_after_sequencing_reject(4, 4, AbilityCommandReject::StaleRequest);
+        assert_eq!(after_stale.saturating_add(1), 5);
+
+        let after_busy =
+            super::ability_seq_after_sequencing_reject(5, 5, AbilityCommandReject::Busy);
+        assert_eq!(after_busy, 5);
+
+        let after_cooldown =
+            super::ability_seq_after_sequencing_reject(5, 5, AbilityCommandReject::OnCooldown);
+        assert_eq!(after_cooldown, 5);
+
+        // An older in-flight gap must not pull a newer commit backward.
+        assert_eq!(
+            super::ability_seq_after_sequencing_reject(8, 7, AbilityCommandReject::InvalidRequest),
+            8
+        );
+    }
+
+    #[test]
+    fn basic_attack_cadence_follows_resolved_weapon_timing() {
+        use purgatory_simulation::AbilityTiming;
+        let punch = AbilityTiming {
+            windup_ticks: 3,
+            active_ticks: 2,
+            recovery_ticks: 4,
+            cooldown_ticks: 12,
+        };
+        let slower_weapon = AbilityTiming {
+            windup_ticks: 4,
+            active_ticks: 4,
+            recovery_ticks: 6,
+            cooldown_ticks: 20,
+        };
+        assert_eq!(
+            super::basic_attack_cadence_ticks_for_loadout(punch, None),
+            12
+        );
+        assert_eq!(
+            super::basic_attack_cadence_ticks_for_loadout(punch, Some(slower_weapon)),
+            20
+        );
+        // Authored practice-sword timing currently matches Punch, so equipping
+        // it must not retune the local cadence.
+        assert_eq!(
+            super::basic_attack_cadence_ticks_for_loadout(punch, Some(punch)),
+            12
+        );
+    }
+
+    /// Mirror of `SessionInput::classify`. The server test owns the live
+    /// classifier; this copy lets the client cursor walk against the same rules.
+    fn classify_ability_seq(last: Option<u32>, next: u32) -> &'static str {
+        match last {
+            None if next == 1 => "accept",
+            None => "gap",
+            Some(prev) if next == prev => "duplicate",
+            Some(prev) if next > prev && next == prev.saturating_add(1) => "accept",
+            Some(prev) if next > prev => "gap",
+            Some(_) => "stale",
+        }
+    }
+
+    #[test]
+    fn ability_cursor_recovers_a_gap_then_sustains_100_legal_attacks() {
+        use purgatory_protocol::AbilityCommandReject;
+
+        let mut client_seq = 0_u32;
+        let mut server_last: Option<u32> = None;
+        let mut cached_seq: Option<u32> = None;
+        let mut applied = std::collections::BTreeSet::new();
+
+        let emit_legal = |client_seq: &mut u32,
+                          server_last: &mut Option<u32>,
+                          cached_seq: &mut Option<u32>,
+                          applied: &mut std::collections::BTreeSet<u32>| {
+            let seq = client_seq.saturating_add(1);
+            assert_eq!(
+                classify_ability_seq(*server_last, seq),
+                "accept",
+                "legal emit seq={seq} last={server_last:?}"
+            );
+            *client_seq = seq;
+            *server_last = Some(seq);
+            *cached_seq = Some(seq);
+            assert!(applied.insert(seq), "gameplay applied seq {seq} twice");
+        };
+
+        for _ in 0..4 {
+            emit_legal(
+                &mut client_seq,
+                &mut server_last,
+                &mut cached_seq,
+                &mut applied,
+            );
+        }
+        assert_eq!(server_last, Some(4));
+
+        // Jump the client ahead, the way a skipped command would.
+        client_seq = 6;
+        let mut guard = 0_u32;
+        loop {
+            guard = guard.saturating_add(1);
+            assert!(guard < 16, "gap recovery did not reach the server cursor");
+            let seq = client_seq.saturating_add(1);
+            client_seq = seq;
+            match classify_ability_seq(server_last, seq) {
+                "gap" => {
+                    let reason = AbilityCommandReject::InvalidRequest;
+                    let next = super::ability_seq_after_sequencing_reject(client_seq, seq, reason);
+                    assert_ne!(
+                        next.saturating_add(1),
+                        seq,
+                        "gap recovery retried rejected seq {seq}"
+                    );
+                    client_seq = next;
+                    assert_eq!(cached_seq, Some(4), "gap corrupted the cached command");
+                }
+                "accept" => {
+                    server_last = Some(seq);
+                    cached_seq = Some(seq);
+                    assert!(applied.insert(seq));
+                    break;
+                }
+                other => panic!("unexpected {other} while recovering seq {seq}"),
+            }
+        }
+        assert_eq!(server_last, Some(5));
+        assert_eq!(cached_seq, server_last);
+
+        for _ in 0..100 {
+            emit_legal(
+                &mut client_seq,
+                &mut server_last,
+                &mut cached_seq,
+                &mut applied,
+            );
+        }
+        assert_eq!(applied.len(), 105);
+        assert_eq!(server_last, Some(105));
+        assert_eq!(cached_seq, server_last);
+
+        // Duplicate replay does not apply again and does not move the cache.
+        let duplicate = server_last.expect("cursor");
+        assert_eq!(classify_ability_seq(server_last, duplicate), "duplicate");
+        assert!(!applied.insert(duplicate));
+        assert_eq!(cached_seq, Some(duplicate));
     }
 
     #[test]
@@ -7957,6 +9417,113 @@ mod tests {
         );
     }
 
+    fn membership_frame(
+        local: purgatory_protocol::WireEntityId,
+        channel: u32,
+        sequence: u32,
+        position: [f32; 2],
+    ) -> purgatory_protocol::ReplicationFrame {
+        use purgatory_protocol::{ReplicationRecord, SnapshotEntity};
+        purgatory_protocol::ReplicationFrame {
+            snapshot_sequence: sequence,
+            server_tick: u64::from(sequence),
+            local_player_entity: local,
+            input_epoch: 0,
+            last_acknowledged_input_sequence: 0,
+            local_grounded: false,
+            local_grounded_on: purgatory_protocol::PlatformSupportId::NONE,
+            local_ignored_platform: purgatory_protocol::PlatformSupportId::NONE,
+            continuation_debt: 0,
+            local_dash: None,
+            local_map: 1,
+            local_channel: channel,
+            local_instance: 0,
+            observer_baseline_epoch: 0,
+            records: vec![ReplicationRecord::Enter {
+                entity: SnapshotEntity {
+                    entity_id: local,
+                    kind: purgatory_protocol::ReplicatedKind::Player,
+                    position,
+                    velocity: [0.0, 0.0],
+                },
+                content_id: None,
+                health: None,
+                equipment: None,
+            }],
+            aoi_debug: None,
+        }
+    }
+
+    #[test]
+    fn channel_list_refresh_is_one_at_a_time_while_visible() {
+        let interval = super::CHANNEL_DIRECTORY_REFRESH;
+        assert!(!super::should_refresh_channel_list(false, false, None));
+        assert!(super::should_refresh_channel_list(true, false, None));
+        assert!(!super::should_refresh_channel_list(
+            true,
+            true,
+            Some(Duration::from_millis(500))
+        ));
+        assert!(!super::should_refresh_channel_list(
+            true,
+            false,
+            Some(Duration::from_millis(500))
+        ));
+        assert!(super::should_refresh_channel_list(
+            true,
+            true,
+            Some(interval)
+        ));
+        assert!(super::should_refresh_channel_list(
+            true,
+            false,
+            Some(interval)
+        ));
+    }
+
+    #[test]
+    fn membership_reset_keeps_early_destination_baseline_same_epoch() {
+        use purgatory_protocol::WireEntityId;
+        let local = WireEntityId {
+            index: 1,
+            generation: 1,
+        };
+        let source = membership_frame(local, 1, 1, [1.0, 2.0]);
+        let destination = membership_frame(local, 2, 2, [9.0, 4.0]);
+        let late_source = membership_frame(local, 1, 3, [0.0, 0.0]);
+
+        let mut wiped = crate::replica::ReplicatedWorld::new();
+        assert!(matches!(
+            wiped.apply_frame(source.clone()),
+            crate::replica::FrameDecision::Applied { .. }
+        ));
+        assert!(matches!(
+            wiped.apply_frame(destination.clone()),
+            crate::replica::FrameDecision::Applied { epoch_reset: false }
+        ));
+        wiped.clear();
+        assert!(
+            wiped.local_entity().is_none(),
+            "clearing after a same-epoch destination apply drops the only baseline"
+        );
+
+        let mut kept = crate::replica::ReplicatedWorld::new();
+        let _ = kept.apply_frame(source);
+        kept.clear();
+        let kept_frames =
+            super::retain_destination_membership_frames(2, vec![destination, late_source]);
+        assert_eq!(kept_frames.len(), 1);
+        assert!(matches!(
+            kept.apply_frame(kept_frames.into_iter().next().expect("dest frame")),
+            crate::replica::FrameDecision::Applied { epoch_reset: false }
+        ));
+        assert_eq!(kept.observer_address().1, 2);
+        assert_eq!(
+            kept.local_entity().expect("destination self").position,
+            [9.0, 4.0]
+        );
+    }
+
     #[test]
     fn channel_request_without_observer_change_does_not_start_fade() {
         assert_eq!(
@@ -8179,6 +9746,11 @@ mod tests {
                 [0.9, 1.4],
                 super::PORTAL_COLOR,
             )],
+            npc_quads: vec![crate::renderer::DrawQuad::rect(
+                [3.0, -2.5],
+                [0.7, 1.1],
+                super::NPC_STATE_INDICATOR_COLOR,
+            )],
         };
         let interp = InterpolationBuffer::new();
         let remotes = super::visible_remote_poses(true, Some(&frozen), false, &interp);
@@ -8198,6 +9770,14 @@ mod tests {
             &crate::replica::ReplicatedWorld::new(),
         );
         assert_eq!(portals.len(), 1);
+        let npcs = super::visible_npc_quads(true, Some(&frozen), false, || {
+            panic!("live dest NPC path must not run during visible FadeOut")
+        });
+        assert_eq!(
+            npcs.len(),
+            1,
+            "source NPC sprites must remain during FadeOut"
+        );
     }
 
     #[test]
@@ -8218,6 +9798,46 @@ mod tests {
             &crate::replica::ReplicatedWorld::new(),
         );
         assert!(interactables.is_empty());
+        let npcs = super::visible_npc_quads(false, Some(&frozen), false, || {
+            vec![crate::renderer::DrawQuad::rect(
+                [0.0, 0.0],
+                [1.0, 1.0],
+                [1.0, 0.0, 0.0, 1.0],
+            )]
+        });
+        assert!(
+            npcs.is_empty(),
+            "dest NPC sprites must stay hidden until maps_aligned"
+        );
+    }
+
+    #[test]
+    fn map_fade_out_defers_character_presentation_sync() {
+        // Map transitions apply the destination replica during FadeOut. Channel
+        // membership fades usually keep the same entities, so the leak only
+        // shows on map travel. Defer CharacterPresentationSet rebuild until
+        // blackout so destination social NPCs cannot appear mid-fade.
+        assert!(!super::should_refresh_character_presentation(true));
+        assert!(super::should_refresh_character_presentation(false));
+
+        let mut fade = crate::map_fade::MapFade::default();
+        fade.begin_transition(
+            crate::map_fade::TransitionKind::Map,
+            (1, 0, 0),
+            (2, 0, 0),
+            Some([-8.0, -3.0]),
+        );
+        fade.tick(crate::map_fade::MAP_FADE_OUT_SEC * 0.4);
+        assert!(fade.holds_source_presentation());
+        assert!(!super::should_refresh_character_presentation(
+            fade.holds_source_presentation()
+        ));
+        fade.tick(crate::map_fade::MAP_FADE_OUT_SEC);
+        assert!(fade.is_fully_black());
+        assert!(!fade.holds_source_presentation());
+        assert!(super::should_refresh_character_presentation(
+            fade.holds_source_presentation()
+        ));
     }
 
     #[test]
@@ -8291,7 +9911,7 @@ mod tests {
     }
 
     #[test]
-    fn escape_closes_only_the_topmost_visible_window() {
+    fn escape_closes_all_visible_player_windows() {
         let order = vec![
             super::NormalWindowKind::Inventory,
             super::NormalWindowKind::Equipment,
@@ -8304,7 +9924,19 @@ mod tests {
                     super::NormalWindowKind::Inventory | super::NormalWindowKind::Settings
                 )
             }),
-            super::EscapeCloseTarget::Window(super::NormalWindowKind::Settings)
+            super::EscapeCloseTarget::CloseAllWindows
+        );
+    }
+
+    #[test]
+    fn escape_opens_settings_when_no_player_window_is_visible() {
+        let order = vec![
+            super::NormalWindowKind::Inventory,
+            super::NormalWindowKind::Settings,
+        ];
+        assert_eq!(
+            super::escape_close_target(false, false, &order, |_| false),
+            super::EscapeCloseTarget::OpenSettings
         );
     }
 

@@ -20,8 +20,9 @@ use std::time::{Duration, Instant};
 
 use purgatory_common::{CharacterId, ContentId, ItemInstanceId};
 use purgatory_protocol::{
-    ChangeChannel, ClientControl, DisconnectReasonCode, EquipRequest, HANDSHAKE_TIMEOUT, Hello,
-    HelloCredential, PROTOCOL_VERSION, ServerControl, UnequipRequest,
+    AbilityActivateRequest, AbilityCommandReject, ChangeChannel, ClientControl,
+    DisconnectReasonCode, EquipRequest, HANDSHAKE_TIMEOUT, Hello, HelloCredential, InputCommand,
+    MoveAxis, PROTOCOL_VERSION, ServerAbility, ServerControl, UnequipRequest,
 };
 use quinn::{Connection, Endpoint, SendStream};
 
@@ -47,6 +48,14 @@ pub struct SoakConfig {
     pub login_prefix: String,
     pub seed: u64,
     pub toggle_items: bool,
+    /// Password-session token. When set, relogin uses it instead of a development login.
+    pub session_token: Option<Vec<u8>>,
+    /// Lobby that must resume that session before a channel hello.
+    pub lobby_url: Option<String>,
+    /// Auth service that issues a new password session after logout revokes one.
+    pub auth_url: Option<String>,
+    /// Password for `auth_url`. Not logged.
+    pub password: Option<String>,
 }
 
 /// Parse `1=127.0.0.1:5001,2=127.0.0.1:5011`.
@@ -90,6 +99,9 @@ pub struct SoakStats {
     pub equip_sent: u64,
     pub equip_accepted: u64,
     pub equip_rejected: u64,
+    pub ability_on_cooldown: u64,
+    pub ability_accepted: u64,
+    pub ability_other: u64,
     pub errors: BTreeMap<String, u64>,
     /// Milliseconds since soak start for each login failure / connect error.
     pub error_events: Vec<ErrorEvent>,
@@ -124,6 +136,9 @@ impl SoakStats {
             equip_sent: 0,
             equip_accepted: 0,
             equip_rejected: 0,
+            ability_on_cooldown: 0,
+            ability_accepted: 0,
+            ability_other: 0,
             errors: BTreeMap::new(),
             error_events: Vec::new(),
             transfer_fail_events: Vec::new(),
@@ -219,6 +234,9 @@ impl SoakStats {
             "equip_sent": self.equip_sent,
             "equip_accepted": self.equip_accepted,
             "equip_rejected": self.equip_rejected,
+            "ability_on_cooldown": self.ability_on_cooldown,
+            "ability_accepted": self.ability_accepted,
+            "ability_other": self.ability_other,
             "errors": self.errors,
             "error_events": self.error_events.iter().map(|e| serde_json::json!({
                 "t_ms": e.t_ms,
@@ -262,6 +280,7 @@ enum ItemState {
 
 enum Credential {
     Dev,
+    Session(Vec<u8>),
     Ticket(Vec<u8>),
 }
 
@@ -308,6 +327,172 @@ fn record(stats: &Mutex<SoakStats>, f: impl FnOnce(&mut SoakStats)) {
     f(&mut stats.lock().unwrap_or_else(|e| e.into_inner()));
 }
 
+fn login_credential(session: &Option<Vec<u8>>) -> Credential {
+    match session {
+        Some(token) => Credential::Session(token.clone()),
+        None => Credential::Dev,
+    }
+}
+
+async fn http_post(base: &str, path: &str, body: &str) -> Result<(String, String), String> {
+    let rest = base
+        .strip_prefix("http://")
+        .ok_or_else(|| "http_url".to_string())?;
+    let (host, port) = rest
+        .rsplit_once(':')
+        .ok_or_else(|| "http_url".to_string())?;
+    let port: u16 = port.parse().map_err(|_| "http_url".to_string())?;
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let mut stream = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::net::TcpStream::connect((host, port)),
+    )
+    .await
+    .map_err(|_| "http_timeout".to_string())?
+    .map_err(|_| "http_connect".to_string())?;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .map_err(|_| "http_write".to_string())?;
+    let mut buf = Vec::new();
+    loop {
+        let mut chunk = [0u8; 1024];
+        let read = match tokio::time::timeout(Duration::from_secs(3), stream.read(&mut chunk)).await
+        {
+            Ok(Ok(0)) | Err(_) => break,
+            Ok(Ok(n)) => n,
+            Ok(Err(_)) => break,
+        };
+        if buf.len() >= 16 * 1024 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..read]);
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let status = text.split_whitespace().nth(1).unwrap_or("0").to_string();
+    let response = text
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body.to_string())
+        .unwrap_or_default();
+    Ok((status, response))
+}
+
+async fn lobby_continue(config: &SoakConfig, token: &[u8]) -> Result<(), String> {
+    let Some(lobby) = &config.lobby_url else {
+        return Err("lobby_unconfigured".into());
+    };
+    if token
+        .iter()
+        .any(|byte| *byte == b'"' || *byte == b'\\' || *byte < 0x20)
+    {
+        return Err("lobby_token".into());
+    }
+    let text = std::str::from_utf8(token).map_err(|_| "lobby_token".to_string())?;
+    let body = format!(r#"{{"kind":"account","token":"{text}"}}"#);
+    let (status, _) = http_post(lobby, "/v1/sessions", &body).await?;
+    if status == "200" {
+        Ok(())
+    } else {
+        Err(format!("lobby_{status}"))
+    }
+}
+
+async fn refresh_password(
+    config: &SoakConfig,
+    login: &str,
+    token: &mut Vec<u8>,
+) -> Result<(), String> {
+    let (Some(auth), Some(password)) = (&config.auth_url, &config.password) else {
+        return Err("auth_unconfigured".into());
+    };
+    if login.contains(['"', '\\']) || password.contains(['"', '\\']) {
+        return Err("auth_login".into());
+    }
+    let body = format!(r#"{{"username":"{login}","password":"{password}"}}"#);
+    let (status, response) = http_post(auth, "/v1/login", &body).await?;
+    if status == "409" {
+        return Err("auth_409".into());
+    }
+    if status != "200" {
+        return Err(format!("auth_{status}"));
+    }
+    let parsed: serde_json::Value =
+        serde_json::from_str(&response).map_err(|_| "auth_body".to_string())?;
+    let next = parsed
+        .get("session_token")
+        .and_then(|value| value.as_str())
+        .ok_or_else(|| "auth_body".to_string())?;
+    if next.is_empty() {
+        return Err("auth_body".into());
+    }
+    *token = next.as_bytes().to_vec();
+    Ok(())
+}
+
+/// The Lobby holds the password session for a channel hello. Logout revokes
+/// that session, so a refused continuation logs in once and tries the Lobby again.
+async fn prepare_password_entry(
+    config: &SoakConfig,
+    login: &str,
+    token: &mut Vec<u8>,
+    force_login: bool,
+) -> Result<(), String> {
+    if force_login {
+        refresh_password(config, login, token).await?;
+    }
+    match lobby_continue(config, token).await {
+        Ok(()) => Ok(()),
+        // 409 is the Lobby's already-seated answer: the channel hello is the
+        // authority check. 401 means this session was revoked, so log in once.
+        Err(err) if err == "lobby_409" => Ok(()),
+        Err(err) if err == "lobby_401" && !force_login => {
+            refresh_password(config, login, token).await?;
+            match lobby_continue(config, token).await {
+                Ok(()) => Ok(()),
+                Err(err) if err == "lobby_409" => Ok(()),
+                Err(err) => Err(err),
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// One basic-strike intent. A seeded cooldown must reject it; a character
+/// with no cooldown may accept it. The reply is counted by [`observe`].
+async fn probe_basic_strike(live: &mut Live, stats: &Mutex<SoakStats>) {
+    let request = ClientControl::AbilityActivate(AbilityActivateRequest {
+        seq: 1,
+        input_epoch: 0,
+        input_sequence: 1,
+        ability_id: purgatory_common::ABILITY_BASIC_STRIKE,
+        selected: None,
+    });
+    if write_client_control(&mut live.send, &request)
+        .await
+        .is_err()
+    {
+        record(stats, |s| s.ability_other += 1);
+        return;
+    }
+    // The server answers once this input is acknowledged. Sequence 1 is the
+    // anchor the activation already named.
+    let input = ClientControl::Input(InputCommand {
+        input_epoch: 0,
+        sequence: 1,
+        move_axis: MoveAxis::Neutral,
+        jump_pressed: false,
+        down_held: false,
+        portal_held: false,
+    });
+    if write_client_control(&mut live.send, &input).await.is_err() {
+        record(stats, |s| s.ability_other += 1);
+    }
+}
+
 async fn bot_loop(
     bot: u32,
     config: &SoakConfig,
@@ -320,13 +505,30 @@ async fn bot_loop(
     let mut index = (bot as usize) % config.channels.len();
     let (mut channel, mut address) = config.channels[index];
     let mut server_name = "localhost".to_string();
-    let mut credential = Credential::Dev;
+    let mut session_bytes = config.session_token.clone();
+    let mut credential = login_credential(&session_bytes);
+    let mut force_login = false;
     let mut known_character: Option<CharacterId> = None;
     // Set while a transfer is in flight: (asked at, source part).
     let mut pending: Option<(Instant, u64)> = None;
     // Set when a transfer failed: recovery clock.
     let mut recovering: Option<Instant> = None;
     while tokio::time::Instant::now() < deadline {
+        if matches!(credential, Credential::Session(_))
+            && let Some(token) = session_bytes.as_mut()
+        {
+            if let Err(err) = prepare_password_entry(config, &login, token, force_login).await {
+                force_login = err.starts_with("auth_") || err == "lobby_401";
+                record(stats, |s| {
+                    s.login_failures += 1;
+                    s.error(&err);
+                });
+                tokio::time::sleep(RELOGIN_BACKOFF).await;
+                continue;
+            }
+            force_login = false;
+            credential = Credential::Session(token.clone());
+        }
         let entered = enter(
             endpoint,
             address,
@@ -352,8 +554,11 @@ async fn bot_loop(
                 if pending.take().is_some() || ticket {
                     recovering.get_or_insert_with(Instant::now);
                 }
+                if err.contains("unauthenticated") {
+                    force_login = true;
+                }
                 // Log in again with the development login on another channel.
-                credential = Credential::Dev;
+                credential = login_credential(&session_bytes);
                 server_name = "localhost".into();
                 index = (index + 1) % config.channels.len();
                 (channel, address) = config.channels[index];
@@ -362,6 +567,7 @@ async fn bot_loop(
             }
         };
         known_character = Some(live.character_id);
+        probe_basic_strike(&mut live, stats).await;
         record(stats, |s| {
             s.logins += 1;
             if let Some((asked, source_us)) = pending.take() {
@@ -401,7 +607,7 @@ async fn bot_loop(
                 }
                 HoldEnd::Lost => {
                     recovering.get_or_insert_with(Instant::now);
-                    credential = Credential::Dev;
+                    credential = login_credential(&session_bytes);
                     server_name = "localhost".into();
                     index = (index + 1) % config.channels.len();
                     (channel, address) = config.channels[index];
@@ -441,6 +647,7 @@ async fn enter(
         .map_err(|_| "open_bi".to_string())?;
     let credential = match credential {
         Credential::Dev => HelloCredential::DevLogin(login.to_string()),
+        Credential::Session(token) => HelloCredential::SessionToken(token.clone()),
         Credential::Ticket(ticket) => HelloCredential::TransferTicket(ticket.clone()),
     };
     write_client_control(
@@ -751,6 +958,20 @@ fn observe(message: ServerControl, live: &mut Live, stats: &Mutex<SoakStats>) ->
                 false,
                 Some(reason),
             );
+            None
+        }
+        ServerControl::Ability(ServerAbility::Rejected { reason, .. }) => {
+            record(stats, |s| {
+                if reason == AbilityCommandReject::OnCooldown {
+                    s.ability_on_cooldown += 1;
+                } else {
+                    s.ability_other += 1;
+                }
+            });
+            None
+        }
+        ServerControl::Ability(ServerAbility::Accepted { .. }) => {
+            record(stats, |s| s.ability_accepted += 1);
             None
         }
         ServerControl::Disconnect(reason) => {

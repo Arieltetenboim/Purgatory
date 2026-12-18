@@ -37,6 +37,10 @@ pub struct TrackedProcess {
     pub pid: u32,
     pub origin: ProcessOrigin,
     pub exe_path: PathBuf,
+    /// Stable Hub client label (`Client N`). Zero when unused (server/tracked).
+    pub slot: u32,
+    /// The process has exited. A test slot may still be shown until it is reused.
+    pub stopped: bool,
 }
 
 impl ProcessOrigin {
@@ -143,6 +147,7 @@ pub enum BuildReason {
     OpenClient,
     OpenAnimationLab,
     Rebuild,
+    StartWorld,
 }
 
 impl BuildReason {
@@ -155,6 +160,7 @@ impl BuildReason {
             Self::OpenClient => "open-client",
             Self::OpenAnimationLab => "open-animation-lab",
             Self::Rebuild => "rebuild",
+            Self::StartWorld => "start-world",
         }
     }
 }

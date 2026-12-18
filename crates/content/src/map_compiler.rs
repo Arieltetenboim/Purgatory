@@ -898,9 +898,287 @@ mod tests {
     #[test]
     fn production_maps_use_the_canonical_tile_grid() {
         let maps = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Graphic/assets/maps");
-        for name in ["50001.tmx", "50002.tmx"] {
+        for name in [
+            "50001.tmx",
+            "50002.tmx",
+            "50004.tmx",
+            "50005.tmx",
+            "50006.tmx",
+            "50007.tmx",
+            "50008.tmx",
+        ] {
             validate_canonical_map_grid(&maps.join(name)).expect(name);
         }
+    }
+
+    #[test]
+    fn map4_world_units_reject_floating_monster_point_near_upper_platform() {
+        // Map 4 uses world units (1 tile = 1 world unit at 20px/tile compile).
+        // At x=10.93: solid floor y=4.08 and one-way platform y=6.48.
+        // Proposed local-only placement (10.93, 6.8) floats above the platform.
+        let gameplay_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../content/authoring/maps/map.map4.gameplay.json");
+        let gameplay: crate::MapGameplayAuthoring =
+            serde_json::from_str(&fs::read_to_string(gameplay_path).expect("map4 gameplay"))
+                .expect("map4 gameplay json");
+        let surfaces = crate::foothold_surface_ys_at(&gameplay.foothold_paths, 10.93);
+        assert!(
+            surfaces.iter().any(|y| (*y - 6.48).abs() < 1e-3),
+            "expected one-way floor 6.48 at x=10.93, got {surfaces:?}"
+        );
+        assert!(
+            surfaces.iter().any(|y| (*y - 4.08).abs() < 1e-3),
+            "expected solid floor 4.08 at x=10.93, got {surfaces:?}"
+        );
+        assert!(!crate::is_foothold_floor_contact(
+            &gameplay.foothold_paths,
+            [10.93, 6.8],
+            crate::FOOTHOLD_SURFACE_TOLERANCE,
+        ));
+        assert!(crate::is_foothold_floor_contact(
+            &gameplay.foothold_paths,
+            [10.93, 6.48],
+            crate::FOOTHOLD_SURFACE_TOLERANCE,
+        ));
+        let placements_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../content/server/placements/map.map4.json");
+        let placements: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(placements_path).expect("map4 placements"))
+                .expect("map4 placements json");
+        let has_mob_001 = placements["placements"]
+            .as_array()
+            .expect("placements")
+            .iter()
+            .any(|p| p["id"].as_str() == Some("placement.mob_001"));
+        assert!(
+            !has_mob_001,
+            "placement.mob_001 must remain absent until committed at a valid ground-contact point"
+        );
+    }
+
+    #[test]
+    fn new_platform_maps_compile_from_sidecars() {
+        let authoring = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../content/authoring/maps");
+        for name in [
+            "map.map4.purgatory-map.json",
+            "map.map5.purgatory-map.json",
+            "map.map6.purgatory-map.json",
+            "map.map7.purgatory-map.json",
+            "map.map8.purgatory-map.json",
+        ] {
+            let path = authoring.join(name);
+            let map = compile_tiled_map(&path).unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert!(!map.layers.is_empty(), "{name} has no visual layers");
+            assert!(map.world_bounds[2] > map.world_bounds[0], "{name}");
+            assert!(map.world_bounds[3] > map.world_bounds[1], "{name}");
+        }
+    }
+
+    #[test]
+    fn platform_map_environments_resolve_two_parallax_layers() {
+        let content_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../content");
+        let graphic = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Graphic");
+        let compiled =
+            compile_registered_map_presentations(&content_root).expect("registered maps compile");
+        for raw in [50004_u32, 50005, 50006, 50007, 50008] {
+            let map = compiled
+                .iter()
+                .find(|entry| entry.content_id.raw() == Some(raw))
+                .unwrap_or_else(|| panic!("missing compiled map {raw}"));
+            assert_eq!(
+                map.environment.parallax_layers.len(),
+                2,
+                "{} should compile with far+mid parallax layers",
+                map.authored_id
+            );
+            assert!(
+                map.environment.foreground_layers.is_empty(),
+                "{} should have no foreground layers",
+                map.authored_id
+            );
+            for layer in &map.environment.parallax_layers {
+                let path = graphic.join(&layer.asset_path);
+                assert!(
+                    path.is_file(),
+                    "{} layer {} missing Graphic asset {}",
+                    map.authored_id,
+                    layer.id,
+                    path.display()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn platform_maps_include_props_v1_with_draw_order_and_assets() {
+        let authoring = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../content/authoring/maps");
+        let graphic = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Graphic");
+        let props_root = graphic.join("assets/maps/props/v1");
+        let pieces: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(props_root.join("pieces.json")).expect("pieces.json"),
+        )
+        .expect("pieces.json parses");
+        let pieces_obj = pieces.as_object().expect("pieces object");
+        assert_eq!(pieces_obj.len(), 43, "v3 prop set must contain 43 pieces");
+        for (key, meta) in pieces_obj {
+            let file = meta
+                .get("file")
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| panic!("{key} missing file"));
+            let png = props_root.join("png").join(file);
+            assert!(
+                png.is_file(),
+                "missing prop png for {key}: {}",
+                png.display()
+            );
+            let tsx = props_root.join(format!("{key}.tsx"));
+            assert!(
+                tsx.is_file(),
+                "missing prop tsx for {key}: {}",
+                tsx.display()
+            );
+        }
+
+        for name in [
+            "map.map4.purgatory-map.json",
+            "map.map5.purgatory-map.json",
+            "map.map6.purgatory-map.json",
+            "map.map7.purgatory-map.json",
+            "map.map8.purgatory-map.json",
+        ] {
+            let map = compile_tiled_map(&authoring.join(name))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let layer_names: Vec<&str> =
+                map.layers.iter().map(|layer| layer.name.as_str()).collect();
+            let behind = layer_names
+                .iter()
+                .position(|n| *n == "PROPS_BEHIND")
+                .unwrap_or_else(|| panic!("{name}: missing PROPS_BEHIND"));
+            let ground = layer_names
+                .iter()
+                .position(|n| *n == "GROUND_MAIN")
+                .unwrap_or_else(|| panic!("{name}: missing GROUND_MAIN"));
+            let front = layer_names
+                .iter()
+                .position(|n| *n == "PROPS_FRONT")
+                .unwrap_or_else(|| panic!("{name}: missing PROPS_FRONT"));
+            assert!(
+                behind < ground,
+                "{name}: PROPS_BEHIND must draw before GROUND_MAIN (behind terrain)"
+            );
+            assert!(
+                front > ground,
+                "{name}: PROPS_FRONT must draw after GROUND_MAIN (in front of terrain)"
+            );
+            assert!(
+                map.layers[behind].kind == PresentationLayerKind::Object
+                    && !map.layers[behind].sprites.is_empty(),
+                "{name}: PROPS_BEHIND must be a non-empty object layer"
+            );
+            assert!(
+                map.layers[front].kind == PresentationLayerKind::Object
+                    && !map.layers[front].sprites.is_empty(),
+                "{name}: PROPS_FRONT must be a non-empty object layer"
+            );
+
+            for asset in &map.assets {
+                if !asset.source_path.contains("maps/props/v1/") {
+                    continue;
+                }
+                let path = graphic.join(&asset.source_path);
+                assert!(
+                    path.is_file(),
+                    "{name}: compiled prop asset missing {}",
+                    path.display()
+                );
+                let (width, height) = image_size_from_path(&path);
+                assert_eq!(
+                    asset.image_size_px,
+                    [width, height],
+                    "{name}: asset size mismatch for {}",
+                    asset.source_path
+                );
+            }
+
+            // Front layer is tufts only: grass/flower strip atlases (or single-tile PNGs).
+            for sprite in &map.layers[front].sprites {
+                let asset = map
+                    .assets
+                    .iter()
+                    .find(|a| a.id == sprite.asset_id)
+                    .unwrap_or_else(|| panic!("{name}: missing asset {}", sprite.asset_id));
+                let path = asset.source_path.replace('\\', "/");
+                assert!(
+                    path.contains("/grass_") || path.contains("/flower_"),
+                    "{name}: PROPS_FRONT must only reference grass/flower assets, got {path}"
+                );
+            }
+
+            // Portals must stay clear of props (especially front tufts).
+            let map_key = name.trim_end_matches(".purgatory-map.json");
+            let placements_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../content/server/placements")
+                .join(format!("{map_key}.json"));
+            let placements: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(&placements_path).expect("placements"),
+            )
+            .expect("placements json");
+            let portals: Vec<[f32; 2]> = placements["placements"]
+                .as_array()
+                .expect("placements array")
+                .iter()
+                .filter(|p| p["kind"].as_str() == Some("portal"))
+                .map(|p| {
+                    let pos = p["position"].as_array().expect("portal position");
+                    [
+                        pos[0].as_f64().unwrap() as f32,
+                        pos[1].as_f64().unwrap() as f32,
+                    ]
+                })
+                .collect();
+            for (layer_idx, layer_label) in [(behind, "PROPS_BEHIND"), (front, "PROPS_FRONT")] {
+                for sprite in &map.layers[layer_idx].sprites {
+                    let [sx, sy] = sprite.position_world;
+                    for [px, py] in &portals {
+                        let clear_x = if map_key == "map.map5" && (*px - 23.4).abs() < 0.05 {
+                            1.35
+                        } else {
+                            1.2
+                        };
+                        assert!(
+                            (sx - px).abs() > clear_x || (sy - py).abs() > 2.5,
+                            "{name}: {layer_label} sprite at ({sx:.2},{sy:.2}) collides with portal ({px:.2},{py:.2})"
+                        );
+                    }
+                }
+            }
+            if map_key == "map.map5" {
+                for (layer_idx, layer_label) in [(behind, "PROPS_BEHIND"), (front, "PROPS_FRONT")] {
+                    for sprite in &map.layers[layer_idx].sprites {
+                        let [sx, sy] = sprite.position_world;
+                        assert!(
+                            !((22.3..=24.5).contains(&sx) && sy >= 8.0),
+                            "{name}: {layer_label} sprite at ({sx:.2},{sy:.2}) inside 50005 upper clear band"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn image_size_from_path(path: &Path) -> (u32, u32) {
+        // PNG IHDR is at a fixed offset for standard PNGs authored here.
+        let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        assert!(bytes.len() >= 24, "{} too small", path.display());
+        assert_eq!(
+            &bytes[0..8],
+            b"\x89PNG\r\n\x1a\n",
+            "{} not PNG",
+            path.display()
+        );
+        let width = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
+        let height = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
+        (width, height)
     }
 
     #[test]
@@ -1035,5 +1313,120 @@ mod tests {
             object_anchor_top_left(ObjectAlignment::TopRight, [12.0, 8.0]),
             [-12.0, 0.0]
         );
+    }
+
+    /// Issue #169 maps-only fix: platform maps must not author vertical Solid
+    /// corner connectors, and every OneWay must have a surface within jump
+    /// reach (~1.68 wu; lock at 1.60) directly below across its span.
+    #[test]
+    fn platform_maps_4_through_8_have_no_vertical_solid_corners_and_oneway_clearances() {
+        const MAX_ONEWAY_CLEARANCE: f32 = 1.60;
+        const PLAYER_HALF_Y: f32 = 0.6;
+        let authoring = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../content/authoring/maps");
+        for name in [
+            "map.map4.gameplay.json",
+            "map.map5.gameplay.json",
+            "map.map6.gameplay.json",
+            "map.map7.gameplay.json",
+            "map.map8.gameplay.json",
+        ] {
+            let path = authoring.join(name);
+            let gameplay: crate::MapGameplayAuthoring =
+                serde_json::from_str(&fs::read_to_string(&path).unwrap_or_else(|e| {
+                    panic!("{name}: read failed: {e}");
+                }))
+                .unwrap_or_else(|e| panic!("{name}: parse failed: {e}"));
+            assert!(
+                !gameplay.foothold_paths.is_empty(),
+                "{name}: expected authored FOOTNOTE paths"
+            );
+
+            let mut ids = std::collections::HashSet::new();
+            for foothold in &gameplay.foothold_paths {
+                assert!(
+                    ids.insert(foothold.id.as_str()),
+                    "{name}: duplicate foothold id {}",
+                    foothold.id
+                );
+                assert!(
+                    foothold.points.len() >= 2,
+                    "{name}: {} needs ≥2 points",
+                    foothold.id
+                );
+                if foothold.kind == crate::FootholdKind::Solid {
+                    assert!(
+                        !foothold.drop_through,
+                        "{name}: Solid {} must not be drop-through",
+                        foothold.id
+                    );
+                }
+                for pair in foothold.points.windows(2) {
+                    assert_ne!(
+                        pair[0], pair[1],
+                        "{name}: {} has a zero-length segment",
+                        foothold.id
+                    );
+                    let vertical = (pair[0][0] - pair[1][0]).abs() <= f32::EPSILON
+                        && (pair[0][1] - pair[1][1]).abs() > f32::EPSILON;
+                    assert!(
+                        !(foothold.kind == crate::FootholdKind::Solid && vertical),
+                        "{name}: Solid {} has a vertical corner connector {:?}→{:?} (Issue #169)",
+                        foothold.id,
+                        pair[0],
+                        pair[1]
+                    );
+                }
+            }
+
+            let default = gameplay
+                .spawn_points
+                .iter()
+                .find(|spawn| spawn.id == "default")
+                .unwrap_or_else(|| panic!("{name}: missing default spawn"));
+            let feet = [default.position[0], default.position[1] - PLAYER_HALF_Y];
+            assert!(
+                crate::is_foothold_floor_contact(
+                    &gameplay.foothold_paths,
+                    feet,
+                    crate::FOOTHOLD_SURFACE_TOLERANCE,
+                ),
+                "{name}: default spawn feet {feet:?} must sit on a FOOTNOTE surface"
+            );
+
+            for foothold in &gameplay.foothold_paths {
+                if foothold.kind != crate::FootholdKind::OneWay {
+                    continue;
+                }
+                let y = foothold.points[0][1];
+                let x0 = foothold
+                    .points
+                    .iter()
+                    .map(|p| p[0])
+                    .fold(f32::INFINITY, f32::min);
+                let x1 = foothold
+                    .points
+                    .iter()
+                    .map(|p| p[0])
+                    .fold(f32::NEG_INFINITY, f32::max);
+                for x in [x0, (x0 + x1) * 0.5, x1] {
+                    let below: Vec<f32> =
+                        crate::foothold_surface_ys_at(&gameplay.foothold_paths, x)
+                            .into_iter()
+                            .filter(|surface| *surface < y - 1e-4)
+                            .collect();
+                    assert!(
+                        !below.is_empty(),
+                        "{name}: {} at x={x} y={y} has no surface below",
+                        foothold.id
+                    );
+                    let gap = y - below.into_iter().fold(f32::NEG_INFINITY, f32::max);
+                    assert!(
+                        gap <= MAX_ONEWAY_CLEARANCE + 1e-3,
+                        "{name}: {} clearance {gap} at x={x} exceeds {MAX_ONEWAY_CLEARANCE}",
+                        foothold.id
+                    );
+                }
+            }
+        }
     }
 }

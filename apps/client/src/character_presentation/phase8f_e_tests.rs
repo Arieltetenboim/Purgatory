@@ -13,6 +13,7 @@ use super::debug_visual::{
 };
 use super::draw_order::{layer_for_attachment, plan_character_draw};
 use super::presentation_debug_quads_with_assets;
+use super::presentation_production_draw;
 use super::resolve::resolve_equipment;
 use super::state::{EquipmentView, Facing, PresentationView};
 use super::{CharacterPresentationSet, LocalMotion, PresentationEntityKey, RemoteMotion};
@@ -47,7 +48,7 @@ fn idle(equipment: EquipmentView) -> super::state::CharacterPresentationState {
 
 #[test]
 fn protocol_unchanged() {
-    assert_eq!(PROTOCOL_VERSION, 38);
+    assert_eq!(PROTOCOL_VERSION, 40);
 }
 
 #[test]
@@ -667,4 +668,41 @@ fn practice_sword_facing_left_mirrors_the_grip_about_root() {
     let left_grip = [left_corner[0] - rotated[0], left_corner[1] - rotated[1]];
     assert!((left_grip[0] - mirrored[0]).abs() < 1e-3);
     assert!((left_grip[1] - mirrored[1]).abs() < 1e-3);
+}
+
+#[test]
+fn master_v1_paints_registered_sword_and_omits_unregistered_boots() {
+    let registry = pack();
+    let (set, key) = sword_entry(&registry, Facing::Right);
+    let entry = set.get(key).unwrap();
+    let mut assets = crate::asset_runtime::AssetRuntime::new();
+    super::master_v1::register_assets(&mut assets).unwrap();
+    crate::practice_sword::register_assets(&mut assets).unwrap();
+    let visual_pack = crate::character_assets::embedded_character_visual_pack(&mut assets).unwrap();
+    let sword = *assets.visual(crate::practice_sword::VISUAL_KEY).unwrap();
+    let draw = presentation_production_draw(
+        set.bone_map(),
+        entry,
+        &assets,
+        &visual_pack,
+        1.0,
+        true,
+        PresentationView::Side,
+        0,
+    );
+    let meshes: Vec<_> = draw.mesh.into_iter().chain(draw.extra_meshes).collect();
+    assert_eq!(meshes.len(), super::master_v1::ASSET_COUNT + 1);
+    let blade = meshes
+        .iter()
+        .find(|mesh| mesh.texture == sword.texture)
+        .expect("practice sword mesh");
+    assert_eq!(blade.vertices.len(), 4);
+    assert_eq!(blade.indices.len(), 6);
+    assert!(
+        meshes
+            .last()
+            .is_some_and(|mesh| mesh.texture == sword.texture),
+        "the hand-front sword paints after the near arm"
+    );
+    assert!(draw.quads.is_empty());
 }

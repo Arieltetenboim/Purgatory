@@ -20,6 +20,8 @@ pub struct FileTail {
     lines: VecDeque<String>,
     prefix: String,
     primed: bool,
+    /// A `PURGATORY RUN` separator has been seen. Later lines are this run.
+    past_run_separator: bool,
 }
 
 impl FileTail {
@@ -31,6 +33,7 @@ impl FileTail {
             lines: VecDeque::new(),
             prefix: prefix.to_string(),
             primed: false,
+            past_run_separator: false,
         }
     }
 
@@ -84,6 +87,7 @@ impl FileTail {
         }
         self.offset += buf.len() as u64;
         let text = String::from_utf8_lossy(&buf);
+        let mut pending = Vec::new();
         for raw in text.split_inclusive('\n') {
             let line = raw.trim_end_matches(['\r', '\n']);
             if line.is_empty() {
@@ -96,8 +100,31 @@ impl FileTail {
                 self.offset -= raw.len() as u64;
                 break;
             }
-            let line = purgatory_persistence::redact_connection_text(line);
-            let display = {
+            pending.push(purgatory_persistence::redact_connection_text(line));
+        }
+        let separator_at = pending
+            .iter()
+            .rposition(|line| line.contains("PURGATORY RUN unix="));
+        if separator_at.is_some() {
+            self.past_run_separator = true;
+        }
+        for (index, line) in pending.into_iter().enumerate() {
+            let historical = separator_at.is_some_and(|sep| index <= sep);
+            let display = if historical {
+                // Keep the file text. A poll-time clock would make a previous
+                // run look like it happened when the Hub read it.
+                if self.prefix.is_empty() {
+                    line
+                } else {
+                    format!("{} | {line}", self.prefix)
+                }
+            } else if let Some((hms, rest)) = split_leading_hms(&line) {
+                if self.prefix.is_empty() {
+                    format!("{hms}  {rest}")
+                } else {
+                    format!("{hms}  {} | {rest}", self.prefix)
+                }
+            } else {
                 let body = if self.prefix.is_empty() {
                     line
                 } else {
@@ -129,6 +156,17 @@ impl FileTail {
             self.offset = len;
             self.primed = true;
         }
+    }
+}
+
+/// `HH:MM:SS` already written on the raw line. Used as the event time.
+fn split_leading_hms(line: &str) -> Option<(&str, &str)> {
+    let (hms, rest) = line.split_once(' ')?;
+    let bytes = hms.as_bytes();
+    if bytes.len() == 8 && bytes.get(2) == Some(&b':') && bytes.get(5) == Some(&b':') {
+        Some((hms, rest.trim_start()))
+    } else {
+        None
     }
 }
 

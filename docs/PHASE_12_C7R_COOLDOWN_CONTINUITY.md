@@ -16,9 +16,10 @@ All player ability cooldowns, regardless of duration, survive:
 - Character switching
 - Clean server shutdown and restart
 - Map/channel transitions
-- Death and ordinary respawn
 
-Cooldowns continue expiring while offline.
+**Superseded for death (ADR-0088, 2026-12-14):** authoritative death resets all player ability cooldowns. Ordinary respawn does not restore pre-death cooldowns. RespawnRecovery remains an independent gate. Map/channel/logout/disconnect continuity above is unchanged.
+
+Cooldowns continue expiring while offline (when preserved).
 
 Abrupt server-process crashes may lose or reset **unstaged** cooldown state.
 That exception does not weaken item, narrative, or economic durability guarantees.

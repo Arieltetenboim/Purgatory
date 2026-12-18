@@ -69,10 +69,10 @@ Production replication **policy tuning** (thresholds, cadences, budgets, slow-cl
 
 Evidence (preserve; do not treat mid-track snapshots as current bottlenecks):
 
-- [`PHASE_6G_REPORT.md`](PHASE_6G_REPORT.md)
+- [`PHASE_6G_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_6G_REPORT.md)
 - [`PHASE_6_EXIT_REVIEW.md`](PHASE_6_EXIT_REVIEW.md)
 - [`MMO_RUNTIME_BASELINE.md`](MMO_RUNTIME_BASELINE.md) (6G.2 freeze)
-- [`PHASE_6G2_REPORT.md`](PHASE_6G2_REPORT.md) … [`PHASE_6G7C_REPORT.md`](PHASE_6G7C_REPORT.md)
+- [`PHASE_6G2_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_6G2_REPORT.md) … [`PHASE_6G7C_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_6G7C_REPORT.md)
 
 ---
 
@@ -162,7 +162,7 @@ Likely 7.1 design pressure (not a spec):
 
 ### 7.2 — Representative Gameplay Workload
 
-**Complete** ([`PHASE_72_REPORT.md`](PHASE_72_REPORT.md)). Minimum server-side gameplay runtime for realistic pressure: NPCs, activity, Strike/Health, Pulse timers, lifecycle churn, dense hotspots, wire `ReplicatedKind::Npc` (v11), representative harness presets. Consumed the Phase 6 spine; did not fake actors as `PlayerState` or Interactable; did not reopen AOI architecture.
+**Complete** ([`PHASE_72_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_72_REPORT.md)). Minimum server-side gameplay runtime for realistic pressure: NPCs, activity, Strike/Health, Pulse timers, lifecycle churn, dense hotspots, wire `ReplicatedKind::Npc` (v11), representative harness presets. Consumed the Phase 6 spine; did not fake actors as `PlayerState` or Interactable; did not reopen AOI architecture.
 
 ### 7.3 — Capacity Ladder & Bottleneck Isolation
 
@@ -174,15 +174,15 @@ Investigate and harden send queues, write pressure, QUIC behavior, slow clients,
 
 ### 7.5 — Simulation / CPU Scaling
 
-**Complete** ([`PHASE_75_REPORT.md`](PHASE_75_REPORT.md)). Accounting Instant gaps closed; `replication_policy` identified as primary growth owner; unattributed residual ~15–25% (timer noise). Absolute headroom remains large (util ≲11% through mixed@128 / dense@64). **No CPU owner optimization accepted** (owners remain cheap vs tick spacing). Parallelism verdict: **No**. Stop before 7.6.
+**Complete** ([`PHASE_75_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_75_REPORT.md)). Accounting Instant gaps closed; `replication_policy` identified as primary growth owner; unattributed residual ~15–25% (timer noise). Absolute headroom remains large (util ≲11% through mixed@128 / dense@64). **No CPU owner optimization accepted** (owners remain cheap vs tick spacing). Parallelism verdict: **No**. Stop before 7.6.
 
 ### 7.6 — Single-Server Capacity Model
 
-**Complete** ([`PHASE_76_REPORT.md`](PHASE_76_REPORT.md)). Owner OLS from 7.5 post-accounting cells; policy ~ scanned_per_tick; npc ~ updates_per_tick; whole-tick MAPE ~20% calib / ~22% holdout. Sensitivity: players > overlap > NPC/activity. Parallelism/redesign **not** justified in measured envelope; `replication_policy` first projected limiter. Stop before 7.7.
+**Complete** ([`PHASE_76_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_76_REPORT.md)). Owner OLS from 7.5 post-accounting cells; policy ~ scanned_per_tick; npc ~ updates_per_tick; whole-tick MAPE ~20% calib / ~22% holdout. Sensitivity: players > overlap > NPC/activity. Parallelism/redesign **not** justified in measured envelope; `replication_policy` first projected limiter. Stop before 7.7.
 
 ### 7.7 — Production Scaling Architecture
 
-**Complete** ([`PHASE_77_REPORT.md`](PHASE_77_REPORT.md); ADR-0056). **Decision: remain single-process / single World owner.** No multithreading, parallel replication, sharding, zone servers, or multi-process handoff implemented. Triggers, evolutionary path, ownership, replication-parallelism feasibility, channels/instances readiness, and deferred backlog recorded. Preferred first future horizontal unit: channels/instances. Stop before 7.8.
+**Complete** ([`PHASE_77_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_77_REPORT.md); ADR-0056). **Decision: remain single-process / single World owner.** No multithreading, parallel replication, sharding, zone servers, or multi-process handoff implemented. Triggers, evolutionary path, ownership, replication-parallelism feasibility, channels/instances readiness, and deferred backlog recorded. Preferred first future horizontal unit: channels/instances. Stop before 7.8.
 
 ### 7.8 — Production Performance Gate
 

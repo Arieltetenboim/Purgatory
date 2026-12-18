@@ -39,6 +39,14 @@ pub struct AccountCredentials {
     pub disabled: bool,
 }
 
+/// Result of a password login that already passed authentication.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OpenSessionOutcome {
+    Opened,
+    /// Another authenticated session for this account is still live.
+    AlreadyLoggedIn,
+}
+
 /// How many failed attempts lock an account, and for how long. The auth
 /// service owns this policy; the store applies it atomically.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -151,16 +159,16 @@ pub trait AccountStore: Send {
     /// False when there is no such account.
     fn unlock_login(&mut self, login: &DevLogin) -> Result<bool, PersistError>;
 
-    /// A successful login: clear the failure count and any lock, revoke the
-    /// account's other live sessions (`superseded`), and store the new
-    /// session with its first refresh token.
+    /// A successful login: clear the failure count and any lock, and store
+    /// one session. A live session is not revoked. The second login is
+    /// [`OpenSessionOutcome::AlreadyLoggedIn`].
     fn open_session(
         &mut self,
         account_id: u64,
         session_id: SessionId,
         refresh: RefreshHash,
         now: u64,
-    ) -> Result<(), PersistError>;
+    ) -> Result<OpenSessionOutcome, PersistError>;
 
     /// Spend `old` and store `new` in the same session. Presenting a token
     /// that was already spent revokes the session (`refresh_reuse`).
@@ -203,6 +211,17 @@ fn session_id_from(bytes: &[u8]) -> Result<SessionId, PersistError> {
     bytes
         .try_into()
         .map_err(|_| PersistError::storage("session id has the wrong width"))
+}
+
+fn session_id_from_hex(credential: &str) -> Option<SessionId> {
+    if credential.len() != 32 || !credential.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut id = [0u8; 16];
+    for (index, byte) in id.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&credential[index * 2..index * 2 + 2], 16).ok()?;
+    }
+    Some(id)
 }
 
 // ---------------------------------------------------------------- PostgreSQL
@@ -272,7 +291,7 @@ impl AccountStore for PostgresAccounts {
         session_id: SessionId,
         refresh: RefreshHash,
         now: u64,
-    ) -> Result<(), PersistError> {
+    ) -> Result<OpenSessionOutcome, PersistError> {
         self.live()?
             .open_session(account_id, session_id, refresh, now)
     }
@@ -420,7 +439,7 @@ impl AccountStore for PostgresAccountsRef<'_> {
         session_id: SessionId,
         refresh: RefreshHash,
         now: u64,
-    ) -> Result<(), PersistError> {
+    ) -> Result<OpenSessionOutcome, PersistError> {
         let id = secs_i64(account_id)?;
         let session_expires = now.saturating_add(SESSION_MAX_SECS);
         let refresh_expires = secs_i64(refresh_expiry(now, session_expires))?;
@@ -437,12 +456,42 @@ impl AccountStore for PostgresAccountsRef<'_> {
             if updated != 1 {
                 return Err(PersistError::storage("account not found"));
             }
-            tx.execute(
-                "UPDATE account_sessions SET revoked_at = $2, revoke_reason = 'superseded'
-                 WHERE account_id = $1 AND revoked_at IS NULL",
-                &[&id, &now],
-            )
-            .map_err(map_sql)?;
+            let login_name: String = tx
+                .query_one("SELECT login FROM accounts WHERE account_id = $1", &[&id])
+                .map_err(map_sql)?
+                .get(0);
+            let live: i64 = tx
+                .query_one(
+                    "SELECT count(*)::bigint FROM account_sessions
+                     WHERE account_id = $1 AND revoked_at IS NULL AND expires_at > $2",
+                    &[&id, &now],
+                )
+                .map_err(map_sql)?
+                .get(0);
+            if live > 0 {
+                return Ok(OpenSessionOutcome::AlreadyLoggedIn);
+            }
+            let login = DevLogin::parse(&login_name)
+                .map_err(|_| PersistError::storage("stored login is not valid"))?;
+            let credential = crate::occupancy::hex_id(session_id.as_slice());
+            let holder = crate::occupancy::stable_process_holder("auth");
+            match crate::occupancy::acquire_tx(
+                tx,
+                &login,
+                &credential,
+                &credential,
+                &holder,
+                false,
+            )? {
+                crate::AcquireOccupancy::Granted(_) => {}
+                crate::AcquireOccupancy::Refused(
+                    crate::OccupancyRefusal::AlreadyLoggedIn
+                    | crate::OccupancyRefusal::GameplayUnresolved,
+                ) => return Ok(OpenSessionOutcome::AlreadyLoggedIn),
+                crate::AcquireOccupancy::Refused(_) => {
+                    return Err(PersistError::storage("account occupancy was not granted"));
+                }
+            }
             // Housekeeping for this account only: expired refresh tokens, then
             // sessions that are over and have no tokens left.
             tx.execute(
@@ -475,7 +524,7 @@ impl AccountStore for PostgresAccountsRef<'_> {
                 ],
             )
             .map_err(map_sql)?;
-            Ok(())
+            Ok(OpenSessionOutcome::Opened)
         })
     }
 
@@ -517,6 +566,14 @@ impl AccountStore for PostgresAccountsRef<'_> {
                          SET revoked_at = $2, revoke_reason = 'refresh_reuse'
                          WHERE session_id = $1",
                         &[&session_bytes, &now_i],
+                    )
+                    .map_err(map_sql)?;
+                    let credential = crate::occupancy::hex_id(&session_bytes);
+                    tx.execute(
+                        "UPDATE account_occupancy
+                         SET expires_at = clock_timestamp()
+                         WHERE credential_id = $1 AND expires_at > clock_timestamp()",
+                        &[&credential],
                     )
                     .map_err(map_sql)?;
                 }
@@ -578,6 +635,15 @@ impl AccountStore for PostgresAccountsRef<'_> {
                 &[&session, &now],
             )
             .map_err(map_sql)?;
+        let credential = crate::occupancy::hex_id(&session);
+        self.client
+            .execute(
+                "UPDATE account_occupancy
+                 SET expires_at = clock_timestamp()
+                 WHERE credential_id = $1 AND expires_at > clock_timestamp()",
+                &[&credential],
+            )
+            .map_err(map_sql)?;
         Ok(true)
     }
 
@@ -616,6 +682,22 @@ impl AccountStore for PostgresAccountsRef<'_> {
             match (revoked_at, session_expires) {
                 (None, Some(expires)) if expires > now => {}
                 _ => return Ok(TokenAdmission::SessionInactive),
+            }
+            let credential = crate::occupancy::hex_id(request.session_id.as_slice());
+            let occupancy = tx
+                .query_opt(
+                    "SELECT credential_id, expires_at > clock_timestamp()
+                     FROM account_occupancy WHERE owner_login = $1",
+                    &[&login],
+                )
+                .map_err(map_sql)?;
+            let Some(occupancy) = occupancy else {
+                return Ok(TokenAdmission::SessionInactive);
+            };
+            let stored: String = occupancy.get(0);
+            let live: bool = occupancy.get(1);
+            if !live || stored != credential {
+                return Ok(TokenAdmission::SessionInactive);
             }
             let inserted = tx
                 .execute(
@@ -674,6 +756,7 @@ pub struct MemoryAccounts {
     sessions: HashMap<SessionId, MemorySession>,
     refresh: HashMap<RefreshHash, MemoryRefresh>,
     consumed: HashMap<TokenId, u64>,
+    pub(crate) occupancy: crate::occupancy::OccupancyBook,
 }
 
 impl MemoryAccounts {
@@ -715,6 +798,68 @@ impl MemoryAccounts {
     #[must_use]
     pub fn consumed_token_count(&self) -> usize {
         self.consumed.len()
+    }
+
+    /// Record a password account for an in-memory fixture.
+    pub(crate) fn ensure_password_account(&mut self, login: &DevLogin) -> u64 {
+        if let Some(id) = self.by_login.get(login.as_str()).copied() {
+            return id;
+        }
+        self.next_id += 1;
+        let account_id = self.next_id;
+        self.accounts.insert(
+            account_id,
+            MemoryAccount {
+                login: login.clone(),
+                password_hash: "fixture-password-hash-0000".to_string(),
+                failed_logins: 0,
+                locked_until: 0,
+                disabled: false,
+            },
+        );
+        self.by_login.insert(login.as_str().to_string(), account_id);
+        account_id
+    }
+
+    /// Revoke this login's session when the credential is that session id.
+    /// A development logout never reaches this method.
+    pub(crate) fn revoke_owned_session(&mut self, login: &DevLogin, credential: &str) {
+        let Some(account_id) = self.account_id(login) else {
+            return;
+        };
+        let Some(id) = session_id_from_hex(credential) else {
+            return;
+        };
+        if let Some(session) = self.sessions.get_mut(&id)
+            && session.account_id == account_id
+        {
+            session.revoked = true;
+        }
+    }
+
+    /// Password renewal for the fixture. `None` means the session may extend.
+    /// Expiry uses the auth clock stored on the session, not the occupancy
+    /// millisecond clock, so a missing or revoked row is the fixture signal.
+    pub(crate) fn password_renewal(
+        &self,
+        login: &DevLogin,
+        credential: &str,
+    ) -> Option<crate::occupancy::RenewOccupancy> {
+        use crate::occupancy::RenewOccupancy;
+        let Some(account_id) = self.account_id(login) else {
+            return Some(RenewOccupancy::CredentialInconsistent);
+        };
+        let Some(id) = session_id_from_hex(credential) else {
+            return Some(RenewOccupancy::CredentialMissing);
+        };
+        match self.sessions.get(&id) {
+            None => Some(RenewOccupancy::CredentialMissing),
+            Some(session) if session.account_id != account_id => {
+                Some(RenewOccupancy::CredentialInconsistent)
+            }
+            Some(session) if session.revoked => Some(RenewOccupancy::CredentialRevoked),
+            Some(_) => None,
+        }
     }
 }
 
@@ -802,23 +947,50 @@ impl AccountStore for MemoryAccounts {
         session_id: SessionId,
         refresh: RefreshHash,
         now: u64,
-    ) -> Result<(), PersistError> {
+    ) -> Result<OpenSessionOutcome, PersistError> {
         let account = self
             .accounts
             .get_mut(&account_id)
             .ok_or_else(|| PersistError::storage("account not found"))?;
         account.failed_logins = 0;
         account.locked_until = 0;
-        for session in self.sessions.values_mut() {
-            if session.account_id == account_id {
-                session.revoked = true;
-            }
+        let login = account.login.as_str().to_string();
+        let live = self.sessions.values().any(|session| {
+            session.account_id == account_id && !session.revoked && session.expires_at > now
+        });
+        if live {
+            return Ok(OpenSessionOutcome::AlreadyLoggedIn);
         }
         if self.sessions.contains_key(&session_id) || self.refresh.contains_key(&refresh) {
             return Err(PersistError::conflict(
                 std::path::PathBuf::from("<memory>"),
                 "unique constraint",
             ));
+        }
+        let credential = crate::occupancy::hex_id(session_id.as_slice());
+        let now_ms = now.saturating_mul(1000);
+        match self.occupancy.acquire(
+            &login,
+            &credential,
+            &credential,
+            &crate::occupancy::stable_process_holder("auth"),
+            now_ms,
+            crate::occupancy::OCCUPANCY_IDLE.as_millis() as u64,
+            crate::occupancy::OCCUPANCY_ABSOLUTE.as_millis() as u64,
+        ) {
+            crate::AcquireOccupancy::Refused(crate::OccupancyRefusal::AlreadyLoggedIn)
+            | crate::AcquireOccupancy::Refused(crate::OccupancyRefusal::GameplayUnresolved) => {
+                return Ok(OpenSessionOutcome::AlreadyLoggedIn);
+            }
+            crate::AcquireOccupancy::Refused(_) => {
+                return Err(PersistError::storage("account occupancy was not granted"));
+            }
+            crate::AcquireOccupancy::Granted(grant) => {
+                if grant.fresh {
+                    self.occupancy
+                        .set_kind(&login, crate::occupancy::CredentialKind::PasswordSession);
+                }
+            }
         }
         let expires_at = now.saturating_add(SESSION_MAX_SECS);
         self.sessions.insert(
@@ -837,7 +1009,7 @@ impl AccountStore for MemoryAccounts {
                 used: false,
             },
         );
-        Ok(())
+        Ok(OpenSessionOutcome::Opened)
     }
 
     fn rotate_refresh(
@@ -853,8 +1025,18 @@ impl AccountStore for MemoryAccounts {
             return Ok(RefreshOutcome::Invalid);
         };
         if token.used {
+            let login = self
+                .sessions
+                .get(&token.session_id)
+                .and_then(|session| self.accounts.get(&session.account_id))
+                .map(|account| account.login.as_str().to_string());
             if let Some(session) = self.sessions.get_mut(&token.session_id) {
                 session.revoked = true;
+            }
+            if let Some(login) = login {
+                let credential = crate::occupancy::hex_id(token.session_id.as_slice());
+                self.occupancy
+                    .release_credential(&login, &credential, now.saturating_mul(1000));
             }
             return Ok(RefreshOutcome::Reused);
         }
@@ -887,12 +1069,23 @@ impl AccountStore for MemoryAccounts {
         })
     }
 
-    fn revoke_by_refresh(&mut self, refresh: RefreshHash, _now: u64) -> Result<bool, PersistError> {
+    fn revoke_by_refresh(&mut self, refresh: RefreshHash, now: u64) -> Result<bool, PersistError> {
         let Some(token) = self.refresh.get(&refresh) else {
             return Ok(false);
         };
-        if let Some(session) = self.sessions.get_mut(&token.session_id) {
+        let session_id = token.session_id;
+        let login = self
+            .sessions
+            .get(&session_id)
+            .and_then(|session| self.accounts.get(&session.account_id))
+            .map(|account| account.login.as_str().to_string());
+        if let Some(session) = self.sessions.get_mut(&session_id) {
             session.revoked = true;
+        }
+        if let Some(login) = login {
+            let credential = crate::occupancy::hex_id(session_id.as_slice());
+            self.occupancy
+                .release_credential(&login, &credential, now.saturating_mul(1000));
         }
         Ok(true)
     }
@@ -917,6 +1110,18 @@ impl AccountStore for MemoryAccounts {
                     && !session.revoked
                     && session.expires_at > now => {}
             _ => return Ok(TokenAdmission::SessionInactive),
+        }
+        let credential = crate::occupancy::hex_id(request.session_id.as_slice());
+        match self.occupancy.admits(
+            request.login.as_str(),
+            &credential,
+            now.saturating_mul(1000),
+        ) {
+            crate::occupancy::OccupancyAdmit::Current => {}
+            crate::occupancy::OccupancyAdmit::Absent
+            | crate::occupancy::OccupancyAdmit::Rejected => {
+                return Ok(TokenAdmission::SessionInactive);
+            }
         }
         if self.consumed.contains_key(&request.token_id) {
             return Ok(TokenAdmission::Replayed);
@@ -1095,38 +1300,49 @@ pub(crate) mod contract {
             TokenAdmission::SessionInactive
         );
 
-        // A new login supersedes the previous session.
+        // A second login does not evict the live session.
         let second: SessionId = [2; 16];
-        store
-            .open_session(account_id, second, [21; 32], NOW + 100)
-            .unwrap();
-        let third: SessionId = [3; 16];
-        store
-            .open_session(account_id, third, [31; 32], NOW + 200)
-            .unwrap();
-        assert_eq!(
-            store.rotate_refresh([21; 32], [22; 32], NOW + 201).unwrap(),
-            RefreshOutcome::Invalid
-        );
         assert_eq!(
             store
-                .admit_session_token(&admission(account_id, "ann", second, 4), NOW + 201)
+                .open_session(account_id, second, [21; 32], NOW + 100)
                 .unwrap(),
-            TokenAdmission::SessionInactive
+            OpenSessionOutcome::Opened
+        );
+        let third: SessionId = [3; 16];
+        // The second grant's frontend liveness is 45 seconds. These checks
+        // stay inside that window. A 100-second gap is a dead occupancy.
+        assert_eq!(
+            store
+                .open_session(account_id, third, [31; 32], NOW + 120)
+                .unwrap(),
+            OpenSessionOutcome::AlreadyLoggedIn
         );
         assert_eq!(
             store
-                .admit_session_token(&admission(account_id, "ann", third, 5), NOW + 201)
+                .admit_session_token(&admission(account_id, "ann", second, 4), NOW + 130)
                 .unwrap(),
             TokenAdmission::Admitted
         );
+        assert_eq!(
+            store
+                .admit_session_token(&admission(account_id, "ann", third, 5), NOW + 130)
+                .unwrap(),
+            TokenAdmission::SessionInactive
+        );
 
         // Logout revokes; an unknown token reports false.
-        assert!(store.revoke_by_refresh([31; 32], NOW + 300).unwrap());
+        assert!(store.revoke_by_refresh([21; 32], NOW + 300).unwrap());
         assert!(!store.revoke_by_refresh([77; 32], NOW + 300).unwrap());
         assert_eq!(
             store
                 .admit_session_token(&admission(account_id, "ann", third, 6), NOW + 300)
+                .unwrap(),
+            TokenAdmission::SessionInactive
+        );
+        // The rejected login did not replace the session that was logged out.
+        assert_eq!(
+            store
+                .admit_session_token(&admission(account_id, "ann", third, 7), NOW + 300)
                 .unwrap(),
             TokenAdmission::SessionInactive
         );
@@ -1202,6 +1418,22 @@ mod tests {
     }
 
     #[test]
+    fn unresolved_gameplay_blocks_a_new_account_grant() {
+        let mut store = crate::memory::MemoryStore::new();
+        let login = contract::login("bob");
+        store.block_gameplay_occupancy(&login);
+        let outcome = store
+            .acquire_account_occupancy(&login, "attempt-0001", "credential01", "test", true, 1)
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            crate::occupancy::AcquireOccupancy::Refused(
+                crate::occupancy::OccupancyRefusal::GameplayUnresolved
+            )
+        ));
+    }
+
+    #[test]
     fn remembered_token_ids_are_pruned_after_they_cannot_verify() {
         let mut store = MemoryAccounts::new();
         let RegisterOutcome::Created { account_id } = store
@@ -1213,13 +1445,16 @@ mod tests {
         store
             .open_session(account_id, [6; 16], [66; 32], contract::NOW)
             .unwrap();
-        for (index, now) in [(1u8, contract::NOW), (2, contract::NOW + 2000)] {
+        for (index, now, keep_until) in [
+            (1u8, contract::NOW, contract::NOW + 20),
+            (2, contract::NOW + 30, contract::NOW + 40),
+        ] {
             let request = SessionTokenAdmission {
                 account_id,
                 login: contract::login("carol"),
                 session_id: [6; 16],
                 token_id: [index; 16],
-                keep_until: now + 700,
+                keep_until,
             };
             assert_eq!(
                 store.admit_session_token(&request, now).unwrap(),

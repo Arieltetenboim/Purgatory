@@ -5,7 +5,11 @@
 //! | `POST /v1/channels/heartbeat` | channel (service token) | register / refresh a channel |
 //! | `GET /v1/channels` | anyone on loopback (auth service, tools) | channel list with load and status |
 //! | `POST /v1/transfer` | channel (service token) | move a lease (compare-and-set) and sign a channel ticket |
+//! | `POST /v1/admission` | Lobby (signed statement, not the service token) | sign an admission ticket |
 //! | `GET /v1/presence/{login}` | channel (service token) | who holds a login's lease |
+//! | `POST /v1/membership` | channel (service token) | one membership event |
+//! | `POST /v1/membership/reconcile` | channel (service token) | one channel's membership snapshot |
+//! | `GET /v1/routable/{login}` | channel (service token) | published online member, not the lease |
 //! | `GET /healthz` | anyone | liveness |
 
 use std::sync::{Arc, Mutex};
@@ -15,21 +19,27 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use purgatory_auth_token::{ChannelTicketClaims, ChannelTicketGrant, SigningKey, is_random_id_hex};
+use purgatory_auth_token::{
+    AdmissionTicketClaims, ChannelTicketClaims, ChannelTicketGrant, SigningKey, VerifyingKeys,
+    is_random_id_hex,
+};
 use purgatory_common::{CharacterId, DevLogin};
 use purgatory_persistence::{
     LeaseHolder, LeaseMove, LeaseMoveOutcome, LeaseMoveRefusal, PersistError, PersistenceService,
 };
 use purgatory_world_link::{
-    ChannelHeartbeat, ChannelList, ChannelState, ErrorBody, Presence, TransferGrant,
-    TransferRequest, token_matches, transfer_error,
+    AdmissionGrant, AdmissionRequestBody, ChannelHeartbeat, ChannelList, ChannelState, ErrorBody,
+    HeartbeatAck, MembershipEvent, MembershipSnapshot, Presence, RoutablePresence, TransferGrant,
+    TransferRequest, membership_error, token_matches, transfer_error,
 };
 use tokio::time::Instant;
 
-use crate::registry::{HeartbeatOutcome, Registry};
+use crate::registry::{HeartbeatOutcome, MembershipRefusal, Registry};
 
-/// Largest request body.
+/// Largest request body for heartbeat, transfer, and one membership event.
 pub const MAX_BODY_BYTES: usize = 4 * 1024;
+/// One channel snapshot, bounded by that channel's capacity. Default 200 fits.
+pub const MEMBERSHIP_SNAPSHOT_BODY_BYTES: usize = 64 * 1024;
 /// Highest channel id (matches the protocol).
 pub const MAX_CHANNEL_ID: u32 = 99;
 const MAX_FIELD_BYTES: usize = 64;
@@ -58,6 +68,7 @@ pub struct DirectorState {
     store: Arc<Mutex<Box<dyn LeaseStore>>>,
     registry: Arc<Mutex<Registry>>,
     signer: Arc<SigningKey>,
+    lobby_keys: Option<Arc<VerifyingKeys>>,
     audience: Arc<str>,
     service_token: Arc<str>,
     clock: Clock,
@@ -75,10 +86,18 @@ impl DirectorState {
             store: Arc::new(Mutex::new(store)),
             registry: Arc::new(Mutex::new(Registry::default())),
             signer: Arc::new(signer),
+            lobby_keys: None,
             audience: audience.into(),
             service_token: service_token.into(),
             clock,
         }
+    }
+
+    /// Public keys of the enrolled Lobby. Admission is refused without them.
+    #[must_use]
+    pub fn with_lobby_keys(mut self, keys: VerifyingKeys) -> Self {
+        self.lobby_keys = Some(Arc::new(keys));
+        self
     }
 
     fn registry(&self) -> std::sync::MutexGuard<'_, Registry> {
@@ -120,14 +139,22 @@ impl DirectorState {
 }
 
 pub fn router(state: DirectorState) -> Router {
-    Router::new()
+    let events = Router::new()
         .route("/v1/channels/heartbeat", post(heartbeat))
         .route("/v1/channels", get(channels))
         .route("/v1/transfer", post(transfer))
+        .route("/v1/admission", post(admission))
         .route("/v1/presence/{login}", get(presence))
+        .route("/v1/membership", post(membership))
+        .route("/v1/routable/{login}", get(routable))
         .route("/healthz", get(|| async { "ok" }))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
-        .with_state(state)
+        .with_state(state.clone());
+    let reconcile = Router::new()
+        .route("/v1/membership/reconcile", post(reconcile_membership))
+        .layer(DefaultBodyLimit::max(MEMBERSHIP_SNAPSHOT_BODY_BYTES))
+        .with_state(state);
+    events.merge(reconcile)
 }
 
 fn field_ok(value: &str) -> bool {
@@ -142,7 +169,7 @@ async fn heartbeat(
     State(state): State<DirectorState>,
     headers: HeaderMap,
     Json(beat): Json<ChannelHeartbeat>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<Json<HeartbeatAck>, ApiError> {
     state.authorize(&headers)?;
     if !channel_ok(beat.channel_id)
         || !field_ok(&beat.name)
@@ -156,10 +183,13 @@ async fn heartbeat(
     let id = beat.channel_id;
     let outcome = state.registry().heartbeat(beat, Instant::now());
     match outcome {
-        HeartbeatOutcome::Accepted => Ok(StatusCode::NO_CONTENT),
+        HeartbeatOutcome::Accepted { reconcile } => Ok(Json(HeartbeatAck { reconcile })),
         HeartbeatOutcome::Stale => {
             tracing::warn!(target: "purgatory_director", channel = id, "stale channel generation heartbeat refused");
-            Err(ApiError::new(StatusCode::CONFLICT, "stale_generation"))
+            Err(ApiError::new(
+                StatusCode::CONFLICT,
+                membership_error::STALE_GENERATION,
+            ))
         }
     }
 }
@@ -202,12 +232,16 @@ async fn transfer(
         ChannelState::Full => return Err(ApiError::conflict(transfer_error::CHANNEL_FULL)),
         ChannelState::Up => {}
     }
+    if request.transfer_id.len() < 8 || request.transfer_id.len() > 80 {
+        return Err(ApiError::bad_request());
+    }
     let move_request = LeaseMove {
         login: login.clone(),
         character_id: CharacterId::from_raw(request.character_id),
         generation: request.generation,
         from_channel: i64::from(request.from_channel),
         to_channel: i64::from(request.to_channel),
+        transfer_id: request.transfer_id.clone(),
     };
     let started = std::time::Instant::now();
     let outcome = state
@@ -227,6 +261,7 @@ async fn transfer(
                 LeaseMoveRefusal::LeaseLost => transfer_error::LEASE_LOST,
                 LeaseMoveRefusal::WrongHolder => transfer_error::WRONG_HOLDER,
                 LeaseMoveRefusal::TargetDown => transfer_error::CHANNEL_DOWN,
+                LeaseMoveRefusal::ChannelFull => transfer_error::CHANNEL_FULL,
             };
             tracing::info!(
                 target: "purgatory_director",
@@ -238,9 +273,6 @@ async fn transfer(
             return Err(ApiError::conflict(code));
         }
     };
-    state
-        .registry()
-        .note_granted(request.to_channel, Instant::now());
     let grant = ChannelTicketGrant {
         account_id: request.account_id,
         login: login.as_str().to_string(),
@@ -274,6 +306,62 @@ async fn transfer(
     }))
 }
 
+async fn admission(
+    State(state): State<DirectorState>,
+    Json(body): Json<AdmissionRequestBody>,
+) -> Result<Json<AdmissionGrant>, ApiError> {
+    let Some(keys) = state.lobby_keys.clone() else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "admission_unconfigured",
+        ));
+    };
+    let now = (state.clock)();
+    let request = keys
+        .verify_admission_request(body.statement.as_bytes(), now)
+        .map_err(|_| ApiError::new(StatusCode::UNAUTHORIZED, transfer_error::UNAUTHORIZED))?;
+    let target = state
+        .registry()
+        .status(request.ch, Instant::now())
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, transfer_error::UNKNOWN_CHANNEL))?;
+    if target.generation != request.cgen {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            membership_error::STALE_GENERATION,
+        ));
+    }
+    match target.status {
+        ChannelState::Down => return Err(ApiError::conflict(transfer_error::CHANNEL_DOWN)),
+        ChannelState::Full => return Err(ApiError::conflict(transfer_error::CHANNEL_FULL)),
+        ChannelState::Up => {}
+    }
+    let login = DevLogin::parse(&request.login).map_err(|_| ApiError::bad_request())?;
+    let holder = state
+        .with_store(move |store| store.live_holder(&login))
+        .await?;
+    if holder.is_some() {
+        return Err(ApiError::conflict(transfer_error::LEASE_HELD));
+    }
+    let claims = AdmissionTicketClaims::issue(&request, now).map_err(|_| ApiError::internal())?;
+    let ticket = state
+        .signer
+        .sign_admission_ticket(&claims)
+        .map_err(|_| ApiError::internal())?;
+    tracing::info!(
+        target: "purgatory_director",
+        channel = request.ch,
+        generation = request.cgen,
+        "admission ticket issued"
+    );
+    Ok(Json(AdmissionGrant {
+        channel: target.id,
+        address: target.address,
+        server_name: target.server_name,
+        ticket,
+        generation: request.cgen,
+    }))
+}
+
 async fn presence(
     State(state): State<DirectorState>,
     headers: HeaderMap,
@@ -294,6 +382,84 @@ async fn presence(
         },
         None => Presence::default(),
     }))
+}
+
+async fn membership(
+    State(state): State<DirectorState>,
+    headers: HeaderMap,
+    Json(event): Json<MembershipEvent>,
+) -> Result<StatusCode, ApiError> {
+    state.authorize(&headers)?;
+    if !channel_ok(event.channel_id)
+        || DevLogin::parse(&event.login).is_err()
+        || event.character_id == 0
+        || event.membership_generation == 0
+        || event.channel_generation == 0
+    {
+        return Err(ApiError::bad_request());
+    }
+    state
+        .registry()
+        .apply_membership(event)
+        .map(|()| StatusCode::NO_CONTENT)
+        .map_err(membership_error_status)
+}
+
+async fn reconcile_membership(
+    State(state): State<DirectorState>,
+    headers: HeaderMap,
+    Json(snapshot): Json<MembershipSnapshot>,
+) -> Result<StatusCode, ApiError> {
+    state.authorize(&headers)?;
+    if !channel_ok(snapshot.channel_id) || snapshot.generation == 0 || snapshot.capacity == 0 {
+        return Err(ApiError::bad_request());
+    }
+    if snapshot
+        .members
+        .iter()
+        .any(|member| DevLogin::parse(&member.login).is_err())
+    {
+        return Err(ApiError::bad_request());
+    }
+    state
+        .registry()
+        .reconcile(snapshot)
+        .map(|()| StatusCode::NO_CONTENT)
+        .map_err(membership_error_status)
+}
+
+async fn routable(
+    State(state): State<DirectorState>,
+    headers: HeaderMap,
+    Path(login): Path<String>,
+) -> Result<Json<RoutablePresence>, ApiError> {
+    state.authorize(&headers)?;
+    let login = DevLogin::parse(&login).map_err(|_| ApiError::bad_request())?;
+    let found = state.registry().routable(login.as_str(), Instant::now());
+    match found {
+        Some((channel, character_id)) => Ok(Json(RoutablePresence {
+            channel,
+            character_id,
+        })),
+        None => Err(ApiError::new(StatusCode::NOT_FOUND, "not_routable")),
+    }
+}
+
+fn membership_error_status(refusal: MembershipRefusal) -> ApiError {
+    match refusal {
+        MembershipRefusal::UnknownChannel => {
+            ApiError::new(StatusCode::NOT_FOUND, transfer_error::UNKNOWN_CHANNEL)
+        }
+        MembershipRefusal::StaleChannel => {
+            ApiError::new(StatusCode::CONFLICT, membership_error::STALE_GENERATION)
+        }
+        MembershipRefusal::StaleMembership => {
+            ApiError::new(StatusCode::CONFLICT, membership_error::STALE_MEMBERSHIP)
+        }
+        MembershipRefusal::Inconsistent => {
+            ApiError::new(StatusCode::CONFLICT, membership_error::INCONSISTENT)
+        }
+    }
 }
 
 // ------------------------------------------------------------------ errors
@@ -348,6 +514,7 @@ mod tests {
     use axum::http::Request;
     use http_body_util::BodyExt;
     use purgatory_auth_token::VerifyingKeys;
+    use purgatory_world_link::MembershipState;
     use tower::ServiceExt;
 
     const TOKEN: &str = "0123456789abcdef0123456789abcdef";
@@ -436,7 +603,8 @@ mod tests {
     fn transfer_body(to: u32, generation: u64) -> serde_json::Value {
         serde_json::json!({
             "login": "alice", "account_id": 0, "session_id": "", "character_id": 7,
-            "generation": generation, "from_channel": 1, "to_channel": to
+            "generation": generation, "from_channel": 1, "to_channel": to,
+            "transfer_id": "transfer-director-test"
         })
     }
 
@@ -458,6 +626,17 @@ mod tests {
             assert_eq!(status, StatusCode::UNAUTHORIZED);
             let (status, _) = call(&app, "GET", "/v1/presence/alice", None, token).await;
             assert_eq!(status, StatusCode::UNAUTHORIZED);
+            let (status, _) = call(
+                &app,
+                "POST",
+                "/v1/membership",
+                Some(membership_body(MembershipState::Online, 1, 1)),
+                token,
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            let (status, _) = call(&app, "GET", "/v1/routable/alice", None, token).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
         }
         let (status, json) = call(&app, "GET", "/v1/channels", None, None).await;
         assert_eq!(status, StatusCode::OK);
@@ -478,7 +657,7 @@ mod tests {
                 Some(TOKEN),
             )
             .await;
-            assert_eq!(status, StatusCode::NO_CONTENT);
+            assert_eq!(status, StatusCode::OK);
         }
         let (status, json) = call(&app, "GET", "/v1/channels", None, None).await;
         assert_eq!(status, StatusCode::OK);
@@ -641,6 +820,246 @@ mod tests {
         assert_eq!(
             (status, json["error"].as_str()),
             (StatusCode::CONFLICT, Some("channel_down"))
+        );
+    }
+
+    fn membership_body(state: MembershipState, generation: u64, epoch: u64) -> serde_json::Value {
+        serde_json::json!({
+            "channel_id": 1,
+            "channel_generation": 1,
+            "membership_generation": generation,
+            "epoch": epoch,
+            "login": "alice",
+            "character_id": 7,
+            "state": match state {
+                MembershipState::Online => "online",
+                MembershipState::Transferring => "transferring",
+                MembershipState::Left => "left",
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn routable_membership_follows_publish_and_the_lease_route_does_not() {
+        let mut store = FakeStore::default();
+        store.leases.insert("alice".into(), (7, 3, 1));
+        let (app, _) = setup(store);
+        call(
+            &app,
+            "POST",
+            "/v1/channels/heartbeat",
+            Some(beat(1)),
+            Some(TOKEN),
+        )
+        .await;
+        let (status, json) = call(&app, "GET", "/v1/routable/alice", None, Some(TOKEN)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{json}");
+        let (status, json) = call(&app, "GET", "/v1/presence/alice", None, Some(TOKEN)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["online"], true);
+        assert_eq!(json["channel"], 1);
+        let (status, _) = call(
+            &app,
+            "POST",
+            "/v1/membership",
+            Some(membership_body(MembershipState::Online, 3, 1)),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (_, json) = call(&app, "GET", "/v1/routable/alice", None, Some(TOKEN)).await;
+        assert_eq!(json["channel"], 1);
+        assert_eq!(json["character_id"], 7);
+        let (status, _) = call(
+            &app,
+            "POST",
+            "/v1/membership",
+            Some(membership_body(MembershipState::Transferring, 4, 2)),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = call(&app, "GET", "/v1/routable/alice", None, Some(TOKEN)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, json) = call(
+            &app,
+            "POST",
+            "/v1/transfer",
+            Some(transfer_body(2, 3)),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{json}");
+        call(
+            &app,
+            "POST",
+            "/v1/channels/heartbeat",
+            Some(beat(2)),
+            Some(TOKEN),
+        )
+        .await;
+        let (status, _) = call(
+            &app,
+            "POST",
+            "/v1/transfer",
+            Some(transfer_body(2, 3)),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "transfer admission does not consult membership"
+        );
+        let mut next = beat(1);
+        next["generation"] = 2.into();
+        call(
+            &app,
+            "POST",
+            "/v1/channels/heartbeat",
+            Some(next),
+            Some(TOKEN),
+        )
+        .await;
+        let (status, _) = call(&app, "GET", "/v1/routable/alice", None, Some(TOKEN)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let snapshot = serde_json::json!({
+            "channel_id": 1,
+            "generation": 2,
+            "epoch": 5,
+            "capacity": 10,
+            "members": [{
+                "login": "alice",
+                "character_id": 7,
+                "membership_generation": 4,
+                "state": "online"
+            }]
+        });
+        let (status, _) = call(
+            &app,
+            "POST",
+            "/v1/membership/reconcile",
+            Some(snapshot),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (_, json) = call(&app, "GET", "/v1/routable/alice", None, Some(TOKEN)).await;
+        assert_eq!(json["channel"], 1);
+        let stale = serde_json::json!({
+            "channel_id": 1,
+            "generation": 1,
+            "epoch": 1,
+            "capacity": 10,
+            "members": []
+        });
+        let (status, json) = call(
+            &app,
+            "POST",
+            "/v1/membership/reconcile",
+            Some(stale),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(
+            (status, json["error"].as_str()),
+            (StatusCode::CONFLICT, Some("stale_generation"))
+        );
+    }
+
+    #[tokio::test]
+    async fn admission_uses_the_lobby_statement_and_not_the_service_token() {
+        use purgatory_auth_token::{AdmissionRequestClaims, AdmissionRequestGrant, SigningKey};
+        let lobby =
+            SigningKey::from_pkcs8_pem("l1", &SigningKey::generate_pkcs8_pem().unwrap()).unwrap();
+        let lobby_keys = VerifyingKeys::parse_list(&lobby.public_entry(), AUD).unwrap();
+        let director =
+            SigningKey::from_pkcs8_pem("d1", &SigningKey::generate_pkcs8_pem().unwrap()).unwrap();
+        let director_keys = VerifyingKeys::parse_list(&director.public_entry(), AUD).unwrap();
+        let state = DirectorState::new(
+            Box::new(FakeStore::default()),
+            director,
+            AUD,
+            TOKEN,
+            Arc::new(|| NOW),
+        )
+        .with_lobby_keys(lobby_keys);
+        let app = router(state);
+        let (status, _) = call(
+            &app,
+            "POST",
+            "/v1/channels/heartbeat",
+            Some(beat(1)),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let request = AdmissionRequestClaims::new(
+            &AdmissionRequestGrant {
+                account_id: 0,
+                login: "dev.ada".into(),
+                session_id: "ab".repeat(16),
+                character_id: 9,
+                channel: 1,
+                channel_generation: 1,
+            },
+            AUD,
+            NOW,
+        )
+        .unwrap();
+        let statement = lobby.sign_admission_request(&request).unwrap();
+        let (status, body) = call(
+            &app,
+            "POST",
+            "/v1/admission",
+            Some(serde_json::json!({ "statement": statement })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let ticket = body["ticket"].as_str().unwrap();
+        let claims = director_keys
+            .verify_admission_ticket(ticket.as_bytes(), NOW)
+            .unwrap();
+        assert_eq!((claims.ch, claims.cgen, claims.chr), (1, 1, 9));
+        let (status, _) = call(
+            &app,
+            "POST",
+            "/v1/admission",
+            Some(serde_json::json!({ "statement": "not-a-ticket" })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let stale = AdmissionRequestClaims::new(
+            &AdmissionRequestGrant {
+                channel_generation: 99,
+                ..AdmissionRequestGrant {
+                    account_id: 0,
+                    login: "dev.ada".into(),
+                    session_id: "ab".repeat(16),
+                    character_id: 9,
+                    channel: 1,
+                    channel_generation: 1,
+                }
+            },
+            AUD,
+            NOW,
+        )
+        .unwrap();
+        let (status, refused) = call(
+            &app,
+            "POST",
+            "/v1/admission",
+            Some(serde_json::json!({
+                "statement": lobby.sign_admission_request(&stale).unwrap()
+            })),
+            None,
+        )
+        .await;
+        assert_eq!(
+            (status, refused["error"].as_str()),
+            (StatusCode::CONFLICT, Some("stale_generation"))
         );
     }
 }

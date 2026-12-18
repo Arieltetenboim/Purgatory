@@ -14,8 +14,11 @@ mod identity;
 mod lifecycle;
 mod local_config;
 mod memory;
+mod occupancy;
 mod postgres;
 mod service;
+#[cfg(test)]
+mod soak_role;
 
 pub use admin::{
     AdminAudience, AdminFailure, AdminOutcome, DatabaseAdminRequest, DatabaseInspection,
@@ -34,20 +37,25 @@ pub use domain::{
     ReservedItemOutcome, ReservedItemUse,
 };
 pub use error::{CreateCharacterRejection, PersistError};
-pub use identity::{CharacterRosterEntry, MAX_ROSTER_SIZE};
+pub use identity::{CharacterFrontendCard, CharacterRosterEntry, EquippedVisual, MAX_ROSTER_SIZE};
 pub use lifecycle::{
     Admission, AutoSettledOrphan, CHANNEL_GENERATION_EXPIRY, CHANNEL_GENERATION_RENEWAL,
     CHARACTER_LEASE_EXPIRY, CHARACTER_LEASE_RENEWAL, ChannelClaim, ContinuityState,
     CrashRecoveryRequest, LeaseAuthority, LeaseBarrier, LeaseHolder, LeaseMove, LeaseMoveOutcome,
     LeaseMoveRefusal, OwnedRestore, RecoveryAuthority, TRANSFER_ARRIVAL_WINDOW, TransferAdmission,
-    TransferRefusal, UnresolvedLease, new_server_process_id,
+    TransferObservation, TransferProof, TransferRefusal, UnresolvedLease, new_server_process_id,
 };
 pub use local_config::{
     LocalDatabaseConfig, LocalDatabaseConfigError, RELATIVE_PATH as LOCAL_DATABASE_FILE,
     redact_connection_text,
 };
+pub use occupancy::{
+    AcquireOccupancy, CredentialKind, LivenessNote, OCCUPANCY_ABSOLUTE,
+    OCCUPANCY_DISCONNECT_RECOVERY, OCCUPANCY_IDLE, OccupancyBind, OccupancyBook, OccupancyGrant,
+    OccupancyRefusal, ReleaseOccupancy, RenewOccupancy, hex_id, stable_process_holder,
+};
 pub use postgres::{PostgresSettings, drop_test_schema};
-pub use service::{PersistenceService, SessionAdmission};
+pub use service::{InitialEntry, PersistenceService, SessionAdmission};
 
 #[cfg(test)]
 mod postgres_tests;

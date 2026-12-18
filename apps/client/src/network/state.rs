@@ -84,6 +84,14 @@ pub enum NetworkCommand {
         attempt_id: ConnectionAttemptId,
         login: LoginRequest,
     },
+    /// Account HTTP sign-in only: returns the authoritative channel directory
+    /// without opening a gameplay session.
+    DiscoverAccount {
+        attempt_id: ConnectionAttemptId,
+        username: String,
+        password: String,
+        register: bool,
+    },
     Disconnect,
     Shutdown,
 }
@@ -92,27 +100,74 @@ pub enum NetworkCommand {
 #[derive(Clone, Eq, PartialEq)]
 pub enum LoginRequest {
     /// Development login (servers built with `dev-login` only).
-    Dev(String),
+    ///
+    /// `preferred_channel` selects a destination from the Director's public
+    /// loopback channel list when set. `None` connects to the configured
+    /// default endpoint (single server, or the directory session) and
+    /// discovers membership after `FrontendSessionReady`. Account login is
+    /// unchanged and still uses the account service.
+    Dev {
+        name: String,
+        preferred_channel: Option<u32>,
+    },
     /// Sign in to the account service, optionally registering first, then
-    /// enter the first listed channel with the session token.
+    /// enter the selected (or sole) listed channel with the session token.
     Account {
         username: String,
         password: String,
         register: bool,
+        /// Authoritative channel id from the account directory. `None` keeps
+        /// the historical first-listed placement only when the directory has
+        /// exactly one channel.
+        preferred_channel: Option<u32>,
+    },
+    /// Lobby admission ticket for one character on one destination channel.
+    /// The ticket is retried until Welcome or a refusal. It is not a second login.
+    Admission {
+        address: String,
+        server_name: String,
+        channel: u32,
+        ticket: Vec<u8>,
+        character_id: purgatory_common::CharacterId,
     },
 }
 
 impl std::fmt::Debug for LoginRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Dev(login) => f.debug_tuple("Dev").field(login).finish(),
+            Self::Dev {
+                name,
+                preferred_channel,
+            } => f
+                .debug_struct("Dev")
+                .field("name", name)
+                .field("preferred_channel", preferred_channel)
+                .finish(),
             Self::Account {
-                username, register, ..
+                username,
+                register,
+                preferred_channel,
+                ..
             } => f
                 .debug_struct("Account")
                 .field("username", username)
                 .field("password", &"<redacted>")
                 .field("register", register)
+                .field("preferred_channel", preferred_channel)
+                .finish(),
+            Self::Admission {
+                address,
+                server_name,
+                channel,
+                character_id,
+                ..
+            } => f
+                .debug_struct("Admission")
+                .field("address", address)
+                .field("server_name", server_name)
+                .field("channel", channel)
+                .field("ticket", &"<redacted>")
+                .field("character_id", character_id)
                 .finish(),
         }
     }
@@ -221,6 +276,16 @@ pub enum NetworkEvent {
         attempt_id: ConnectionAttemptId,
         reason: purgatory_protocol::ChangeChannelRejection,
     },
+    /// Authoritative channel directory (protocol v39).
+    ChannelDirectory {
+        attempt_id: ConnectionAttemptId,
+        directory: purgatory_protocol::ChannelDirectory,
+    },
+    /// Account sign-in succeeded; gameplay connect has not started.
+    AccountDirectory {
+        attempt_id: ConnectionAttemptId,
+        directory: purgatory_protocol::ChannelDirectory,
+    },
 }
 
 impl NetworkEvent {
@@ -248,7 +313,9 @@ impl NetworkEvent {
             | Self::AbilityGrants { attempt_id, .. }
             | Self::ChannelTransferStarted { attempt_id, .. }
             | Self::ChannelChanged { attempt_id, .. }
-            | Self::ChannelChangeRejected { attempt_id, .. } => attempt_id,
+            | Self::ChannelChangeRejected { attempt_id, .. }
+            | Self::ChannelDirectory { attempt_id, .. }
+            | Self::AccountDirectory { attempt_id, .. } => attempt_id,
         }
     }
 
@@ -296,6 +363,8 @@ pub struct NetworkView {
     pub channel: Option<u32>,
     /// Set while the runtime reconnects to another channel.
     pub transferring_to: Option<u32>,
+    /// Latest authoritative directory from the current session.
+    pub channel_directory: Option<purgatory_protocol::ChannelDirectory>,
     next_attempt: u64,
 }
 
@@ -326,6 +395,7 @@ impl NetworkView {
             ability_grants: Vec::new(),
             channel: None,
             transferring_to: None,
+            channel_directory: None,
             next_attempt: 0,
         }
     }
@@ -431,6 +501,7 @@ impl NetworkView {
         self.ability_grants.clear();
         self.channel = None;
         self.transferring_to = None;
+        self.channel_directory = None;
     }
 
     pub fn apply_trusted(&mut self, event: NetworkEvent) {
@@ -494,7 +565,7 @@ impl NetworkView {
             NetworkEvent::Rejected {
                 attempt_id, reason, ..
             } => {
-                let kind = NetworkFailureKind::from_wire(reason.code);
+                let kind = NetworkFailureKind::from_disconnect(&reason);
                 self.state = ConnectionState::Rejected;
                 self.set_failure(kind, FailureOrigin::Wire);
                 self.clear_session_local();
@@ -624,6 +695,23 @@ impl NetworkView {
             }
             NetworkEvent::ChannelChangeRejected { .. } => {
                 self.messages_rx = self.messages_rx.saturating_add(1);
+            }
+            NetworkEvent::ChannelDirectory { directory, .. } => {
+                self.messages_rx = self.messages_rx.saturating_add(1);
+                self.channel_directory = Some(directory.clone());
+                // Establish membership after admission without opening Settings.
+                // Never overwrite a newer successful transfer with a stale list.
+                if self.transferring_to.is_none() && directory.current_channel != 0 {
+                    self.channel = Some(directory.current_channel);
+                }
+            }
+            NetworkEvent::AccountDirectory { directory, .. } => {
+                // Directory discovery finished; release the connect attempt so
+                // the selected channel can open a real gameplay session next.
+                self.channel_directory = Some(directory.clone());
+                self.state = ConnectionState::Disconnected;
+                self.active_attempt = ConnectionAttemptId::NONE;
+                self.counters.lifecycle_events = self.counters.lifecycle_events.saturating_add(1);
             }
         }
     }

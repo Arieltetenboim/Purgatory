@@ -63,7 +63,11 @@
 /// reason `TransferFailed` (10).
 /// Protocol v38 adds requested channel to EnterCharacter. Tags 50/51/52
 /// remain request, transfer ticket and refusal respectively.
-pub const PROTOCOL_VERSION: u32 = 38;
+/// Protocol v39 adds channel directory discovery: client `ListChannels`
+/// (tag 53) and server `ChannelDirectory` (tag 54).
+/// Protocol v40 adds `Hello` credential kind `4`, an admission ticket
+/// (ADR-0089). The channel-hosted login and the channel-ticket kind stay.
+pub const PROTOCOL_VERSION: u32 = 40;
 
 /// `Hello` includes `dev_login` from this version onward. Older goldens omit it.
 pub const HELLO_DEV_LOGIN_SINCE: u32 = 10;
@@ -74,6 +78,9 @@ pub const HELLO_CREDENTIAL_SINCE: u32 = 36;
 
 /// `Hello` may carry a channel ticket (credential kind `3`) from this version.
 pub const HELLO_TRANSFER_TICKET_SINCE: u32 = 37;
+
+/// `Hello` may carry an admission ticket (credential kind `4`) from this version.
+pub const HELLO_ADMISSION_TICKET_SINCE: u32 = 40;
 
 /// Highest `ChannelId` the DEV overlay may request. Not a capacity, allocation,
 /// or persistence policy.

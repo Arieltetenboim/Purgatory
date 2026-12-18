@@ -1,17 +1,19 @@
-use purgatory_common::{CharacterId, DevLogin, ItemInstanceId};
+use purgatory_common::{CharacterId, ContentId, DevLogin, ItemInstanceId};
 
 use crate::accounts::{AccountStore, SessionTokenAdmission, TokenAdmission};
 use crate::character::{PersistentCharacter, PersistentCharacterSnapshot, SnapshotSaveOutcome};
+use crate::domain::DurableEquipmentSlot;
 use crate::domain::{
     CharacterNarrativeState, DurableCommand, DurableCommandResult, DurableContentRules, ItemRecord,
 };
 use crate::error::PersistError;
-use crate::identity::CharacterRosterEntry;
+use crate::identity::{CharacterFrontendCard, CharacterRosterEntry};
 #[cfg(test)]
 use crate::lifecycle::LeaseBarrier;
 use crate::lifecycle::{
     Admission, ChannelClaim, CrashRecoveryRequest, LeaseAuthority, LeaseHolder, LeaseMove,
-    LeaseMoveOutcome, OwnedRestore, RecoveryAuthority, TransferAdmission, UnresolvedLease,
+    LeaseMoveOutcome, OwnedRestore, RecoveryAuthority, TransferAdmission, TransferObservation,
+    TransferProof, UnresolvedLease,
 };
 use crate::memory::MemoryStore;
 use crate::postgres::{PostgresSettings, PostgresStore};
@@ -28,6 +30,16 @@ pub enum SessionAdmission {
     NotOwned,
     /// Unresolved continuity blocks ordinary admit. Not crash-recovery authority.
     Unresolved(UnresolvedLease),
+    /// The channel cap was already full. The lease was not written.
+    Full,
+}
+
+/// An admission-ticket entry. `occupancy_generation` is set only when the
+/// lease committed and this process became the occupancy's release owner.
+#[derive(Debug)]
+pub struct InitialEntry {
+    pub admission: SessionAdmission,
+    pub occupancy_generation: Option<u64>,
 }
 
 /// Single-threaded owner of development users and character state.
@@ -49,6 +61,13 @@ fn missing_database_url() -> PersistError {
     PersistError::storage(
         "PURGATORY_DATABASE_URL is required; there is no file-backed game database",
     )
+}
+
+fn occupancy_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
 }
 
 fn fixture_has_no_durable_store(what: &str) -> PersistError {
@@ -131,6 +150,165 @@ impl PersistenceService {
 
     /// A development login (no password) may enter only when the name is a
     /// development user and not a password account (ADR-0079).
+    pub fn acquire_account_occupancy(
+        &mut self,
+        login: &DevLogin,
+        attempt_id: &str,
+        credential_id: &str,
+        holder: &str,
+        dev_login: bool,
+    ) -> Result<crate::AcquireOccupancy, PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => {
+                store.acquire_account_occupancy(login, attempt_id, credential_id, holder, dev_login)
+            }
+            Backend::Fixture(store) => store.acquire_account_occupancy(
+                login,
+                attempt_id,
+                credential_id,
+                holder,
+                dev_login,
+                occupancy_now_ms(),
+            ),
+        }
+    }
+
+    pub fn continue_authenticated_occupancy(
+        &mut self,
+        login: &DevLogin,
+        credential_id: &str,
+        holder: &str,
+    ) -> Result<crate::AcquireOccupancy, PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => {
+                store.continue_authenticated_occupancy(login, credential_id, holder)
+            }
+            Backend::Fixture(store) => store.continue_authenticated_occupancy(
+                login,
+                credential_id,
+                holder,
+                occupancy_now_ms(),
+            ),
+        }
+    }
+
+    pub fn adopt_gameplay_occupancy(
+        &mut self,
+        login: &DevLogin,
+        credential_id: Option<&str>,
+        holder: &str,
+    ) -> Result<crate::AcquireOccupancy, PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => {
+                store.adopt_gameplay_occupancy(login, credential_id, holder)
+            }
+            Backend::Fixture(store) => {
+                store.adopt_gameplay_occupancy(login, credential_id, holder, occupancy_now_ms())
+            }
+        }
+    }
+
+    pub fn release_account_occupancy(
+        &mut self,
+        login: &DevLogin,
+        generation: u64,
+    ) -> Result<crate::ReleaseOccupancy, PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => store.release_account_occupancy(login, generation),
+            Backend::Fixture(store) => {
+                Ok(store.release_account_occupancy(login, generation, occupancy_now_ms()))
+            }
+        }
+    }
+
+    pub fn renew_account_occupancy(
+        &mut self,
+        login: &DevLogin,
+        generation: u64,
+        holder: &str,
+    ) -> Result<crate::occupancy::RenewOccupancy, PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => store.renew_account_occupancy(login, generation, holder),
+            Backend::Fixture(store) => {
+                Ok(store.renew_account_occupancy(login, generation, holder, occupancy_now_ms()))
+            }
+        }
+    }
+
+    pub fn note_account_liveness(
+        &mut self,
+        login: &DevLogin,
+        generation: u64,
+        holder: &str,
+    ) -> Result<crate::occupancy::LivenessNote, PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => store.note_account_liveness(login, generation, holder),
+            Backend::Fixture(store) => {
+                Ok(store.note_account_liveness(login, generation, holder, occupancy_now_ms()))
+            }
+        }
+    }
+
+    pub fn resume_frontend_occupancy(
+        &mut self,
+        login: &DevLogin,
+        generation: u64,
+        holder: &str,
+        next_holder: &str,
+    ) -> Result<Result<u64, crate::occupancy::OccupancyRefusal>, PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => {
+                store.resume_frontend_occupancy(login, generation, holder, next_holder)
+            }
+            Backend::Fixture(store) => Ok(store.resume_frontend_occupancy(
+                login,
+                generation,
+                holder,
+                next_holder,
+                occupancy_now_ms(),
+            )),
+        }
+    }
+
+    pub fn bump_account_occupancy(
+        &mut self,
+        login: &DevLogin,
+        generation: u64,
+        holder: &str,
+    ) -> Result<Option<u64>, PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => store.bump_account_occupancy(login, generation, holder),
+            Backend::Fixture(store) => {
+                Ok(store.bump_account_occupancy(login, generation, holder, occupancy_now_ms()))
+            }
+        }
+    }
+
+    /// Extend the row this gameplay authority holds. The login alone is not
+    /// authority: an older generation or a different holder does not renew a
+    /// newer occupancy. An expired row stays expired and the character lease
+    /// is left to its own rules.
+    pub fn touch_account_occupancy(
+        &mut self,
+        login: &DevLogin,
+        generation: u64,
+        holder: &str,
+    ) -> Result<crate::occupancy::RenewOccupancy, PersistError> {
+        self.renew_account_occupancy(login, generation, holder)
+    }
+
+    pub fn account_occupancy_generation(
+        &mut self,
+        login: &DevLogin,
+    ) -> Result<Option<u64>, PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => store.account_occupancy_generation(login),
+            Backend::Fixture(store) => {
+                Ok(store.account_occupancy_generation(login, occupancy_now_ms()))
+            }
+        }
+    }
+
     pub fn dev_login_allowed(&mut self, login: &DevLogin) -> Result<bool, PersistError> {
         if login.as_str() == crate::postgres::DEVELOPMENT_PROBE_LOGIN {
             return Ok(false);
@@ -275,8 +453,19 @@ impl PersistenceService {
         login: &DevLogin,
         character_id: CharacterId,
     ) -> Result<SessionAdmission, PersistError> {
+        self.admit_bound(login, character_id, None)
+    }
+
+    /// Admit gameplay and store the World Session that authorized it.
+    /// `None` records no binding, so later orphan recovery cannot release the account.
+    pub fn admit_bound(
+        &mut self,
+        login: &DevLogin,
+        character_id: CharacterId,
+        bind: Option<&crate::OccupancyBind>,
+    ) -> Result<SessionAdmission, PersistError> {
         match &mut self.backend {
-            Backend::Postgres(store) => Ok(match store.admit(login, character_id)? {
+            Backend::Postgres(store) => Ok(match store.admit_bound(login, character_id, bind)? {
                 Admission::Granted { authority, restore } => SessionAdmission::Granted {
                     authority: Some(authority),
                     restore,
@@ -284,6 +473,7 @@ impl PersistenceService {
                 Admission::Held => SessionAdmission::Held,
                 Admission::NotOwned => SessionAdmission::NotOwned,
                 Admission::Unresolved(row) => SessionAdmission::Unresolved(row),
+                Admission::Full => SessionAdmission::Full,
             }),
             Backend::Fixture(store) => match store.admit(login, character_id)? {
                 Some(restore) => Ok(SessionAdmission::Granted {
@@ -299,8 +489,16 @@ impl PersistenceService {
         &mut self,
         authority: &LeaseAuthority,
     ) -> Result<(LeaseAuthority, OwnedRestore), PersistError> {
+        self.supersede_bound(authority, None)
+    }
+
+    pub fn supersede_bound(
+        &mut self,
+        authority: &LeaseAuthority,
+        bind: Option<&crate::OccupancyBind>,
+    ) -> Result<(LeaseAuthority, OwnedRestore), PersistError> {
         match &mut self.backend {
-            Backend::Postgres(store) => store.supersede(authority),
+            Backend::Postgres(store) => store.supersede_bound(authority, bind),
             Backend::Fixture(_) => Err(fixture_has_no_durable_store("character leases")),
         }
     }
@@ -321,10 +519,116 @@ impl PersistenceService {
         generation: u64,
         channel: i64,
     ) -> Result<TransferAdmission, PersistError> {
+        self.admit_transfer_bound(login, character_id, generation, channel, None, None)
+    }
+
+    pub fn admit_transfer_bound(
+        &mut self,
+        login: &DevLogin,
+        character_id: CharacterId,
+        generation: u64,
+        channel: i64,
+        bind: Option<&crate::OccupancyBind>,
+        admission_jti: Option<&str>,
+    ) -> Result<TransferAdmission, PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => store.admit_transfer_bound(
+                login,
+                character_id,
+                generation,
+                channel,
+                bind,
+                admission_jti,
+            ),
+            Backend::Fixture(_) => Err(fixture_has_no_durable_store("character leases")),
+        }
+    }
+
+    /// Initial gameplay entry for an admission ticket. The Lobby occupancy is
+    /// adopted in the same transaction as the lease. A fixture has no lease.
+    pub fn admit_entry(
+        &mut self,
+        login: &DevLogin,
+        character_id: CharacterId,
+        admission_jti: &str,
+        credential_id: &str,
+        occupancy_holder: &str,
+    ) -> Result<InitialEntry, PersistError> {
         match &mut self.backend {
             Backend::Postgres(store) => {
-                store.admit_transfer(login, character_id, generation, channel)
+                let (admission, occupancy_generation) = store.admit_entry_bound(
+                    login,
+                    character_id,
+                    admission_jti,
+                    credential_id,
+                    occupancy_holder,
+                )?;
+                Ok(InitialEntry {
+                    admission: match admission {
+                        Admission::Granted { authority, restore } => SessionAdmission::Granted {
+                            authority: Some(authority),
+                            restore,
+                        },
+                        Admission::Held => SessionAdmission::Held,
+                        Admission::NotOwned => SessionAdmission::NotOwned,
+                        Admission::Unresolved(row) => SessionAdmission::Unresolved(row),
+                        Admission::Full => SessionAdmission::Full,
+                    },
+                    occupancy_generation,
+                })
             }
+            Backend::Fixture(_) => Err(fixture_has_no_durable_store("character leases")),
+        }
+    }
+
+    pub fn set_channel_capacity(&mut self, capacity: i64) {
+        if let Backend::Postgres(store) = &mut self.backend {
+            store.set_channel_capacity(capacity);
+        }
+    }
+
+    pub fn begin_transfer(
+        &mut self,
+        authority: &LeaseAuthority,
+        transfer_id: &str,
+    ) -> Result<bool, PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => store.begin_transfer(authority, transfer_id),
+            Backend::Fixture(_) => Err(fixture_has_no_durable_store("character leases")),
+        }
+    }
+
+    pub fn clear_transfer(
+        &mut self,
+        authority: &LeaseAuthority,
+        transfer_id: &str,
+    ) -> Result<TransferProof, PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => store.clear_transfer(authority, transfer_id),
+            Backend::Fixture(_) => Err(fixture_has_no_durable_store("character leases")),
+        }
+    }
+
+    pub fn abandon_uninstalled(&mut self, authority: &LeaseAuthority) -> Result<(), PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => store.abandon_uninstalled(authority),
+            Backend::Fixture(_) => Err(fixture_has_no_durable_store("character leases")),
+        }
+    }
+
+    pub fn observe_transfer(
+        &mut self,
+        login: &DevLogin,
+    ) -> Result<TransferObservation, PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => store.observe_transfer(login),
+            Backend::Fixture(_) => Err(fixture_has_no_durable_store("character leases")),
+        }
+    }
+
+    pub fn channel_slot_count(&mut self, channel_id: i64) -> Result<i64, PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => store.channel_slot_count(channel_id),
             Backend::Fixture(_) => Err(fixture_has_no_durable_store("character leases")),
         }
     }
@@ -455,6 +759,31 @@ impl PersistenceService {
         }
     }
 
+    /// The orphan settle statement by itself. Measurement only.
+    #[cfg(test)]
+    pub fn orphan_settle_for_measure(&mut self, channel_id: i64) -> Result<(), PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => store.orphan_settle_for_measure(channel_id),
+            Backend::Fixture(_) => Err(fixture_has_no_durable_store("orphan settle")),
+        }
+    }
+
+    /// Hold the channel generation row, then release it. Measurement only.
+    #[cfg(test)]
+    pub fn hold_channel_lock_for_measure(
+        &mut self,
+        channel_id: i64,
+        hold: std::time::Duration,
+        locked: std::sync::mpsc::Sender<()>,
+    ) -> Result<(), PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => {
+                store.hold_channel_lock_for_measure(channel_id, hold, locked)
+            }
+            Backend::Fixture(_) => Err(fixture_has_no_durable_store("channel lock")),
+        }
+    }
+
     pub fn release_channel(
         &mut self,
         channel_id: i64,
@@ -470,6 +799,28 @@ impl PersistenceService {
     pub fn set_lease_barrier(&mut self, barrier: LeaseBarrier) {
         if let Backend::Postgres(store) = &mut self.backend {
             store.set_lease_barrier(barrier);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn set_recovery_barrier(&mut self, barrier: LeaseBarrier) {
+        if let Backend::Postgres(store) = &mut self.backend {
+            store.set_recovery_barrier(barrier);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn fail_next_recovery_commit(&mut self) {
+        if let Backend::Postgres(store) = &mut self.backend {
+            store.fail_next_recovery_commit();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn backend_pid(&mut self) -> Result<i32, PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => store.backend_pid(),
+            Backend::Fixture(_) => Err(fixture_has_no_durable_store("backend pid")),
         }
     }
 
@@ -494,6 +845,13 @@ impl PersistenceService {
         match &mut self.backend {
             Backend::Postgres(store) => store.leave_unissued_item_gap_for_test(next),
             Backend::Fixture(_) => Err(fixture_has_no_durable_store("durable item ids")),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn set_holder_channel_for_test(&mut self, channel_id: i64) {
+        if let Backend::Postgres(store) = &mut self.backend {
+            store.set_holder_channel_for_test(channel_id);
         }
     }
 
@@ -665,6 +1023,47 @@ impl PersistenceService {
         }
     }
 
+    /// Roster plus equipped content identities. One read. No item instance ids.
+    pub fn roster_cards(
+        &mut self,
+        login: &DevLogin,
+    ) -> Result<Vec<CharacterFrontendCard>, PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(store) => store.roster_cards(login),
+            Backend::Fixture(store) => store.roster_cards(login),
+        }
+    }
+
+    /// Records appearance on the in-memory fixture. PostgreSQL refuses this
+    /// and keeps using committed equipment rows.
+    /// In-memory fixture only. Records a password account so occupancy kind
+    /// follows registration. PostgreSQL registration stays on the auth service.
+    pub fn fixture_password_account(&mut self, login: &DevLogin) -> Result<(), PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(_) => Err(PersistError::storage(
+                "password accounts are registered through the auth service",
+            )),
+            Backend::Fixture(store) => {
+                store.note_password_account(login);
+                Ok(())
+            }
+        }
+    }
+
+    pub fn note_fixture_equipped(
+        &mut self,
+        id: CharacterId,
+        slot: DurableEquipmentSlot,
+        content_id: ContentId,
+    ) -> Result<(), PersistError> {
+        match &mut self.backend {
+            Backend::Postgres(_) => Err(PersistError::storage(
+                "equipped appearance is read from committed item rows",
+            )),
+            Backend::Fixture(store) => store.note_equipped(id, slot, content_id),
+        }
+    }
+
     pub fn create_character(
         &mut self,
         login: &DevLogin,
@@ -833,5 +1232,38 @@ mod tests {
             .collect();
         assert!(names.is_empty(), "unit fixture wrote {names:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fixture_roster_cards_keep_one_character_equipped() {
+        let mut service = fixture();
+        let alice = DevLogin::parse("alice").unwrap();
+        let bob = DevLogin::parse("bob").unwrap();
+        service.provision_dev_user(&alice).unwrap();
+        assert!(service.roster_cards(&alice).unwrap().is_empty());
+        let armed = service.create_character(&alice, "Ada").unwrap();
+        let bare = service.create_character(&alice, "Bea").unwrap();
+        let sword = ContentId::from_raw(30_006);
+        service
+            .note_fixture_equipped(
+                armed.character_id,
+                crate::domain::DurableEquipmentSlot::Weapon,
+                sword,
+            )
+            .unwrap();
+        let cards = service.roster_cards(&alice).unwrap();
+        assert_eq!(cards.len(), 2);
+        assert_eq!(cards[0].roster_position, 0);
+        assert_eq!(cards[0].equipped.len(), 1);
+        assert_eq!(cards[0].equipped[0].content_id, sword);
+        assert!(cards[1].equipped.is_empty());
+        assert_eq!(cards[1].character_id, bare.character_id);
+        service.provision_dev_user(&bob).unwrap();
+        assert!(service.roster_cards(&bob).unwrap().is_empty());
+        assert!(
+            service
+                .roster_cards(&DevLogin::parse("zed").unwrap())
+                .is_err()
+        );
     }
 }

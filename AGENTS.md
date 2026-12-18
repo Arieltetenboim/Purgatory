@@ -18,13 +18,15 @@ Scoped workflows: [`.cursor/skills/`](.cursor/skills/) (`purgatory-implement`, `
 - `docs/ARCHITECTURE.md` — structural rules and ownership
 - `docs/DECISIONS.md` — Architecture Decision Records
 - `docs/PROTOCOL.md` — wire protocol
-- `docs/ROADMAP.md` — phase order and status
+- `docs/ROADMAP.md` — current phase order and status. Its approved scope supersedes historical stage numbering in the master plan.
+- For Phase 13 read `docs/PHASE_13_ENTRY.md` and only the relevant rows of `docs/PHASE_13_ACCEPTANCE.md`. Keep Phase 14 mechanics separate from existing window behavior.
 - `docs/TEST_GATES.md` — verification gates
 - `docs/QUALITY.md` — repository quality policy
 - `docs/PERFORMANCE_BUDGETS.md` — living performance budgets
 - `docs/CONTENT_PIPELINE.md` — content authoring boundary
 - `docs/MMO_OVERHAUL_PROGRESS.md` — MMO overhaul status and open questions; plan in `docs/PURGATORY_MMO_OVERHAUL_PLAN.md`, review in `docs/PURGATORY_REVIEW_2026-12-11.md`
 - `docs/PERSISTENCE_AND_AUTHORING_CONTRACT.md` — saving rules for authored content and durable gameplay state
+- `docs/MULTIPLAYER_ENGINEERING_STANDARDS.md` — multiplayer ownership, failure, and verification expectations from Phase 12 and Phase 13
 - `docs/DIAGNOSTICS_ARCHITECTURE.md` — client debug/diagnostics split (D-track)
 - root `PHASE` — current phase marker
 - root `VERSION` / `docs/VERSIONING.md` — human-facing version and DEV/PROD branch policy

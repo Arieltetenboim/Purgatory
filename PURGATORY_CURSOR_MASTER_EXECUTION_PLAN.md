@@ -1145,6 +1145,8 @@ Initial rules may use:
 
 ---
 
+> **Historical numbering for sections 20–21.** The owner replaced both milestones on 2026-12-17. Follow the [current scope](docs/PHASE_13_ENTRY.md), [acceptance matrix](docs/PHASE_13_ACCEPTANCE.md) and [Phase 14 design record](docs/PHASE_13_CHARACTER_SYSTEMS.md). The harness and asset pipeline proposals below retain their original numbering for reference. Their gates do not authorize work or set current acceptance thresholds.
+
 # 20. PHASE 13 — SCALABILITY HARNESS
 
 The existing `bot_client` now becomes important.

@@ -302,6 +302,10 @@ impl BotSession {
                 self.state = SessionState::Failed;
                 Err("unexpected inventory during handshake".into())
             }
+            ServerControl::ChannelDirectory(_) => {
+                self.state = SessionState::Failed;
+                Err("unexpected channel directory during handshake".into())
+            }
         }
     }
 
@@ -423,7 +427,8 @@ impl BotSession {
             | ServerControl::Item(_)
             | ServerControl::Inventory(_)
             | ServerControl::TransferTo(_)
-            | ServerControl::ChangeChannelRejected(_) => {}
+            | ServerControl::ChangeChannelRejected(_)
+            | ServerControl::ChannelDirectory(_) => {}
         }
         Ok(poll)
     }

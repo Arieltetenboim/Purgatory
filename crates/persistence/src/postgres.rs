@@ -47,6 +47,17 @@ const MIGRATIONS: &[(i32, &str)] = &[
     ),
     (7, include_str!("../migrations/0007_accounts.sql")),
     (8, include_str!("../migrations/0008_channel_leases.sql")),
+    (9, include_str!("../migrations/0009_account_occupancy.sql")),
+    (10, include_str!("../migrations/0010_account_liveness.sql")),
+    (11, include_str!("../migrations/0011_credential_kind.sql")),
+    (
+        12,
+        include_str!("../migrations/0012_gameplay_authority.sql"),
+    ),
+    (
+        13,
+        include_str!("../migrations/0013_admission_capacity.sql"),
+    ),
 ];
 const IMPORT_LOCK_KEY: i64 = 0x120A_0001;
 /// Reserved readiness login. It is not inserted into `dev_users` and it is not
@@ -241,10 +252,17 @@ pub(crate) struct PostgresStore {
     /// The channel this process serves (its last claim). Leases it admits
     /// name it as their holder (ADR-0083).
     holder_channel: Option<i64>,
+    /// Written onto `channel_generations.capacity` at claim. Matches the
+    /// server's `PURGATORY_CHANNEL_CAPACITY` when the server set it.
+    channel_capacity: i64,
     #[cfg(test)]
     lease_barrier: Option<LeaseBarrier>,
     /// Disposable-schema test hook: next character snapshot write fails closed.
     fail_next_snapshot_save: bool,
+    #[cfg(test)]
+    fail_recovery_commit: bool,
+    #[cfg(test)]
+    recovery_barrier: Option<LeaseBarrier>,
     /// Disposable-schema test hook: next cooldown replace fails closed.
     fail_next_cooldown_replace: bool,
 }
@@ -300,6 +318,194 @@ impl PostgresStore {
             .map_err(map_sql)?
             .get(0);
         Ok(allowed)
+    }
+
+    pub(crate) fn acquire_account_occupancy(
+        &mut self,
+        login: &DevLogin,
+        attempt_id: &str,
+        credential_id: &str,
+        holder: &str,
+        dev_login: bool,
+    ) -> Result<crate::occupancy::AcquireOccupancy, PersistError> {
+        self.ensure_connection()?;
+        let mut tx = self.client.transaction().map_err(map_sql)?;
+        match crate::occupancy::acquire_tx(
+            &mut tx,
+            login,
+            attempt_id,
+            credential_id,
+            holder,
+            dev_login,
+        ) {
+            Ok(result) => {
+                tx.commit().map_err(map_sql)?;
+                Ok(result)
+            }
+            Err(err) => {
+                let _ = tx.rollback();
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn release_account_occupancy(
+        &mut self,
+        login: &DevLogin,
+        generation: u64,
+    ) -> Result<crate::occupancy::ReleaseOccupancy, PersistError> {
+        self.ensure_connection()?;
+        let mut tx = self.client.transaction().map_err(map_sql)?;
+        match crate::occupancy::release_tx(&mut tx, login, generation) {
+            Ok(result) => {
+                tx.commit().map_err(map_sql)?;
+                Ok(result)
+            }
+            Err(err) => {
+                let _ = tx.rollback();
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn continue_authenticated_occupancy(
+        &mut self,
+        login: &DevLogin,
+        credential_id: &str,
+        holder: &str,
+    ) -> Result<crate::occupancy::AcquireOccupancy, PersistError> {
+        self.ensure_connection()?;
+        let mut tx = self.client.transaction().map_err(map_sql)?;
+        match crate::occupancy::continue_authenticated_tx(&mut tx, login, credential_id, holder) {
+            Ok(result) => {
+                tx.commit().map_err(map_sql)?;
+                Ok(result)
+            }
+            Err(err) => {
+                let _ = tx.rollback();
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn adopt_gameplay_occupancy(
+        &mut self,
+        login: &DevLogin,
+        credential_id: Option<&str>,
+        holder: &str,
+    ) -> Result<crate::occupancy::AcquireOccupancy, PersistError> {
+        self.ensure_connection()?;
+        let mut tx = self.client.transaction().map_err(map_sql)?;
+        match crate::occupancy::adopt_gameplay_tx(&mut tx, login, credential_id, holder) {
+            Ok(result) => {
+                tx.commit().map_err(map_sql)?;
+                Ok(result)
+            }
+            Err(err) => {
+                let _ = tx.rollback();
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn renew_account_occupancy(
+        &mut self,
+        login: &DevLogin,
+        generation: u64,
+        holder: &str,
+    ) -> Result<crate::occupancy::RenewOccupancy, PersistError> {
+        self.ensure_connection()?;
+        let mut tx = self.client.transaction().map_err(map_sql)?;
+        match crate::occupancy::renew_tx(&mut tx, login, generation, holder) {
+            Ok(result) => {
+                tx.commit().map_err(map_sql)?;
+                Ok(result)
+            }
+            Err(err) => {
+                let _ = tx.rollback();
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn note_account_liveness(
+        &mut self,
+        login: &DevLogin,
+        generation: u64,
+        holder: &str,
+    ) -> Result<crate::occupancy::LivenessNote, PersistError> {
+        self.ensure_connection()?;
+        let mut tx = self.client.transaction().map_err(map_sql)?;
+        match crate::occupancy::note_liveness_tx(&mut tx, login, generation, holder) {
+            Ok(result) => {
+                tx.commit().map_err(map_sql)?;
+                Ok(result)
+            }
+            Err(err) => {
+                let _ = tx.rollback();
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn resume_frontend_occupancy(
+        &mut self,
+        login: &DevLogin,
+        generation: u64,
+        holder: &str,
+        next_holder: &str,
+    ) -> Result<Result<u64, crate::occupancy::OccupancyRefusal>, PersistError> {
+        self.ensure_connection()?;
+        let mut tx = self.client.transaction().map_err(map_sql)?;
+        match crate::occupancy::resume_frontend_tx(&mut tx, login, generation, holder, next_holder)
+        {
+            Ok(result) => {
+                tx.commit().map_err(map_sql)?;
+                Ok(result)
+            }
+            Err(err) => {
+                let _ = tx.rollback();
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn bump_account_occupancy(
+        &mut self,
+        login: &DevLogin,
+        generation: u64,
+        holder: &str,
+    ) -> Result<Option<u64>, PersistError> {
+        self.ensure_connection()?;
+        let mut tx = self.client.transaction().map_err(map_sql)?;
+        match crate::occupancy::bump_tx(&mut tx, login, generation, holder) {
+            Ok(result) => {
+                tx.commit().map_err(map_sql)?;
+                Ok(result)
+            }
+            Err(err) => {
+                let _ = tx.rollback();
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn account_occupancy_generation(
+        &mut self,
+        login: &DevLogin,
+    ) -> Result<Option<u64>, PersistError> {
+        self.ensure_connection()?;
+        let mut tx = self.client.transaction().map_err(map_sql)?;
+        match crate::occupancy::generation_tx(&mut tx, login) {
+            Ok(result) => {
+                tx.rollback().map_err(map_sql)?;
+                Ok(result)
+            }
+            Err(err) => {
+                let _ = tx.rollback();
+                Err(err)
+            }
+        }
     }
 
     pub(crate) fn read_item(
@@ -636,6 +842,48 @@ impl PostgresStore {
         Ok(())
     }
 
+    fn take_recovery_pause(&mut self) -> Option<LeaseBarrier> {
+        #[cfg(test)]
+        {
+            self.recovery_barrier.take()
+        }
+        #[cfg(not(test))]
+        {
+            None
+        }
+    }
+
+    fn take_recovery_failure(&mut self) -> bool {
+        #[cfg(test)]
+        {
+            let failed = self.fail_recovery_commit;
+            self.fail_recovery_commit = false;
+            failed
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_recovery_commit(&mut self) {
+        self.fail_recovery_commit = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_recovery_barrier(&mut self, barrier: LeaseBarrier) {
+        self.recovery_barrier = Some(barrier);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn backend_pid(&mut self) -> Result<i32, PersistError> {
+        self.client
+            .query_one("SELECT pg_backend_pid()", &[])
+            .map(|row| row.get(0))
+            .map_err(map_sql)
+    }
+
     fn take_barrier(&mut self) -> Option<LeaseBarrier> {
         #[cfg(test)]
         {
@@ -660,24 +908,32 @@ impl PostgresStore {
         self.crash_recovery_token = token.into();
     }
 
-    pub(crate) fn admit(
+    pub(crate) fn admit_bound(
         &mut self,
         login: &DevLogin,
         character_id: CharacterId,
+        bind: Option<&crate::OccupancyBind>,
     ) -> Result<Admission, PersistError> {
         let process_id = self.process_id.clone();
         for _ in 0..2 {
             let mut barrier = self.take_barrier();
             let mut tx = self.client.transaction().map_err(map_sql)?;
+            let channel_generation = self
+                .holder_channel
+                .and_then(|channel| self.channels.get(&channel).copied());
             match lifecycle::admit(
                 &mut tx,
                 login,
                 character_id,
                 &process_id,
                 self.holder_channel,
+                channel_generation,
                 &mut barrier,
             ) {
                 Ok(admission) => {
+                    if matches!(admission, Admission::Granted { .. }) {
+                        crate::occupancy::write_gameplay_binding(&mut tx, login, bind)?;
+                    }
                     tx.commit().map_err(|err| ambiguous_commit(map_sql(err)))?;
                     return Ok(admission);
                 }
@@ -696,9 +952,93 @@ impl PostgresStore {
         ))
     }
 
-    pub(crate) fn supersede(
+    /// Commit an admission-ticket entry and adopt the Lobby occupancy in the
+    /// same transaction. A refusal leaves both as they were.
+    pub(crate) fn admit_entry_bound(
+        &mut self,
+        login: &DevLogin,
+        character_id: CharacterId,
+        admission_jti: &str,
+        credential_id: &str,
+        occupancy_holder: &str,
+    ) -> Result<(lifecycle::Admission, Option<u64>), PersistError> {
+        let Some(channel) = self.holder_channel else {
+            return Err(PersistError::conflict(
+                db_path(),
+                "this process does not hold a channel",
+            ));
+        };
+        let Some(channel_generation) = self.channels.get(&channel).copied() else {
+            return Err(PersistError::conflict(
+                db_path(),
+                "this process does not hold the channel generation",
+            ));
+        };
+        let process_id = self.process_id.clone();
+        for _ in 0..2 {
+            let mut barrier = self.take_barrier();
+            let mut tx = self.client.transaction().map_err(map_sql)?;
+            match lifecycle::admit_entry(
+                &mut tx,
+                login,
+                character_id,
+                &process_id,
+                channel,
+                channel_generation,
+                admission_jti,
+                &mut barrier,
+            ) {
+                Ok(lifecycle::Admission::Granted { authority, restore }) => {
+                    let adopted = crate::occupancy::adopt_gameplay_tx(
+                        &mut tx,
+                        login,
+                        Some(credential_id),
+                        occupancy_holder,
+                    )?;
+                    let crate::AcquireOccupancy::Granted(grant) = adopted else {
+                        let _ = tx.rollback();
+                        return Ok((lifecycle::Admission::Held, None));
+                    };
+                    let bind = crate::OccupancyBind {
+                        generation: grant.generation,
+                        holder: grant.holder,
+                    };
+                    if let Err(err) =
+                        crate::occupancy::write_gameplay_binding(&mut tx, login, Some(&bind))
+                    {
+                        let _ = tx.rollback();
+                        return Err(err);
+                    }
+                    let generation = bind.generation;
+                    tx.commit().map_err(|err| ambiguous_commit(map_sql(err)))?;
+                    return Ok((
+                        lifecycle::Admission::Granted { authority, restore },
+                        Some(generation),
+                    ));
+                }
+                Ok(other) => {
+                    let _ = tx.rollback();
+                    return Ok((other, None));
+                }
+                Err(err) if lease_insert_raced(&err) => {
+                    let _ = tx.rollback();
+                }
+                Err(err) => {
+                    let _ = tx.rollback();
+                    return Err(err);
+                }
+            }
+        }
+        Err(PersistError::conflict(
+            db_path(),
+            "character lease insert raced",
+        ))
+    }
+
+    pub(crate) fn supersede_bound(
         &mut self,
         authority: &LeaseAuthority,
+        bind: Option<&crate::OccupancyBind>,
     ) -> Result<(LeaseAuthority, OwnedRestore), PersistError> {
         let process_id = self.process_id.clone();
         let mut barrier = self.take_barrier();
@@ -711,6 +1051,7 @@ impl PostgresStore {
             &mut barrier,
         ) {
             Ok(next) => {
+                crate::occupancy::write_gameplay_binding(&mut tx, &authority.login, bind)?;
                 tx.commit().map_err(map_sql)?;
                 Ok(next)
             }
@@ -852,15 +1193,18 @@ impl PostgresStore {
     }
 
     /// Target channel admission of a moved lease (ADR-0083).
-    pub(crate) fn admit_transfer(
+    pub(crate) fn admit_transfer_bound(
         &mut self,
         login: &DevLogin,
         character_id: CharacterId,
         generation: u64,
         channel: i64,
+        bind: Option<&crate::OccupancyBind>,
+        admission_jti: Option<&str>,
     ) -> Result<lifecycle::TransferAdmission, PersistError> {
         self.ensure_connection()?;
         let mut barrier = self.take_barrier();
+        let channel_generation = self.channels.get(&channel).copied();
         let mut tx = self.client.transaction().map_err(map_sql)?;
         match lifecycle::admit_transfer(
             &mut tx,
@@ -868,10 +1212,15 @@ impl PostgresStore {
             character_id,
             generation,
             channel,
-            &self.process_id,
+            lifecycle::TransferAdmit {
+                process_id: &self.process_id,
+                admission_jti,
+                channel_generation,
+            },
             &mut barrier,
         ) {
             Ok(admission @ lifecycle::TransferAdmission::Granted { .. }) => {
+                crate::occupancy::write_gameplay_binding(&mut tx, login, bind)?;
                 tx.commit().map_err(|err| ambiguous_commit(map_sql(err)))?;
                 Ok(admission)
             }
@@ -884,6 +1233,86 @@ impl PostgresStore {
                 Err(err)
             }
         }
+    }
+
+    pub(crate) fn set_channel_capacity(&mut self, capacity: i64) {
+        if capacity > 0 {
+            self.channel_capacity = capacity;
+        }
+    }
+
+    pub(crate) fn begin_transfer(
+        &mut self,
+        authority: &lifecycle::LeaseAuthority,
+        transfer_id: &str,
+    ) -> Result<bool, PersistError> {
+        self.ensure_connection()?;
+        let process_id = self.process_id.clone();
+        let mut tx = self.client.transaction().map_err(map_sql)?;
+        match lifecycle::begin_transfer(&mut tx, authority, transfer_id, &process_id) {
+            Ok(begun) => {
+                tx.commit().map_err(map_sql)?;
+                Ok(begun)
+            }
+            Err(err) => {
+                let _ = tx.rollback();
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn clear_transfer(
+        &mut self,
+        authority: &lifecycle::LeaseAuthority,
+        transfer_id: &str,
+    ) -> Result<lifecycle::TransferProof, PersistError> {
+        self.ensure_connection()?;
+        let process_id = self.process_id.clone();
+        let mut tx = self.client.transaction().map_err(map_sql)?;
+        match lifecycle::clear_transfer(&mut tx, authority, transfer_id, &process_id) {
+            Ok(proof) => {
+                tx.commit().map_err(map_sql)?;
+                Ok(proof)
+            }
+            Err(err) => {
+                let _ = tx.rollback();
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn abandon_uninstalled(
+        &mut self,
+        authority: &lifecycle::LeaseAuthority,
+    ) -> Result<(), PersistError> {
+        self.ensure_connection()?;
+        let mut tx = self.client.transaction().map_err(map_sql)?;
+        match lifecycle::abandon_uninstalled(&mut tx, authority) {
+            Ok(()) => tx.commit().map_err(map_sql),
+            Err(err) => {
+                let _ = tx.rollback();
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn observe_transfer(
+        &mut self,
+        login: &DevLogin,
+    ) -> Result<lifecycle::TransferObservation, PersistError> {
+        self.ensure_connection()?;
+        let mut tx = self.client.transaction().map_err(map_sql)?;
+        let observed = lifecycle::observe_transfer(&mut tx, login);
+        let _ = tx.rollback();
+        observed
+    }
+
+    pub(crate) fn channel_slot_count(&mut self, channel_id: i64) -> Result<i64, PersistError> {
+        self.ensure_connection()?;
+        let mut tx = self.client.transaction().map_err(map_sql)?;
+        let count = lifecycle::channel_slot_count(&mut tx, channel_id)?;
+        tx.commit().map_err(map_sql)?;
+        Ok(count)
     }
 
     /// Who holds `login`'s lease now (presence).
@@ -929,22 +1358,49 @@ impl PostgresStore {
     ) -> Result<ChannelClaim, PersistError> {
         let mut barrier = self.take_barrier();
         let process_id = self.process_id.clone();
+        let recovery_pause = self.take_recovery_pause();
+        let recovery_fail = self.take_recovery_failure();
         let mut tx = self.client.transaction().map_err(map_sql)?;
-        match lifecycle::claim_channel(&mut tx, channel_id, retire_limit, &mut barrier) {
+        match lifecycle::claim_channel(
+            &mut tx,
+            channel_id,
+            retire_limit,
+            self.channel_capacity,
+            &mut barrier,
+        ) {
             Ok(claim) => {
+                let mut released = 0u64;
                 let settled = if matches!(claim, ChannelClaim::Claimed { .. }) {
                     // ADR-0087: channel generation expiry is proven by claim;
                     // per-character generation CAS fences writers. Settle only
                     // expired orphans for this holder_channel.
-                    lifecycle::auto_settle_orphaned_channel_leases(
+                    let settled = lifecycle::auto_settle_orphaned_channel_leases(
                         &mut tx,
                         channel_id,
                         &process_id,
-                    )?
+                    )?;
+                    released =
+                        crate::occupancy::release_bound_abandoned_occupancy(&mut tx, channel_id)?;
+                    if let Some(barrier) = recovery_pause {
+                        let _ = barrier.entered.send(());
+                        let _ = barrier.release.recv();
+                    }
+                    if recovery_fail {
+                        let _ = tx.rollback();
+                        return Err(PersistError::storage(
+                            "injected recovery interruption before commit",
+                        ));
+                    }
+                    settled
                 } else {
                     Vec::new()
                 };
                 tx.commit().map_err(map_sql)?;
+                if released > 0 {
+                    eprintln!(
+                        "PURGATORY account occupancy released abandoned={released} channel={channel_id}"
+                    );
+                }
                 if let ChannelClaim::Claimed { generation, .. } = claim {
                     self.channels.insert(channel_id, generation);
                     self.holder_channel = Some(channel_id);
@@ -994,11 +1450,50 @@ impl PostgresStore {
         channel_id: i64,
         generation: u64,
     ) -> Result<(), PersistError> {
+        let recovery_pause = self.take_recovery_pause();
+        let recovery_fail = self.take_recovery_failure();
         let mut tx = self.client.transaction().map_err(map_sql)?;
         match lifecycle::renew_channel(&mut tx, channel_id, generation) {
             Ok(()) => {
+                let process_id = self.process_id.clone();
+                // The claimed generation finishes orphans that expire after
+                // startup. Unexpired leases stay unresolved (ADR-0087).
+                let settled = lifecycle::auto_settle_orphaned_channel_leases(
+                    &mut tx,
+                    channel_id,
+                    &process_id,
+                )?;
+                let released =
+                    crate::occupancy::release_bound_abandoned_occupancy(&mut tx, channel_id)?;
+                if let Some(barrier) = recovery_pause {
+                    let _ = barrier.entered.send(());
+                    let _ = barrier.release.recv();
+                }
+                if recovery_fail {
+                    let _ = tx.rollback();
+                    return Err(PersistError::storage(
+                        "injected recovery interruption before commit",
+                    ));
+                }
                 tx.commit().map_err(map_sql)?;
                 self.channels.insert(channel_id, generation);
+                if !settled.is_empty() {
+                    let ids: Vec<String> = settled
+                        .iter()
+                        .map(|row| row.character_id.raw().to_string())
+                        .collect();
+                    eprintln!(
+                        "PURGATORY continuity auto-settled orphans={} channel={} character_ids=[{}] (ADR-0087)",
+                        settled.len(),
+                        channel_id,
+                        ids.join(",")
+                    );
+                }
+                if released > 0 {
+                    eprintln!(
+                        "PURGATORY account occupancy released abandoned={released} channel={channel_id}"
+                    );
+                }
                 Ok(())
             }
             Err(err) => {
@@ -1058,8 +1553,47 @@ impl PostgresStore {
     }
 
     #[cfg(test)]
+    pub(crate) fn orphan_settle_for_measure(
+        &mut self,
+        channel_id: i64,
+    ) -> Result<(), PersistError> {
+        let process_id = self.process_id.clone();
+        let mut tx = self.client.transaction().map_err(map_sql)?;
+        match lifecycle::auto_settle_orphaned_channel_leases(&mut tx, channel_id, &process_id) {
+            Ok(_) => tx.commit().map_err(map_sql),
+            Err(err) => {
+                let _ = tx.rollback();
+                Err(err)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_channel_lock_for_measure(
+        &mut self,
+        channel_id: i64,
+        hold: std::time::Duration,
+        locked: std::sync::mpsc::Sender<()>,
+    ) -> Result<(), PersistError> {
+        let mut tx = self.client.transaction().map_err(map_sql)?;
+        tx.query(
+            "SELECT generation FROM channel_generations WHERE channel_id = $1 FOR UPDATE",
+            &[&channel_id],
+        )
+        .map_err(map_sql)?;
+        let _ = locked.send(());
+        std::thread::sleep(hold);
+        tx.commit().map_err(map_sql)
+    }
+
+    #[cfg(test)]
     pub(crate) fn remember_channel_for_test(&mut self, channel_id: i64, generation: u64) {
         self.channels.insert(channel_id, generation);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_holder_channel_for_test(&mut self, channel_id: i64) {
+        self.holder_channel = Some(channel_id);
     }
 
     pub(crate) fn expire_lease_for_test(&mut self, login: &DevLogin) -> Result<(), PersistError> {
@@ -1161,6 +1695,13 @@ impl PostgresStore {
         login: &DevLogin,
     ) -> Result<Vec<CharacterRosterEntry>, PersistError> {
         roster(&mut self.client, login)
+    }
+
+    pub(crate) fn roster_cards(
+        &mut self,
+        login: &DevLogin,
+    ) -> Result<Vec<crate::identity::CharacterFrontendCard>, PersistError> {
+        roster_cards(&mut self.client, login)
     }
 
     pub(crate) fn owns(&mut self, login: &DevLogin, id: CharacterId) -> Result<bool, PersistError> {
@@ -1342,6 +1883,7 @@ pub(crate) fn grant_runtime(
          GRANT UPDATE (revoked_at, revoke_reason) ON {schema_sql}.account_sessions TO {user_sql};
          GRANT UPDATE (used_at) ON {schema_sql}.refresh_tokens TO {user_sql};
          GRANT SELECT, INSERT, DELETE ON {schema_sql}.consumed_session_tokens TO {user_sql};
+         GRANT SELECT, INSERT, UPDATE, DELETE ON {schema_sql}.account_occupancy TO {user_sql};
          GRANT EXECUTE ON FUNCTION {schema_sql}.register_account(text, text, bigint) TO {user_sql};"
     );
     client.batch_execute(&sql).map_err(map_sql)
@@ -1377,6 +1919,23 @@ pub(crate) fn prepare_schema(
         .batch_execute(&format!("SET search_path TO {schema}"))
         .map_err(map_sql)?;
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn migrate_until(client: &mut Client, last_version: i32) -> Result<(), PersistError> {
+    let mut tx = client.transaction().map_err(map_sql)?;
+    for (version, body) in MIGRATIONS {
+        if *version > last_version {
+            break;
+        }
+        tx.batch_execute(body).map_err(map_sql)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, body) VALUES ($1, $2)",
+            &[version, body],
+        )
+        .map_err(map_sql)?;
+    }
+    tx.commit().map_err(map_sql)
 }
 
 pub(crate) fn migrate(client: &mut Client) -> Result<(), PersistError> {
@@ -1537,9 +2096,14 @@ fn store_from_client(client: Client, settings: &PostgresSettings) -> PostgresSto
         reconnect_failures_remaining: 0,
         channels: std::collections::BTreeMap::new(),
         holder_channel: None,
+        channel_capacity: lifecycle::CHANNEL_CAPACITY_DEFAULT,
         #[cfg(test)]
         lease_barrier: None,
         fail_next_snapshot_save: false,
+        #[cfg(test)]
+        fail_recovery_commit: false,
+        #[cfg(test)]
+        recovery_barrier: None,
         fail_next_cooldown_replace: false,
     }
 }
@@ -3025,6 +3589,74 @@ fn roster(
     Ok(roster)
 }
 
+fn roster_cards(
+    client: &mut Client,
+    login: &DevLogin,
+) -> Result<Vec<crate::identity::CharacterFrontendCard>, PersistError> {
+    if !user_registered(client, login)? {
+        return Err(PersistError::CreateRejected(
+            crate::error::CreateCharacterRejection::Unregistered,
+        ));
+    }
+    let rows = client
+        .query(
+            "SELECT c.character_id, c.display_name, c.roster_position,
+                    i.equipment_slot, i.definition_content_id
+             FROM characters c
+             LEFT JOIN item_instances i
+               ON i.owner_character_id = c.character_id
+              AND i.state = 'live'
+              AND i.location_kind = 'equipped'
+             WHERE c.owner_login = $1
+             ORDER BY c.roster_position, i.equipment_slot",
+            &[&login.as_str()],
+        )
+        .map_err(map_sql)?;
+    let mut cards = Vec::new();
+    for row in rows {
+        let bytes: Vec<u8> = row.get(0);
+        let name: String = row.get(1);
+        let position: i32 = row.get(2);
+        let equipment_slot: Option<String> = row.get(3);
+        let definition: Option<i32> = row.get(4);
+        let character_id = CharacterId::from_raw(id_from_bytes(&bytes)?);
+        let display_name = purgatory_common::CharacterName::parse(&name)
+            .map_err(|_| PersistError::integrity(db_path(), "stored character name is invalid"))?;
+        let roster_position = u8::try_from(position)
+            .map_err(|_| PersistError::integrity(db_path(), "roster position is invalid"))?;
+        if cards
+            .last()
+            .is_none_or(|card: &crate::identity::CharacterFrontendCard| {
+                card.character_id != character_id
+            })
+        {
+            cards.push(crate::identity::CharacterFrontendCard {
+                character_id,
+                display_name,
+                roster_position,
+                equipped: Vec::new(),
+            });
+        }
+        let (Some(slot_name), Some(content)) = (equipment_slot, definition) else {
+            continue;
+        };
+        let Some(slot) = DurableEquipmentSlot::parse(&slot_name) else {
+            continue;
+        };
+        let content_id = u32::try_from(content)
+            .map_err(|_| PersistError::integrity(db_path(), "item content id is negative"))?;
+        let card = cards.last_mut().expect("card");
+        if card.equipped.iter().any(|visual| visual.slot == slot) {
+            continue;
+        }
+        card.equipped.push(crate::identity::EquippedVisual {
+            slot,
+            content_id: ContentId::from_raw(content_id),
+        });
+    }
+    Ok(cards)
+}
+
 fn owns(client: &mut Client, login: &DevLogin, id: CharacterId) -> Result<bool, PersistError> {
     let raw = id_bytes(id.raw());
     let count: i64 = client
@@ -3633,7 +4265,11 @@ fn release_ephemeral_roles(
 }
 
 #[cfg(test)]
-fn replace_userinfo(url: &str, user: &str, password: &str) -> Result<String, PersistError> {
+pub(crate) fn replace_userinfo(
+    url: &str,
+    user: &str,
+    password: &str,
+) -> Result<String, PersistError> {
     let (scheme, rest) = url
         .split_once("://")
         .ok_or_else(|| PersistError::storage("invalid database url"))?;

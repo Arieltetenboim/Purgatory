@@ -26,6 +26,11 @@ Rules:
 | `50001` | `map.map1` | active |
 | `50002` | `map.map2` | active |
 | `50003` | `map.map3` | active |
+| `50004` | `map.map4` | active |
+| `50005` | `map.map5` | active |
+| `50006` | `map.map6` | active |
+| `50007` | `map.map7` | active |
+| `50008` | `map.map8` | active |
 
 ### Items — 30,000–39,999
 
@@ -59,6 +64,16 @@ The matching equipment gameplay and equipment-presentation facets use the same I
 | `60003` | `entity.interactable.switch` | active |
 | `60004` | `map.map1.portal.001` | active |
 | `60005` | `map.map2.portal.001` | active |
+| `60006` | `map.map4.portal.001` | active |
+| `60007` | `map.map5.portal.001` | active |
+| `60008` | `map.map5.portal.002` | active |
+| `60009` | `map.map5.portal.003` | active |
+| `60010` | `map.map6.portal.001` | active |
+| `60011` | `map.map7.portal.001` | active |
+| `60012` | `map.map7.portal.002` | active |
+| `60013` | `map.map8.portal.001` | active |
+| `60014` | `map.map1.portal.002` | active |
+| `60015` | `map.map4.portal.002` | active |
 
 `60004` and `60005` previously named the removed DEV definitions `entity.portal.to_footnote` and `entity.portal.to_second`. Those definitions were deleted in a controlled migration, and the owner explicitly approved reusing the IDs for the MAP1 and MAP2 map-owned portals. `portal.001` remains the map-local authoring label; the number is the canonical identity.
 

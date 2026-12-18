@@ -176,6 +176,9 @@ struct PredictedDash {
     input_sequence: u32,
     speed: f32,
     duration_ticks: u16,
+    /// Local movement window already ended (duration, jump, wall, or bounds).
+    /// Reconciliation may replay the input, but must not start this Dash again.
+    movement_done: bool,
 }
 
 /// Owns local-prediction lifecycle metadata. Simulation bodies live on [`World`].
@@ -427,6 +430,7 @@ impl LocalPrediction {
             input_sequence: command.sequence,
             speed,
             duration_ticks,
+            movement_done: false,
         });
         self.dash_cooldown_until_tick = client_tick.saturating_add(cooldown_ticks);
         self.dash_activation_lock_until_tick = client_tick.saturating_add(activation_lock_ticks);
@@ -491,6 +495,14 @@ impl LocalPrediction {
     /// Clear on disconnect / screen change. Does not mutate replica.
     pub fn clear(&mut self) {
         *self = Self::new();
+    }
+
+    /// ADR-0088: authoritative death resets predicted ability cooldowns/locks.
+    pub fn clear_ability_cooldowns_on_death(&mut self) {
+        self.pending_dashes.clear();
+        self.dash_cooldown_until_tick = 0;
+        self.dash_activation_lock_until_tick = 0;
+        self.dash_cooldown_request_seq = None;
     }
 
     /// Hitch: clock jumped more than one tick. Clear pose history, keep pending,
@@ -799,9 +811,31 @@ impl LocalPrediction {
             }) && let Some(actor) = world.player_id()
             {
                 world.note_player_horizontal_intent(actor, cmd.move_axis.to_i8());
-                let _ = world.start_player_dash(actor, dash.speed, dash.duration_ticks);
+                if dash.movement_done {
+                    // The movement window already finished locally. Restoring a
+                    // snapshot and calling start_player_dash would play it again
+                    // when a later direction change reconciles.
+                    let _ = world.clear_player_dash(actor);
+                } else {
+                    let _ = world.start_player_dash(actor, dash.speed, dash.duration_ticks);
+                }
             }
             world.tick_predicted_player(dt, player_input_from_command(cmd));
+        }
+    }
+
+    /// A predicted Dash whose movement window has ended must not be started
+    /// again when a later input (a direction change) triggers reconciliation.
+    fn note_finished_predicted_dash(&mut self, world: &World) {
+        let still_dashing = world
+            .player_id()
+            .and_then(|actor| world.player_dash_of(actor))
+            .is_some();
+        if still_dashing {
+            return;
+        }
+        for dash in &mut self.pending_dashes {
+            dash.movement_done = true;
         }
     }
 
@@ -876,6 +910,7 @@ impl LocalPrediction {
         }
         let dt = TICK_DURATION.as_secs_f32();
         world.tick_predicted_player(dt, input);
+        self.note_finished_predicted_dash(world);
         self.prediction_tick = self.prediction_tick.saturating_add(1);
         self.capture_tick_velocity(world);
         self.note_tick_pose(world);
@@ -1353,6 +1388,79 @@ mod tests {
         assert_eq!(dash.direction, 1);
         assert_eq!(dash.remaining_ticks, 4);
         assert!((world.player_body().unwrap().position[0] - (base[0] + 0.3)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn finished_dash_is_not_restarted_when_direction_changes() {
+        let mut world = World::footnote_test_stage();
+        let base = world.player_body().unwrap().position;
+        let mut replica = ReplicatedWorld::new();
+        let mut pred = LocalPrediction::new();
+        let id = wire(4, 1);
+        auth_at(&mut replica, 1, id, base);
+        pred.sync_from_replica(&replica, &mut world, 1);
+
+        let right = PlayerInput::from_buttons(false, true, false);
+        let left = PlayerInput::from_buttons(true, false, false);
+        let dash_cmd = cmd(1, right);
+        assert!(pred.try_push_pending(dash_cmd));
+        assert!(pred.try_predict_dash(&mut world, 1, dash_cmd, 9.0, 5, 60, 8, 1));
+        // Five movement ticks finish the 5-tick window. Only the Dash command
+        // is pending, matching a reconcile after the later steps were trimmed
+        // or the window ended early relative to a full restart.
+        for n in 0u64..5 {
+            let input = if n == 4 { left } else { right };
+            pred.tick(&mut world, input, 2 + n);
+        }
+        assert!(world.player_dash_of(world.player_id().unwrap()).is_none());
+        assert!(
+            !pred.try_predict_dash(&mut world, 9, cmd(2, left), 9.0, 5, 60, 8, 10),
+            "a direction change is not a new Dash press"
+        );
+
+        auth_at(&mut replica, 2, id, base);
+        pred.sync_from_replica(&replica, &mut world, 20);
+        assert!(
+            world.player_dash_of(world.player_id().unwrap()).is_none(),
+            "replaying a finished Dash must not leave Dash active"
+        );
+    }
+
+    #[test]
+    fn dash_ended_by_jump_is_not_replayed_as_a_new_dash() {
+        let mut world = World::footnote_test_stage();
+        let base = world.player_body().unwrap().position;
+        let mut replica = ReplicatedWorld::new();
+        let mut pred = LocalPrediction::new();
+        let id = wire(5, 1);
+        auth_at(&mut replica, 1, id, base);
+        pred.sync_from_replica(&replica, &mut world, 1);
+
+        let right = PlayerInput::from_buttons(false, true, false);
+        let jump = PlayerInput::from_buttons(false, true, true);
+        let left = PlayerInput::from_buttons(true, false, false);
+        let dash_cmd = cmd(1, right);
+        assert!(pred.try_push_pending(dash_cmd));
+        assert!(pred.try_predict_dash(&mut world, 1, dash_cmd, 9.0, 5, 60, 8, 1));
+        // A jump edge on the Dash tick can still be glued to the ground before
+        // the Dash check. Keep the jump across the movement window, then reverse.
+        let mut ended = false;
+        for n in 0..6u64 {
+            let input = if n == 5 { left } else { jump };
+            pred.tick(&mut world, input, 2 + n);
+            if world.player_dash_of(world.player_id().unwrap()).is_none() {
+                ended = true;
+            }
+        }
+        assert!(ended, "Dash movement window ends during the jump sequence");
+        assert!(pred.try_push_pending(cmd(2, left)));
+
+        auth_at(&mut replica, 2, id, base);
+        pred.sync_from_replica(&replica, &mut world, 20);
+        assert!(
+            world.player_dash_of(world.player_id().unwrap()).is_none(),
+            "an interrupted Dash must not restart when direction changes"
+        );
     }
 
     #[test]

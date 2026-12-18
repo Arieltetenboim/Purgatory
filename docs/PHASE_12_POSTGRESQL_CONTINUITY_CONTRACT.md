@@ -193,7 +193,9 @@ the durable transaction foundation.
   zero means Dead on login. Ordinary player Respawn restores half of max HP in
   simulation and commits that value through `health_revision` (stale lower
   revisions cannot overwrite a newer respawn). Revival HP stays whatever the
-  revival ability applies. Ordinary Respawn preserves ability cooldowns
+  revival ability applies. Authoritative death resets ability cooldowns (ADR-0088);
+  ordinary map/channel/logout paths still preserve them. Ordinary Respawn does not
+  restore pre-death cooldowns. Historical note: prior C7 text said respawn preserves
   (simulation `clear_respawn_restoration_runtime`; see Death/Respawn acceptance
   checklist). Ability cooldown continuity is implemented in
   [`PHASE_12_C7R_COOLDOWN_CONTINUITY.md`](PHASE_12_C7R_COOLDOWN_CONTINUITY.md)
@@ -201,7 +203,8 @@ the durable transaction foundation.
   ([`PHASE_12_C7_COOLDOWN_CONTINUITY.md`](PHASE_12_C7_COOLDOWN_CONTINUITY.md)):
   player ability cooldowns use durable absolute `ready_at_unix_ms` across
   logout, reconnect, character switch, and clean restart, continue expiring
-  offline, and stay live across ordinary respawn and map/channel transitions.
+  offline, and stay live across map/channel transitions; ADR-0088 resets them
+  on authoritative death.
   Final handoff uses recoverable staged settlement: cooldown replace, then
   applied character snapshot, then settle/release (separate transactions with
   durable fencing). Releases only after an applied snapshot. See

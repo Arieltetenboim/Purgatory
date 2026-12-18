@@ -17,7 +17,7 @@ mod registry;
 use std::path::Path;
 use std::sync::Arc;
 
-use purgatory_auth_token::{SigningKey, unix_now};
+use purgatory_auth_token::{SigningKey, VerifyingKeys, unix_now};
 use purgatory_persistence::{PersistenceService, PostgresSettings};
 
 use crate::config::DirectorConfig;
@@ -32,7 +32,8 @@ fn main() {
                 "purgatory-world-director [--generate-key <path> [--key-id <kid>] | --public-key]\n\
                  Serves the Director API. Environment: PURGATORY_DIRECTOR_BIND,\n\
                  PURGATORY_DIRECTOR_SIGNING_KEY_FILE, PURGATORY_DIRECTOR_KEY_ID,\n\
-                 PURGATORY_DIRECTOR_SERVICE_TOKEN, PURGATORY_DATABASE_URL, PURGATORY_DEPLOYMENT_ID."
+                 PURGATORY_DIRECTOR_SERVICE_TOKEN, PURGATORY_DATABASE_URL, PURGATORY_DEPLOYMENT_ID,\n\
+                 PURGATORY_LOBBY_PUBLIC_KEYS (optional; POST /v1/admission needs it)."
             );
             Ok(())
         }
@@ -124,13 +125,21 @@ fn run() -> Result<(), String> {
     // Runtime connection; the Director never migrates.
     let store = PersistenceService::open_postgresql(&settings).map_err(|err| err.to_string())?;
     // Tickets name this world; its channel servers verify the same id.
-    let state = api::DirectorState::new(
+    let mut state = api::DirectorState::new(
         Box::new(store),
         signer,
         &settings.deployment_id,
         &config.service_token,
         Arc::new(unix_now),
     );
+    if let Some(list) = std::env::var("PURGATORY_LOBBY_PUBLIC_KEYS")
+        .ok()
+        .filter(|list| !list.trim().is_empty())
+    {
+        let keys = VerifyingKeys::parse_list(list.trim(), &settings.deployment_id)
+            .map_err(|err| format!("PURGATORY_LOBBY_PUBLIC_KEYS: {err}"))?;
+        state = state.with_lobby_keys(keys);
+    }
     // The synchronous database client owns a runtime of its own and must not
     // be dropped on an async thread: keep one handle until the server runtime
     // is gone.
@@ -144,6 +153,8 @@ fn run() -> Result<(), String> {
         let listener = tokio::net::TcpListener::bind(config.bind)
             .await
             .map_err(|err| format!("bind {}: {err}", config.bind))?;
+        println!("PURGATORY director pid={}", std::process::id());
+        let _ = std::io::Write::flush(&mut std::io::stdout());
         tracing::info!(
             target: "purgatory_director",
             bind = %config.bind,
@@ -152,9 +163,7 @@ fn run() -> Result<(), String> {
             "world director listening"
         );
         axum::serve(listener, api::router(state))
-            .with_graceful_shutdown(async {
-                let _ = tokio::signal::ctrl_c().await;
-            })
+            .with_graceful_shutdown(purgatory_world_link::ctrl_c_or_shutdown_file())
             .await
             .map_err(|err| err.to_string())?;
         tracing::info!(target: "purgatory_director", "world director stopped");

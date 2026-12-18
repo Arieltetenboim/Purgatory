@@ -103,6 +103,16 @@ pub enum HubCommand {
     RequestClients {
         count: u32,
     },
+    /// Development-only. Four local clients, each with its own test slot.
+    SetMultiplayerTest {
+        enabled: bool,
+    },
+    /// One client that stops at Lobby character select. Not the playable login.
+    RequestLobbyFrontend,
+    /// Stop one Hub-tracked local client by PID.
+    StopClient {
+        pid: u32,
+    },
     StopClients,
     QualityGate,
     LaunchAnimationLab,
@@ -120,6 +130,12 @@ pub enum HubCommand {
     ClearActivityLog,
     /// Clear server.log file-tail view (file on disk kept).
     ClearServerLog,
+    /// Select which Server Log source the Hub console shows.
+    SetServerLogSource {
+        source: crate::server_log::ServerLogSource,
+    },
+    /// Open the current Server Log file (or log directory for All Services).
+    OpenServerLog,
     /// Clear client.log file-tail view (file on disk kept).
     ClearClientLog,
     /// Clear load.log file-tail view (file on disk kept).
@@ -141,6 +157,24 @@ pub enum HubCommand {
     /// Insert one development allowlist username. Does not create a character.
     DatabaseAddUser {
         user: String,
+    },
+    /// Hub Server Configuration. Applied to the next launch.
+    SetWorldLaunch {
+        topology: crate::world::WorldTopology,
+        channels: u32,
+        capacity: u32,
+    },
+    /// Restart one managed channel process. Director and auth are not restarted alone.
+    RestartWorldService {
+        key: crate::world::WorldServiceKey,
+    },
+    /// Stop the Lobby without stopping gameplay channels.
+    StopWorldService {
+        key: crate::world::WorldServiceKey,
+    },
+    /// Clear one service's Hub diagnostic line. Does not delete the log file.
+    ClearWorldServiceDiagnostic {
+        key: crate::world::WorldServiceKey,
     },
 }
 

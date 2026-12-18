@@ -5231,7 +5231,7 @@
             let created = pg.service.create_character(&login, "Mira").unwrap();
             let character = created.character_id;
             let admission = runtime
-                .block_on(handle.admit(login.clone(), character))
+                .block_on(handle.admit_bound(login.clone(), character, None))
                 .expect("worker admit");
             let SessionAdmission::Granted {
                 authority: Some(lease),

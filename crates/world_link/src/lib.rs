@@ -6,8 +6,8 @@
 //! host that resolves to loopback: the link has no TLS yet, so a Director on
 //! another host is refused rather than reached in the clear.
 //!
-//! Service calls (heartbeat, transfer, presence) carry the shared service
-//! token as `Authorization: Bearer <token>`. The channel list is public.
+//! Service calls (heartbeat, transfer, presence, membership) carry the shared
+//! service token as `Authorization: Bearer <token>`. The channel list is public.
 
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
@@ -41,8 +41,13 @@ pub struct ChannelHeartbeat {
     pub server_name: String,
     /// The process's `channel_generations` generation.
     pub generation: u64,
+    /// Characters installed in the channel. Reservations are not included.
     pub players: u32,
     pub capacity: u32,
+    /// Slots held in the database that are not part of `players`.
+    /// Missing on an older heartbeat means zero.
+    #[serde(default)]
+    pub reserved: u32,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -72,6 +77,12 @@ pub struct ChannelStatus {
     pub server_name: String,
     pub players: u32,
     pub capacity: u32,
+    /// Capacity slots that are not included in `players`. Older lists omit it.
+    #[serde(default)]
+    pub reserved: u32,
+    /// Channel generation the heartbeat registered. Older lists omit it.
+    #[serde(default)]
+    pub generation: u64,
     pub status: ChannelState,
 }
 
@@ -94,6 +105,10 @@ pub struct TransferRequest {
     pub generation: u64,
     pub from_channel: u32,
     pub to_channel: u32,
+    /// The source's pending transfer id. A director that does not know this
+    /// field rejects the request. Channel and Director of this revision move
+    /// together. This is not a client protocol change.
+    pub transfer_id: String,
 }
 
 /// A granted move. The ticket is a bearer credential: never log it.
@@ -131,14 +146,125 @@ pub mod transfer_error {
     pub const STORAGE_FAILURE: &str = "storage_failure";
     pub const BAD_REQUEST: &str = "bad_request";
     pub const UNAUTHORIZED: &str = "unauthorized";
+    /// A live gameplay lease already holds this login.
+    pub const LEASE_HELD: &str = "lease_held";
 }
 
-/// `GET /v1/presence/{login}`.
+/// Body of `POST /v1/admission`. The statement is a Lobby-signed request.
+/// The administrative service token is not this verifier.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdmissionRequestBody {
+    pub statement: String,
+}
+
+/// Director reply: the admission ticket and where to take it.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AdmissionGrant {
+    pub channel: u32,
+    pub address: String,
+    pub server_name: String,
+    /// Director-signed `admission_ticket`. Not logged.
+    pub ticket: String,
+    /// Destination channel generation bound into the ticket.
+    pub generation: u64,
+}
+
+impl std::fmt::Debug for AdmissionGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdmissionGrant")
+            .field("channel", &self.channel)
+            .field("address", &self.address)
+            .field("server_name", &self.server_name)
+            .field("ticket", &"<redacted>")
+            .field("generation", &self.generation)
+            .finish()
+    }
+}
+
+/// Error codes of the membership routes. `stale_generation` is the same
+/// refusal a heartbeat gets when this process lost the channel.
+pub mod membership_error {
+    pub const STALE_GENERATION: &str = "stale_generation";
+    pub const STALE_MEMBERSHIP: &str = "stale_membership";
+    pub const INCONSISTENT: &str = "inconsistent";
+}
+
+/// `GET /v1/presence/{login}` answers from the lease row. It is not routable
+/// membership: a live lease that this channel has not published is absent there.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Presence {
     pub online: bool,
     pub character_id: Option<u64>,
     pub channel: Option<u32>,
+}
+
+/// Where a published member is. `left` removes the login. A snapshot lists
+/// only `online` and `transferring`; omission is the leave.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MembershipState {
+    Online,
+    Transferring,
+    Left,
+}
+
+/// One membership change from the channel that holds the character.
+/// `membership_generation` is that character's lease generation.
+/// `epoch` is this channel generation's publication order. It starts at 1.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MembershipEvent {
+    pub channel_id: u32,
+    pub channel_generation: u64,
+    pub membership_generation: u64,
+    pub epoch: u64,
+    pub login: String,
+    pub character_id: u64,
+    pub state: MembershipState,
+}
+
+/// One installed or transferring character in a channel snapshot.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MembershipMember {
+    pub login: String,
+    pub character_id: u64,
+    pub membership_generation: u64,
+    pub state: MembershipState,
+}
+
+/// The channel's whole membership for its current generation. The roster is
+/// not attached to the heartbeat. `capacity` must match the heartbeat.
+/// `epoch` is the publication order the roster was captured at. Zero is the
+/// empty baseline. A later epoch replaces an earlier one; an earlier epoch
+/// changes nothing.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MembershipSnapshot {
+    pub channel_id: u32,
+    pub generation: u64,
+    pub epoch: u64,
+    pub capacity: u32,
+    pub members: Vec<MembershipMember>,
+}
+
+/// Answer to `POST /v1/channels/heartbeat`. `reconcile` is true when this
+/// Director has no membership for the channel: a new registration, or a
+/// generation that just advanced. A same-generation refresh is false.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HeartbeatAck {
+    pub reconcile: bool,
+}
+
+/// `GET /v1/routable/{login}`. Present only when the member is online on a
+/// channel that is not down. Transferring and absent logins are not this.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoutablePresence {
+    pub channel: u32,
+    pub character_id: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -249,15 +375,26 @@ impl DirectorClient {
         self
     }
 
-    pub async fn heartbeat(&self, heartbeat: &ChannelHeartbeat) -> Result<(), LinkError> {
-        self.call(
-            Method::POST,
-            "/v1/channels/heartbeat",
-            Some(heartbeat),
-            true,
-        )
-        .await
-        .map(|_| ())
+    /// `Ok(true)` means this Director needs a membership snapshot. An empty
+    /// body is that request: an older Director that answered with no content
+    /// cannot prove it still holds the roster. A body that is not the ack is
+    /// a broken link, not a reason to skip the roster.
+    pub async fn heartbeat(&self, heartbeat: &ChannelHeartbeat) -> Result<bool, LinkError> {
+        let bytes = self
+            .call(
+                Method::POST,
+                "/v1/channels/heartbeat",
+                Some(heartbeat),
+                true,
+            )
+            .await?;
+        if bytes.is_empty() {
+            return Ok(true);
+        }
+        match serde_json::from_slice::<HeartbeatAck>(&bytes) {
+            Ok(ack) => Ok(ack.reconcile),
+            Err(_) => Err(LinkError::Unavailable("heartbeat reply".into())),
+        }
     }
 
     pub async fn channels(&self) -> Result<ChannelList, LinkError> {
@@ -265,6 +402,21 @@ impl DirectorClient {
             .call::<()>(Method::GET, "/v1/channels", None, false)
             .await?;
         serde_json::from_slice(&bytes).map_err(|_| LinkError::Unavailable("channel list".into()))
+    }
+
+    /// Ask the Director to sign an admission ticket. No service token is sent.
+    pub async fn request_admission(&self, statement: &str) -> Result<AdmissionGrant, LinkError> {
+        let bytes = self
+            .call(
+                Method::POST,
+                "/v1/admission",
+                Some(&AdmissionRequestBody {
+                    statement: statement.to_string(),
+                }),
+                false,
+            )
+            .await?;
+        serde_json::from_slice(&bytes).map_err(|_| LinkError::Unavailable("admission reply".into()))
     }
 
     pub async fn transfer(&self, request: &TransferRequest) -> Result<TransferGrant, LinkError> {
@@ -288,6 +440,42 @@ impl DirectorClient {
         let path = format!("/v1/presence/{login}");
         let bytes = self.call::<()>(Method::GET, &path, None, true).await?;
         serde_json::from_slice(&bytes).map_err(|_| LinkError::Unavailable("presence reply".into()))
+    }
+
+    pub async fn publish_membership(&self, event: &MembershipEvent) -> Result<(), LinkError> {
+        self.call(Method::POST, "/v1/membership", Some(event), true)
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn reconcile_membership(
+        &self,
+        snapshot: &MembershipSnapshot,
+    ) -> Result<(), LinkError> {
+        self.call(
+            Method::POST,
+            "/v1/membership/reconcile",
+            Some(snapshot),
+            true,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn routable(&self, login: &str) -> Result<RoutablePresence, LinkError> {
+        if login.is_empty()
+            || !login
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+        {
+            return Err(LinkError::Rejected {
+                status: 400,
+                code: transfer_error::BAD_REQUEST.into(),
+            });
+        }
+        let path = format!("/v1/routable/{login}");
+        let bytes = self.call::<()>(Method::GET, &path, None, true).await?;
+        serde_json::from_slice(&bytes).map_err(|_| LinkError::Unavailable("routable reply".into()))
     }
 
     async fn call<T: Serialize>(
@@ -411,6 +599,36 @@ fn loopback_address(resolved: impl IntoIterator<Item = SocketAddr>) -> Option<So
         .find(|addr| addr.ip().to_canonical().is_loopback())
 }
 
+/// Ctrl-C, or the shutdown file the dedicated server already watches.
+///
+/// A console-handler error does not count as a stop request. Windows Hub
+/// children often have no console, and treating that error as Ctrl-C would
+/// shut the process down as soon as it started.
+pub async fn ctrl_c_or_shutdown_file() {
+    let path = std::env::var_os("PURGATORY_SHUTDOWN_FILE").map(std::path::PathBuf::from);
+    tokio::select! {
+        _ = async {
+            if tokio::signal::ctrl_c().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        } => {}
+        _ = shutdown_file_appears(path) => {}
+    }
+}
+
+async fn shutdown_file_appears(path: Option<std::path::PathBuf>) {
+    let Some(path) = path else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    loop {
+        if path.is_file() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -467,6 +685,7 @@ mod tests {
             generation: 3,
             players: 4,
             capacity: 200,
+            reserved: 0,
         };
         let json = serde_json::to_string(&heartbeat).unwrap();
         assert_eq!(
@@ -479,6 +698,35 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&ChannelState::Full).unwrap(),
             "\"full\""
+        );
+        let event = MembershipEvent {
+            channel_id: 1,
+            channel_generation: 3,
+            membership_generation: 8,
+            epoch: 2,
+            login: "alice".into(),
+            character_id: 7,
+            state: MembershipState::Transferring,
+        };
+        let json = serde_json::to_string(&event).unwrap();
+        assert_eq!(
+            serde_json::from_str::<MembershipEvent>(&json).unwrap(),
+            event
+        );
+        assert!(
+            serde_json::from_str::<MembershipEvent>(&json.replace(",\"epoch\":2", "")).is_err()
+        );
+        let ack = HeartbeatAck { reconcile: false };
+        assert_eq!(
+            serde_json::from_str::<HeartbeatAck>("{\"reconcile\":false}").unwrap(),
+            ack
+        );
+        assert!(
+            serde_json::from_str::<MembershipEvent>(&json.replace('}', ",\"extra\":1}")).is_err()
+        );
+        assert_eq!(
+            serde_json::to_string(&MembershipState::Online).unwrap(),
+            "\"online\""
         );
     }
 

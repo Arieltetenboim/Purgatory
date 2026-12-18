@@ -1,0 +1,185 @@
+{
+  "schema_version": 1,
+  "map_authored": "map.map7",
+  "name": "Terrace Valley",
+  "foothold_paths": [
+    {
+      "id": "foothold.001",
+      "kind": "solid",
+      "drop_through": false,
+      "points": [
+        [
+          0.0,
+          4.08
+        ],
+        [
+          6.8,
+          4.08
+        ]
+      ]
+    },
+    {
+      "id": "foothold.002",
+      "kind": "solid",
+      "drop_through": false,
+      "points": [
+        [
+          29.2,
+          4.08
+        ],
+        [
+          36.0,
+          4.08
+        ]
+      ]
+    },
+    {
+      "id": "foothold.003",
+      "kind": "solid",
+      "drop_through": false,
+      "points": [
+        [
+          6.8,
+          2.88
+        ],
+        [
+          10.4,
+          2.88
+        ]
+      ]
+    },
+    {
+      "id": "foothold.004",
+      "kind": "solid",
+      "drop_through": false,
+      "points": [
+        [
+          25.6,
+          2.88
+        ],
+        [
+          29.2,
+          2.88
+        ]
+      ]
+    },
+    {
+      "id": "foothold.005",
+      "kind": "solid",
+      "drop_through": false,
+      "points": [
+        [
+          10.4,
+          1.68
+        ],
+        [
+          25.6,
+          1.68
+        ]
+      ]
+    },
+    {
+      "id": "foothold.006",
+      "kind": "one_way",
+      "drop_through": true,
+      "points": [
+        [
+          18.4,
+          8.88
+        ],
+        [
+          28.4,
+          8.88
+        ]
+      ]
+    },
+    {
+      "id": "foothold.007",
+      "kind": "one_way",
+      "drop_through": true,
+      "points": [
+        [
+          15.0,
+          7.68
+        ],
+        [
+          28.4,
+          7.68
+        ]
+      ]
+    },
+    {
+      "id": "foothold.008",
+      "kind": "one_way",
+      "drop_through": true,
+      "points": [
+        [
+          11.2,
+          6.48
+        ],
+        [
+          28.4,
+          6.48
+        ]
+      ]
+    },
+    {
+      "id": "foothold.009",
+      "kind": "one_way",
+      "drop_through": true,
+      "points": [
+        [
+          7.4,
+          5.28
+        ],
+        [
+          28.4,
+          5.28
+        ]
+      ]
+    },
+    {
+      "id": "foothold.010",
+      "kind": "one_way",
+      "drop_through": true,
+      "points": [
+        [
+          7.4,
+          4.08
+        ],
+        [
+          28.4,
+          4.08
+        ]
+      ]
+    },
+    {
+      "id": "foothold.011",
+      "kind": "one_way",
+      "drop_through": true,
+      "points": [
+        [
+          10.5,
+          2.88
+        ],
+        [
+          25.5,
+          2.88
+        ]
+      ]
+    }
+  ],
+  "spawn_points": [
+    {
+      "id": "default",
+      "position": [
+        18.0,
+        2.28
+      ]
+    }
+  ],
+  "restore": {
+    "policy": "safe_point",
+    "point": "default"
+  }
+}

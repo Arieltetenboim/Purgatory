@@ -178,6 +178,8 @@ fn run() -> Result<(), String> {
         .build()
         .map_err(|err| err.to_string())?;
     let result = runtime.block_on(async move {
+        println!("PURGATORY auth pid={}", std::process::id());
+        let _ = std::io::Write::flush(&mut std::io::stdout());
         let listener = tokio::net::TcpListener::bind(config.bind)
             .await
             .map_err(|err| format!("bind {}: {err}", config.bind))?;
@@ -195,9 +197,12 @@ fn run() -> Result<(), String> {
         if config.tls.is_none() {
             tracing::warn!(target: "purgatory_auth", "plain HTTP on loopback; use TLS for any other address");
         }
-        serve::serve(listener, api::router(state), tls, async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
+        serve::serve(
+            listener,
+            api::router(state),
+            tls,
+            purgatory_world_link::ctrl_c_or_shutdown_file(),
+        )
         .await;
         sweeper.abort();
         tracing::info!(target: "purgatory_auth", "account service stopped");

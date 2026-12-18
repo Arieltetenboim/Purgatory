@@ -24,6 +24,14 @@ pub struct SpawnSpec {
     pub lifetime: ProcessLifetime,
 }
 
+/// Stable enough to reject PID reuse across Hub restarts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcessIdentity {
+    pub exe_path: PathBuf,
+    /// Seconds since UNIX epoch from the OS process table.
+    pub start_time_secs: u64,
+}
+
 pub trait ProcessBackend {
     fn spawn(
         &mut self,
@@ -33,6 +41,8 @@ pub trait ProcessBackend {
     ) -> Result<u32, String>;
     fn try_wait(&mut self, pid: u32) -> Option<i32>;
     fn is_alive(&mut self, pid: u32) -> bool;
+    /// Live process identity, or `None` when the PID is gone or unreadable.
+    fn process_identity(&mut self, pid: u32) -> Option<ProcessIdentity>;
     fn kill_tree(&mut self, pid: u32);
     fn discover_workspace(&mut self, stem: &str, target_prefix: &Path) -> Vec<DiscoveredProcess>;
     /// Drop the wait-handle without killing. Used so Hub exit does not reap a detached server.
@@ -196,6 +206,13 @@ impl ProcessBackend for StdProcessBackend {
             return true;
         }
         pid_alive_external(pid)
+    }
+
+    fn process_identity(&mut self, pid: u32) -> Option<ProcessIdentity> {
+        if !self.is_alive(pid) {
+            return None;
+        }
+        read_process_identity(pid)
     }
 
     fn kill_tree(&mut self, pid: u32) {
@@ -511,6 +528,18 @@ fn discover_pid_exists(pid: u32) -> bool {
     sys.process(Pid::from_u32(pid)).is_some()
 }
 
+fn read_process_identity(pid: u32) -> Option<ProcessIdentity> {
+    use sysinfo::{Pid, ProcessesToUpdate, System};
+    let mut sys = System::new();
+    sys.refresh_processes(ProcessesToUpdate::Some(&[Pid::from_u32(pid)]), true);
+    let proc = sys.process(Pid::from_u32(pid))?;
+    let exe = proc.exe()?.to_path_buf();
+    Some(ProcessIdentity {
+        exe_path: exe,
+        start_time_secs: proc.start_time(),
+    })
+}
+
 fn discover_workspace_cargo(root: &Path) -> Vec<u32> {
     use sysinfo::{ProcessesToUpdate, System};
     let root_needle = root.to_string_lossy().to_lowercase();
@@ -599,6 +628,7 @@ pub type CapturedProcessEnv = (String, Vec<(String, String)>, Vec<String>);
 pub struct FakeProc {
     pub kind: FakeKind,
     pub pending_exit: Option<i32>,
+    pub identity: Option<ProcessIdentity>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -674,7 +704,18 @@ impl ProcessBackend for FakeProcessBackend {
         } else {
             (FakeKind::Other, None)
         };
-        self.alive.insert(pid, FakeProc { kind, pending_exit });
+        let identity = ProcessIdentity {
+            exe_path: spec.program.clone(),
+            start_time_secs: u64::from(pid),
+        };
+        self.alive.insert(
+            pid,
+            FakeProc {
+                kind,
+                pending_exit,
+                identity: Some(identity),
+            },
+        );
         Ok(pid)
     }
 
@@ -689,6 +730,10 @@ impl ProcessBackend for FakeProcessBackend {
 
     fn is_alive(&mut self, pid: u32) -> bool {
         self.alive.contains_key(&pid)
+    }
+
+    fn process_identity(&mut self, pid: u32) -> Option<ProcessIdentity> {
+        self.alive.get(&pid)?.identity.clone()
     }
 
     fn kill_tree(&mut self, pid: u32) {
@@ -739,6 +784,7 @@ impl ProcessBackend for FakeProcessBackend {
             FakeProc {
                 kind: FakeKind::Other,
                 pending_exit: None,
+                identity: None,
             },
         );
         Ok(pid)

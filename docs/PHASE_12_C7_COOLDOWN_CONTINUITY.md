@@ -8,7 +8,7 @@ Branch: `phase12/c7-cooldown-continuity` (policy). Implementation: [`PHASE_12_C7
 ## Accepted policy
 
 1. **Logout / reconnect must not grant an unintended gameplay advantage by resetting a cooldown.**
-2. **Ordinary respawn and ordinary map / channel transitions preserve ability cooldowns** for the live actor.
+2. **Ordinary map / channel transitions preserve ability cooldowns** for the live actor. **Authoritative death resets all player ability cooldowns** (ADR-0088, owner supersession 2026-12-14); ordinary respawn does not restore pre-death cooldowns. RespawnRecovery remains a separate gate.
 3. **Cooldowns that must survive a server process restart** use authoritative **durable wall-clock expiry**. Simulation-tick ready-at tables alone are not restart-safe.
 4. C7R extends the product rule: **all player ability cooldowns** use that durable wall-clock path across logout, disconnect, character switch, and clean restart, and continue expiring offline. Abrupt process-crash durability remains out of scope.
 
@@ -27,9 +27,9 @@ Branch: `phase12/c7-cooldown-continuity` (policy). Implementation: [`PHASE_12_C7
 
 Leased logout and reconnect handoff capture remaining live cooldowns into absolute deadlines, save on the existing persistence worker, and release the lease only after that save succeeds. Re-entry restores only unexpired rows onto the new runtime `EntityId`.
 
-### Ordinary respawn
+### Ordinary respawn / death
 
-`handle_respawn` keeps the same `EntityId` and does not drop ability cooldowns (`respawn_preserves_ability_cooldowns`).
+Authoritative lethal damage clears the player's live `CooldownTable` entries (ADR-0088). `handle_respawn` keeps the same `EntityId` and does not reintroduce pre-death cooldowns (`death_resets_ability_cooldowns_and_respawn_keeps_them_clear`).
 
 ### Ordinary map / channel transition
 
@@ -43,8 +43,8 @@ Unchanged. Binding-scoped anti-spam only.
 
 | Ability id | `cooldown_ticks` | Wall time at 30 Hz |
 |---|---:|---:|
-| `skill.basic.strike` | 12 | 0.40 s |
-| `skill.debug.practice_sword_strike` | 12 | 0.40 s |
+| `skill.basic.strike` | 15 | 0.50 s |
+| `skill.debug.practice_sword_strike` | 15 | 0.50 s |
 | `skill.movement.dash` | 60 | 2.00 s |
 
 All of the above now use the C7R durable path.

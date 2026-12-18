@@ -15,7 +15,9 @@ use crate::skeleton_debug::{character_placeholder_quad, scale_about_root};
 use super::bone_map::BoneTargetMap;
 use super::collection::CharacterPresentationEntry;
 use super::compose::compose_attachment;
-use super::draw_order::{BasePiece, PlannedKind, plan_character_draw};
+use super::draw_order::{
+    BasePiece, PlannedKind, PresentationLayer, layer_for_attachment, plan_character_draw,
+};
 use super::resolve::BoundAttachment;
 use super::smooth_arm::{self, SmoothSurface};
 use super::state::Facing;
@@ -133,7 +135,7 @@ pub fn presentation_debug_quads_with_headwear(
     )
 }
 
-fn load_presentation_assets() -> Option<(AssetRuntime, CharacterVisualPack)> {
+pub(crate) fn load_presentation_assets() -> Option<(AssetRuntime, CharacterVisualPack)> {
     let mut assets = AssetRuntime::new();
     if crate::headwear_proof::register_assets(&mut assets).is_err() {
         return None;
@@ -173,6 +175,30 @@ pub(crate) struct CharacterDraw {
     pub metrics: ArmSkinMetrics,
 }
 
+/// Append one character as its own mesh group. An empty mesh does not consume a group.
+pub(crate) fn submit_character_draw(
+    quads: &mut Vec<DrawQuad>,
+    groups: &mut Vec<Vec<MeshSplice>>,
+    draw: CharacterDraw,
+) -> bool {
+    let quad_base = quads.len();
+    let mut group = Vec::new();
+    if let Some(mut mesh) = draw.mesh {
+        mesh.before_quad = mesh.before_quad.saturating_add(quad_base);
+        group.push(mesh);
+    }
+    for mut mesh in draw.extra_meshes {
+        mesh.before_quad = mesh.before_quad.saturating_add(quad_base);
+        group.push(mesh);
+    }
+    let submitted = !group.is_empty();
+    if submitted {
+        groups.push(group);
+    }
+    quads.extend(draw.quads);
+    submitted
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn presentation_debug_quads_with_assets(
     bone_map: BoneTargetMap,
@@ -200,6 +226,36 @@ pub fn presentation_debug_quads_with_assets(
         },
     )
     .quads
+}
+
+/// Official body for every gameplay character, humanoid NPC, and frontend preview.
+///
+/// Development Master V1 paints this entry's own resolved equipment. Rigid
+/// attachments with a registered visual follow their authored bone anchor.
+/// A visual key with no registered artwork is omitted and reported once.
+/// This draw does not copy another character's equipment.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn presentation_production_draw(
+    bone_map: BoneTargetMap,
+    entry: &CharacterPresentationEntry,
+    assets: &AssetRuntime,
+    visual_pack: &CharacterVisualPack,
+    preview_scale: f32,
+    draw_body: bool,
+    view: PresentationView,
+    headwear_cell: u8,
+) -> CharacterDraw {
+    presentation_draw_with_assets(
+        bone_map,
+        entry,
+        assets,
+        visual_pack,
+        preview_scale,
+        draw_body,
+        view,
+        headwear_cell,
+        ArmPrototypeParams::default(),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -292,6 +348,19 @@ pub(crate) fn presentation_draw_with_assets_calib(
             wireframe_sampled = sampled;
             wireframe_skipped = wire_quads.is_empty();
             full.quads.extend(wire_quads);
+        }
+        if params.full_body == super::full_body::FullBodyAppearance::MasterV1
+            && !params.isolate_limb
+        {
+            append_master_v1_equipment(
+                &mut full,
+                entry,
+                assets,
+                world,
+                preview_scale,
+                view,
+                headwear_cell,
+            );
         }
         let mut meshes = full.meshes.into_iter();
         let mesh = meshes.next();
@@ -1224,6 +1293,175 @@ fn attachment_debug_quad(
         xf.rotation,
         color,
     ))
+}
+
+/// Paint layer of each Master V1 body mesh, matching shared `DRAW_ORDER`:
+/// hand_far, arm_far, foot_far, leg_far, foot_near, leg_near, pelvis, torso,
+/// head, hand_near, arm_near.
+const MASTER_V1_PAINT_LAYER: [PresentationLayer; 11] = [
+    PresentationLayer::ArmBack,
+    PresentationLayer::ArmBack,
+    PresentationLayer::LegBack,
+    PresentationLayer::LegBack,
+    PresentationLayer::LegFront,
+    PresentationLayer::LegFront,
+    PresentationLayer::Core,
+    PresentationLayer::Core,
+    PresentationLayer::Head,
+    PresentationLayer::ArmFront,
+    PresentationLayer::ArmFront,
+];
+
+/// Insert this character's rigid equipment into the Master V1 mesh list.
+///
+/// Clothing in the current content pack is authored as per-bone overlays, not
+/// as a skinned garment. Each piece follows its attachment anchor. Pieces
+/// whose visual is not registered are omitted; the official body stays.
+fn append_master_v1_equipment(
+    full: &mut super::full_body::FullBodyDraw,
+    entry: &CharacterPresentationEntry,
+    assets: &AssetRuntime,
+    world: &purgatory_skeleton::WorldPose,
+    preview_scale: f32,
+    view: PresentationView,
+    headwear_cell: u8,
+) {
+    if entry.bound().is_empty() {
+        return;
+    }
+    let plan = plan_character_draw(entry.hidden_base(), entry.bound(), view);
+    let mut pieces: Vec<(PresentationLayer, MeshSplice)> = Vec::new();
+    for kind in plan {
+        let PlannedKind::Attachment(index) = kind else {
+            continue;
+        };
+        let Some(bound) = entry.bound().get(index) else {
+            continue;
+        };
+        let Some(quad) =
+            registered_attachment_quad(assets, bound, world, preview_scale, view, headwear_cell)
+        else {
+            continue;
+        };
+        let quad = if entry.state().facing == Facing::Left {
+            let root = world.get(ROOT).map(|t| t.translation).unwrap_or([0.0, 0.0]);
+            quad.mirror_x_about(root)
+        } else {
+            quad
+        };
+        let Some(mesh) = textured_quad_mesh(quad) else {
+            continue;
+        };
+        let layer = layer_for_attachment(bound).paint_layer(view);
+        pieces.push((layer, mesh));
+    }
+    if pieces.is_empty() {
+        return;
+    }
+    let added_vertices: u32 = pieces
+        .iter()
+        .map(|(_, mesh)| mesh.vertices.len() as u32)
+        .sum();
+    let added_indices: u32 = pieces
+        .iter()
+        .map(|(_, mesh)| mesh.indices.len() as u32)
+        .sum();
+    let added_runs = pieces.len() as u32;
+    if full.meshes.len() == MASTER_V1_PAINT_LAYER.len() {
+        let mut body = std::mem::take(&mut full.meshes);
+        let mut out = Vec::with_capacity(body.len() + pieces.len());
+        for (index, mesh) in body.drain(..).enumerate() {
+            let layer = MASTER_V1_PAINT_LAYER[index];
+            out.push(mesh);
+            let boundary = MASTER_V1_PAINT_LAYER
+                .get(index + 1)
+                .is_none_or(|next| *next != layer);
+            if boundary {
+                let mut cursor = 0;
+                while cursor < pieces.len() {
+                    if pieces[cursor].0 == layer {
+                        out.push(pieces.remove(cursor).1);
+                    } else {
+                        cursor += 1;
+                    }
+                }
+            }
+        }
+        out.extend(pieces.into_iter().map(|(_, mesh)| mesh));
+        full.meshes = out;
+    } else {
+        full.meshes.extend(pieces.into_iter().map(|(_, mesh)| mesh));
+    }
+    full.vertices = full.vertices.saturating_add(added_vertices);
+    full.indices = full.indices.saturating_add(added_indices);
+    full.draw_runs_upper_bound = full.draw_runs_upper_bound.saturating_add(added_runs);
+}
+
+fn registered_attachment_quad(
+    assets: &AssetRuntime,
+    bound: &BoundAttachment,
+    world: &purgatory_skeleton::WorldPose,
+    preview_scale: f32,
+    view: PresentationView,
+    headwear_cell: u8,
+) -> Option<DrawQuad> {
+    let key = if headwear_cell != 0 && bound.slot == EquipmentSlot::Headwear {
+        crate::headwear_proof::VISUAL_KEYS
+            .get(usize::from(headwear_cell))
+            .copied()
+    } else {
+        bound.visual_key_for_view(view)
+    }?;
+    let Some(visual) = assets.visual(key).copied() else {
+        note_missing_equipment_visual(bound.content_id, key);
+        return None;
+    };
+    let xf = compose_attachment(bound, world)?;
+    let scale = crate::skeleton_debug::sanitize_preview_scale(preview_scale);
+    let root = world.get(ROOT).map(|t| t.translation).unwrap_or([0.0, 0.0]);
+    let pivot = scale_about_root(xf.translation, root, scale);
+    Some(DrawQuad::textured_sprite(
+        visual.texture,
+        pivot,
+        sprite_local_corners(visual, scale),
+        visual.uv,
+        xf.rotation,
+    ))
+}
+
+fn textured_quad_mesh(quad: DrawQuad) -> Option<MeshSplice> {
+    let texture = quad.sprite_texture_id()?;
+    let corners = quad.world_corners();
+    let uvs = quad.uvs();
+    Some(MeshSplice {
+        before_quad: 0,
+        texture,
+        vertices: (0..4)
+            .map(|index| MeshVertex {
+                position: corners[index],
+                color: quad.color,
+                uv: uvs[index],
+            })
+            .collect(),
+        indices: vec![0, 1, 2, 0, 2, 3],
+    })
+}
+
+fn note_missing_equipment_visual(content_id: ContentId, visual_key: &str) {
+    use std::sync::Mutex;
+    static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let id = content_id.raw().unwrap_or(0);
+    let token = format!("{id}:{visual_key}");
+    let mut logged = LOGGED.lock().unwrap_or_else(|poison| poison.into_inner());
+    if logged.iter().any(|seen| seen == &token) || logged.len() >= 64 {
+        return;
+    }
+    logged.push(token);
+    tracing::warn!(
+        content_id = id,
+        visual_key,
+        "equipped visual has no registered artwork"
+    );
 }
 
 fn prototype_attachments(bone_map: BoneTargetMap, equipment: ArmEquipment) -> Vec<BoundAttachment> {

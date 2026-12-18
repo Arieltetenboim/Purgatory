@@ -3,9 +3,10 @@ use std::time::Instant;
 
 use crate::backend::{ProcessBackend, SpawnSpec, StdProcessBackend};
 use crate::config::{
-    ANIMATION_LAB_PACKAGE, ANIMATION_LAB_STEM, CLIENT_PACKAGE, CLIENT_STAGGER, CLIENT_STEM,
-    LIFECYCLE_FAST, LIFECYCLE_IDLE, LISTEN_HOST, LISTEN_PORT, LOAD_BIN, LOAD_PACKAGE, LOAD_STEM,
-    PROBE_RETRY, READY_TIMEOUT, RECOVERY_INTERVAL, SERVER_PACKAGE, SERVER_STEM, UI_LOG_DRAIN,
+    ANIMATION_LAB_PACKAGE, ANIMATION_LAB_STEM, AUTH_STEM, CLIENT_PACKAGE, CLIENT_STAGGER,
+    CLIENT_STEM, DIRECTOR_STEM, LIFECYCLE_FAST, LIFECYCLE_IDLE, LISTEN_HOST, LISTEN_PORT, LOAD_BIN,
+    LOAD_PACKAGE, LOAD_STEM, PROBE_RETRY, READY_TIMEOUT, RECOVERY_INTERVAL, SERVER_PACKAGE,
+    SERVER_STEM, UI_LOG_DRAIN,
 };
 use crate::health::{HealthSource, StdHealthSource};
 use crate::identity::CodeIdentity;
@@ -23,12 +24,17 @@ use crate::process::{
     BuildReason, CheckStatus, ListenerDiag, ProcessLifetime, ProcessOrigin, ServerLaunchOptions,
     ServerState, TrackedProcess,
 };
+use crate::server_log::{ServerLogConsole, ServerLogSource};
 use crate::settings::{BuildProfile, LogLevel};
 use crate::validation::{
     ValidationJob, ValidationLastResult, ValidationLiveStatus, ValidationPaths, ValidationSpec,
     ValidationState, allocate_persist, classify_harness_exit, is_stale_binary_stderr,
     load_logs_root, merge_server_env, parse_print_server_env, read_capacity_live, read_live_status,
     read_pointer_dir, read_run_summary, rv_stamp, validation_argv,
+};
+use crate::world::{
+    DIRECTOR_PORT, LOBBY_PORT, WorldLaunchContext, WorldRuntime, WorldServiceKey, WorldServiceView,
+    WorldTopology,
 };
 
 pub type LiveHubSession = HubSession<StdProcessBackend, StdHealthSource>;
@@ -72,11 +78,15 @@ pub struct HubSession<B: ProcessBackend, H: HealthSource> {
     server_launch: ServerLaunchOptions,
     validation_restart_after_stop: bool,
     load_restart_after_stop: bool,
-    server_log: FileTail,
+    server_log: ServerLogConsole,
     client_log: FileTail,
     load_log: FileTail,
     clients: Vec<TrackedProcess>,
     pending_clients: u32,
+    multiplayer_test: bool,
+    multiplayer_grant: Option<String>,
+    pending_lobby_client: bool,
+    lobby_client_launch: bool,
     pending_animation_lab: bool,
     client_serial: u32,
     client_stagger_until: Instant,
@@ -102,15 +112,38 @@ pub struct HubSession<B: ProcessBackend, H: HealthSource> {
     /// Per-launch DEV_ADMIN secret for the server this Hub started (ADR-0085).
     /// Regenerated on every server start; `None` until the first start.
     dev_admin_token: Option<purgatory_common::DevAdminToken>,
+    world: WorldRuntime,
+    /// Last StartServer/StartWorld cargo included the load package; skip mtime-only probe rebuild.
+    probe_co_built_with_server: bool,
+    /// Intentional Stop/Kill All identities ignored by recovery until they disappear.
+    suppressed_recovery: Vec<SuppressedRecovery>,
 }
 
 pub(crate) struct BuildSlot {
     pub pid: u32,
     pub job_id: JobId,
     pub reason: BuildReason,
+    /// Packages requested for this cargo invocation (for joint-build freshness).
+    pub packages: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
+struct SuppressedRecovery {
+    pid: u32,
+    start_time_secs: u64,
+}
+
+/// One Hub-tracked local game client process.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HubClientView {
+    pub index: u32,
+    pub pid: u32,
+    pub origin: ProcessOrigin,
+    pub exe_path: String,
+    /// `Running`, `Stopped`, or `Failed`. Starting clients are the queue, not a row.
+    pub state: String,
+}
+
 pub struct HubSnapshot {
     pub identity: String,
     pub server_state: ServerState,
@@ -145,6 +178,9 @@ pub struct HubSnapshot {
     pub validation_metrics: MetricsSeries,
     pub validation_capacity: purgatory_common::CapacityLiveSnapshot,
     pub server_log_lines: Vec<String>,
+    /// Server Log source selector labels (Single = Server; Multi = All + services).
+    pub server_log_sources: Vec<(ServerLogSource, String)>,
+    pub server_log_selected: ServerLogSource,
     pub load: LoadState,
     pub load_reason: Option<String>,
     pub can_start_load: bool,
@@ -159,6 +195,8 @@ pub struct HubSnapshot {
     pub pending_clients: u32,
     pub can_request_clients: bool,
     pub can_stop_clients: bool,
+    /// Independently tracked local client processes (not gameplay sessions).
+    pub clients: Vec<HubClientView>,
     pub client_log_lines: Vec<String>,
     pub log_level: LogLevel,
     /// True while a Hub-launched Phase 7.8 gate process is still alive.
@@ -174,6 +212,13 @@ pub struct HubSnapshot {
     /// Token for the DEV_ADMIN plane of the server this Hub launched. `None`
     /// for an adopted server, whose token the Hub never saw. `Debug` redacts it.
     pub dev_admin_token: Option<purgatory_common::DevAdminToken>,
+    pub world_topology: WorldTopology,
+    pub world_channels: u32,
+    pub world_capacity: u32,
+    pub world_config_locked: bool,
+    pub world_services: Vec<WorldServiceView>,
+    /// Developer Hub exception. Ordinary launches stay single-instance.
+    pub multiplayer_test_mode: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -249,6 +294,34 @@ impl LiveHubSession {
     }
 }
 
+/// How many clients this request may queue.
+/// Ordinary mode is one machine-wide client. Test mode is four slots.
+pub(crate) fn accepted_client_launches(test_mode: bool, occupied: u32, requested: u32) -> u32 {
+    let requested = requested.clamp(1, 4);
+    if !test_mode {
+        if occupied > 0 { 0 } else { 1 }
+    } else {
+        let room = 4u32.saturating_sub(occupied.min(4));
+        requested.min(room)
+    }
+}
+
+fn new_multiplayer_grant() -> String {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let mut hasher = DefaultHasher::new();
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0)
+        .hash(&mut hasher);
+    std::process::id().hash(&mut hasher);
+    let first = hasher.finish();
+    first.wrapping_mul(0x9E37_79B9_7F4A_7C15).hash(&mut hasher);
+    format!("{first:016x}{:016x}", hasher.finish())
+}
+
 impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
     pub fn new(
         paths: WorkspacePaths,
@@ -261,9 +334,10 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
         let (local_database, database_config_error) = load_local_database(&paths.root);
         let lock = Some(WorkspaceLock::acquire(&paths)?);
         let identity = CodeIdentity::load(&paths);
-        let server_log = FileTail::new(paths.dev_log_dir().join("server.log"), "server");
+        let server_log = ServerLogConsole::new(paths.dev_log_dir());
         let client_log = FileTail::new(paths.dev_log_dir().join("client.log"), "client");
         let load_log = FileTail::new(paths.dev_log_dir().join("load.log"), "load");
+        let world = WorldRuntime::load(&paths.dev_log_dir());
         let mut session = Self {
             paths,
             backend,
@@ -306,6 +380,10 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             load_log,
             clients: Vec::new(),
             pending_clients: 0,
+            multiplayer_test: false,
+            multiplayer_grant: None,
+            pending_lobby_client: false,
+            lobby_client_launch: false,
             pending_animation_lab: false,
             client_serial: 0,
             client_stagger_until: now,
@@ -324,6 +402,9 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             database_config_error,
             database_reset_admin_password: None,
             database_admin_secret: None,
+            world,
+            probe_co_built_with_server: false,
+            suppressed_recovery: Vec::new(),
         };
         if let Some(err) = session.database_config_error.clone() {
             session.log_hub(&err);
@@ -331,7 +412,22 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             session.log_hub("Loaded local database configuration from config/local/database.env");
         }
         session.log_hub(&format!("---- {} ----", session.identity.display()));
-        session.startup_recovery(now);
+        if let Some(warning) = session.world.take_config_warning() {
+            session.log_hub(&warning);
+        }
+        if session.world.prefers_multi() {
+            let ctx = session.world_context();
+            session.world.reattach(&mut session.backend, &ctx);
+            if session.world.drives() {
+                let state = session.world.aggregate_state();
+                session.set_state(state, None);
+            }
+            for line in session.world.take_logs() {
+                session.log_hub(&line);
+            }
+        } else {
+            session.startup_recovery(now);
+        }
         session.adopt_clients_on_startup();
         Ok(session)
     }
@@ -348,12 +444,26 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
         match cmd {
             HubCommand::Start => {
                 self.probe_prep_attempted = false;
-                self.request_start(now)
+                if self.world.prefers_multi() {
+                    self.request_start_world(now)
+                } else {
+                    self.request_start(now)
+                }
             }
-            HubCommand::Stop => self.request_stop(now, true),
+            HubCommand::Stop => {
+                if self.world.prefers_multi() {
+                    self.request_stop_world(now)
+                } else {
+                    self.request_stop(now, true)
+                }
+            }
             HubCommand::Restart => {
                 self.probe_prep_attempted = false;
-                self.request_restart(now)
+                if self.world.prefers_multi() {
+                    self.request_restart_world(now)
+                } else {
+                    self.request_restart(now)
+                }
             }
             HubCommand::StartValidation { spec } => self.request_start_validation(spec, now),
             HubCommand::StopValidation => self.request_stop_validation(now),
@@ -363,6 +473,9 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             HubCommand::OpenLoadLogs => self.request_open_load_logs(),
             HubCommand::OpenLastReport => self.request_open_last_report(),
             HubCommand::RequestClients { count } => self.request_clients(count, now),
+            HubCommand::SetMultiplayerTest { enabled } => self.set_multiplayer_test(enabled),
+            HubCommand::RequestLobbyFrontend => self.request_lobby_frontend(now),
+            HubCommand::StopClient { pid } => self.request_stop_client(pid),
             HubCommand::StopClients => self.request_stop_clients(),
             HubCommand::QualityGate => self.request_quality_gate(),
             HubCommand::LaunchAnimationLab => self.request_launch_animation_lab(now),
@@ -379,6 +492,14 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
                 self.server_log.clear_view();
                 CommandOutcome::Accepted
             }
+            HubCommand::SetServerLogSource { source } => {
+                self.server_log.set_selected(source);
+                CommandOutcome::Accepted
+            }
+            HubCommand::OpenServerLog => {
+                open_explorer(&self.server_log.open_path(self.world.config().topology));
+                CommandOutcome::Accepted
+            }
             HubCommand::ClearClientLog => {
                 self.client_log.clear_view();
                 CommandOutcome::Accepted
@@ -393,6 +514,20 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
                 admin_password,
             } => self.request_database_reset(confirm, admin_password, now),
             HubCommand::DatabaseAddUser { user } => self.request_database_add_user(user),
+            HubCommand::SetWorldLaunch {
+                topology,
+                channels,
+                capacity,
+            } => self.set_world_launch(topology, channels, capacity),
+            HubCommand::RestartWorldService { key } => self.restart_world_service(key),
+            HubCommand::StopWorldService { key } => self.stop_world_service(key),
+            HubCommand::ClearWorldServiceDiagnostic { key } => {
+                self.world.clear_detail(key);
+                for line in self.world.take_logs() {
+                    self.log_hub(&line);
+                }
+                CommandOutcome::Accepted
+            }
             HubCommand::ClearLoadLog => {
                 self.load_log.clear_view();
                 CommandOutcome::Accepted
@@ -410,6 +545,9 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             let line = self.redact_secrets(&line);
             self.activity.push(stamp_line(&format!("{name} | {line}")));
         }
+        let topology = self.world.config().topology;
+        let service_keys: Vec<_> = self.world.views().iter().map(|view| view.key).collect();
+        self.server_log.sync_topology(topology, &service_keys);
         self.server_log.poll();
         self.client_log.poll();
         self.load_log.poll();
@@ -430,12 +568,26 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
         } else {
             CheckStatus::Fail
         };
-        let mut build_line = format!("Build:  {}", self.paths.profile.as_str());
+        let freshness = if self.probe_co_built_with_server {
+            "probe freshness verified with last server build"
+        } else if self.build.is_some() {
+            "build in progress"
+        } else {
+            "probe freshness not jointly verified"
+        };
+        let mut build_line = format!(
+            "Build:  {} · project v{} · {}",
+            self.paths.profile.as_str(),
+            self.identity.version,
+            freshness
+        );
         if let Some(b) = &self.build {
             build_line = format!(
-                "Build:  {}  ({})",
+                "Build:  {}  ({}) · project v{} · {}",
                 self.paths.profile.as_str(),
-                b.reason.as_str()
+                b.reason.as_str(),
+                self.identity.version,
+                freshness
             );
         }
         self.prune_clients();
@@ -491,7 +643,17 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             )
         });
         let log_lines = self.redact_many(self.activity.view_lines());
-        let server_log_lines = self.redact_many(self.server_log.view_lines());
+        let topology = self.world.config().topology;
+        let service_keys: Vec<_> = self.world.views().iter().map(|view| view.key).collect();
+        self.server_log.sync_topology(topology, &service_keys);
+        let server_log_lines = self.redact_many(self.server_log.view_lines(topology));
+        let server_log_sources = self
+            .server_log
+            .source_choices(topology)
+            .into_iter()
+            .map(|source| (source, source.label()))
+            .collect();
+        let server_log_selected = self.server_log.selected();
         let load_log_lines = self.redact_many(self.load_log.view_lines());
         let client_log_lines = self.redact_many(self.client_log.view_lines());
         let last_failure = if matches!(self.state, ServerState::Failed | ServerState::Degraded) {
@@ -517,14 +679,27 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             listener: self.listener,
             job: self.job,
             last_failure,
-            endpoint: format!("{LISTEN_HOST}:{LISTEN_PORT}"),
+            endpoint: if self.world.prefers_multi() {
+                format!("{LISTEN_HOST}:{DIRECTOR_PORT}")
+            } else {
+                format!("{LISTEN_HOST}:{LISTEN_PORT}")
+            },
             build_line,
             can_start: self.cargo_path.is_some()
                 && self.database_admits_gameplay()
-                && (self.state == ServerState::Stopped
-                    || (self.state == ServerState::Failed && !alive)),
-            can_stop: self.state != ServerState::Stopped || alive,
-            can_restart: self.cargo_path.is_some(),
+                && if self.world.prefers_multi() {
+                    self.world.can_start()
+                } else {
+                    self.state == ServerState::Stopped
+                        || (self.state == ServerState::Failed && !alive)
+                },
+            can_stop: if self.world.prefers_multi() {
+                self.world.can_stop()
+            } else {
+                self.state != ServerState::Stopped || alive
+            },
+            can_restart: self.cargo_path.is_some()
+                && (!self.world.prefers_multi() || self.database_admits_gameplay()),
             log_lines,
             cargo_found: self.cargo_path.is_some(),
             phase: self.identity.phase.clone(),
@@ -541,6 +716,8 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             validation_metrics,
             validation_capacity,
             server_log_lines,
+            server_log_sources,
+            server_log_selected,
             load: self.load_phase(),
             load_reason: self.load.as_ref().and_then(|v| v.reason.clone()),
             can_start_load: self.can_start_load(),
@@ -560,6 +737,21 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
                     .backend
                     .discover_workspace(CLIENT_STEM, &self.paths.target_prefix())
                     .is_empty(),
+            clients: self
+                .clients
+                .iter()
+                .map(|tracked| HubClientView {
+                    index: tracked.slot,
+                    pid: tracked.pid,
+                    origin: tracked.origin,
+                    state: if tracked.stopped {
+                        "Stopped".to_string()
+                    } else {
+                        "Running".to_string()
+                    },
+                    exe_path: tracked.exe_path.display().to_string(),
+                })
+                .collect(),
             client_log_lines,
             log_level: self.log_level,
             phase78_gate_active: self.phase78_gate_pid.is_some(),
@@ -569,6 +761,12 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             database_detail: self.redact_secrets(&self.database_detail),
             database_busy: self.database_pid.is_some() || self.database_shutdown_deadline.is_some(),
             dev_admin_token: self.dev_admin_token.clone(),
+            world_topology: self.world.config().topology,
+            world_channels: self.world.config().channels,
+            world_capacity: self.world.config().capacity,
+            world_config_locked: self.world.config_locked(),
+            world_services: self.world.views(),
+            multiplayer_test_mode: self.multiplayer_test,
         }
     }
 
@@ -591,6 +789,7 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             || self.phase78_gate_pid.is_some()
             || self.database_pid.is_some()
             || self.database_shutdown_deadline.is_some()
+            || self.world.drives()
     }
 
     fn alloc_job(&mut self) -> JobId {
@@ -747,7 +946,9 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
                 {
                     self.set_state(ServerState::Stopping, None);
                     if let Some(t) = &self.tracked {
-                        self.backend.kill_tree(t.pid);
+                        let pid = t.pid;
+                        self.remember_intentional_stop(pid);
+                        self.backend.kill_tree(pid);
                     }
                     return CommandOutcome::Accepted;
                 }
@@ -765,13 +966,16 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
         if self.server_alive() {
             self.set_state(ServerState::Stopping, None);
             if let Some(t) = &self.tracked {
-                self.backend.kill_tree(t.pid);
+                let pid = t.pid;
+                self.remember_intentional_stop(pid);
+                self.backend.kill_tree(pid);
             }
             return CommandOutcome::Accepted;
         }
         let discovered = self.workspace_game_servers();
         let killed = discovered.len();
         for d in discovered {
+            self.remember_intentional_stop(d.pid);
             self.backend.kill_tree(d.pid);
         }
         if killed == 0 && !was_building {
@@ -928,6 +1132,10 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
     }
 
     fn request_start_validation(&mut self, spec: ValidationSpec, now: Instant) -> CommandOutcome {
+        if self.world.prefers_multi() {
+            self.log_hub("Runtime Validation uses the single-server launch");
+            return CommandOutcome::Ignored;
+        }
         if self.state != ServerState::Ready {
             self.log_hub("Runtime Validation requires Server Ready");
             return CommandOutcome::Ignored;
@@ -1083,6 +1291,10 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
     }
 
     fn request_start_load(&mut self, spec: LoadSpec, now: Instant) -> CommandOutcome {
+        if self.world.prefers_multi() {
+            self.log_hub("Load Test uses the single-server launch");
+            return CommandOutcome::Ignored;
+        }
         if self.load_is_active() {
             self.log_hub("Load Test already running");
             return CommandOutcome::Ignored;
@@ -1338,16 +1550,43 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
         CommandOutcome::Accepted
     }
 
+    fn client_still_alive(&mut self, client: &TrackedProcess) -> bool {
+        if client.stopped {
+            return false;
+        }
+        match client.origin {
+            ProcessOrigin::Spawned => self.backend.is_alive(client.pid),
+            ProcessOrigin::Adopted => {
+                let prefix = self.paths.target_prefix();
+                self.backend
+                    .discover_workspace(CLIENT_STEM, &prefix)
+                    .iter()
+                    .any(|found| {
+                        found.pid == client.pid
+                            && exe_paths_match(&found.exe_path, &client.exe_path)
+                    })
+            }
+        }
+    }
+
     fn prune_clients(&mut self) {
-        self.clients.retain(|c| match c.origin {
-            ProcessOrigin::Spawned => self.backend.is_alive(c.pid),
-            ProcessOrigin::Adopted => self
-                .backend
-                .discover_workspace(CLIENT_STEM, &self.paths.target_prefix())
-                .iter()
-                .any(|d| d.pid == c.pid && exe_paths_match(&d.exe_path, &c.exe_path)),
-        });
-        let live = self.clients.len();
+        let mut closed = 0usize;
+        let existing = std::mem::take(&mut self.clients);
+        let mut next = Vec::with_capacity(existing.len());
+        for mut client in existing {
+            if self.client_still_alive(&client) {
+                next.push(client);
+            } else if self.multiplayer_test {
+                client.stopped = true;
+                closed += 1;
+                next.push(client);
+            } else {
+                closed += 1;
+            }
+        }
+        self.clients = next;
+        let live = self.clients.iter().filter(|client| !client.stopped).count();
+        let _ = closed;
         if live < self.last_client_live {
             let dropped = self.last_client_live - live;
             if dropped == 1 {
@@ -1359,8 +1598,28 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
         self.last_client_live = live;
     }
 
+    fn take_test_slot(&mut self) -> Option<u32> {
+        for slot in 1..=4 {
+            let candidates: Vec<(u32, bool)> = self
+                .clients
+                .iter()
+                .filter(|client| client.slot == slot)
+                .map(|client| (client.pid, client.stopped))
+                .collect();
+            let busy = candidates
+                .iter()
+                .any(|(pid, stopped)| !stopped && self.backend.is_alive(*pid));
+            if !busy {
+                self.clients
+                    .retain(|client| !(client.slot == slot && client.stopped));
+                return Some(slot);
+            }
+        }
+        None
+    }
+
     fn client_exe_locked_or_running(&mut self) -> bool {
-        if !self.clients.is_empty() {
+        if self.clients.iter().any(|client| !client.stopped) {
             return true;
         }
         if !self
@@ -1384,12 +1643,62 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
         exe_appears_locked(&self.paths.animation_lab_exe())
     }
 
+    fn set_multiplayer_test(&mut self, enabled: bool) -> CommandOutcome {
+        self.multiplayer_test = enabled;
+        if enabled {
+            if self.multiplayer_grant.is_none() {
+                self.multiplayer_grant = Some(new_multiplayer_grant());
+            }
+            self.log_hub(
+                "Multiplayer Test Mode ON. Four local client slots. Each client still needs its own account. This is not a server-side bypass.",
+            );
+        } else {
+            self.multiplayer_grant = None;
+            self.log_hub(
+                "Multiplayer Test Mode OFF. The next launch uses the ordinary one-client machine lock.",
+            );
+        }
+        CommandOutcome::Accepted
+    }
+
+    fn occupied_client_slots(&mut self) -> u32 {
+        let rows: Vec<(u32, bool)> = self
+            .clients
+            .iter()
+            .map(|client| (client.pid, client.stopped))
+            .collect();
+        let live = rows
+            .iter()
+            .filter(|(pid, stopped)| !stopped && self.backend.is_alive(*pid))
+            .count() as u32;
+        live.saturating_add(self.pending_clients)
+    }
+
     fn request_clients(&mut self, count: u32, now: Instant) -> CommandOutcome {
         if self.cargo_path.is_none() {
             self.log_hub("cargo is not on PATH");
             return CommandOutcome::Ignored;
         }
-        let count = count.clamp(1, 3);
+        let accepted =
+            accepted_client_launches(self.multiplayer_test, self.occupied_client_slots(), count);
+        if accepted == 0 {
+            if self.multiplayer_test {
+                self.log_hub(
+                    "Multiplayer Test Mode refused the launch. Four client slots are already in use.",
+                );
+            } else {
+                self.log_hub(
+                    "Ordinary launch keeps one client on this machine. Turn on Multiplayer Test Mode for more.",
+                );
+            }
+            return CommandOutcome::Ignored;
+        }
+        if accepted < count {
+            self.log_hub(&format!(
+                "Multiplayer Test Mode queued {accepted} of {count}. The maximum is four slots."
+            ));
+        }
+        let count = accepted;
         self.pending_clients = self.pending_clients.saturating_add(count);
         self.log_hub(&format!(
             "Client request +{count} (queued={})",
@@ -1403,10 +1712,12 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             return CommandOutcome::Accepted;
         }
         if self.client_exe_locked_or_running() {
-            self.log_hub(
-                "WARNING: client already running; cannot rebuild (exe locked). Stop clients first to pick up a new build. Launching existing exe.",
-            );
-            self.drain_client_queue(now);
+            let exe = self.paths.client_exe();
+            self.log_hub(&format!(
+                "WARNING: client already running; cannot rebuild (exe locked at {}). Stop clients first to pick up a new build. Launching existing exe — not verified as the current workspace commit.",
+                exe.display()
+            ));
+            self.drain_client_queue_inner(now, true);
             return CommandOutcome::Accepted;
         }
         if let Some(cargo) = self.cargo_path.clone() {
@@ -1414,13 +1725,84 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             self.set_running(id, JobOp::Build);
             if !self.start_build(cargo, &[CLIENT_PACKAGE], BuildReason::OpenClient, id, now) {
                 self.clear_job();
-                self.drain_client_queue(now);
+                self.drain_client_queue_inner(now, true);
             }
         }
         CommandOutcome::Accepted
     }
 
+    fn request_lobby_frontend(&mut self, now: Instant) -> CommandOutcome {
+        if self.cargo_path.is_none() {
+            self.log_hub("cargo is not on PATH");
+            return CommandOutcome::Ignored;
+        }
+        self.pending_lobby_client = true;
+        self.log_hub(
+            "Lobby character select queued. This client talks to the Lobby and does not join a gameplay channel. Ordinary +1 remains the playable login.",
+        );
+        self.drain_lobby_client(now, false);
+        CommandOutcome::Accepted
+    }
+
+    /// Launch the Lobby inspection client without waiting for a gameplay server.
+    fn drain_lobby_client(&mut self, now: Instant, skip_rebuild: bool) {
+        if !self.pending_lobby_client {
+            return;
+        }
+        if self
+            .build
+            .as_ref()
+            .is_some_and(|build| build.reason == BuildReason::OpenClient)
+        {
+            return;
+        }
+        let locked = self.client_exe_locked_or_running();
+        if !skip_rebuild && !locked {
+            if self.build.is_some() {
+                return;
+            }
+            if let Some(cargo) = self.cargo_path.clone() {
+                let id = self.alloc_job();
+                self.set_running(id, JobOp::Build);
+                if self.start_build(cargo, &[CLIENT_PACKAGE], BuildReason::OpenClient, id, now) {
+                    self.log_hub("Lobby character select waits for a fresh client build");
+                    return;
+                }
+                self.clear_job();
+            }
+        }
+        if !self.paths.client_exe().is_file() {
+            self.pending_lobby_client = false;
+            self.log_hub("Lobby character select FAILED: client executable missing");
+            return;
+        }
+        if locked {
+            self.log_hub(
+                "WARNING: client already running; launching the existing exe for Lobby select. Stop clients first to pick up a new build.",
+            );
+        }
+        self.lobby_client_launch = true;
+        if self.start_one_client() {
+            self.pending_lobby_client = false;
+        } else {
+            self.lobby_client_launch = false;
+            self.pending_lobby_client = false;
+            self.log_hub("Lobby character select FAILED");
+        }
+    }
+
     fn drain_client_queue(&mut self, now: Instant) {
+        self.drain_client_queue_inner(now, false);
+    }
+
+    /// Launch queued clients.
+    ///
+    /// `skip_rebuild` is for a launch that already ran Open Client cargo, or
+    /// for the locked-exe fallback. A client requested while the server is
+    /// still building must not start whatever `purgatory-client.exe` is
+    /// already on disk: that binary can predate the workspace the Hub just
+    /// labeled (#145 channel picker and map fade).
+    fn drain_client_queue_inner(&mut self, now: Instant, skip_rebuild: bool) {
         if self.state != ServerState::Ready {
             return;
         }
@@ -1438,15 +1820,22 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
         {
             return;
         }
-        if !self.paths.client_exe().is_file() {
-            if self.build.is_none()
-                && let Some(cargo) = self.cargo_path.clone()
-            {
+        let locked = self.client_exe_locked_or_running();
+        if !skip_rebuild && !locked {
+            if self.build.is_some() {
+                return;
+            }
+            if let Some(cargo) = self.cargo_path.clone() {
                 let id = self.alloc_job();
                 self.set_running(id, JobOp::Build);
-                let _ =
-                    self.start_build(cargo, &[CLIENT_PACKAGE], BuildReason::OpenClient, id, now);
+                if self.start_build(cargo, &[CLIENT_PACKAGE], BuildReason::OpenClient, id, now) {
+                    self.log_hub("Queued client waits for a fresh client build");
+                    return;
+                }
+                self.clear_job();
             }
+        }
+        if !self.paths.client_exe().is_file() {
             return;
         }
         if self.start_one_client() {
@@ -1490,21 +1879,80 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             || detail.contains("protocol mismatch")
     }
 
+    fn client_log_name(slot: u32) -> &'static str {
+        match slot {
+            1 => "client-1",
+            2 => "client-2",
+            3 => "client-3",
+            4 => "client-4",
+            _ => "client",
+        }
+    }
+
+    fn client_launch_env(&self) -> Vec<(String, String)> {
+        let mut env = self.child_env();
+        // Public Director list only. The service token stays on channel processes.
+        env.push((
+            "PURGATORY_DIRECTOR_URL".to_string(),
+            format!("http://{LISTEN_HOST}:{DIRECTOR_PORT}"),
+        ));
+        env
+    }
+
     fn start_one_client(&mut self) -> bool {
         let exe = self.paths.client_exe();
         if !exe.is_file() {
             self.log_hub("Client executable missing");
             return false;
         }
-        self.client_serial = self.client_serial.saturating_add(1);
-        let n = self.client_serial;
+        let n = if self.multiplayer_test {
+            let Some(slot) = self.take_test_slot() else {
+                self.log_hub(
+                    "Multiplayer Test Mode refused the launch. Four client slots are already in use.",
+                );
+                return false;
+            };
+            slot
+        } else {
+            self.client_serial = self.client_serial.saturating_add(1);
+            self.client_serial
+        };
+        let log_name = Self::client_log_name(n);
+        let mut env = self.client_launch_env();
+        env.push(("PURGATORY_CLIENT_SLOT".to_string(), n.to_string()));
+        if self.multiplayer_test {
+            let grant = self
+                .multiplayer_grant
+                .get_or_insert_with(new_multiplayer_grant);
+            env.push((
+                "PURGATORY_MULTIPLAYER_TEST_GRANT".to_string(),
+                grant.clone(),
+            ));
+            self.log_hub(&format!(
+                "Multiplayer Test Mode launching slot {n}. The grant is not written to the log."
+            ));
+        }
+        if self.lobby_client_launch {
+            self.lobby_client_launch = false;
+            env.push((
+                "PURGATORY_LOBBY_URL".to_string(),
+                format!("http://{LISTEN_HOST}:{LOBBY_PORT}"),
+            ));
+            env.push((
+                "PURGATORY_AUTH_URL".into(),
+                format!("http://{LISTEN_HOST}:{}", crate::world::AUTH_PORT),
+            ));
+            self.log_hub(
+                "Launched Lobby character select. Equipped appearance comes from the Lobby roster. The ordinary +1 client remains the playable channel login and does not show that equipment.",
+            );
+        }
         let spec = SpawnSpec {
             program: exe.clone(),
             args: Vec::new(),
             cwd: self.paths.root.clone(),
-            env: self.child_env(),
+            env,
             env_remove: inherited_database_keys(),
-            log_name: "client",
+            log_name,
             ui_pump: false,
             lifetime: ProcessLifetime::Detached,
         };
@@ -1517,9 +1965,14 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
                     pid,
                     origin: ProcessOrigin::Spawned,
                     exe_path: exe.clone(),
+                    slot: n,
+                    stopped: false,
                 });
                 self.last_client_live = self.clients.len();
-                self.log_hub(&format!("Opening client {n} EXE={}", exe.display()));
+                self.log_hub(&format!(
+                    "Opening client {n} pid={pid} log={log_name}.log EXE={}",
+                    exe.display()
+                ));
                 true
             }
             Err(e) => {
@@ -1527,6 +1980,37 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
                 false
             }
         }
+    }
+
+    fn request_stop_client(&mut self, pid: u32) -> CommandOutcome {
+        let Some(index) = self.clients.iter().position(|c| c.pid == pid) else {
+            self.log_hub(&format!("Client pid {pid} is not tracked by this Hub"));
+            return CommandOutcome::Ignored;
+        };
+        let tracked = self.clients.remove(index);
+        if !self.backend.is_alive(tracked.pid) {
+            self.log_hub(&format!("Client {pid} was already gone"));
+            self.last_client_live = self.clients.len();
+            return CommandOutcome::Accepted;
+        }
+        let Some(live) = self.backend.process_identity(tracked.pid) else {
+            self.log_hub(&format!(
+                "Refusing to stop client pid {pid}: process identity could not be verified"
+            ));
+            self.clients.insert(index, tracked);
+            return CommandOutcome::Ignored;
+        };
+        if !exe_paths_match(&live.exe_path, &tracked.exe_path) {
+            self.log_hub(&format!(
+                "Refusing to stop client pid {pid}: live executable does not match the tracked client"
+            ));
+            self.clients.insert(index, tracked);
+            return CommandOutcome::Ignored;
+        }
+        self.backend.kill_tree(tracked.pid);
+        self.last_client_live = self.clients.len();
+        self.log_hub(&format!("Stopped client pid {pid}"));
+        CommandOutcome::Accepted
     }
 
     fn request_stop_clients(&mut self) -> CommandOutcome {
@@ -1561,12 +2045,15 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
                 continue;
             }
             self.client_serial = self.client_serial.saturating_add(1);
+            let slot = self.client_serial;
             self.clients.push(TrackedProcess {
                 pid: d.pid,
                 origin: ProcessOrigin::Adopted,
                 exe_path: d.exe_path.clone(),
+                slot,
+                stopped: false,
             });
-            self.log_hub(&format!("Adopted client pid {}", d.pid));
+            self.log_hub(&format!("Adopted client {slot} pid {}", d.pid));
         }
         self.last_client_live = self.clients.len();
     }
@@ -1881,10 +2368,12 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
         let servers = self.workspace_game_servers();
         let server_n = servers.len();
         for d in servers {
+            self.remember_intentional_stop(d.pid);
             self.backend.kill_tree(d.pid);
         }
         self.dev_admin_token = None;
         if let Some(t) = self.tracked.take() {
+            self.remember_intentional_stop(t.pid);
             self.backend.kill_tree(t.pid);
         }
         let mut client_n = 0usize;
@@ -1907,6 +2396,15 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
         for d in loads {
             self.backend.kill_tree(d.pid);
         }
+        for stem in [DIRECTOR_STEM, AUTH_STEM] {
+            for found in self
+                .backend
+                .discover_workspace(stem, &self.paths.target_prefix())
+            {
+                self.backend.kill_tree(found.pid);
+            }
+        }
+        self.world.abandon();
         self.seen_alive = false;
         self.set_state(ServerState::Stopped, None);
         self.reset_health();
@@ -2503,6 +3001,7 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
                     pid,
                     job_id,
                     reason,
+                    packages: packages.iter().map(|p| (*p).to_string()).collect(),
                 });
                 self.log_hub(&format!(
                     "Building {} ({}) reason={}",
@@ -2556,6 +3055,12 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
         if !probe.is_file() {
             return true;
         }
+        // Joint StartServer/StartWorld already built load with the server. Cargo may
+        // write the server exe after the probe in the same invocation; that mtime
+        // ordering alone must not force a second probe-only rebuild.
+        if self.probe_co_built_with_server {
+            return false;
+        }
         let Ok(probe_mtime) = std::fs::metadata(&probe).and_then(|m| m.modified()) else {
             return false;
         };
@@ -2568,7 +3073,8 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
 
     fn ensure_probe_binary(&mut self, now: Instant) -> bool {
         let probe = self.load_exe_for_probe();
-        let needs = !probe.is_file() || self.probe_binary_stale_vs_server();
+        let missing = !probe.is_file();
+        let needs = missing || self.probe_binary_stale_vs_server();
         if !needs {
             return true;
         }
@@ -2582,6 +3088,9 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
         let id = self.job_id().unwrap_or_else(|| self.alloc_job());
         if !self.validation_is_active() && !self.load_is_active() {
             self.set_running(id, JobOp::Build);
+        }
+        if missing {
+            self.probe_co_built_with_server = false;
         }
         if self.probe_binary_stale_vs_server() && probe.is_file() {
             self.log_hub(&format!(
@@ -2642,6 +3151,8 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
                     pid,
                     origin: ProcessOrigin::Spawned,
                     exe_path: exe.clone(),
+                    slot: 0,
+                    stopped: false,
                 });
                 self.seen_alive = true;
                 self.connection = CheckStatus::Unknown;
@@ -2746,6 +3257,7 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
         let pid = build.pid;
         let job_id = build.job_id;
         let reason = build.reason;
+        let packages = build.packages.clone();
         let Some(code) = self.backend.try_wait(pid) else {
             return;
         };
@@ -2790,9 +3302,11 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
                         self.log_hub(
                             "Client build failed; launching existing exe (Stop clients first to rebuild)",
                         );
-                        self.drain_client_queue(now);
+                        self.drain_client_queue_inner(now, true);
+                        self.drain_lobby_client(now, true);
                     } else {
                         self.log_hub("Client build failed; queued clients not launched");
+                        self.pending_lobby_client = false;
                     }
                 }
                 BuildReason::Rebuild => {
@@ -2804,17 +3318,35 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
                     self.clear_job();
                     self.log_hub("Animation Lab build failed");
                 }
+                BuildReason::StartWorld => {
+                    self.world
+                        .fail_build(format!("world build failed (exit {code})"));
+                    self.set_state(
+                        ServerState::Failed,
+                        Some(&format!("world build failed (exit {code})")),
+                    );
+                    self.clear_job();
+                }
             }
             return;
         }
         self.log_hub("Build OK");
+        let included_load = packages.iter().any(|p| p == LOAD_PACKAGE);
+        let included_server = packages.iter().any(|p| p == SERVER_PACKAGE);
+        if (included_load && included_server) || (reason == BuildReason::ProbePrep && included_load)
+        {
+            self.probe_co_built_with_server = true;
+        } else if included_server && !included_load {
+            self.probe_co_built_with_server = false;
+        }
         match reason {
             BuildReason::StartServer => self.start_server_process(now),
             BuildReason::ProbePrep => {}
             BuildReason::ValidatePrep => self.begin_print_server_env(now),
             BuildReason::OpenClient => {
                 self.clear_job();
-                self.drain_client_queue(now);
+                self.drain_client_queue_inner(now, true);
+                self.drain_lobby_client(now, true);
             }
             BuildReason::OpenAnimationLab => {
                 self.clear_job();
@@ -2827,6 +3359,7 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
                 self.clear_job();
                 self.log_hub("Rebuild finished");
             }
+            BuildReason::StartWorld => self.world.note_built(),
         }
     }
 
@@ -2843,6 +3376,10 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
     pub(crate) fn run_lifecycle(&mut self, now: Instant) {
         self.refresh_phase78_gate_isolation();
         self.complete_build_if_exited(now);
+        if self.world.drives() {
+            self.poll_world(now);
+            return;
+        }
         self.complete_validation_harness_if_exited();
         self.complete_load_harness_if_exited();
         let alive = self.server_alive();
@@ -3070,11 +3607,57 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
         self.recovery_scan(now);
     }
 
+    fn remember_intentional_stop(&mut self, pid: u32) {
+        let start_time_secs = self
+            .backend
+            .process_identity(pid)
+            .map(|id| id.start_time_secs)
+            .unwrap_or(0);
+        self.suppressed_recovery.retain(|entry| entry.pid != pid);
+        self.suppressed_recovery.push(SuppressedRecovery {
+            pid,
+            start_time_secs,
+        });
+    }
+
+    fn prune_suppressed_recovery(&mut self) {
+        let live: Vec<(u32, u64)> = self
+            .suppressed_recovery
+            .iter()
+            .filter_map(|entry| {
+                let identity = self.backend.process_identity(entry.pid)?;
+                if entry.start_time_secs != 0
+                    && identity.start_time_secs != 0
+                    && entry.start_time_secs != identity.start_time_secs
+                {
+                    return None;
+                }
+                Some((entry.pid, entry.start_time_secs))
+            })
+            .collect();
+        self.suppressed_recovery = live
+            .into_iter()
+            .map(|(pid, start_time_secs)| SuppressedRecovery {
+                pid,
+                start_time_secs,
+            })
+            .collect();
+    }
+
+    fn is_suppressed_recovery(&mut self, pid: u32) -> bool {
+        self.prune_suppressed_recovery();
+        self.suppressed_recovery
+            .iter()
+            .any(|entry| entry.pid == pid)
+    }
+
     fn startup_recovery(&mut self, now: Instant) {
-        if self.phase78_gate_owns_ladder() {
+        if self.phase78_gate_owns_ladder() || self.world.prefers_multi() {
             return;
         }
+        self.prune_suppressed_recovery();
         let mut servers = self.workspace_game_servers();
+        servers.retain(|server| !self.is_suppressed_recovery(server.pid));
         if servers.len() > 1 {
             let keep = servers.remove(0);
             for extra in servers {
@@ -3082,6 +3665,7 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
                     "Stopping extra workspace server pid {}",
                     extra.pid
                 ));
+                self.remember_intentional_stop(extra.pid);
                 self.backend.kill_tree(extra.pid);
             }
             servers = vec![keep];
@@ -3098,7 +3682,7 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             return;
         }
         self.last_recovery = Some(now);
-        if self.phase78_gate_owns_ladder() {
+        if self.phase78_gate_owns_ladder() || self.world.prefers_multi() {
             return;
         }
         if self.state != ServerState::Stopped && self.state != ServerState::Failed {
@@ -3107,7 +3691,12 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
         if self.server_alive() {
             return;
         }
-        let servers = self.workspace_game_servers();
+        self.prune_suppressed_recovery();
+        let servers: Vec<_> = self
+            .workspace_game_servers()
+            .into_iter()
+            .filter(|server| !self.is_suppressed_recovery(server.pid))
+            .collect();
         if servers.len() == 1 {
             self.adopt_server(servers[0].clone(), now);
         }
@@ -3120,6 +3709,8 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             pid: found.pid,
             origin: ProcessOrigin::Adopted,
             exe_path: found.exe_path.clone(),
+            slot: 0,
+            stopped: false,
         });
         // Do not set seen_alive here. A scan hit can vanish or be a reused PID
         // before the first lifecycle tick; that is Stopped, not unexpected exit.
@@ -3185,6 +3776,9 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
         }
         extras.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
         extras.dedup();
+        if let Some(token) = self.world.secret_token() {
+            extras.push(token);
+        }
         for secret in extras {
             if secret.len() >= 4 {
                 text = text.replace(secret, "[redacted]");
@@ -3228,6 +3822,199 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
         let admin = config.admin_env(password).map_err(|err| err.to_string())?;
         env.extend(admin);
         Ok((env, Vec::new()))
+    }
+
+    fn world_context(&self) -> WorldLaunchContext {
+        let mut env = self.child_env();
+        if let Some(config) = &self.local_database {
+            env.extend(config.runtime_env());
+        }
+        WorldLaunchContext {
+            root: self.paths.root.clone(),
+            log_dir: self.paths.dev_log_dir(),
+            server_exe: self.paths.server_exe(),
+            director_exe: self.paths.director_exe(),
+            lobby_exe: self.paths.lobby_exe(),
+            auth_exe: self.paths.auth_exe(),
+            env,
+            // Start World provisions its own signing key.
+            auth_configured: true,
+        }
+    }
+
+    fn set_world_launch(
+        &mut self,
+        topology: WorldTopology,
+        channels: u32,
+        capacity: u32,
+    ) -> CommandOutcome {
+        let config = crate::world::WorldLaunchConfig {
+            topology,
+            channels,
+            capacity,
+        };
+        match self.world.set_config(config, &self.paths.dev_log_dir()) {
+            Ok(()) => {
+                self.log_hub(&format!(
+                    "Server Configuration: {}  channels={}  capacity={}",
+                    self.world.config().topology.as_str(),
+                    self.world.config().channels,
+                    self.world.config().capacity
+                ));
+                CommandOutcome::Accepted
+            }
+            Err(err) => {
+                self.log_hub(&err);
+                CommandOutcome::Ignored
+            }
+        }
+    }
+
+    fn request_start_world(&mut self, now: Instant) -> CommandOutcome {
+        if let Some(reason) = self.database_config_error.clone() {
+            self.log_hub(&format!("Start refused: {reason}"));
+            return CommandOutcome::Ignored;
+        }
+        if !self.database_admits_gameplay() {
+            self.log_hub("Start refused until the local database is Ready");
+            return CommandOutcome::Ignored;
+        }
+        if self.phase78_gate_owns_ladder() {
+            self.log_hub("Multi-channel start refused while a Phase 7.8 gate owns ladder servers");
+            return CommandOutcome::Ignored;
+        }
+        if self.server_alive() {
+            self.log_hub("Stop the single server before starting a multi-channel world");
+            return CommandOutcome::Ignored;
+        }
+        if !self.world.can_start() {
+            self.log_hub("A multi-channel world is already running");
+            return CommandOutcome::Ignored;
+        }
+        let Some(cargo) = self.cargo_path.clone() else {
+            self.log_hub("cargo is not on PATH");
+            return CommandOutcome::Ignored;
+        };
+        let ctx = self.world_context();
+        let packages = self.world.packages(&ctx);
+        self.world.mark_building();
+        let id = self.alloc_job();
+        self.set_running(id, JobOp::Build);
+        self.set_state(ServerState::Building, None);
+        self.log_hub("Building the server and World Director once for every channel");
+        if !self.start_build(cargo, &packages, BuildReason::StartWorld, id, now) {
+            self.world.fail_build("could not start cargo".into());
+            self.set_state(ServerState::Failed, Some("could not start cargo"));
+            self.clear_job();
+            return CommandOutcome::Ignored;
+        }
+        CommandOutcome::Accepted
+    }
+
+    fn request_stop_world(&mut self, now: Instant) -> CommandOutcome {
+        self.abort_validation(
+            ValidationState::Cancelled,
+            "world stop cleared Runtime Validation",
+        );
+        self.abort_load(LoadState::Cancelled, "world stop cleared Load Test");
+        if let Some(build) = self.build.take() {
+            self.backend.kill_tree(build.pid);
+        }
+        self.world.begin_stop(now, false);
+        self.poll_world(now);
+        CommandOutcome::Accepted
+    }
+
+    fn request_restart_world(&mut self, now: Instant) -> CommandOutcome {
+        if self.world.can_stop() {
+            self.abort_validation(
+                ValidationState::Cancelled,
+                "world restart cleared Runtime Validation",
+            );
+            self.abort_load(LoadState::Cancelled, "world restart cleared Load Test");
+            if let Some(build) = self.build.take() {
+                self.backend.kill_tree(build.pid);
+            }
+            self.world.begin_stop(now, true);
+            self.poll_world(now);
+            return CommandOutcome::Accepted;
+        }
+        self.request_start_world(now)
+    }
+
+    fn restart_world_service(&mut self, key: WorldServiceKey) -> CommandOutcome {
+        if key == WorldServiceKey::Lobby {
+            return match self.world.request_lobby_restart() {
+                Ok(()) => {
+                    self.log_hub("Restarting Lobby");
+                    CommandOutcome::Accepted
+                }
+                Err(err) => {
+                    self.log_hub(&err);
+                    CommandOutcome::Ignored
+                }
+            };
+        }
+        let WorldServiceKey::Channel(id) = key else {
+            self.log_hub("Only a channel or the Lobby can be restarted on its own");
+            return CommandOutcome::Ignored;
+        };
+        match self.world.request_channel_restart(id) {
+            Ok(()) => {
+                self.log_hub(&format!("Restarting Channel {id}"));
+                CommandOutcome::Accepted
+            }
+            Err(err) => {
+                self.log_hub(&err);
+                CommandOutcome::Ignored
+            }
+        }
+    }
+
+    fn stop_world_service(&mut self, key: WorldServiceKey) -> CommandOutcome {
+        if key != WorldServiceKey::Lobby {
+            self.log_hub("Only the Lobby can be stopped without stopping the world");
+            return CommandOutcome::Ignored;
+        }
+        match self.world.request_lobby_stop() {
+            Ok(()) => {
+                self.log_hub("Stopping Lobby");
+                CommandOutcome::Accepted
+            }
+            Err(err) => {
+                self.log_hub(&err);
+                CommandOutcome::Ignored
+            }
+        }
+    }
+
+    fn poll_world(&mut self, now: Instant) {
+        let ctx = self.world_context();
+        let mut world = std::mem::take(&mut self.world);
+        world.poll(now, &mut self.backend, &self.incoming, &ctx);
+        let logs = world.take_logs();
+        let state = world.aggregate_state();
+        let failure = world.failure_message();
+        let start = world.take_pending_start();
+        self.world = world;
+        for line in logs {
+            self.log_hub(&line);
+        }
+        if !matches!(state, ServerState::Failed | ServerState::Degraded) {
+            self.last_failure = None;
+        }
+        let reason = if matches!(state, ServerState::Failed | ServerState::Degraded) {
+            failure.as_deref()
+        } else {
+            None
+        };
+        self.set_state(state, reason);
+        if state == ServerState::Ready {
+            self.drain_client_queue(now);
+        }
+        if start {
+            let _ = self.request_start_world(now);
+        }
     }
 }
 
@@ -3320,6 +4107,19 @@ fn exe_appears_locked(path: &std::path::Path) -> bool {
 mod tests {
     use super::*;
     use crate::backend::FakeProcessBackend;
+
+    #[test]
+    fn multiplayer_test_mode_is_four_slots_and_ordinary_launch_is_one() {
+        assert_eq!(accepted_client_launches(false, 0, 3), 1);
+        assert_eq!(accepted_client_launches(false, 1, 1), 0);
+        assert_eq!(accepted_client_launches(true, 0, 4), 4);
+        assert_eq!(accepted_client_launches(true, 3, 4), 1);
+        assert_eq!(accepted_client_launches(true, 4, 1), 0);
+        let grant = new_multiplayer_grant();
+        assert!(grant.len() >= 32);
+        assert!(grant.bytes().all(|byte| byte.is_ascii_alphanumeric()));
+    }
+
     use crate::config::ACTIVITY_LOG_CAP;
     use crate::health::FakeHealthSource;
     use crate::paths::exe_name;
@@ -3341,6 +4141,7 @@ PURGATORY_DATABASE_ADMIN_USER=postgres
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("target").join("debug")).unwrap();
         fs::write(dir.join("PHASE"), "6G\n").unwrap();
+        fs::write(dir.join("VERSION"), "13.1.0\n").unwrap();
         fs::write(
             dir.join("Cargo.toml"),
             "[workspace.package]\nversion = \"0.1.0\"\n",
@@ -3368,6 +4169,13 @@ PURGATORY_DATABASE_ADMIN_USER=postgres
             b"",
         )
         .unwrap();
+        fs::write(
+            dir.join("target")
+                .join("debug")
+                .join(exe_name("purgatory-lobby")),
+            b"",
+        )
+        .unwrap();
         fs::create_dir_all(dir.join("config").join("local")).unwrap();
         fs::write(
             dir.join("config").join("local").join("database.env"),
@@ -3375,6 +4183,16 @@ PURGATORY_DATABASE_ADMIN_USER=postgres
         )
         .unwrap();
         WorkspacePaths::from_root(dir).unwrap()
+    }
+
+    fn spawned_server_processes(log: &[String]) -> usize {
+        log.iter()
+            .filter(|line| {
+                line.split_whitespace()
+                    .next()
+                    .is_some_and(|name| name.contains("purgatory-server"))
+            })
+            .count()
     }
 
     fn harness(
@@ -3401,6 +4219,411 @@ PURGATORY_DATABASE_ADMIN_USER=postgres
         now += LIFECYCLE_FAST;
         session.tick(now);
         now
+    }
+
+    #[test]
+    fn multi_channel_startup_does_not_kill_extra_servers() {
+        let paths = test_root("multi-no-kill");
+        fs::write(
+            paths.dev_log_dir().join("world-launch.json"),
+            r#"{"topology":"multi","channels":2,"capacity":200}"#,
+        )
+        .unwrap();
+        let mut backend = FakeProcessBackend::new();
+        backend.discovered = vec![
+            DiscoveredProcess {
+                pid: 10,
+                exe_path: paths.server_exe(),
+                args: Vec::new(),
+            },
+            DiscoveredProcess {
+                pid: 11,
+                exe_path: paths.server_exe(),
+                args: Vec::new(),
+            },
+        ];
+        let session = HubSession::new(
+            paths,
+            backend,
+            FakeHealthSource::none(),
+            Some(PathBuf::from("cargo")),
+            Instant::now(),
+        )
+        .unwrap();
+        assert!(
+            session.backend.kill_log.is_empty(),
+            "multi-channel preference must not kill workspace servers on startup"
+        );
+        assert_eq!(session.state, ServerState::Stopped);
+    }
+
+    #[test]
+    fn client_launch_env_points_at_the_director_without_the_service_token() {
+        let (session, _) = harness(
+            "client-director-env",
+            FakeProcessBackend::new(),
+            FakeHealthSource::none(),
+        );
+        let env = session.client_launch_env();
+        assert!(
+            env.iter().any(|(key, value)| {
+                key == "PURGATORY_DIRECTOR_URL" && value == "http://127.0.0.1:7790"
+            }),
+            "{env:?}"
+        );
+        assert!(
+            env.iter()
+                .all(|(key, _)| key != "PURGATORY_DIRECTOR_SERVICE_TOKEN")
+        );
+        assert!(env.iter().all(|(key, _)| !key.contains("DATABASE")));
+    }
+
+    #[test]
+    fn simultaneous_clients_get_separate_log_names() {
+        assert_eq!(
+            HubSession::<FakeProcessBackend, FakeHealthSource>::client_log_name(1),
+            "client-1"
+        );
+        assert_eq!(
+            HubSession::<FakeProcessBackend, FakeHealthSource>::client_log_name(2),
+            "client-2"
+        );
+    }
+
+    #[test]
+    fn managed_world_owns_auth_reports_health_and_retries_director_once() {
+        let (mut session, now) = harness(
+            "managed-auth",
+            FakeProcessBackend::new(),
+            FakeHealthSource::none(),
+        );
+        for path in [
+            session.paths.director_exe(),
+            session.paths.auth_exe(),
+            session.paths.lobby_exe(),
+        ] {
+            fs::write(path, b"test").unwrap();
+        }
+        session.backend.print_env_stdout =
+            "PURGATORY_DIRECTOR_PUBLIC_KEYS=d1 public\nPURGATORY_AUTH_PUBLIC_KEYS=k1 auth-public\n"
+                .into();
+        session.command(
+            HubCommand::SetWorldLaunch {
+                topology: WorldTopology::Multi,
+                channels: 2,
+                capacity: 200,
+            },
+            now,
+        );
+        let up = || {
+            Ok((1..=2)
+                .map(|id| crate::world::ListedChannel {
+                    id,
+                    players: 0,
+                    capacity: 200,
+                    status: "up".into(),
+                })
+                .collect())
+        };
+        session.world.install_test_probes(up(), true);
+        session.world.suppress_auth = false;
+        session.command(HubCommand::Start, now);
+        session.run_lifecycle(now);
+        session.run_lifecycle(now + Duration::from_millis(1));
+        assert_eq!(
+            session.state,
+            ServerState::Ready,
+            "{:?}",
+            session.last_failure
+        );
+        assert!(
+            session
+                .backend
+                .spawn_log
+                .iter()
+                .any(|line| line.contains("--generate-key") && line.contains("auth-key.pem"))
+        );
+        for marker in [
+            "PURGATORY_AUTH_SIGNING_KEY_FILE",
+            "PURGATORY_LOBBY_BIND",
+            "PURGATORY_CHANNEL_ID",
+        ] {
+            let (_, env, _) = session
+                .backend
+                .captured_env
+                .iter()
+                .find(|(_, env, _)| env.iter().any(|(k, _)| k == marker))
+                .unwrap();
+            assert!(
+                env.iter()
+                    .any(|(k, v)| k == "PURGATORY_AUTH_PUBLIC_KEYS" && v == "k1 auth-public")
+            );
+            assert_eq!(
+                env.iter()
+                    .any(|(k, v)| k == "PURGATORY_AUTH_SIGNING_KEY_FILE"
+                        && v.ends_with("auth-key.pem")),
+                marker == "PURGATORY_AUTH_SIGNING_KEY_FILE"
+            );
+        }
+        assert!(
+            session
+                .backend
+                .captured_env
+                .iter()
+                .any(|(_, env, _)| env.iter().any(|(k, _)| k == "PURGATORY_LOBBY_PUBLIC_KEYS"))
+        );
+        session.world.install_test_probes(up(), false);
+        session.run_lifecycle(now + Duration::from_secs(1));
+        assert_eq!(session.state, ServerState::Degraded);
+        assert!(
+            session
+                .snapshot(now)
+                .last_failure
+                .unwrap()
+                .contains("health probe lost")
+        );
+        session.world.install_test_probes(up(), true);
+        session.run_lifecycle(now + Duration::from_secs(2));
+        assert_eq!(session.state, ServerState::Ready);
+        assert!(session.last_failure.is_none());
+        for (step, key) in [WorldServiceKey::Lobby, WorldServiceKey::Auth]
+            .into_iter()
+            .enumerate()
+        {
+            let pid = |world: &WorldRuntime| {
+                world
+                    .views()
+                    .into_iter()
+                    .find(|s| s.key == key)
+                    .unwrap()
+                    .pid
+                    .unwrap()
+            };
+            let old = pid(&session.world);
+            session.backend.alive.remove(&old);
+            let tick = now + Duration::from_millis(2100 + 200 * step as u64);
+            session.run_lifecycle(tick);
+            assert_eq!(session.state, ServerState::Verifying);
+            assert_ne!(old, pid(&session.world));
+            session.run_lifecycle(tick + Duration::from_millis(100));
+            assert_eq!(session.state, ServerState::Ready);
+        }
+        let director = |world: &WorldRuntime| {
+            world
+                .views()
+                .into_iter()
+                .find(|s| s.key == WorldServiceKey::Director)
+                .unwrap()
+                .pid
+                .unwrap()
+        };
+        let original = director(&session.world);
+        session.backend.alive.remove(&original);
+        session
+            .world
+            .install_test_probes(Err("waiting".into()), true);
+        session.run_lifecycle(now + Duration::from_secs(3));
+        assert_eq!(session.state, ServerState::Verifying);
+        let replacement = director(&session.world);
+        assert_ne!(original, replacement);
+        session.world.install_test_probes(up(), true);
+        session.run_lifecycle(now + Duration::from_secs(4));
+        assert_eq!(session.state, ServerState::Ready);
+        session.backend.alive.remove(&replacement);
+        session.run_lifecycle(now + Duration::from_secs(5));
+        assert_eq!(session.state, ServerState::Failed);
+        assert!(
+            session
+                .snapshot(now)
+                .last_failure
+                .unwrap()
+                .contains("Director")
+        );
+    }
+
+    #[test]
+    fn multi_channel_build_is_once_and_registration_is_not_population_zero() {
+        let (mut session, now) = harness(
+            "multi-ready",
+            FakeProcessBackend::new(),
+            FakeHealthSource::none(),
+        );
+        fs::write(session.paths.director_exe(), b"director").unwrap();
+        session.backend.print_env_stdout =
+            "PURGATORY_DIRECTOR_PUBLIC_KEYS=d1 test-public-entry\n".to_string();
+        assert_eq!(
+            session.command(
+                HubCommand::SetWorldLaunch {
+                    topology: WorldTopology::Multi,
+                    channels: 2,
+                    capacity: 200,
+                },
+                now,
+            ),
+            CommandOutcome::Accepted
+        );
+        session
+            .world
+            .install_test_probes(Err("director not ready".into()), false);
+        assert_eq!(
+            session.command(HubCommand::Start, now),
+            CommandOutcome::Accepted
+        );
+        session.run_lifecycle(now);
+        let cargo_builds = session
+            .backend
+            .spawn_log
+            .iter()
+            .filter(|line| line.contains("cargo"))
+            .count();
+        assert_eq!(cargo_builds, 1, "{:?}", session.backend.spawn_log);
+        let build = session.backend.spawn_log[0].as_str();
+        assert!(build.contains("-p purgatory-server"), "{build}");
+        assert!(build.contains("-p purgatory-world-director"), "{build}");
+        assert_eq!(
+            spawned_server_processes(&session.backend.spawn_log),
+            0,
+            "channels wait until the director answers: {:?}",
+            session.backend.spawn_log
+        );
+        assert_ne!(session.state, ServerState::Ready);
+
+        session.world.install_test_probes(Ok(Vec::new()), false);
+        session.run_lifecycle(now + Duration::from_millis(1));
+        assert_eq!(
+            spawned_server_processes(&session.backend.spawn_log),
+            2,
+            "{:?}",
+            session.backend.spawn_log
+        );
+        assert_eq!(session.state, ServerState::Verifying);
+        let snap = session.snapshot(now);
+        assert!(
+            snap.world_services
+                .iter()
+                .all(|svc| svc.population.is_none())
+        );
+        let token = session
+            .world
+            .secret_token()
+            .expect("service token")
+            .to_string();
+        assert!(
+            snap.log_lines.iter().all(|line| !line.contains(&token)),
+            "service token reached the Hub log"
+        );
+        assert!(
+            session
+                .backend
+                .captured_env
+                .iter()
+                .any(|(_, env, removed)| {
+                    env.iter()
+                        .any(|(key, value)| key == "PURGATORY_CHANNEL_ID" && value == "1")
+                        && env
+                            .iter()
+                            .any(|(key, _)| key == "PURGATORY_DIRECTOR_SERVICE_TOKEN")
+                        && removed.iter().any(|key| key == "PURGATORY_DEV_ADMIN_TOKEN")
+                })
+        );
+
+        session.world.install_test_probes(
+            Ok(vec![
+                crate::world::ListedChannel {
+                    id: 1,
+                    players: 2,
+                    capacity: 200,
+                    status: "up".into(),
+                },
+                crate::world::ListedChannel {
+                    id: 2,
+                    players: 1,
+                    capacity: 200,
+                    status: "up".into(),
+                },
+            ]),
+            true,
+        );
+        session.run_lifecycle(now + Duration::from_millis(2));
+        assert_eq!(session.state, ServerState::Ready);
+        let snap = session.snapshot(now);
+        let channel_1 = snap
+            .world_services
+            .iter()
+            .find(|svc| svc.key == WorldServiceKey::Channel(1))
+            .unwrap();
+        assert_eq!(channel_1.population, Some((2, 200)));
+        assert_eq!(channel_1.endpoint, "5001");
+
+        session.command(HubCommand::Stop, now);
+        let log_dir = session.paths.dev_log_dir();
+        for svc in session.world.views() {
+            if let Some(pid) = svc.pid {
+                let name = match svc.key {
+                    WorldServiceKey::Director => "director",
+                    WorldServiceKey::Lobby => "lobby",
+                    WorldServiceKey::Channel(id) => match id {
+                        1 => "channel-1",
+                        2 => "channel-2",
+                        _ => "channel",
+                    },
+                    WorldServiceKey::Auth => "auth",
+                };
+                if matches!(svc.key, WorldServiceKey::Channel(_)) {
+                    fs::write(
+                        log_dir.join(format!("{name}.log")),
+                        format!(
+                            "PURGATORY persistence shutdown drained pid={pid} save_failures=0\n"
+                        ),
+                    )
+                    .unwrap();
+                }
+                if let Some(proc) = session.backend.alive.get_mut(&pid) {
+                    proc.pending_exit = Some(0);
+                }
+            }
+        }
+        assert!(
+            log_dir.join("channel-1.shutdown").is_file(),
+            "stop writes the server shutdown file"
+        );
+        session.run_lifecycle(now + Duration::from_millis(3));
+        assert!(
+            session.backend.kill_log.is_empty(),
+            "a clean shutdown must not force-kill: {:?}",
+            session.backend.kill_log
+        );
+        assert_eq!(session.state, ServerState::Stopped);
+    }
+
+    #[test]
+    fn multi_channel_launch_failure_stops_processes_that_never_became_ready() {
+        let mut backend = FakeProcessBackend::new();
+        backend.server_spawn_fail = true;
+        let (mut session, now) = harness("multi-abort", backend, FakeHealthSource::none());
+        fs::write(session.paths.director_exe(), b"director").unwrap();
+        session.backend.print_env_stdout =
+            "PURGATORY_DIRECTOR_PUBLIC_KEYS=d1 test-public-entry\n".to_string();
+        session.world.install_test_probes(Ok(Vec::new()), false);
+        session.command(
+            HubCommand::SetWorldLaunch {
+                topology: WorldTopology::Multi,
+                channels: 2,
+                capacity: 200,
+            },
+            now,
+        );
+        session.command(HubCommand::Start, now);
+        session.run_lifecycle(now);
+        assert!(
+            session.backend.kill_log.is_empty(),
+            "do not kill before the abort wait"
+        );
+        session.run_lifecycle(now + Duration::from_secs(4));
+        assert!(
+            !session.backend.kill_log.is_empty(),
+            "a process that never became ready must not stay running"
+        );
     }
 
     #[test]
@@ -3601,6 +4824,7 @@ PURGATORY_DATABASE_ADMIN_USER=postgres
             crate::backend::FakeProc {
                 kind: crate::backend::FakeKind::Server,
                 pending_exit: None,
+                identity: None,
             },
         );
         backend.discovered = vec![DiscoveredProcess {
@@ -4425,6 +5649,77 @@ PURGATORY_DATABASE_ADMIN_USER=postgres
     }
 
     #[test]
+    fn multi_channel_server_log_shows_tagged_service_lines() {
+        let (mut session, now) = harness(
+            "server-log-multi",
+            FakeProcessBackend::new(),
+            FakeHealthSource::none(),
+        );
+        assert_eq!(
+            session.command(
+                HubCommand::SetWorldLaunch {
+                    topology: WorldTopology::Multi,
+                    channels: 2,
+                    capacity: 200,
+                },
+                now
+            ),
+            CommandOutcome::Accepted
+        );
+        let dir = session.paths.dev_log_dir();
+        fs::write(dir.join("director.log"), "director boot\n").unwrap();
+        fs::write(dir.join("channel-1.log"), "channel one\n").unwrap();
+        fs::write(dir.join("channel-2.log"), "channel two\n").unwrap();
+        session.tick(now + LIFECYCLE_IDLE);
+        let snap = session.snapshot(now);
+        assert_eq!(snap.server_log_selected, ServerLogSource::All);
+        assert!(
+            snap.server_log_sources
+                .iter()
+                .any(|(source, _)| *source == ServerLogSource::Director)
+        );
+        assert!(
+            snap.server_log_sources
+                .iter()
+                .any(|(source, _)| *source == ServerLogSource::Channel(1))
+        );
+        assert!(
+            snap.server_log_lines
+                .iter()
+                .any(|l| l.contains("[Director]") && l.contains("director boot")),
+            "got {:?}",
+            snap.server_log_lines
+        );
+        assert!(
+            snap.server_log_lines
+                .iter()
+                .any(|l| l.contains("[CH 1]") && l.contains("channel one"))
+        );
+        assert!(
+            snap.server_log_lines
+                .iter()
+                .any(|l| l.contains("[CH 2]") && l.contains("channel two"))
+        );
+        assert_eq!(
+            session.command(
+                HubCommand::SetServerLogSource {
+                    source: ServerLogSource::Channel(2)
+                },
+                now
+            ),
+            CommandOutcome::Accepted
+        );
+        let snap = session.snapshot(now);
+        assert!(snap.server_log_lines.iter().all(|l| l.contains("[CH 2]")));
+        assert_eq!(
+            session.command(HubCommand::ClearServerLog, now),
+            CommandOutcome::Accepted
+        );
+        let snap = session.snapshot(now);
+        assert!(snap.server_log_lines.is_empty());
+    }
+
+    #[test]
     fn load_compatible_ready_spawns_harness() {
         let mut backend = FakeProcessBackend::new();
         backend.probe_exit = Some(0);
@@ -4564,6 +5859,23 @@ PURGATORY_DATABASE_ADMIN_USER=postgres
                 .backend
                 .lifetimes
                 .contains(&ProcessLifetime::Detached)
+        );
+        let build_pos = session
+            .backend
+            .spawn_log
+            .iter()
+            .position(|line| line.contains("build") && line.contains("purgatory-client"))
+            .expect("queued client builds before launch");
+        let launch_pos = session
+            .backend
+            .spawn_log
+            .iter()
+            .rposition(|line| line.contains("purgatory-client") && !line.contains("build"))
+            .expect("client exe launch");
+        assert!(
+            build_pos < launch_pos,
+            "stale client exe must not launch before its build: {:?}",
+            session.backend.spawn_log
         );
     }
 
@@ -4844,6 +6156,7 @@ PURGATORY_DATABASE_ADMIN_USER=postgres
             crate::backend::FakeProc {
                 kind: crate::backend::FakeKind::Server,
                 pending_exit: None,
+                identity: None,
             },
         );
         let now = now + RECOVERY_INTERVAL + Duration::from_millis(1);
@@ -4881,6 +6194,7 @@ PURGATORY_DATABASE_ADMIN_USER=postgres
             crate::backend::FakeProc {
                 kind: crate::backend::FakeKind::Server,
                 pending_exit: None,
+                identity: None,
             },
         );
         backend.discovered = vec![DiscoveredProcess {
@@ -4983,6 +6297,7 @@ PURGATORY_DATABASE_ADMIN_USER=postgres
             crate::backend::FakeProc {
                 kind: crate::backend::FakeKind::Server,
                 pending_exit: None,
+                identity: None,
             },
         );
         backend.discovered = vec![DiscoveredProcess {
@@ -5033,6 +6348,7 @@ PURGATORY_DATABASE_ADMIN_USER=postgres
             crate::backend::FakeProc {
                 kind: crate::backend::FakeKind::Server,
                 pending_exit: None,
+                identity: None,
             },
         );
         backend.discovered = vec![DiscoveredProcess {
@@ -5058,6 +6374,104 @@ PURGATORY_DATABASE_ADMIN_USER=postgres
                 .is_some_and(|b| b.reason == BuildReason::ProbePrep),
             "expected ProbePrep for stale load"
         );
+    }
+
+    #[test]
+    fn joint_server_load_build_skips_mtime_only_probe_rebuild() {
+        let paths = test_root("joint-probe-fresh");
+        let server = paths.server_exe();
+        let load = paths.load_exe();
+        let old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let new = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(200);
+        let _ = filetime_set(&load, old);
+        let _ = filetime_set(&server, new);
+
+        let mut backend = FakeProcessBackend::new();
+        backend.hold_cargo = true;
+        let now = Instant::now();
+        let mut session = HubSession::new(
+            paths,
+            backend,
+            FakeHealthSource::none(),
+            Some(PathBuf::from("cargo")),
+            now,
+        )
+        .unwrap();
+        session.command(HubCommand::Start, now);
+        session.backend.hold_cargo = false;
+        session.backend.cargo_exit = 0;
+        if let Some(pid) = session.build.as_ref().map(|b| b.pid)
+            && let Some(p) = session.backend.alive.get_mut(&pid)
+        {
+            p.pending_exit = Some(0);
+        }
+        session.run_lifecycle(now + LIFECYCLE_FAST);
+        assert!(session.probe_co_built_with_server);
+        assert!(
+            session.build.as_ref().map(|b| b.reason) != Some(BuildReason::ProbePrep),
+            "joint build must not rebuild probe only for mtime ordering"
+        );
+        assert!(!session.probe_binary_stale_vs_server());
+    }
+
+    #[test]
+    fn intentional_stop_suppresses_immediate_recovery_adopt() {
+        let mut backend = FakeProcessBackend::new();
+        backend.alive.insert(
+            44,
+            crate::backend::FakeProc {
+                kind: crate::backend::FakeKind::Server,
+                pending_exit: None,
+                identity: Some(crate::backend::ProcessIdentity {
+                    exe_path: PathBuf::from("target/debug/purgatory-server.exe"),
+                    start_time_secs: 9,
+                }),
+            },
+        );
+        backend.discovered = vec![DiscoveredProcess {
+            pid: 44,
+            exe_path: PathBuf::from("target/debug/purgatory-server.exe"),
+            args: Vec::new(),
+        }];
+        let (mut session, now) = harness("stop-suppress", backend, FakeHealthSource::none());
+        assert_eq!(session.state, ServerState::Starting);
+        session.command(HubCommand::Stop, now);
+        // Still discoverable after kill (Windows exit lag). Recovery must not re-adopt.
+        session.backend.discovered = vec![DiscoveredProcess {
+            pid: 44,
+            exe_path: PathBuf::from("target/debug/purgatory-server.exe"),
+            args: Vec::new(),
+        }];
+        session.backend.alive.insert(
+            44,
+            crate::backend::FakeProc {
+                kind: crate::backend::FakeKind::Server,
+                pending_exit: None,
+                identity: Some(crate::backend::ProcessIdentity {
+                    exe_path: PathBuf::from("target/debug/purgatory-server.exe"),
+                    start_time_secs: 9,
+                }),
+            },
+        );
+        session.state = ServerState::Stopped;
+        session.tracked = None;
+        session.recovery_scan(now + RECOVERY_INTERVAL + Duration::from_millis(1));
+        assert!(
+            session.tracked.is_none(),
+            "suppressed identity must not adopt"
+        );
+        session.backend.alive.remove(&44);
+        session.backend.discovered.clear();
+        session.prune_suppressed_recovery();
+        assert!(session.suppressed_recovery.is_empty());
+    }
+
+    #[test]
+    fn hub_identity_uses_project_version_not_cargo_package() {
+        let paths = test_root("identity-version");
+        let identity = CodeIdentity::load(&paths);
+        assert_eq!(identity.version, "13.1.0");
+        assert!(!identity.display().contains("0.1.0"));
     }
 
     fn filetime_set(path: &std::path::Path, t: std::time::SystemTime) -> std::io::Result<()> {
@@ -5087,7 +6501,9 @@ PURGATORY_DATABASE_ADMIN_USER=postgres
         let now = drive_to_ready(&mut session, now);
         assert_eq!(session.state, ServerState::Ready);
         session.pending_clients = 1;
-        session.drain_client_queue(now + CLIENT_STAGGER);
+        let t = now + CLIENT_STAGGER;
+        session.run_lifecycle(t);
+        session.run_lifecycle(t + Duration::from_millis(1));
         assert_eq!(session.pending_clients, 0);
         assert!(session.clients.is_empty());
     }
@@ -5182,6 +6598,7 @@ PURGATORY_DATABASE_ADMIN_USER=postgres
             crate::backend::FakeProc {
                 kind: crate::backend::FakeKind::Server,
                 pending_exit: None,
+                identity: None,
             },
         );
         let (mut session, now) = harness("db-reopen", backend, FakeHealthSource::none());

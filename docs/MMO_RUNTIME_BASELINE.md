@@ -91,4 +91,4 @@ Machine-readable: `logs/load/capacity_6g2/ladder_summary.json`.
 3. **Replication** — secondary to AOI in Pass 1 samples.
 4. **Gameplay services** — only dominant on the finite scheduler preset (as intended).
 
-See [`docs/PHASE_6G2_REPORT.md`](PHASE_6G2_REPORT.md).
+See [`docs/PHASE_6G2_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_6G2_REPORT.md).

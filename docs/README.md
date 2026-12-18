@@ -1,6 +1,6 @@
 # PURGATORY docs — current authority
 
-Current phase status rebaseline: **2026-12-13** (DEV).
+Use the [roadmap](ROADMAP.md) on the branch you are reviewing. [Historical documents](HISTORY.md) are indexed by their preserved revision.
 
 This directory contains both current contracts and historical development evidence.
 Do not treat every old Phase report as a statement about current `master`.
@@ -9,7 +9,7 @@ Do not treat every old Phase report as a statement about current `master`.
 
 - Root [`PHASE`](../PHASE) and [`VERSION`](../VERSION) describe the integrated revision.
 - Phase 12 is formally closed for engineering; production readiness remains unverified ([final closeout](PHASE_12_FINAL_CLOSEOUT.md)).
-- Phase 13 is the officially active development phase; implementation is on its dedicated branch pending acceptance ([entry](PHASE_13_ENTRY.md)).
+- [Phase 13](PHASE_13_ENTRY.md) is active. World entry, presence, window interaction and basic chat precede Phase 14 character systems. Native acceptance of #159 remains open.
 - PostgreSQL is the only game database.
 - Item Lab V1, Mob Lab drop authoring, and runtime monster loot are integrated.
 - The two CI jobs that regressed on 2026-10-03 were traced to tests depending on editable authored content. PR #127 isolated those fixtures; both canonical Quality and PostgreSQL jobs passed in run `37142280327`. The remaining Item Lab closure evidence is manual and stays explicit in [the Item Lab closeout audit](ITEM_LAB_CLOSEOUT_2026-10-03.md).
@@ -27,6 +27,9 @@ Do not treat every old Phase report as a statement about current `master`.
 8. [`PERSISTENCE_AND_AUTHORING_CONTRACT.md`](PERSISTENCE_AND_AUTHORING_CONTRACT.md) — current saving/authoring boundary.
 9. [`PHASE_12_POSTGRESQL_CONTINUITY_CONTRACT.md`](PHASE_12_POSTGRESQL_CONTINUITY_CONTRACT.md) and [`PHASE_12_FINAL_CLOSEOUT.md`](PHASE_12_FINAL_CLOSEOUT.md) — accepted continuity foundation and deferred verification.
 9a. [`PHASE_13_ENTRY.md`](PHASE_13_ENTRY.md) — official active phase scope, evidence and acceptance boundary.
+9b. [World entry](PHASE_13_2_WORLD_ENTRY.md) — service boundaries and recovery contracts.
+9c. [Acceptance matrix](PHASE_13_ACCEPTANCE.md) — observable checks and evidence for the integrated candidate.
+9d. [Phase 14 character design](PHASE_13_CHARACTER_SYSTEMS.md) — preserved design decisions and unresolved formulas.
 10. [`WIKI.md`](WIKI.md) — compact orientation only; it deliberately does not replace the sources above.
 11. [`MMO_OVERHAUL_PROGRESS.md`](MMO_OVERHAUL_PROGRESS.md) — MMO overhaul on `feat/mmo-overhaul`: phase status, gate results, open questions. The plan it follows is [`PURGATORY_MMO_OVERHAUL_PLAN.md`](PURGATORY_MMO_OVERHAUL_PLAN.md) (dated status note at the top; the text below it is the 2026-12-11 plan) and the review behind it is [`PURGATORY_REVIEW_2026-12-11.md`](PURGATORY_REVIEW_2026-12-11.md); both are dated reference documents.
 
@@ -41,7 +44,7 @@ Examples include:
 - `PHASE_*_REPORT.md`
 - older `PHASE_*_PLAN.md` documents
 - dated verification/acceptance records
-- `archive/`
+- [Archived branch material](HISTORY.md#branch-archive)
 - the root `PURGATORY_CURSOR_MASTER_EXECUTION_PLAN.md`
 
 When historical text conflicts with the current snapshot, current code/tests and the canonical documents above win.
@@ -75,4 +78,4 @@ Still-true practices carried onto the integration line without merging those PRs
 - **Carried from #128 intent:** keep current authority separate from historical phase prose; prefer live `PHASE` / `VERSION` / `PROTOCOL.md` over hardcoded markers in orientation pages; evidence order above; Item Lab closeout remains manual/explicit.
 - **Already present before salvage:** `ARCHITECTURE.md` current-state banner; this index’s evidence order and historical/reference rule; Phase 13 status on `ROADMAP.md` / root `PHASE`.
 - **Dropped from #128:** hardcoded `12.12C` / `0.12.A` / protocol-at-time-of-writing rewrites (they were already stale).
-- **Dropped from #129 entirely:** mass deletion of `docs/` into the GitHub Wiki and compatibility-redirect-only tree. Repository docs remain the durable source of truth; `WIKI.md` stays a compact orientation pointer.
+- **Rejected in the original #129 review:** mass deletion of `docs/` into the GitHub Wiki and compatibility-redirect-only tree. Repository docs remain the durable source of truth; `WIKI.md` stays a compact orientation pointer.

@@ -257,6 +257,7 @@ async fn run(config: ServerEndpointConfig) -> Result<(), String> {
     let bound = endpoint::bind(&config)?;
     let persist = persist::PersistenceHandle::spawn_from_env().await?;
     println!("network listening on {}", bound.local_addr());
+    println!("PURGATORY server pid={}", std::process::id());
     println!("PURGATORY persist backend=postgresql");
     let _ = std::io::Write::flush(&mut std::io::stdout());
 
@@ -277,19 +278,27 @@ async fn run(config: ServerEndpointConfig) -> Result<(), String> {
         println!("DEV_ADMIN not built (feature dev-admin is off)");
     }
     let channel_live = Arc::new(AtomicBool::new(true));
-    let held_channel =
-        claim_startup_channel(&persist, &channel_live, i64::from(channel.id)).await?;
+    let held_channel = claim_startup_channel(
+        &persist,
+        &channel_live,
+        i64::from(channel.id),
+        channel.capacity,
+    )
+    .await?;
     let (stop_channel_tx, stop_channel_rx) = tokio::sync::watch::channel(false);
     if let Some((_, generation, _)) = &held_channel {
         channel.set_generation(*generation);
         let _ = channel::spawn_heartbeat(
             channel.clone(),
-            bound.sessions.clone(),
             channel_live.clone(),
             stop_channel_rx.clone(),
+            persist.clone(),
         );
     }
     let mut owner = gameplay::GameplayOwner::new();
+    if channel.director.is_some() {
+        owner.set_channel_capacity(channel.capacity);
+    }
     if let Some((channel_id, generation, deadline)) = held_channel {
         owner.set_channel_deadline(Some(deadline));
         spawn_channel_renewal(
@@ -439,11 +448,23 @@ async fn run(config: ServerEndpointConfig) -> Result<(), String> {
                 }
                 samples.publish(&bound.stats);
 
+                channel.population.store(owner.population(), Ordering::Relaxed);
                 mirror_owner_stats(&bound.stats, &owner);
             }
             cause = &mut shutdown => {
                 println!("PURGATORY server shutting down cause={}", cause.as_str());
                 println!("PURGATORY channel stats id={} {}", channel.id, channel.summary());
+                // Stop admission first. Closing QUIC wakes the connection tasks,
+                // whose fenced logout handoffs still need the gameplay owner.
+                channel_live.store(false, Ordering::Relaxed);
+                bound.endpoint.close(
+                    u32::from(DisconnectReasonCode::ServerShutdown.as_u8()).into(),
+                    b"shutdown",
+                );
+                drain_connection_logouts(&bound.inflight_tasks, config.persistence_shutdown_timeout, || {
+                    owner.drain(&mut life_rx, &mut input_rx);
+                    spawn_durable_commits(&mut owner, &persist, &gameplay_tx);
+                }).await;
                 finish_shutdown(
                     &bound,
                     &mut owner,
@@ -504,6 +525,24 @@ where
     }
 }
 
+async fn drain_connection_logouts(
+    inflight: &AtomicU64,
+    timeout: Duration,
+    mut drain: impl FnMut(),
+) {
+    let mut ticker = tokio::time::interval(Duration::from_millis(8));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let _ = tokio::time::timeout(timeout, async {
+        while inflight.load(Ordering::Relaxed) != 0 {
+            ticker.tick().await;
+            drain();
+        }
+    })
+    .await;
+    // A connection can enqueue its final detach just before exiting.
+    drain();
+}
+
 async fn finish_shutdown(
     bound: &endpoint::BoundEndpoint,
     owner: &mut gameplay::GameplayOwner,
@@ -513,10 +552,6 @@ async fn finish_shutdown(
     timeout: Duration,
     held_channel: Option<(i64, u64)>,
 ) {
-    bound.endpoint.close(
-        u32::from(DisconnectReasonCode::ServerShutdown.as_u8()).into(),
-        b"shutdown",
-    );
     let (active, peak) = {
         let table = session::lock_sessions(&bound.sessions);
         (table.len(), table.high_water())
@@ -550,9 +585,16 @@ async fn finish_shutdown(
             pending_handoffs_remaining,
             channel_release_failed,
         } => {
-            if pending_handoffs_remaining > 0 || channel_release_failed || save_failures > 0 {
+            let remaining = owner.population();
+            let inflight = bound.inflight_tasks.load(Ordering::Relaxed);
+            if pending_handoffs_remaining > 0
+                || channel_release_failed
+                || save_failures > 0
+                || remaining > 0
+                || inflight > 0
+            {
                 eprintln!(
-                    "PURGATORY persistence shutdown drained with unresolved work pid={} save_failures={save_failures} pending_handoffs_remaining={pending_handoffs_remaining} channel_release_failed={channel_release_failed}",
+                    "PURGATORY persistence shutdown drained with unresolved work pid={} characters={remaining} inflight={inflight} save_failures={save_failures} pending_handoffs_remaining={pending_handoffs_remaining} channel_release_failed={channel_release_failed}",
                     std::process::id()
                 );
             } else {
@@ -584,6 +626,7 @@ async fn claim_startup_channel(
     persist: &persist::PersistenceHandle,
     channel_live: &AtomicBool,
     channel_id: i64,
+    capacity: u32,
 ) -> Result<Option<(i64, u64, lease_clock::LocalLeaseDeadline)>, String> {
     if purgatory_persistence::PostgresSettings::from_env()
         .map_err(|err| format!("postgresql settings: {err}"))?
@@ -593,7 +636,7 @@ async fn claim_startup_channel(
     }
     let sent = tokio::time::Instant::now();
     match persist
-        .claim_channel(channel_id)
+        .claim_channel(channel_id, capacity)
         .await
         .map_err(|err| format!("channel claim: {err}"))?
     {
@@ -875,6 +918,43 @@ mod shutdown_tests {
     use std::task::Poll;
 
     use super::{ShutdownCause, wait_for_shutdown};
+
+    #[tokio::test]
+    async fn shutdown_services_logout_before_persistence_stops() {
+        use super::gameplay::{GameplayOwner, gameplay_channels};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let (tx, mut life, mut input) = gameplay_channels(4, 4);
+        let mut owner = GameplayOwner::new();
+        let id = purgatory_protocol::ConnectionId::from_raw(1);
+        let character_id = purgatory_common::CharacterId::from_raw(7);
+        let character = purgatory_persistence::PersistentCharacter::new_default(character_id);
+        owner.enter(id, character, None, None).unwrap();
+        owner.set_authority(
+            id,
+            purgatory_persistence::LeaseAuthority {
+                login: purgatory_common::DevLogin::parse("dev.local").unwrap(),
+                character_id,
+                generation: 2,
+            },
+        );
+        let inflight = AtomicU64::new(1);
+        let logout = async {
+            let (authority, _) = tx.stage_logout_handoff(id).await.unwrap().unwrap().unwrap();
+            assert_eq!(authority.generation, 2);
+            tx.confirm_staged_logout(id).await.unwrap().unwrap();
+            inflight.store(0, Ordering::Relaxed);
+        };
+        let drain =
+            super::drain_connection_logouts(&inflight, super::Duration::from_secs(1), || {
+                owner.drain(&mut life, &mut input);
+            });
+        tokio::select! {
+            _ = async { tokio::join!(logout, drain); } => {}
+            _ = tokio::time::sleep(super::Duration::from_secs(2)) => panic!("logout stranded"),
+        }
+        assert_eq!(inflight.load(Ordering::Relaxed), 0);
+        assert_eq!(owner.population(), 0);
+    }
 
     /// Poll once without waiting, as one pass of the server's `select!` does.
     async fn poll_once<F: Future + ?Sized>(fut: Pin<&mut F>) -> Option<F::Output> {

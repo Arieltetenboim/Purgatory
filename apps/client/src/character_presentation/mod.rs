@@ -45,18 +45,22 @@ pub(crate) use attachment_calib::{AttachmentCalibSession, RigidAttachId};
 pub(crate) use collection::{
     CharacterPresentationSet, DialogueAnimationRequest, PresentationEntityKey,
 };
+#[cfg(test)]
 pub(crate) use debug_visual::presentation_debug_quads_with_assets;
 #[cfg(feature = "dev-diagnostics")]
 pub(crate) use debug_visual::presentation_draw_with_assets_calib;
+pub(crate) use debug_visual::{presentation_production_draw, submit_character_draw};
 // Used by the dev overlay and the smooth_capture test.
 #[cfg(any(test, feature = "dev-diagnostics"))]
 pub(crate) use full_body::FullBodyAppearance;
 pub(crate) use full_body::register_assets as register_full_body_assets;
 pub(crate) use oneshot_table::PresentationOneShotTable;
+pub(crate) use preview::equipment_view_from_pairs;
 pub(crate) use skeleton_input::skeleton_root;
 #[cfg(test)]
 pub(crate) use skeleton_input::{CHARACTER_COLLISION_FOOT_OVERLAP, SOLE_GROUND_ALIGN_TOLERANCE};
 pub(crate) use smooth_arm::{register_smooth_skin_texture, register_smooth_sleeve_texture};
+pub(crate) use state::EquipmentView;
 pub(crate) use state::{Facing, PresentationActivity, PresentationView, immunity_flash_visible};
 #[cfg(any(test, feature = "dev-diagnostics"))]
 pub(crate) use weighted_mesh::ElbowInspect;

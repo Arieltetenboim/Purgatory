@@ -19,7 +19,7 @@ use crate::display::{
 };
 use crate::renderer::text::measure_text;
 use crate::renderer::{
-    PixelViewport, SpriteTextureId, TextAlignment, TextBlock, TextContent, TextStyle,
+    PixelViewport, SpriteTextureId, TextAlignment, TextBlock, TextContent, TextStyle, UiRect,
     UiTexturedQuad, UiTexturedRect,
 };
 use crate::ui_v2::{
@@ -40,6 +40,7 @@ include!("attributes.rs");
 include!("skills.rs");
 include!("inventory.rs");
 include!("equipment.rs");
+include!("channel.rs");
 
 #[cfg(test)]
 mod tests {

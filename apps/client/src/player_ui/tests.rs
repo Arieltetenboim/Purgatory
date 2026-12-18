@@ -292,7 +292,7 @@
         let settings = DisplaySettings::default_dev();
         let session = SettingsSessionState {
             first_channel: 0,
-            current_channel: 0,
+            current_channel: None,
             pending_channel: None,
             max_channel: 1,
         };
@@ -321,9 +321,10 @@
             settings_action(SettingsControl::UiScale, settings, session),
             Some(SettingsAction::SetUiScale(UiScale::P110))
         );
+        // Opens the picker path (App ignores the id); never invents a next id.
         assert_eq!(
             settings_action(SettingsControl::ChangeChannel, settings, session),
-            Some(SettingsAction::ChangeChannel(1))
+            Some(SettingsAction::ChangeChannel(0))
         );
         #[cfg(feature = "dev-diagnostics")]
         assert_eq!(
@@ -625,8 +626,9 @@
         for label in ["Display", "Graphics", "Session"] {
             assert!(frame.texts.iter().any(|text| text.content.0 == label));
         }
+        let session = SettingsWindow::default_session_state();
         for control in SETTINGS_CONTROLS {
-            let name = settings_control_name(*control);
+            let name = settings_control_name(*control, session);
             assert!(frame.texts.iter().any(|text| text.content.0 == name));
         }
         for (_, bounds) in &layout.controls {
@@ -1362,6 +1364,25 @@
         assert_eq!(frame.quads[0].uvs[0], item_icons.fallback.uv_min);
         assert_eq!(frame.quads[0].uvs[2], item_icons.fallback.uv_max);
         assert!(frame.texts.is_empty());
+    }
+
+    #[test]
+    fn red_bandana_item_icon_loads_from_graphic_items_png() {
+        let registry = inventory_registry();
+        let item_icons = placeholder_item_icons(&registry);
+        let bandana = purgatory_common::ITEM_DEBUG_BANDANA_RED;
+        let sword = purgatory_common::ITEM_PRACTICE_SWORD;
+        let bandana_icon = item_icons.resolve(bandana);
+        let sword_icon = item_icons.resolve(sword);
+        assert_ne!(
+            bandana_icon.texture, item_icons.fallback.texture,
+            "red bandana must resolve Graphic/items/item.red_bandana.png, not the placeholder"
+        );
+        assert_eq!(bandana_icon.dimensions_px, [32, 32]);
+        assert_ne!(
+            bandana_icon.texture, sword_icon.texture,
+            "bandana and practice sword must use distinct icon textures"
+        );
     }
 
     #[test]
@@ -3631,14 +3652,40 @@
 
 
     #[test]
-    fn settings_wraps_to_the_first_channel_of_each_mode() {
-        let session = SettingsSessionState {
+    fn settings_change_channel_label_never_invents_membership() {
+        let known = SettingsSessionState {
             first_channel: 1,
-            current_channel: 3,
+            current_channel: Some(3),
             pending_channel: None,
             max_channel: 3,
         };
-        assert_eq!(next_settings_channel(session), Some(1));
-        assert_eq!(next_settings_channel(SettingsSessionState { first_channel: 0, ..session }), Some(0));
-        assert_eq!(next_settings_channel(SettingsSessionState { max_channel: 1, ..session }), None);
+        assert_eq!(
+            settings_control_name(SettingsControl::ChangeChannel, known),
+            "Change Channel — CH. 3"
+        );
+        let unknown = SettingsSessionState {
+            current_channel: None,
+            ..known
+        };
+        assert_eq!(
+            settings_control_name(SettingsControl::ChangeChannel, unknown),
+            "Change Channel — …"
+        );
+        assert_eq!(
+            settings_control_value(SettingsControl::ChangeChannel, DisplaySettings::default_dev(), known),
+            "OPEN ▼"
+        );
+    }
+
+    #[test]
+    fn channel_rows_mark_current_full_and_down_unselectable() {
+        use purgatory_protocol::ChannelDirectoryRowStatus as S;
+        assert!(channel_row_kind_for_tests(S::Up, 2, Some(1)).selectable());
+        assert!(!channel_row_kind_for_tests(S::Up, 1, Some(1)).selectable());
+        assert!(!channel_row_kind_for_tests(S::Full, 2, Some(1)).selectable());
+        assert!(!channel_row_kind_for_tests(S::Down, 2, Some(1)).selectable());
+        assert_eq!(
+            channel_row_kind_for_tests(S::Full, 2, Some(1)).label(),
+            "Full"
+        );
     }

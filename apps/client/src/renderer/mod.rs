@@ -20,7 +20,7 @@ pub use gpu::OverlayPass;
 #[allow(unused_imports)] // WorldMsaa is DEV Display-selected; shipping stays on the default
 pub use gpu::{
     DrawQuad, FrameStatus, MAX_MESH_INDICES, MAX_MESH_VERTICES, MAX_QUADS, MeshSplice, MeshVertex,
-    Renderer, SpriteTextureId, WorldMsaa,
+    Renderer, SpriteTextureId, WorldMsaa, WorldSubmitStats,
 };
 #[cfg(test)]
 #[allow(unused_imports)]

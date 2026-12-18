@@ -15,5 +15,8 @@ postgres-native-tls = "0.5.1"
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 
+[dev-dependencies]
+purgatory-auth-token = { path = "../auth_token" }
+
 [lints]
 workspace = true

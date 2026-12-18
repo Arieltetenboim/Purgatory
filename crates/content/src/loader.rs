@@ -2030,6 +2030,116 @@ mod tests {
         f.write_all(body.as_bytes()).unwrap();
     }
 
+    /// Rules 1–4 for maps that connect into the platform chain (map1↔map4–map8, map2↔map1).
+    fn assert_platform_portal_invariants(registry: &ContentRegistry) {
+        let maps = [
+            "map.map1", "map.map2", "map.map4", "map.map5", "map.map6", "map.map7", "map.map8",
+        ];
+        for map_authored in maps {
+            let map = registry
+                .map(map_authored)
+                .unwrap_or_else(|| panic!("{map_authored}"));
+            let placements = registry.placements(map_authored);
+            for placement in placements {
+                if placement.kind != PlacementKind::Portal {
+                    continue;
+                }
+                // Rule 1–2: map-local portal id + numeric ContentId for {map}.{portal}.
+                assert!(
+                    !placement.id.starts_with("map."),
+                    "{map_authored}/{} must use a map-local portal id",
+                    placement.id
+                );
+                assert_eq!(
+                    placement.content_id,
+                    Some(
+                        crate::catalog_portal_content_id(map_authored, &placement.id)
+                            .unwrap_or_else(|| {
+                                panic!("{map_authored}/{} missing catalog ContentId", placement.id)
+                            })
+                    ),
+                    "{map_authored}/{} ContentId must match catalog label {{map}}.{{portal}}",
+                    placement.id
+                );
+                if map.is_gameplay_ready() && map_authored != "map.map1" {
+                    let surface_y =
+                        placement.position[1] - purgatory_simulation::PLAYER_HALF_EXTENTS[1];
+                    assert!(
+                        crate::is_foothold_floor_contact(
+                            &map.foothold_paths,
+                            [placement.position[0], surface_y],
+                            crate::FOOTHOLD_SURFACE_TOLERANCE,
+                        ),
+                        "{map_authored}/{} must stand on a FOOTNOTE surface (center {:?})",
+                        placement.id,
+                        placement.position
+                    );
+                }
+                let Some(link) = &placement.portal_link else {
+                    continue;
+                };
+                let dest = registry
+                    .placements(&link.map_authored)
+                    .iter()
+                    .find(|candidate| {
+                        candidate.kind == PlacementKind::Portal && candidate.id == link.portal_id
+                    })
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{map_authored}/{} links to missing {}/{}",
+                            placement.id, link.map_authored, link.portal_id
+                        )
+                    });
+                // Rule 3: return only works when the destination also links back.
+                // Every currently authored platform-chain portal is an intended return path.
+                let back = dest.portal_link.as_ref().unwrap_or_else(|| {
+                    panic!(
+                        "{}/{} has no return link for {}/{}",
+                        link.map_authored, link.portal_id, map_authored, placement.id
+                    )
+                });
+                assert_eq!(
+                    (back.map_authored.as_str(), back.portal_id.as_str()),
+                    (map_authored, placement.id.as_str()),
+                    "{map_authored}/{} ↔ {}/{} must be reciprocal",
+                    placement.id,
+                    link.map_authored,
+                    link.portal_id
+                );
+                // Rule 4 (content side): transition resolves to the destination portal placement
+                // identity, not a spawn-point id. Runtime arrival uses that portal's pose.
+                let transition = registry
+                    .portal_transition_by_id(placement.content_id.expect("portal content_id"))
+                    .unwrap_or_else(|| {
+                        panic!("{map_authored}/{} missing transition", placement.id)
+                    });
+                assert_eq!(transition.map_authored, link.map_authored);
+                assert_eq!(transition.portal_authored, link.portal_id);
+                assert_eq!(dest.id, link.portal_id);
+            }
+            // Rule 5 for any committed platform-map monsters (none yet on map4–map8).
+            if matches!(
+                map_authored,
+                "map.map4" | "map.map5" | "map.map6" | "map.map7" | "map.map8"
+            ) {
+                for placement in placements
+                    .iter()
+                    .filter(|p| p.kind == PlacementKind::Monster)
+                {
+                    assert!(
+                        crate::is_foothold_floor_contact(
+                            &map.foothold_paths,
+                            placement.position,
+                            crate::FOOTHOLD_SURFACE_TOLERANCE,
+                        ),
+                        "{map_authored}/{} must be a FOOTNOTE ground-contact point",
+                        placement.id
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn gameplay_authored_spawn_overrides_bootstrap_map_spawn() {
         let root = default_content_root();
@@ -2743,24 +2853,46 @@ mod tests {
     #[test]
     fn workspace_pack_loads_numeric_maps_and_shared_content() {
         let registry = load_registry(&default_content_root(), LoadMode::Full).expect("pack");
-        assert_eq!(registry.map_count(), 3);
+        assert_eq!(registry.map_count(), 8);
         assert!(registry.entity_count() >= 4);
 
         let map1 = registry.map(purgatory_common::MAP1_AUTHORED).expect("MAP1");
         let map2 = registry.map(purgatory_common::MAP2_AUTHORED).expect("MAP2");
         let map3 = registry.map("map.map3").expect("MAP3");
+        let map4 = registry.map("map.map4").expect("MAP4");
+        let map5 = registry.map("map.map5").expect("MAP5");
+        let map6 = registry.map("map.map6").expect("MAP6");
+        let map7 = registry.map("map.map7").expect("MAP7");
+        let map8 = registry.map("map.map8").expect("MAP8");
         assert_eq!(map1.content_id, purgatory_common::MAP1);
         assert_eq!(map2.content_id, purgatory_common::MAP2);
         assert_eq!(map3.content_id.raw(), Some(50_003));
+        assert_eq!(map4.content_id, purgatory_common::MAP4);
+        assert_eq!(map5.content_id, purgatory_common::MAP5);
+        assert_eq!(map6.content_id, purgatory_common::MAP6);
+        assert_eq!(map7.content_id, purgatory_common::MAP7);
+        assert_eq!(map8.content_id, purgatory_common::MAP8);
         assert!(map1.is_gameplay_ready());
         assert!(map2.is_gameplay_ready());
         assert!(!map3.is_gameplay_ready());
         assert!(map3.spawn_points.is_empty());
         assert!(map3.restore.is_none());
+        assert!(map4.is_gameplay_ready());
+        assert!(map5.is_gameplay_ready());
+        assert!(map6.is_gameplay_ready());
+        assert!(map7.is_gameplay_ready());
+        assert!(map8.is_gameplay_ready());
         assert!((map1.bounds.max_x - 23.2).abs() < 1e-4);
-        assert!((map1.bounds.max_y - 13.0).abs() < 1e-4);
+        assert!((map1.bounds.max_y - 15.2).abs() < 1e-4);
         assert!((map2.bounds.max_x - 40.0).abs() < 1e-4);
         assert!((map2.bounds.max_y - 13.0).abs() < 1e-4);
+        assert!((map4.bounds.max_x - 28.8).abs() < 1e-4);
+        assert!((map4.bounds.max_y - 13.0).abs() < 1e-4);
+        assert!((map5.bounds.max_x - 43.2).abs() < 1e-4);
+        assert!((map6.bounds.max_y - 26.0).abs() < 1e-4);
+        assert!((map7.bounds.max_x - 36.0).abs() < 1e-4);
+        assert!((map8.bounds.max_x - 32.4).abs() < 1e-4);
+        assert!((map8.bounds.max_y - 15.6).abs() < 1e-4);
         assert!(matches!(
             map2.restore,
             Some(RestorePolicy::SafePoint { ref point_id }) if point_id == "default"
@@ -2789,7 +2921,7 @@ mod tests {
         );
 
         let shared = load_registry(&default_content_root(), LoadMode::Shared).expect("shared");
-        assert_eq!(shared.map_count(), 3);
+        assert_eq!(shared.map_count(), 8);
         assert_eq!(shared.entity_count(), 0);
         assert!(shared.item_count() >= 11);
         assert!(shared.item("item.package").is_some());
@@ -2849,9 +2981,60 @@ mod tests {
             Some(purgatory_common::WORLD_OBJECT_MAP1_PORTAL_001)
         );
         assert_eq!(
+            registry.portal_content_id(purgatory_common::MAP1_AUTHORED, "portal.002"),
+            Some(purgatory_common::WORLD_OBJECT_MAP1_PORTAL_002)
+        );
+        assert_eq!(
             registry.portal_content_id(purgatory_common::MAP2_AUTHORED, "portal.001"),
             Some(purgatory_common::WORLD_OBJECT_MAP2_PORTAL_001)
         );
+        assert_eq!(
+            registry.portal_content_id("map.map4", "portal.001"),
+            Some(purgatory_common::WORLD_OBJECT_MAP4_PORTAL_001)
+        );
+        assert_eq!(
+            registry.portal_content_id("map.map4", "portal.002"),
+            Some(purgatory_common::WORLD_OBJECT_MAP4_PORTAL_002)
+        );
+        assert_eq!(
+            registry.portal_content_id("map.map5", "portal.002"),
+            Some(purgatory_common::WORLD_OBJECT_MAP5_PORTAL_002)
+        );
+        assert_eq!(
+            registry.portal_content_id("map.map8", "portal.001"),
+            Some(purgatory_common::WORLD_OBJECT_MAP8_PORTAL_001)
+        );
+        assert_eq!(
+            registry
+                .portal_transition_by_id(purgatory_common::WORLD_OBJECT_MAP1_PORTAL_002)
+                .map(|link| (link.map_authored, link.portal_authored)),
+            Some(("map.map4".into(), "portal.002".into()))
+        );
+        assert_eq!(
+            registry
+                .portal_transition_by_id(purgatory_common::WORLD_OBJECT_MAP4_PORTAL_002)
+                .map(|link| (link.map_authored, link.portal_authored)),
+            Some((purgatory_common::MAP1_AUTHORED.into(), "portal.002".into()))
+        );
+        assert_eq!(
+            registry
+                .portal_transition_by_id(purgatory_common::WORLD_OBJECT_MAP4_PORTAL_001)
+                .map(|link| (link.map_authored, link.portal_authored)),
+            Some(("map.map5".into(), "portal.001".into()))
+        );
+        assert_eq!(
+            registry
+                .portal_transition_by_id(purgatory_common::WORLD_OBJECT_MAP5_PORTAL_002)
+                .map(|link| (link.map_authored, link.portal_authored)),
+            Some(("map.map6".into(), "portal.001".into()))
+        );
+        assert_eq!(
+            registry
+                .portal_transition_by_id(purgatory_common::WORLD_OBJECT_MAP8_PORTAL_001)
+                .map(|link| (link.map_authored, link.portal_authored)),
+            Some(("map.map7".into(), "portal.002".into()))
+        );
+        assert_platform_portal_invariants(&registry);
         assert!(registry.entity("entity.portal.to_footnote").is_none());
         assert!(registry.entity("entity.portal.to_second").is_none());
 

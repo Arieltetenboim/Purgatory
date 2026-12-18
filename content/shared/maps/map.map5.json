@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "content_id": 50005,
+  "id": "map.map5",
+  "debug_name": "Crossroads (junction)",
+  "bounds": {
+    "min_x": 0.0,
+    "max_x": 43.2,
+    "min_y": 0.0,
+    "max_y": 13.0
+  },
+  "spawn_points": [
+    {
+      "id": "default",
+      "position": [
+        13.0,
+        2.28
+      ]
+    }
+  ],
+  "restore": {
+    "policy": "safe_point",
+    "point": "default"
+  },
+  "platforms": []
+}

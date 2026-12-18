@@ -1,0 +1,75 @@
+[
+  {
+    "map": 4,
+    "behind": 118,
+    "front": 18,
+    "total": 136,
+    "by_category": {
+      "flowers": 52,
+      "tall grass": 48,
+      "wood": 5,
+      "bushes": 14,
+      "stones": 9,
+      "medium trees": 7,
+      "large trees": 1
+    }
+  },
+  {
+    "map": 5,
+    "behind": 200,
+    "front": 32,
+    "total": 232,
+    "by_category": {
+      "tall grass": 80,
+      "bushes": 24,
+      "flowers": 91,
+      "stones": 17,
+      "medium trees": 11,
+      "wood": 8,
+      "large trees": 1
+    }
+  },
+  {
+    "map": 6,
+    "behind": 158,
+    "front": 33,
+    "total": 191,
+    "by_category": {
+      "flowers": 83,
+      "tall grass": 75,
+      "bushes": 14,
+      "stones": 7,
+      "medium trees": 7,
+      "wood": 5
+    }
+  },
+  {
+    "map": 7,
+    "behind": 97,
+    "front": 19,
+    "total": 116,
+    "by_category": {
+      "flowers": 57,
+      "tall grass": 35,
+      "medium trees": 4,
+      "stones": 7,
+      "bushes": 10,
+      "wood": 3
+    }
+  },
+  {
+    "map": 8,
+    "behind": 149,
+    "front": 26,
+    "total": 175,
+    "by_category": {
+      "flowers": 78,
+      "tall grass": 57,
+      "bushes": 16,
+      "medium trees": 7,
+      "stones": 11,
+      "wood": 5,
+      "large trees": 1
+    }
+  }
+]

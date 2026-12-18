@@ -8,9 +8,11 @@ use crate::ability::{
     AbilityCommandReject, MAX_GRANTED_ABILITIES, ServerAbility, ServerAbilityGrants,
 };
 use crate::channel::{
-    ChangeChannel, ChangeChannelRejection, TAG_CHANGE_CHANNEL, TAG_CHANGE_CHANNEL_REJECTED,
-    TAG_TRANSFER_TO, TransferTo, decode_change_channel, decode_rejection, decode_transfer_to,
-    encode_change_channel, encode_transfer_to,
+    ChangeChannel, ChangeChannelRejection, ChannelDirectory, ListChannels, TAG_CHANGE_CHANNEL,
+    TAG_CHANGE_CHANNEL_REJECTED, TAG_CHANNEL_DIRECTORY, TAG_LIST_CHANNELS, TAG_TRANSFER_TO,
+    TransferTo, decode_change_channel, decode_channel_directory, decode_list_channels,
+    decode_rejection, decode_transfer_to, encode_change_channel, encode_channel_directory,
+    encode_list_channels, encode_transfer_to,
 };
 use crate::character::*;
 use crate::dialogue::{
@@ -38,8 +40,8 @@ use crate::presentation_oneshot::{
 };
 use crate::snapshot::{WireEntityId, read_u16};
 use crate::{
-    ConnectionId, HELLO_CREDENTIAL_SINCE, HELLO_DEV_LOGIN_SINCE, HELLO_TRANSFER_TICKET_SINCE,
-    MAX_DATAGRAM_BYTES, MAX_LABEL_BYTES, PROTOCOL_VERSION,
+    ConnectionId, HELLO_ADMISSION_TICKET_SINCE, HELLO_CREDENTIAL_SINCE, HELLO_DEV_LOGIN_SINCE,
+    HELLO_TRANSFER_TICKET_SINCE, MAX_DATAGRAM_BYTES, MAX_LABEL_BYTES, PROTOCOL_VERSION,
 };
 
 const TAG_HELLO: u8 = 1;
@@ -216,7 +218,8 @@ pub struct Hello {
 /// Wire (v36+): kind `u8`, then `1` = session token (`u16` LE length
 /// 1..=[`MAX_SESSION_TOKEN_BYTES`], ASCII bytes) or `2` = development login
 /// (bounded string); v37 adds `3` = channel ticket (same layout as a session
-/// token). v10–v35 carried only the development login string; earlier
+/// token); v40 adds `4` = admission ticket (same layout as a session token).
+/// v10–v35 carried only the development login string; earlier
 /// versions carried nothing and decode as an empty development login.
 #[derive(Clone, Eq, PartialEq)]
 pub enum HelloCredential {
@@ -224,6 +227,8 @@ pub enum HelloCredential {
     DevLogin(String),
     /// A World Director channel ticket from `TransferTo` (protocol v37).
     TransferTicket(Vec<u8>),
+    /// A World Director admission ticket for initial entry (protocol v40).
+    AdmissionTicket(Vec<u8>),
 }
 
 /// Largest session token on the wire. Matches the token crate's limit.
@@ -231,6 +236,7 @@ pub const MAX_SESSION_TOKEN_BYTES: usize = 1024;
 const CREDENTIAL_SESSION_TOKEN: u8 = 1;
 const CREDENTIAL_DEV_LOGIN: u8 = 2;
 const CREDENTIAL_TRANSFER_TICKET: u8 = 3;
+const CREDENTIAL_ADMISSION_TICKET: u8 = 4;
 
 impl HelloCredential {
     /// The development login text, if this is one.
@@ -238,7 +244,7 @@ impl HelloCredential {
     pub fn dev_login(&self) -> Option<&str> {
         match self {
             Self::DevLogin(login) => Some(login),
-            Self::SessionToken(_) | Self::TransferTicket(_) => None,
+            Self::SessionToken(_) | Self::TransferTicket(_) | Self::AdmissionTicket(_) => None,
         }
     }
 }
@@ -250,6 +256,9 @@ impl std::fmt::Debug for HelloCredential {
             Self::SessionToken(token) => write!(f, "SessionToken(<{} bytes>)", token.len()),
             Self::DevLogin(login) => f.debug_tuple("DevLogin").field(login).finish(),
             Self::TransferTicket(ticket) => write!(f, "TransferTicket(<{} bytes>)", ticket.len()),
+            Self::AdmissionTicket(ticket) => {
+                write!(f, "AdmissionTicket(<{} bytes>)", ticket.len())
+            }
         }
     }
 }
@@ -391,6 +400,8 @@ pub enum ClientControl {
     Respawn,
     /// Request a move to another channel (protocol v37).
     ChangeChannel(ChangeChannel),
+    /// Request the current channel directory (protocol v39).
+    ListChannels(ListChannels),
 }
 
 /// Server → client reliable control.
@@ -419,6 +430,8 @@ pub enum ServerControl {
     TransferTo(TransferTo),
     /// The channel change was refused; the player stays (protocol v37).
     ChangeChannelRejected(ChangeChannelRejection),
+    /// Authoritative channel directory for Settings (protocol v39).
+    ChannelDirectory(ChannelDirectory),
 }
 
 /// Server datagram (pong only in Phase 5.0).
@@ -450,7 +463,9 @@ pub fn validate_hello(hello: &Hello) -> Result<(), DisconnectReason> {
                 ));
             }
         }
-        HelloCredential::SessionToken(token) | HelloCredential::TransferTicket(token) => {
+        HelloCredential::SessionToken(token)
+        | HelloCredential::TransferTicket(token)
+        | HelloCredential::AdmissionTicket(token) => {
             if token.is_empty() || token.len() > MAX_SESSION_TOKEN_BYTES || !token.is_ascii() {
                 return Err(DisconnectReason::new(
                     DisconnectReasonCode::Malformed,
@@ -642,6 +657,7 @@ pub fn encode_client_control(msg: &ClientControl) -> Result<Vec<u8>, CodecError>
             Ok(out)
         }
         ClientControl::ChangeChannel(request) => encode_change_channel(*request),
+        ClientControl::ListChannels(_) => encode_list_channels(),
     }
 }
 
@@ -901,6 +917,7 @@ pub fn decode_client_control(bytes: &[u8]) -> Result<ClientControl, CodecError> 
             }))
         }
         TAG_CHANGE_CHANNEL => Ok(ClientControl::ChangeChannel(decode_change_channel(rest)?)),
+        TAG_LIST_CHANNELS => Ok(ClientControl::ListChannels(decode_list_channels(rest)?)),
         other => Err(CodecError::UnknownDiscriminant(other)),
     }
 }
@@ -971,6 +988,7 @@ pub fn encode_server_control(msg: &ServerControl) -> Result<Vec<u8>, CodecError>
         ServerControl::ChangeChannelRejected(reason) => {
             Ok(vec![TAG_CHANGE_CHANNEL_REJECTED, *reason as u8])
         }
+        ServerControl::ChannelDirectory(directory) => encode_channel_directory(directory),
     }
 }
 
@@ -1066,6 +1084,9 @@ pub fn decode_server_control(bytes: &[u8]) -> Result<ServerControl, CodecError> 
         }
         TAG_INVENTORY_SNAPSHOT => Ok(ServerControl::Inventory(decode_server_inventory(rest)?)),
         TAG_TRANSFER_TO => Ok(ServerControl::TransferTo(decode_transfer_to(rest)?)),
+        TAG_CHANNEL_DIRECTORY => Ok(ServerControl::ChannelDirectory(decode_channel_directory(
+            rest,
+        )?)),
         TAG_CHANGE_CHANNEL_REJECTED => Ok(ServerControl::ChangeChannelRejected(decode_rejection(
             rest,
         )?)),
@@ -1593,6 +1614,12 @@ fn write_hello_credential(
                 }
                 write_token_credential(out, CREDENTIAL_TRANSFER_TICKET, ticket)?;
             }
+            HelloCredential::AdmissionTicket(ticket) => {
+                if protocol_version < HELLO_ADMISSION_TICKET_SINCE {
+                    return Err(CodecError::InvalidValue);
+                }
+                write_token_credential(out, CREDENTIAL_ADMISSION_TICKET, ticket)?;
+            }
             HelloCredential::DevLogin(login) => {
                 out.push(CREDENTIAL_DEV_LOGIN);
                 write_bounded_string(out, login)?;
@@ -1656,6 +1683,10 @@ fn read_hello_credential(
         CREDENTIAL_TRANSFER_TICKET if protocol_version >= HELLO_TRANSFER_TICKET_SINCE => {
             let (ticket, rest) = read_token_credential(rest)?;
             Ok((HelloCredential::TransferTicket(ticket), rest))
+        }
+        CREDENTIAL_ADMISSION_TICKET if protocol_version >= HELLO_ADMISSION_TICKET_SINCE => {
+            let (ticket, rest) = read_token_credential(rest)?;
+            Ok((HelloCredential::AdmissionTicket(ticket), rest))
         }
         CREDENTIAL_DEV_LOGIN => {
             let (login, rest) = read_bounded_string(rest)?;

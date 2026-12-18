@@ -137,4 +137,19 @@ mod tests {
         let assets = assets();
         assert_eq!(assets.resource_count(), ASSET_COUNT);
     }
+
+    #[test]
+    fn left_and_right_facings_are_not_the_same_pose() {
+        let def = humanoid_v0();
+        let mut local = LocalPose::from_bind(def);
+        local.get_mut(ROOT).unwrap().translation = skeleton_root([0.0, 1.0]);
+        let mut world = WorldPose::new(def);
+        evaluate(def, &local, &mut world).unwrap();
+        let assets = assets();
+        let right = draw(&assets, &world, 1.0, Facing::Right).unwrap();
+        let left = draw(&assets, &world, 1.0, Facing::Left).unwrap();
+        let right_x = right.meshes[0].vertices[0].position[0];
+        let left_x = left.meshes[0].vertices[0].position[0];
+        assert_ne!(right_x, left_x);
+    }
 }

@@ -1,6 +1,6 @@
 //! Semantic network failure categories. No Quinn/rustls types.
 
-use purgatory_protocol::DisconnectReasonCode;
+use purgatory_protocol::{DisconnectReason, DisconnectReasonCode};
 
 /// Unified diagnostic category. Wire codes and local failures map here.
 /// Local-only variants are never serialized on the wire.
@@ -25,6 +25,8 @@ pub enum NetworkFailureKind {
     TransferFailed,
     /// The account service refused the name and password (local, ADR-0079).
     LoginRejected,
+    /// A second authenticated session was refused. Not a wire code.
+    AccountAlreadyLoggedIn,
     /// The account service could not be reached or answered unexpectedly.
     AuthUnavailable,
     /// No trusted certificate is configured for this server (ADR-0080).
@@ -70,6 +72,14 @@ impl NetworkFailureKind {
     }
 
     #[must_use]
+    pub fn from_disconnect(reason: &DisconnectReason) -> Self {
+        if reason.code == DisconnectReasonCode::AlreadyConnected && reason.detail == "account" {
+            return Self::AccountAlreadyLoggedIn;
+        }
+        Self::from_wire(reason.code)
+    }
+
+    #[must_use]
     pub const fn from_transport(symptom: TransportSymptom) -> Self {
         match symptom {
             TransportSymptom::TimedOut => Self::IdleTimeout,
@@ -100,6 +110,7 @@ impl NetworkFailureKind {
             | Self::TransferFailed => FailureOrigin::Wire,
             Self::ConnectFailed
             | Self::LoginRejected
+            | Self::AccountAlreadyLoggedIn
             | Self::AuthUnavailable
             | Self::TlsNotConfigured
             | Self::TransportLost
@@ -133,6 +144,7 @@ impl NetworkFailureKind {
             | Self::UnknownUser
             | Self::Unauthenticated
             | Self::LoginRejected
+            | Self::AccountAlreadyLoggedIn
             | Self::TlsNotConfigured
             | Self::ClientRequestedDisconnect
             | Self::LocalShutdown => false,
@@ -165,6 +177,7 @@ impl NetworkFailureKind {
             Self::PreGameTimeout => "Timed out at character select",
             Self::TransferFailed => "Channel change failed; log in again",
             Self::LoginRejected => "Login refused",
+            Self::AccountAlreadyLoggedIn => "This account is already logged in.",
             Self::AuthUnavailable => "Account service unavailable",
             Self::TlsNotConfigured => "Server certificate not trusted",
             Self::ClientRequestedDisconnect | Self::LocalShutdown => "Disconnected",
@@ -189,6 +202,7 @@ impl NetworkFailureKind {
             Self::PreGameTimeout => "PreGameTimeout",
             Self::TransferFailed => "TransferFailed",
             Self::LoginRejected => "LoginRejected",
+            Self::AccountAlreadyLoggedIn => "AccountAlreadyLoggedIn",
             Self::AuthUnavailable => "AuthUnavailable",
             Self::TlsNotConfigured => "TlsNotConfigured",
             Self::ClientRequestedDisconnect => "ClientRequestedDisconnect",
@@ -226,6 +240,20 @@ mod tests {
         );
         assert_eq!(
             NetworkFailureKind::from_wire(DisconnectReasonCode::AlreadyConnected),
+            NetworkFailureKind::AlreadyConnected
+        );
+        assert_eq!(
+            NetworkFailureKind::from_disconnect(&DisconnectReason::new(
+                DisconnectReasonCode::AlreadyConnected,
+                "account"
+            )),
+            NetworkFailureKind::AccountAlreadyLoggedIn
+        );
+        assert_eq!(
+            NetworkFailureKind::from_disconnect(&DisconnectReason::new(
+                DisconnectReasonCode::AlreadyConnected,
+                "superseded"
+            )),
             NetworkFailureKind::AlreadyConnected
         );
     }

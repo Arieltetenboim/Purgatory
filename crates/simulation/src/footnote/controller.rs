@@ -90,6 +90,9 @@ impl World {
             return;
         };
         let scratch = self.take_platform_scratch(addr);
+        // Captured before the mutable player borrow so outer-edge Dash can
+        // clamp X and retry support without calling apply_world_bounds_for mid-tick.
+        let bounds = self.bounds_for(addr);
 
         let mut collision_candidate = None;
         let mut correction = [0.0_f32, 0.0];
@@ -207,29 +210,80 @@ impl World {
                         apply_grounding(player, prev_grounded_on, Some(id));
                     }
                     None => {
-                        if player.dash.take().is_some() {
-                            player.velocity[0] = 0.0;
+                        // Outer protected edges: a Dash step can clear a foothold
+                        // that ends just past the world-bound clamp line. Clamp X
+                        // and retry support before falling. Interior ledges do not
+                        // move under the clamp, so they still fall.
+                        let half_x = player.half_extents[0];
+                        let min_cx = bounds.min_x + half_x;
+                        let max_cx = bounds.max_x - half_x;
+                        let before_x = transform.position[0];
+                        if transform.position[0] < min_cx {
+                            transform.position[0] = min_cx;
+                            if player.velocity[0] < 0.0 {
+                                player.velocity[0] = 0.0;
+                            }
+                        } else if transform.position[0] > max_cx {
+                            transform.position[0] = max_cx;
+                            if player.velocity[0] > 0.0 {
+                                player.velocity[0] = 0.0;
+                            }
                         }
-                        apply_grounding(player, prev_grounded_on, None);
-                        apply_gravity(player, &config, dt_seconds);
-                        pre_integrate_velocity = player.velocity;
-                        integrate_axis(&mut transform.position[1], player.velocity[1], dt_seconds);
-                        let (contact, dy) = resolve_vertical(
+                        let clamped_x = (transform.position[0] - before_x).abs() > 1e-6;
+                        if clamped_x {
+                            correction[0] += transform.position[0] - before_x;
+                            correction_axis = CorrectionAxis::WorldBound;
+                            response_kind = ResponseKind::Normal;
+                            if active_dash.is_some() {
+                                dash_hit_wall = true;
+                            }
+                        }
+                        if let Some((support_id, dy)) = glue_to_support(
                             transform,
                             player,
                             scratch.iter().copied(),
                             previous_bottom,
-                            previous_top,
-                        );
-                        if dy.abs() > 1e-6 {
-                            correction[1] = dy;
-                            correction_axis = CorrectionAxis::Vertical;
-                            response_kind = ResponseKind::Normal;
+                        ) {
+                            collision_candidate = Some(support_id);
+                            if dy.abs() > correction[1].abs() {
+                                correction[1] = dy;
+                            }
+                            if dy.abs() > 1e-5 {
+                                correction_axis = CorrectionAxis::Vertical;
+                                if response_kind != ResponseKind::Recovery {
+                                    response_kind = ResponseKind::Normal;
+                                }
+                            }
+                            apply_grounding(player, prev_grounded_on, Some(support_id));
+                        } else {
+                            if player.dash.take().is_some() {
+                                player.velocity[0] = 0.0;
+                            }
+                            apply_grounding(player, prev_grounded_on, None);
+                            apply_gravity(player, &config, dt_seconds);
+                            pre_integrate_velocity = player.velocity;
+                            integrate_axis(
+                                &mut transform.position[1],
+                                player.velocity[1],
+                                dt_seconds,
+                            );
+                            let (contact, dy) = resolve_vertical(
+                                transform,
+                                player,
+                                scratch.iter().copied(),
+                                previous_bottom,
+                                previous_top,
+                            );
+                            if dy.abs() > 1e-6 {
+                                correction[1] = dy;
+                                correction_axis = CorrectionAxis::Vertical;
+                                response_kind = ResponseKind::Normal;
+                            }
+                            if let Some(id) = contact.platform() {
+                                collision_candidate = Some(id);
+                            }
+                            apply_grounding(player, prev_grounded_on, contact.landing());
                         }
-                        if let Some(id) = contact.platform() {
-                            collision_candidate = Some(id);
-                        }
-                        apply_grounding(player, prev_grounded_on, contact.landing());
                     }
                 }
             } else {

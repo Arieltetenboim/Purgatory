@@ -8,9 +8,9 @@ The root [`PHASE`](../PHASE) file is the exact gameplay-phase marker. Parallel t
 
 - **ERA II — Combat & First Playable Loop**
 - **Phase 12 — Character Continuity: formally closed for engineering development**
-- **Phase 13 — Player Experience Foundation: in progress on the integration branch; owner visual acceptance pending** ([entry](PHASE_13_ENTRY.md), [#145](https://github.com/Arieltetenboim/Purgatory/issues/145))
-- **Root `PHASE`: `13`** (Phase 13 Active on `integration/unified-mmo-foundation`; 13A–13E and F1–F4 implemented; acceptance still open; Phase 12 not production-certified)
-- **Version:** `13.0.0` Phase 13 baseline on `integration/unified-mmo-foundation` (root [`VERSION`](../VERSION); not Phase 13 completion). PROD `master` remains `12.0.0` until a later owner cut. See [`PHASE_13_PLAYER_EXPERIENCE.md`](PHASE_13_PLAYER_EXPERIENCE.md) and [`VERSIONING.md`](VERSIONING.md).
+- **Phase 13 — Multiplayer & Client Foundations** is active. See [scope and acceptance](PHASE_13_ENTRY.md) and [#145](https://github.com/Arieltetenboim/Purgatory/issues/145).
+- **Root `PHASE` is `13`**. #159 integrated 13A–13G and F1–F4. Acceptance remains open.
+- **Version:** `13.1.7` (root [`VERSION`](../VERSION)). `13.0.0` remains the Phase 13 DEV baseline, not Phase 13 completion. PROD `master` remains `12.0.0` until a later owner cut. See [`PHASE_13_PLAYER_EXPERIENCE.md`](PHASE_13_PLAYER_EXPERIENCE.md) and [`VERSIONING.md`](VERSIONING.md).
 - **FORGE M:** M4 implementation merged; #75 remains open for manual two-Monster visual/runtime acceptance evidence before final M4/M5 closeout
 - **Character Lab:** current Hub-launched Template V1 / visual-pack authoring path is integrated
 - **Character presentation:** smooth arm + full-body V1 owner-art path on `DEV`; Animation Lab editor **`0.4.3`** (independent of root `VERSION`)
@@ -79,7 +79,7 @@ Goal: establish the first complete item loop without redesigning the already-pro
 Phase 11 is closed. At closeout, the report recorded the successful normal
 client/server runtime proof and deferred production Inventory UI, persistence,
 advanced stacking, trading, currency, and economy work:
-[`PHASE_11_CLOSEOUT_REPORT.md`](PHASE_11_CLOSEOUT_REPORT.md).
+[`PHASE_11_CLOSEOUT_REPORT.md`](https://github.com/Arieltetenboim/Purgatory/blob/d7ec48796fd62ec8623443918402b37eae458fe7/docs/PHASE_11_CLOSEOUT_REPORT.md).
 
 The later parallel **Production UI I1** foundation implements the first read-only
 Inventory window without reopening Phase 11 or starting Phase 12. Currency
@@ -182,9 +182,9 @@ synchronized until the retained outcomes and current inventory and ability
 baselines are delivered. A further outcome while that slot is occupied stops
 the session instead of discarding a retained outcome.
 
-## 13 — Player Experience Foundation — active; acceptance pending
+## 13 — Multiplayer & Client Foundations
 
-Officially opened 2026-12-13 under owner instruction. Build a usable normal-player experience on the accepted Phase 12 engineering foundation without moving gameplay authority into the UI. Scope, non-goals and acceptance: [`PHASE_13_ENTRY.md`](PHASE_13_ENTRY.md). Tracking: [#145](https://github.com/Arieltetenboim/Purgatory/issues/145).
+Opened 2026-12-13. The owner revised the scope on 2026-12-17. Preserve the existing foundation and complete the following work in order. Slice labels do not promote versions or authorize later implementation. See [entry and acceptance](PHASE_13_ENTRY.md).
 
 | Slice | Scope | Status |
 |---|---|---|
@@ -194,9 +194,18 @@ Officially opened 2026-12-13 under owner instruction. Build a usable normal-play
 | 13D | Authoritative basic attack selection | branch implementation reported; acceptance open |
 | 13E–13G | HUD, Attributes and Skills; HUD Art Kit V1 (13E.2) | branch implementation reported; native visual acceptance open |
 | Corrective pass | F1–F4, UI ownership and presentation fixes | automated branch pass recorded; integration acceptance open |
-| Exit | Native verification, relevant integration checks and owner approval | open |
+| Existing gameplay stabilization | Reproduce and resolve or explicitly defer #146–#149 and other in-scope acceptance defects | #146–#149/#154 fixed on `phase13/continue-from-dev`; native confirm still open |
+| 13.2 World entry | Complete Waves 1–5 and verify the [world entry lifecycle](PHASE_13_2_WORLD_ENTRY.md) across processes. | L0–L3 implemented on the working branch, acceptance pending. Wave 3 Director recovery and corrections implemented through `d7ec4879`. Native checks remain open. L4 remains design only. |
+| 13.3 Presence | Verify visibility, motion and appearance across maps and channels. | planned |
+| 13.4 Windows | Share interaction rules across existing windows. | planned |
+| 13.5 Chat | Local and channel delivery with focused text input. | planned |
+| 13.6 Integration | Native multi-client acceptance, failures, load and sustained operation. | open |
 
-Implementation is carried on `integration/unified-mmo-foundation` (from `phase13/player-experience-foundation` plus MMO ownership work); [branch evidence](PHASE_13_PLAYER_EXPERIENCE.md). Root `PHASE` is `13` on that integration line (owner instruction 2026-12-14). **Owner visual acceptance remains pending** before treating Phase 13 as GREEN. No 13H is authorized by this entry. Historical master execution plan Phase 13 (Scalability Harness) is not the active Phase 13 definition; future scale work remains separately scoped.
+[#159](https://github.com/Arieltetenboim/Purgatory/pull/159) integrated the [original foundation](PHASE_13_PLAYER_EXPERIENCE.md) into DEV at `0b9d08f`. Owner visual acceptance remains open. The earlier scalability harness numbering is superseded.
+
+## 14 — Character & Gameplay Foundations — planned
+
+Preserve the [character design record](PHASE_13_CHARACTER_SYSTEMS.md) under its original filename. Plan attributes, derived values, equipment requirements, combat formulas, skills and Skill Lab here. Defer deeper progression, durability, economy and trade to 14 or later. No Phase 14 implementation is authorized.
 
 ---
 

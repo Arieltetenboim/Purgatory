@@ -67,10 +67,10 @@ impl HealthSource for StdHealthSource {
     }
 }
 
-fn poll_purgstat() -> Option<LoadMetricsV1> {
+pub fn poll_metrics_at(port: u16) -> Option<LoadMetricsV1> {
     let sock = UdpSocket::bind("127.0.0.1:0").ok()?;
     sock.set_read_timeout(Some(METRICS_RECV_TIMEOUT)).ok()?;
-    let addr = format!("{LISTEN_HOST}:{METRICS_PORT}");
+    let addr = format!("{LISTEN_HOST}:{port}");
     sock.connect(&addr).ok()?;
     let req = metrics_request_datagram();
     sock.send(&req).ok()?;
@@ -79,6 +79,10 @@ fn poll_purgstat() -> Option<LoadMetricsV1> {
     let mut buf = [0u8; METRICS_MAX_DATAGRAM_BYTES];
     let n = sock.recv(&mut buf).ok()?;
     decode_metrics_response(&buf[..n])
+}
+
+fn poll_purgstat() -> Option<LoadMetricsV1> {
+    poll_metrics_at(METRICS_PORT)
 }
 
 #[cfg(test)]

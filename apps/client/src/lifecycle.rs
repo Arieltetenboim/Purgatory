@@ -33,6 +33,26 @@ pub struct ClientLifecycle {
     view: NetworkView,
     log_lifecycle: bool,
     log_verbose: bool,
+    /// A selected channel is waiting for the live attempt's terminal event
+    /// before a replacement Hello is started.
+    admission_retire_pending: bool,
+}
+
+/// How a channel selection starts a Hello.
+///
+/// A frontend session is `Connected` before character admission. Calling
+/// `try_begin_connect` in that state returns `None` and drops the destination.
+/// `Retire` keeps the current attempt id so its terminal event still matches,
+/// and local gameplay authority ends immediately.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ChannelAdmission {
+    /// No live session. Send `Connect` for this attempt.
+    Begin(ConnectionAttemptId),
+    /// Send `Disconnect` only. After that attempt's terminal event is applied,
+    /// call [`ClientLifecycle::begin_channel_admission`] again.
+    Retire(ConnectionAttemptId),
+    /// A connect or retirement is already in progress.
+    Busy,
 }
 
 impl ClientLifecycle {
@@ -43,6 +63,7 @@ impl ClientLifecycle {
             view: NetworkView::new(server),
             log_lifecycle: false,
             log_verbose: false,
+            admission_retire_pending: false,
         }
     }
 
@@ -77,6 +98,7 @@ impl ClientLifecycle {
 
     /// Retire the active attempt immediately, then the caller should `try_send(Disconnect)`.
     pub fn request_disconnect(&mut self) -> bool {
+        self.admission_retire_pending = false;
         let should_send = !self.view.active_attempt.is_none()
             || matches!(
                 self.view.state,
@@ -87,6 +109,50 @@ impl ClientLifecycle {
         self.view.invalidate_attempt();
         self.screen = ClientScreen::Connection;
         should_send
+    }
+
+    /// True while a replacement is waiting, or a Hello is already in flight.
+    #[must_use]
+    pub fn channel_admission_blocked(&self) -> bool {
+        self.admission_retire_pending
+            || matches!(
+                self.view.state,
+                ConnectionState::Connecting | ConnectionState::Handshaking
+            )
+    }
+
+    /// Start the Hello for a selected channel.
+    ///
+    /// `Connected` (including a frontend session that has not entered the
+    /// world) does not begin a second attempt. The caller sends `Disconnect`,
+    /// waits for that attempt's terminal event, then calls this again.
+    pub fn begin_channel_admission(&mut self) -> ChannelAdmission {
+        if self.admission_retire_pending {
+            return ChannelAdmission::Busy;
+        }
+        match self.view.state {
+            ConnectionState::Connecting | ConnectionState::Handshaking => ChannelAdmission::Busy,
+            ConnectionState::Connected if !self.view.active_attempt.is_none() => {
+                // Drop local gameplay authority before the transport is gone
+                // so the old session and the new one never both accept input.
+                self.screen = ClientScreen::Connection;
+                self.admission_retire_pending = true;
+                ChannelAdmission::Retire(self.view.active_attempt)
+            }
+            ConnectionState::Connected => {
+                let _ = self.request_disconnect();
+                match self.try_begin_connect() {
+                    Some(id) => ChannelAdmission::Begin(id),
+                    None => ChannelAdmission::Busy,
+                }
+            }
+            ConnectionState::Disconnected | ConnectionState::Rejected => {
+                match self.try_begin_connect() {
+                    Some(id) => ChannelAdmission::Begin(id),
+                    None => ChannelAdmission::Busy,
+                }
+            }
+        }
     }
 
     pub fn fail_unsent_connect(&mut self) {
@@ -132,10 +198,17 @@ impl ClientLifecycle {
             return false;
         }
         self.log_event(&event);
+        let terminal = matches!(
+            event,
+            NetworkEvent::Disconnected { .. } | NetworkEvent::Rejected { .. }
+        );
         if matches!(event, NetworkEvent::GameplayReady { .. }) {
             self.screen = ClientScreen::Game;
         }
         self.view.apply_trusted(event);
+        if terminal {
+            self.admission_retire_pending = false;
+        }
         self.sync_screen();
         true
     }
@@ -227,6 +300,21 @@ impl ClientLifecycle {
             NetworkEvent::ChannelChangeRejected { reason, .. } => {
                 self.emit_log(&format!("ChannelChangeRejected {}", reason.as_str()));
             }
+            NetworkEvent::ChannelDirectory { directory, .. } => {
+                self.emit_log(&format!(
+                    "ChannelDirectory availability={:?} current={} rows={}",
+                    directory.availability,
+                    directory.current_channel,
+                    directory.channels.len()
+                ));
+            }
+            NetworkEvent::AccountDirectory { directory, .. } => {
+                self.emit_log(&format!(
+                    "AccountDirectory availability={:?} rows={}",
+                    directory.availability,
+                    directory.channels.len()
+                ));
+            }
         }
     }
 
@@ -276,8 +364,12 @@ impl ClientLifecycle {
             | NetworkEvent::AbilityGrants { .. }
             | NetworkEvent::ChannelTransferStarted { .. }
             | NetworkEvent::ChannelChanged { .. }
-            | NetworkEvent::ChannelChangeRejected { .. } => {
+            | NetworkEvent::ChannelChangeRejected { .. }
+            | NetworkEvent::ChannelDirectory { .. } => {
                 matches!(state, ConnectionState::Connected)
+            }
+            NetworkEvent::AccountDirectory { .. } => {
+                matches!(state, ConnectionState::Connecting)
             }
         }
     }
@@ -510,6 +602,84 @@ mod tests {
     }
 
     #[test]
+    fn stale_channel_directory_after_reconnect_is_ignored() {
+        let mut life = ClientLifecycle::new(SERVER);
+        let first = start_handshaking(&mut life);
+        life.apply(NetworkEvent::FrontendSessionReady {
+            attempt_id: first,
+            ready: purgatory_protocol::FrontendSessionReady {
+                connection_id: ConnectionId::from_raw(4),
+                roster: Vec::new(),
+            },
+            channel: None,
+        });
+        life.apply(disconnected(
+            first.get(),
+            NetworkFailureKind::ClientRequestedDisconnect,
+        ));
+        let second = start_handshaking(&mut life);
+        life.apply(NetworkEvent::FrontendSessionReady {
+            attempt_id: second,
+            ready: purgatory_protocol::FrontendSessionReady {
+                connection_id: ConnectionId::from_raw(5),
+                roster: Vec::new(),
+            },
+            channel: None,
+        });
+        let stale = purgatory_protocol::ChannelDirectory {
+            availability: purgatory_protocol::ChannelDirectoryAvailability::Ok,
+            current_channel: 1,
+            channels: vec![purgatory_protocol::ChannelDirectoryRow {
+                id: 1,
+                name: "Stale".into(),
+                players: 0,
+                capacity: 200,
+                status: purgatory_protocol::ChannelDirectoryRowStatus::Up,
+            }],
+        };
+        assert!(
+            !life.apply(NetworkEvent::ChannelDirectory {
+                attempt_id: first,
+                directory: stale,
+            }),
+            "directory from a prior attempt must not apply"
+        );
+        assert!(life.view().channel_directory.is_none());
+        let fresh = purgatory_protocol::ChannelDirectory {
+            availability: purgatory_protocol::ChannelDirectoryAvailability::Ok,
+            current_channel: 2,
+            channels: vec![
+                purgatory_protocol::ChannelDirectoryRow {
+                    id: 1,
+                    name: "Channel 1".into(),
+                    players: 0,
+                    capacity: 200,
+                    status: purgatory_protocol::ChannelDirectoryRowStatus::Up,
+                },
+                purgatory_protocol::ChannelDirectoryRow {
+                    id: 2,
+                    name: "Channel 2".into(),
+                    players: 0,
+                    capacity: 200,
+                    status: purgatory_protocol::ChannelDirectoryRowStatus::Up,
+                },
+            ],
+        };
+        assert!(life.apply(NetworkEvent::ChannelDirectory {
+            attempt_id: second,
+            directory: fresh.clone(),
+        }));
+        assert_eq!(
+            life.view()
+                .channel_directory
+                .as_ref()
+                .map(|d| d.channels.len()),
+            Some(2)
+        );
+        assert_eq!(life.view().channel, Some(2));
+    }
+
+    #[test]
     fn the_session_channel_comes_from_the_connect_target_and_is_cleared() {
         let mut life = ClientLifecycle::new(SERVER);
         let id = start_handshaking(&mut life);
@@ -538,6 +708,122 @@ mod tests {
         let mut view = life.view().clone();
         view.clear_session_local();
         assert_eq!(view.channel, None);
+    }
+
+    /// FrontendSessionReady leaves the session Connected. Selecting a
+    /// non-default channel must keep that destination across retirement and
+    /// must not let the old attempt's events kill the replacement.
+    #[test]
+    fn connected_frontend_selects_a_non_default_channel() {
+        let mut life = ClientLifecycle::new(SERVER);
+        let first = start_handshaking(&mut life);
+        assert!(life.apply(NetworkEvent::FrontendSessionReady {
+            attempt_id: first,
+            ready: purgatory_protocol::FrontendSessionReady {
+                connection_id: ConnectionId::from_raw(11),
+                roster: Vec::new(),
+            },
+            channel: Some(1),
+        }));
+        assert_eq!(life.view().state, ConnectionState::Connected);
+        assert_eq!(life.view().channel, Some(1));
+        assert_eq!(life.screen(), ClientScreen::Connection);
+        assert!(!life.gameplay_actions_allowed());
+        assert!(life.try_begin_connect().is_none(), "Connected cannot begin");
+
+        let destination = crate::network::LoginRequest::Dev {
+            name: "alt.client".into(),
+            preferred_channel: Some(2),
+        };
+        let held = match life.begin_channel_admission() {
+            ChannelAdmission::Retire(id) => {
+                assert_eq!(id, first);
+                destination
+            }
+            other => panic!("expected retirement, got {other:?}"),
+        };
+        assert_eq!(life.view().state, ConnectionState::Connected);
+        assert_eq!(life.view().active_attempt, first);
+        assert_eq!(life.screen(), ClientScreen::Connection);
+        assert!(!life.gameplay_actions_allowed());
+        assert!(
+            matches!(life.begin_channel_admission(), ChannelAdmission::Busy),
+            "a second selection must not start another retirement"
+        );
+
+        assert!(life.apply(disconnected(
+            first.get(),
+            NetworkFailureKind::ClientRequestedDisconnect
+        )));
+        assert!(life.view().can_connect());
+        let saved = held;
+        let second = match life.begin_channel_admission() {
+            ChannelAdmission::Begin(id) => id,
+            other => panic!("expected a new attempt, got {other:?}"),
+        };
+        assert_ne!(second, first);
+        match saved {
+            crate::network::LoginRequest::Dev {
+                name,
+                preferred_channel,
+            } => {
+                assert_eq!(name, "alt.client");
+                assert_eq!(preferred_channel, Some(2));
+            }
+            crate::network::LoginRequest::Account { .. }
+            | crate::network::LoginRequest::Admission { .. } => {
+                panic!("DEV selection must stay a development login")
+            }
+        }
+        assert!(!life.apply(NetworkEvent::FrontendSessionReady {
+            attempt_id: first,
+            ready: purgatory_protocol::FrontendSessionReady {
+                connection_id: ConnectionId::from_raw(11),
+                roster: Vec::new(),
+            },
+            channel: Some(1),
+        }));
+        assert!(!life.apply(disconnected(first.get(), NetworkFailureKind::TransportLost)));
+        assert_eq!(life.view().active_attempt, second);
+        assert_eq!(life.view().state, ConnectionState::Connecting);
+        assert!(!life.gameplay_actions_allowed());
+        assert!(matches!(
+            life.begin_channel_admission(),
+            ChannelAdmission::Busy
+        ));
+
+        assert!(life.apply(handshaking(second.get())));
+        assert!(life.apply(NetworkEvent::FrontendSessionReady {
+            attempt_id: second,
+            ready: purgatory_protocol::FrontendSessionReady {
+                connection_id: ConnectionId::from_raw(12),
+                roster: Vec::new(),
+            },
+            channel: Some(2),
+        }));
+        assert_eq!(life.view().channel, Some(2));
+        assert_eq!(life.screen(), ClientScreen::Connection);
+        assert!(!life.gameplay_actions_allowed());
+        assert!(life.apply(NetworkEvent::GameplayReady { attempt_id: second }));
+        assert!(life.gameplay_actions_allowed());
+    }
+
+    #[test]
+    fn dropped_channel_admission_command_is_recoverable() {
+        let mut life = ClientLifecycle::new(SERVER);
+        let id = match life.begin_channel_admission() {
+            ChannelAdmission::Begin(id) => id,
+            other => panic!("idle admission should begin, got {other:?}"),
+        };
+        life.fail_unsent_connect();
+        assert!(life.view().can_connect());
+        assert_eq!(life.view().frontend_status(), "Connection failed");
+        assert!(!life.gameplay_actions_allowed());
+        assert_ne!(life.view().active_attempt, id);
+        assert!(matches!(
+            life.begin_channel_admission(),
+            ChannelAdmission::Begin(_)
+        ));
     }
 
     #[test]

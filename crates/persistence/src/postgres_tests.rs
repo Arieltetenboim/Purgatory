@@ -2245,6 +2245,7 @@ fn randomized_lease_steps_keep_one_authority() {
                             authority = None;
                         }
                         SessionAdmission::NotOwned => panic!("owned character was refused"),
+                        SessionAdmission::Full => panic!("open channel refused for capacity"),
                         SessionAdmission::Granted {
                             authority: None, ..
                         } => {
@@ -2945,7 +2946,7 @@ fn account_contract_holds_on_postgresql() {
             .iter()
             .map(|row| row.get::<_, Option<String>>(0).unwrap_or_default())
             .collect();
-        assert_eq!(revoked, ["refresh_reuse", "superseded", "logout", ""]);
+        assert_eq!(revoked, ["refresh_reuse", "logout", ""]);
         let stored: Vec<u8> = client
             .query_one("SELECT token_hash FROM refresh_tokens LIMIT 1", &[])
             .unwrap()
@@ -3378,7 +3379,17 @@ fn lease_move(lease: &LeaseAuthority, from: i64, to: i64) -> crate::LeaseMove {
         generation: lease.generation,
         from_channel: from,
         to_channel: to,
+        transfer_id: "pending-transfer-test".into(),
     }
+}
+
+fn arm_transfer(source: &mut PersistenceService, lease: &LeaseAuthority) {
+    assert!(
+        source
+            .begin_transfer(lease, "pending-transfer-test")
+            .unwrap(),
+        "source no longer holds the live generation"
+    );
 }
 
 #[test]
@@ -3425,6 +3436,7 @@ fn a_moved_lease_fences_the_source_and_admits_the_target_once() {
             LeaseMoveOutcome::Refused(LeaseMoveRefusal::TargetDown)
         );
         source.renew_lease(&lease).unwrap();
+        arm_transfer(&mut source, &lease);
         let LeaseMoveOutcome::Moved { generation } =
             director.move_lease(&lease_move(&lease, 1, 2)).unwrap()
         else {
@@ -3503,6 +3515,7 @@ fn a_moved_lease_fences_the_source_and_admits_the_target_once() {
             .unwrap();
         assert_eq!(committed.revisions, vec![(entry.character_id, 3)]);
         // The new holder can move it on again.
+        arm_transfer(&mut target, &authority);
         assert!(matches!(
             director.move_lease(&lease_move(&authority, 2, 1)).unwrap(),
             LeaseMoveOutcome::Moved { .. }
@@ -3523,6 +3536,7 @@ fn an_unclaimed_arrival_expires_and_the_character_logs_in_anywhere() {
         let alice = login("alice");
         let entry = source.create_character(&alice, "Alpha").unwrap();
         let (lease, _) = granted(source.admit(&alice, entry.character_id).unwrap());
+        arm_transfer(&mut source, &lease);
         let LeaseMoveOutcome::Moved { generation } =
             director.move_lease(&lease_move(&lease, 1, 2)).unwrap()
         else {
@@ -3571,6 +3585,7 @@ fn concurrent_moves_of_one_lease_admit_exactly_one() {
         let alice = login("alice");
         let entry = source.create_character(&alice, "Alpha").unwrap();
         let (lease, _) = granted(source.admit(&alice, entry.character_id).unwrap());
+        arm_transfer(&mut source, &lease);
         let mut handles = Vec::new();
         for to in [2, 3, 2, 3] {
             let settings = settings.clone();
@@ -3614,6 +3629,7 @@ fn the_runtime_role_can_move_and_admit_leases() {
         claimed(&mut target, 2);
         let entry = source.create_character(&alice, "Alpha").unwrap();
         let (lease, _) = granted(source.admit(&alice, entry.character_id).unwrap());
+        arm_transfer(&mut source, &lease);
         let LeaseMoveOutcome::Moved { generation } =
             director.move_lease(&lease_move(&lease, 1, 2)).unwrap()
         else {
@@ -3658,4 +3674,3291 @@ fn upgrade_from_dev_preserves_continuity_and_rejects_divergent_history() {
         .unwrap();
         assert!(postgres::migrate(&mut db).is_err());
     });
+}
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn roster_cards_follow_committed_equipment_and_not_another_account() {
+    with_db(|dir, settings| {
+        let mut service = open(dir, settings);
+        let mut content = rules();
+        content
+            .insert_item(ItemContentRule {
+                content_id: ContentId::from_raw(30_006),
+                stack_limit: 1,
+                equip_slot: Some(DurableEquipmentSlot::Weapon),
+                retired: false,
+            })
+            .unwrap();
+        service.set_durable_content_rules(content);
+        let alice = login("alice");
+        let bob = login("bob");
+        let armed = service.create_character(&alice, "Ada").unwrap();
+        let bare = service.create_character(&alice, "Bea").unwrap();
+        let placed = service
+            .commit_durable(&DurableCommand {
+                key: "practice-sword".into(),
+                expected_revisions: vec![(armed.character_id, 1)],
+                place_new: vec![PlaceNewItem {
+                    owner: armed.character_id,
+                    definition_content_id: ContentId::from_raw(30_006),
+                    quantity: 1,
+                    location: CharacterItemLocation::Inventory { slot: 0 },
+                }],
+                moves: Vec::new(),
+                retire: Vec::new(),
+                narrative: Vec::new(),
+                learned: Vec::new(),
+                reserved_uses: Vec::new(),
+            })
+            .unwrap();
+        let item = placed.minted_item_ids[0];
+        service
+            .commit_durable(&DurableCommand {
+                key: "equip-practice-sword".into(),
+                expected_revisions: vec![(armed.character_id, 2)],
+                place_new: Vec::new(),
+                moves: vec![MoveItem {
+                    item_instance_id: item,
+                    to: LiveDestination::Character {
+                        character_id: armed.character_id,
+                        location: CharacterItemLocation::Equipped {
+                            slot: DurableEquipmentSlot::Weapon,
+                        },
+                    },
+                }],
+                retire: Vec::new(),
+                narrative: Vec::new(),
+                learned: Vec::new(),
+                reserved_uses: Vec::new(),
+            })
+            .unwrap();
+        let cards = service.roster_cards(&alice).unwrap();
+        assert_eq!(cards[0].character_id, armed.character_id);
+        assert_eq!(cards[0].equipped.len(), 1);
+        assert_eq!(cards[0].equipped[0].content_id, ContentId::from_raw(30_006));
+        assert_eq!(cards[1].character_id, bare.character_id);
+        assert!(cards[1].equipped.is_empty());
+        assert!(service.roster_cards(&bob).unwrap().is_empty());
+        service
+            .commit_durable(&DurableCommand {
+                key: "unequip-practice-sword".into(),
+                expected_revisions: vec![(armed.character_id, 3)],
+                place_new: Vec::new(),
+                moves: vec![MoveItem {
+                    item_instance_id: item,
+                    to: LiveDestination::Character {
+                        character_id: armed.character_id,
+                        location: CharacterItemLocation::Inventory { slot: 0 },
+                    },
+                }],
+                retire: Vec::new(),
+                narrative: Vec::new(),
+                learned: Vec::new(),
+                reserved_uses: Vec::new(),
+            })
+            .unwrap();
+        assert!(service.roster_cards(&alice).unwrap()[0].equipped.is_empty());
+    });
+}
+
+/// Leaves schema `p12a_lobby` in place for a Lobby process on the same isolated
+/// database. It does not drop the schema and refuses a reserved database name.
+#[test]
+#[ignore = "bootstraps disposable schema p12a_lobby on PURGATORY_TEST_DATABASE_URL and leaves it"]
+fn prepare_isolated_lobby_schema() {
+    let url = std::env::var("PURGATORY_TEST_DATABASE_URL").expect("test database url");
+    let settings =
+        PostgresSettings::for_tests(url, "p12a_lobby".to_string()).expect("disposable schema");
+    let mut admin = postgres::connect_url(&settings.url).expect("admin connection");
+    admin
+        .batch_execute("DROP SCHEMA IF EXISTS p12a_lobby CASCADE")
+        .expect("drop leftover disposable lobby schema");
+    PersistenceService::bootstrap_postgresql(&settings).expect("bootstrap");
+    let mut service = PersistenceService::open_postgresql(&settings).expect("open");
+    for name in ["dev.l3", "dev.l3b"] {
+        let login = DevLogin::parse(name).expect("login");
+        service.provision_dev_user(&login).expect("provision");
+        assert!(service.user_registered(&login).expect("registered"));
+    }
+}
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn one_login_has_one_postgres_occupancy_across_connections() {
+    use crate::{AcquireOccupancy, OccupancyRefusal, ReleaseOccupancy};
+
+    with_db(|dir, settings| {
+        let mut first = open(dir, settings);
+        let mut second = PersistenceService::open_postgresql(settings).unwrap();
+        let alice = login("alice");
+        let bob = login("bob");
+        let granted = first
+            .acquire_account_occupancy(
+                &alice,
+                "attempt-alice-1",
+                "credential-alice-1",
+                "auth:1",
+                true,
+            )
+            .unwrap();
+        let AcquireOccupancy::Granted(grant) = granted else {
+            panic!("first grant");
+        };
+        assert_eq!(grant.generation, 1);
+        assert!(!grant.resumed);
+        let duplicate = second
+            .acquire_account_occupancy(
+                &alice,
+                "attempt-alice-2",
+                "credential-alice-2",
+                "auth:2",
+                true,
+            )
+            .unwrap();
+        assert!(matches!(
+            duplicate,
+            AcquireOccupancy::Refused(OccupancyRefusal::AlreadyLoggedIn)
+        ));
+        let resumed = second
+            .acquire_account_occupancy(
+                &alice,
+                "attempt-alice-1",
+                "credential-alice-1",
+                "auth:2",
+                true,
+            )
+            .unwrap();
+        assert!(matches!(
+            resumed,
+            AcquireOccupancy::Granted(again) if again.resumed && again.generation == 1
+        ));
+        let other_account = second
+            .acquire_account_occupancy(
+                &bob,
+                "attempt-bob-0001",
+                "credential-bob-001",
+                "auth:2",
+                true,
+            )
+            .unwrap();
+        assert!(matches!(other_account, AcquireOccupancy::Granted(_)));
+        assert!(matches!(
+            first.release_account_occupancy(&alice, 0).unwrap(),
+            ReleaseOccupancy::Stale
+        ));
+        assert!(matches!(
+            first.release_account_occupancy(&alice, 1).unwrap(),
+            ReleaseOccupancy::Released
+        ));
+        let next = second
+            .acquire_account_occupancy(
+                &alice,
+                "attempt-alice-3",
+                "credential-alice-3",
+                "auth:2",
+                true,
+            )
+            .unwrap();
+        let AcquireOccupancy::Granted(next) = next else {
+            panic!("regrant");
+        };
+        assert!(next.generation > 1);
+        assert!(matches!(
+            first.release_account_occupancy(&alice, 1).unwrap(),
+            ReleaseOccupancy::Stale
+        ));
+        assert_eq!(
+            second.account_occupancy_generation(&alice).unwrap(),
+            Some(next.generation)
+        );
+        let carol = login("carol");
+        assert!(matches!(
+            first
+                .acquire_account_occupancy(
+                    &carol,
+                    "attempt-carol-1",
+                    "credential-carol1",
+                    "auth:1",
+                    true,
+                )
+                .unwrap(),
+            AcquireOccupancy::Refused(OccupancyRefusal::Unregistered)
+        ));
+        let zed = login("zed");
+        let created = first.create_character(&zed, "Zed").unwrap();
+        let admission = first.admit(&zed, created.character_id).unwrap();
+        assert!(matches!(admission, SessionAdmission::Granted { .. }));
+        assert!(matches!(
+            second
+                .acquire_account_occupancy(
+                    &zed,
+                    "attempt-zed-0001",
+                    "credential-zed-01",
+                    "auth:2",
+                    true,
+                )
+                .unwrap(),
+            AcquireOccupancy::Refused(OccupancyRefusal::GameplayUnresolved)
+        ));
+    });
+}
+
+#[test]
+#[ignore = "requires no live database; a closed port must not grant occupancy"]
+fn account_acquisition_fails_closed_when_postgres_is_unreachable() {
+    let settings = PostgresSettings::for_tests(
+        "postgres://purgatory_l3:not-a-secret@127.0.0.1:1/purgatory_l3_isolated".to_string(),
+        format!("p12a_down_{}", std::process::id()),
+    )
+    .expect("closed-port settings");
+    let opened = PersistenceService::open_postgresql(&settings);
+    let Err(err) = opened else {
+        panic!("a closed port must not open");
+    };
+    let text = err.to_string();
+    assert!(
+        !text.contains("not-a-secret"),
+        "connection failure must not echo a secret"
+    );
+    assert!(
+        text.to_ascii_lowercase().contains("connect")
+            || text.to_ascii_lowercase().contains("storage")
+            || text.to_ascii_lowercase().contains("postgres")
+            || text.to_ascii_lowercase().contains("os"),
+        "{text}"
+    );
+}
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn occupancy_migration_keeps_preexisting_rows_and_a_resumed_grant() {
+    use crate::{AcquireOccupancy, OccupancyRefusal};
+
+    with_db(|_dir, settings| {
+        let mut client = postgres::connect_url(&settings.url).unwrap();
+        postgres::prepare_schema(&mut client, &settings.schema, true).unwrap();
+        postgres::migrate_until(&mut client, 8).unwrap();
+        client
+            .batch_execute(
+                "INSERT INTO dev_users (login) VALUES ('kept'), ('busy');
+                 INSERT INTO characters (
+                    character_id, owner_login, display_name, name_key, roster_position,
+                    persistence_revision, restore_revision, restore_map_authored, restore_point_id
+                 ) VALUES
+                    (decode('0000000000000001','hex'), 'kept', 'Kept', 'kept', 0, 1, 1, 'map.town', 'spawn'),
+                    (decode('0000000000000003','hex'), 'busy', 'Busy', 'busy', 0, 1, 1, 'map.town', 'spawn');
+                 INSERT INTO item_instances (
+                    item_instance_id, definition_content_id, quantity, state,
+                    owner_character_id, location_kind, equipment_slot
+                 ) VALUES (
+                    decode('0000000000000002','hex'), 30001, 1, 'live',
+                    decode('0000000000000001','hex'), 'equipped', 'weapon'
+                 );
+                 INSERT INTO character_leases (
+                    owner_login, character_id, generation, expires_at, continuity, holder_process_id
+                 ) VALUES
+                    ('kept', decode('0000000000000001','hex'), 1, clock_timestamp() - interval '1 hour', 'settled', NULL),
+                    ('busy', decode('0000000000000003','hex'), 4, clock_timestamp() + interval '1 hour', 'live', 'channel:1');",
+            )
+            .unwrap();
+        postgres::migrate(&mut client).unwrap();
+        let weapons: i64 = client
+            .query_one(
+                "SELECT count(*)::bigint FROM item_instances WHERE equipment_slot = 'weapon'",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(weapons, 1);
+        client
+            .execute(
+                "INSERT INTO durable_meta (key, value) VALUES
+                    ('next_character_id', '100'),
+                    ('next_item_instance_id', '100'),
+                    ('deployment_id', $1),
+                    ('cutover', 'fresh')",
+                &[&settings.deployment_id],
+            )
+            .unwrap();
+        drop(client);
+
+        let mut first = PersistenceService::open_postgresql(settings).unwrap();
+        let mut second = PersistenceService::open_postgresql(settings).unwrap();
+        let kept = login("kept");
+        let busy = login("busy");
+        let roster = first.roster(&kept).unwrap();
+        assert_eq!(roster.len(), 1);
+        assert_eq!(roster[0].display_name.as_str(), "Kept");
+        let grant = first
+            .acquire_account_occupancy(&kept, "attempt-kept-01", "credential-kept", "lobby:a", true)
+            .unwrap();
+        let AcquireOccupancy::Granted(grant) = grant else {
+            panic!("grant");
+        };
+        assert!(!grant.resumed);
+        let resumed = second
+            .acquire_account_occupancy(
+                &kept,
+                "attempt-kept-01",
+                "other-credential",
+                "lobby:b",
+                true,
+            )
+            .unwrap();
+        let AcquireOccupancy::Granted(resumed) = resumed else {
+            panic!("resume");
+        };
+        assert!(resumed.resumed);
+        assert_eq!(resumed.holder, "lobby:a");
+        assert_eq!(resumed.credential_id, "credential-kept");
+        assert_eq!(
+            first.account_occupancy_generation(&kept).unwrap(),
+            Some(resumed.generation)
+        );
+        assert!(matches!(
+            second
+                .acquire_account_occupancy(
+                    &kept,
+                    "attempt-kept-02",
+                    "credential-new",
+                    "lobby:b",
+                    true,
+                )
+                .unwrap(),
+            AcquireOccupancy::Refused(OccupancyRefusal::AlreadyLoggedIn)
+        ));
+        assert!(matches!(
+            first
+                .acquire_account_occupancy(
+                    &busy,
+                    "attempt-busy-01",
+                    "credential-busy",
+                    "lobby:a",
+                    true,
+                )
+                .unwrap(),
+            AcquireOccupancy::Refused(OccupancyRefusal::GameplayUnresolved)
+        ));
+        drop(first);
+        drop(second);
+        let mut restarted = PersistenceService::open_postgresql(settings).unwrap();
+        assert_eq!(
+            restarted.account_occupancy_generation(&kept).unwrap(),
+            Some(grant.generation)
+        );
+        assert_eq!(restarted.roster(&kept).unwrap().len(), 1);
+    });
+}
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn runtime_role_operates_account_occupancy_and_cannot_administer() {
+    use crate::{AcquireOccupancy, OccupancyRefusal, ReleaseOccupancy};
+    with_db(|_dir, settings| {
+        let roles = postgres::provision_ephemeral_roles(settings).expect("distinct test roles");
+        PersistenceService::bootstrap_postgresql(&roles.runtime).expect("migration-role bootstrap");
+        let migration = PostgresSettings {
+            url: roles.runtime.migration_url.clone().expect("migration url"),
+            migration_url: None,
+            schema: roles.runtime.schema.clone(),
+            deployment_id: roles.runtime.deployment_id.clone(),
+        };
+        let alice = login("alice");
+        {
+            let mut admin = PersistenceService::open_postgresql(&migration).expect("migrator");
+            assert!(admin.provision_dev_user(&alice).unwrap());
+        }
+        let mut runtime = PersistenceService::open_postgresql(&PostgresSettings {
+            url: roles.runtime.url.clone(),
+            migration_url: None,
+            schema: roles.runtime.schema.clone(),
+            deployment_id: roles.runtime.deployment_id.clone(),
+        })
+        .expect("runtime connection");
+        assert!(runtime.provision_dev_user(&login("bob")).is_err());
+        assert!(
+            postgres::runtime_cannot_create_table(&PostgresSettings {
+                url: roles.runtime.url.clone(),
+                migration_url: None,
+                schema: roles.runtime.schema.clone(),
+                deployment_id: roles.runtime.deployment_id.clone(),
+            })
+            .unwrap()
+        );
+        assert!(runtime.dev_login_allowed(&alice).unwrap());
+        let AcquireOccupancy::Granted(auth) = runtime
+            .acquire_account_occupancy(
+                &alice,
+                "attempt-auth-1",
+                "credential-auth-1",
+                "auth:planted",
+                true,
+            )
+            .unwrap()
+        else {
+            panic!("acquire");
+        };
+        assert!(
+            !runtime
+                .renew_account_occupancy(&alice, auth.generation, "auth:other")
+                .unwrap()
+                .extended()
+        );
+        assert!(
+            runtime
+                .renew_account_occupancy(&alice, auth.generation, "auth:planted")
+                .unwrap()
+                .extended()
+        );
+        let mut content = rules();
+        content
+            .insert_item(ItemContentRule {
+                content_id: ContentId::from_raw(30_006),
+                stack_limit: 1,
+                equip_slot: Some(DurableEquipmentSlot::Weapon),
+                retired: false,
+            })
+            .unwrap();
+        runtime.set_durable_content_rules(content);
+        let created = runtime.create_character(&alice, "Ada").unwrap();
+        assert_eq!(runtime.roster(&alice).unwrap().len(), 1);
+        let placed = runtime
+            .commit_durable(&DurableCommand {
+                key: "practice-sword".into(),
+                expected_revisions: vec![(created.character_id, 1)],
+                place_new: vec![PlaceNewItem {
+                    owner: created.character_id,
+                    definition_content_id: ContentId::from_raw(30_006),
+                    quantity: 1,
+                    location: CharacterItemLocation::Inventory { slot: 0 },
+                }],
+                moves: Vec::new(),
+                retire: Vec::new(),
+                narrative: Vec::new(),
+                learned: Vec::new(),
+                reserved_uses: Vec::new(),
+            })
+            .unwrap();
+        runtime
+            .commit_durable(&DurableCommand {
+                key: "equip-practice-sword".into(),
+                expected_revisions: vec![(created.character_id, 2)],
+                place_new: Vec::new(),
+                moves: vec![MoveItem {
+                    item_instance_id: placed.minted_item_ids[0],
+                    to: LiveDestination::Character {
+                        character_id: created.character_id,
+                        location: CharacterItemLocation::Equipped {
+                            slot: DurableEquipmentSlot::Weapon,
+                        },
+                    },
+                }],
+                retire: Vec::new(),
+                narrative: Vec::new(),
+                learned: Vec::new(),
+                reserved_uses: Vec::new(),
+            })
+            .unwrap();
+        let cards = runtime.roster_cards(&alice).unwrap();
+        assert_eq!(cards[0].equipped.len(), 1);
+        claimed(&mut runtime, 1);
+        let (lease, _) = granted(runtime.admit(&alice, created.character_id).unwrap());
+        assert!(matches!(
+            runtime
+                .release_account_occupancy(&alice, auth.generation)
+                .unwrap(),
+            ReleaseOccupancy::GameplayUnresolved
+        ));
+        assert!(matches!(
+            runtime
+                .adopt_gameplay_occupancy(&alice, Some("credential-other"), "channel:dest")
+                .unwrap(),
+            AcquireOccupancy::Refused(OccupancyRefusal::AlreadyLoggedIn)
+        ));
+        assert_eq!(
+            runtime.account_occupancy_generation(&alice).unwrap(),
+            Some(auth.generation)
+        );
+        let AcquireOccupancy::Granted(channel) = runtime
+            .adopt_gameplay_occupancy(&alice, Some("credential-auth-1"), "channel:dest")
+            .unwrap()
+        else {
+            panic!("adopt");
+        };
+        assert!(channel.generation > auth.generation);
+        assert!(matches!(
+            runtime
+                .release_account_occupancy(&alice, auth.generation)
+                .unwrap(),
+            ReleaseOccupancy::Stale
+        ));
+        let mut holder = channel.holder;
+        let mut generation = channel.generation;
+        for index in 0..10 {
+            let next_holder = if index % 2 == 0 {
+                "channel:odd"
+            } else {
+                "channel:even"
+            };
+            let AcquireOccupancy::Granted(next) = runtime
+                .adopt_gameplay_occupancy(&alice, None, next_holder)
+                .unwrap()
+            else {
+                panic!("transfer {index}");
+            };
+            assert!(matches!(
+                runtime
+                    .release_account_occupancy(&alice, generation)
+                    .unwrap(),
+                ReleaseOccupancy::Stale
+            ));
+            generation = next.generation;
+            holder = next.holder;
+        }
+        assert_eq!(holder, "channel:even");
+        runtime.release_lease(&lease).unwrap();
+        assert!(matches!(
+            runtime
+                .release_account_occupancy(&alice, generation)
+                .unwrap(),
+            ReleaseOccupancy::Released
+        ));
+        let AcquireOccupancy::Granted(again) = runtime
+            .acquire_account_occupancy(
+                &alice,
+                "attempt-auth-2",
+                "credential-auth-2",
+                "auth:planted",
+                true,
+            )
+            .unwrap()
+        else {
+            panic!("relogin");
+        };
+        assert!(again.generation > generation);
+        let _ = runtime
+            .release_account_occupancy(&alice, again.generation)
+            .unwrap();
+        drop(runtime);
+        let mut restarted = PersistenceService::open_postgresql(&PostgresSettings {
+            url: roles.runtime.url.clone(),
+            migration_url: None,
+            schema: roles.runtime.schema.clone(),
+            deployment_id: roles.runtime.deployment_id.clone(),
+        })
+        .unwrap();
+        assert!(restarted.dev_login_allowed(&alice).unwrap());
+        assert_eq!(restarted.roster(&alice).unwrap().len(), 1);
+    });
+}
+
+#[test]
+#[ignore = "spawns auth and lobby against PURGATORY_TEST_DATABASE_URL; not Purgatory_dev"]
+fn auth_process_continues_into_lobby_and_a_second_login_waits_for_close() {
+    with_db(|_dir, settings| {
+        let roles = postgres::provision_ephemeral_roles(settings).expect("distinct test roles");
+        PersistenceService::bootstrap_postgresql(&roles.runtime).expect("bootstrap");
+        let root = std::env::var_os("PURGATORY_L3RA_BIN")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("CARGO_TARGET_DIR")
+                    .map(|dir| std::path::PathBuf::from(dir).join("debug"))
+            })
+            .unwrap_or_else(|| {
+                std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("../..")
+                    .join("target")
+                    .join("debug")
+            });
+        let exe = |name: &str| {
+            let file = if cfg!(windows) {
+                format!("{name}.exe")
+            } else {
+                name.to_string()
+            };
+            root.join(file)
+        };
+        let auth_bin = exe("purgatory-auth");
+        let lobby_bin = exe("purgatory-lobby");
+        assert!(
+            auth_bin.is_file() && lobby_bin.is_file(),
+            "missing {} (set PURGATORY_L3RA_BIN to the directory with purgatory-auth and purgatory-lobby)",
+            auth_bin.display()
+        );
+        let dir = std::env::temp_dir().join(format!("purgatory-l3ra-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = dir.join("auth-key.pem");
+        let _ = std::fs::remove_file(&key);
+        let generated = std::process::Command::new(&auth_bin)
+            .arg("--generate-key")
+            .arg(&key)
+            .output()
+            .expect("generate key");
+        assert!(generated.status.success(), "{generated:?}");
+        let public = String::from_utf8_lossy(&generated.stdout);
+        let public = public
+            .lines()
+            .find_map(|line| line.strip_prefix("PURGATORY_AUTH_PUBLIC_KEYS="))
+            .expect("public key")
+            .trim()
+            .to_string();
+        let auth_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let lobby_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let runtime = PostgresSettings {
+            url: roles.runtime.url.clone(),
+            migration_url: None,
+            schema: roles.runtime.schema.clone(),
+            deployment_id: roles.runtime.deployment_id.clone(),
+        };
+        let auth = KillOnDrop(
+            std::process::Command::new(&auth_bin)
+                .env("PURGATORY_AUTH_BIND", format!("127.0.0.1:{auth_port}"))
+                .env("PURGATORY_AUTH_SIGNING_KEY_FILE", &key)
+                .env("PURGATORY_AUTH_KEY_ID", "k1")
+                .env("PURGATORY_DATABASE_URL", &runtime.url)
+                .env("PURGATORY_DATABASE_SCHEMA", &runtime.schema)
+                .env("PURGATORY_DEPLOYMENT_ID", &runtime.deployment_id)
+                .env_remove("PURGATORY_DATABASE_MIGRATION_URL")
+                .env_remove("PURGATORY_DATABASE_ADMIN_URL")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn auth"),
+        );
+        let shutdown = dir.join("shutdown");
+        let _ = std::fs::remove_file(&shutdown);
+        let lobby = KillOnDrop(
+            std::process::Command::new(&lobby_bin)
+                .env("PURGATORY_LOBBY_BIND", format!("127.0.0.1:{lobby_port}"))
+                .env(
+                    "PURGATORY_LOBBY_PUBLIC_ADDR",
+                    format!("127.0.0.1:{lobby_port}"),
+                )
+                .env("PURGATORY_AUTH_PUBLIC_KEYS", &public)
+                .env("PURGATORY_DATABASE_URL", &runtime.url)
+                .env("PURGATORY_DATABASE_SCHEMA", &runtime.schema)
+                .env("PURGATORY_DEPLOYMENT_ID", &runtime.deployment_id)
+                .env("PURGATORY_SHUTDOWN_FILE", &shutdown)
+                .env_remove("PURGATORY_DATABASE_MIGRATION_URL")
+                .env_remove("PURGATORY_DATABASE_ADMIN_URL")
+                .env_remove("PURGATORY_DIRECTOR_URL")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn lobby"),
+        );
+        let http = |port: u16, method: &str, path: &str, body: &str| -> (u16, String) {
+            let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let request = format!(
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            use std::io::{Read, Write};
+            stream.write_all(request.as_bytes()).unwrap();
+            let mut response = String::new();
+            let _ = stream.read_to_string(&mut response);
+            let status = response
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("0")
+                .parse()
+                .unwrap_or(0);
+            let json = response
+                .split_once("\r\n\r\n")
+                .map(|(_, body)| body.to_string())
+                .unwrap_or_default();
+            (status, json)
+        };
+        let wait = |port: u16, path: &str| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            loop {
+                if http(port, "GET", path, "").0 == 200 {
+                    return;
+                }
+                if std::time::Instant::now() > deadline {
+                    panic!("{path} on {port} did not become ready");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        };
+        wait(auth_port, "/healthz");
+        wait(lobby_port, "/health");
+        assert_eq!(http(lobby_port, "GET", "/ready", "").0, 200);
+        let (status, ready_body) = http(lobby_port, "GET", "/v1/status", "");
+        assert_eq!(status, 200, "{ready_body}");
+        assert!(
+            ready_body.contains("\"character_storage\":\"unknown\"")
+                || ready_body.contains("\"character_storage\":\"ready\""),
+            "{ready_body}"
+        );
+        let user = format!("player{}", std::process::id() % 10_000);
+        let register = format!(r#"{{"username":"{user}","password":"correct horse battery"}}"#);
+        let (status, body) = http(auth_port, "POST", "/v1/register", &register);
+        assert_eq!(status, 201, "{body}");
+        let (status, login_body) = http(auth_port, "POST", "/v1/login", &register);
+        assert_eq!(status, 200, "{login_body}");
+        let token = login_body
+            .split("\"session_token\":\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .expect("session token")
+            .to_string();
+        let open = format!(r#"{{"kind":"account","token":"{token}"}}"#);
+        let (status, first) = http(lobby_port, "POST", "/v1/sessions", &open);
+        assert_eq!(status, 200, "{first}");
+        let (status, retried) = http(lobby_port, "POST", "/v1/sessions", &open);
+        assert_eq!(status, 200, "{retried}");
+        assert_eq!(
+            first
+                .split("\"session_id\":\"")
+                .nth(1)
+                .unwrap()
+                .split('"')
+                .next(),
+            retried
+                .split("\"session_id\":\"")
+                .nth(1)
+                .unwrap()
+                .split('"')
+                .next()
+        );
+        let session_id = first
+            .split("\"session_id\":\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap()
+            .to_string();
+        let generation = first
+            .split("\"generation\":")
+            .nth(1)
+            .unwrap()
+            .split([',', '}'])
+            .next()
+            .unwrap()
+            .trim()
+            .to_string();
+        let roster_path = format!("/v1/sessions/{session_id}/roster?generation={generation}");
+        let (status, roster) = http(lobby_port, "GET", &roster_path, "");
+        assert_eq!(status, 200, "{roster}");
+        assert!(roster.contains("\"characters\""), "{roster}");
+        let created = format!(r#"{{"generation":{generation},"name":"Ada"}}"#);
+        let create_path = format!("/v1/sessions/{session_id}/characters");
+        let (status, created_body) = http(lobby_port, "POST", &create_path, &created);
+        assert_eq!(status, 200, "{created_body}");
+        let (status, roster) = http(lobby_port, "GET", &roster_path, "");
+        assert_eq!(status, 200, "{roster}");
+        assert!(roster.contains("Ada"), "{roster}");
+        let (status, after) = http(lobby_port, "GET", "/v1/status", "");
+        assert_eq!(status, 200, "{after}");
+        assert!(after.contains("\"character_storage\":\"ready\""), "{after}");
+        let (status, second) = http(auth_port, "POST", "/v1/login", &register);
+        assert_eq!(status, 409, "{second}");
+        assert!(second.contains("account_already_logged_in"), "{second}");
+        let close_path = format!("/v1/sessions/{session_id}?generation={generation}");
+        let (status, closed) = http(lobby_port, "DELETE", &close_path, "");
+        assert_eq!(status, 204, "{closed}");
+        let (status, again) = http(auth_port, "POST", "/v1/login", &register);
+        assert_eq!(status, 200, "{again}");
+        drop(auth);
+        drop(lobby);
+    });
+}
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn a_channel_claim_releases_abandoned_occupancy_only_after_settlement() {
+    use crate::{AcquireOccupancy, OccupancyRefusal};
+    with_db(|dir, settings| {
+        let mut crashed = open(dir, settings);
+        let mut successor = open(dir, settings);
+        let generation = claimed(&mut crashed, 1);
+        let alice = login("alice");
+        let entry = crashed.create_character(&alice, "Alpha").unwrap();
+        let held = crashed
+            .acquire_account_occupancy(
+                &alice,
+                "attempt-crash-01",
+                "credential-crash",
+                "channel:crashed-holder-01",
+                true,
+            )
+            .unwrap();
+        let AcquireOccupancy::Granted(grant) = held else {
+            panic!("occupancy grant: {held:?}");
+        };
+        let adopted = crashed
+            .adopt_gameplay_occupancy(&alice, None, "channel:crashed-holder-01")
+            .unwrap();
+        assert!(
+            matches!(adopted, AcquireOccupancy::Granted(_)),
+            "{adopted:?}"
+        );
+        let (lease, _) = granted(
+            crashed
+                .admit_bound(
+                    &alice,
+                    entry.character_id,
+                    Some(&crate::OccupancyBind {
+                        generation: grant.generation,
+                        holder: "channel:crashed-holder-01".to_string(),
+                    }),
+                )
+                .unwrap(),
+        );
+        crashed.release_channel(1, generation).unwrap();
+        // The lease is still live. A new claim must not free the account.
+        let early = successor.claim_channel(1, None).unwrap();
+        assert!(matches!(early, crate::ChannelClaim::Claimed { .. }));
+        assert_eq!(
+            successor.account_occupancy_generation(&alice).unwrap(),
+            Some(grant.generation)
+        );
+        assert!(matches!(
+            successor
+                .acquire_account_occupancy(
+                    &alice,
+                    "attempt-crash-02",
+                    "credential-next-2",
+                    "auth:other",
+                    true,
+                )
+                .unwrap(),
+            AcquireOccupancy::Refused(OccupancyRefusal::GameplayUnresolved)
+        ));
+        crashed.release_lease(&lease).unwrap();
+        // The successor already holds the new generation. Renewal finishes
+        // the account once the lease is settled, without a second claim.
+        let live = match early {
+            crate::ChannelClaim::Claimed { generation, .. } => generation,
+            other => panic!("expected claim, got {other:?}"),
+        };
+        successor.renew_channel(1, live).unwrap();
+        assert_eq!(
+            successor.account_occupancy_generation(&alice).unwrap(),
+            None
+        );
+        let again = successor
+            .acquire_account_occupancy(
+                &alice,
+                "attempt-crash-03",
+                "credential-next-3",
+                "auth:fresh",
+                true,
+            )
+            .unwrap();
+        assert!(
+            matches!(again, AcquireOccupancy::Granted(ref next) if next.generation > grant.generation),
+            "{again:?}"
+        );
+    });
+}
+
+fn rewind_occupancy(settings: &PostgresSettings, login: &str, assignment: &str) {
+    let mut client = postgres::connect_url(&settings.url).unwrap();
+    client
+        .batch_execute(&format!(
+            "SET search_path TO {}; UPDATE account_occupancy SET {assignment} WHERE owner_login = '{login}'",
+            settings.schema
+        ))
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn gameplay_renewal_survives_the_browsing_cap_and_a_stale_generation_does_not() {
+    use crate::{AcquireOccupancy, OccupancyRefusal, RenewOccupancy};
+
+    with_db(|dir, settings| {
+        let mut channel = open(dir, settings);
+        claimed(&mut channel, 1);
+        let alice = login("alice");
+        let entry = channel.create_character(&alice, "Alpha").unwrap();
+        let bob = login("bob");
+        let revoked = channel
+            .acquire_account_occupancy(
+                &bob,
+                "attempt-bob-hex",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "auth:bob-hex",
+                true,
+            )
+            .unwrap();
+        let AcquireOccupancy::Granted(revoked) = revoked else {
+            panic!("hex grant: {revoked:?}");
+        };
+        assert_eq!(
+            channel
+                .renew_account_occupancy(&bob, revoked.generation, "auth:bob-hex")
+                .unwrap(),
+            RenewOccupancy::Renewed,
+            "a development user stays development when the credential is 32 hex"
+        );
+        channel
+            .release_account_occupancy(&bob, revoked.generation)
+            .unwrap();
+        let held = channel
+            .acquire_account_occupancy(
+                &alice,
+                "attempt-play-02",
+                "credential-play",
+                "channel:play-holder-01",
+                true,
+            )
+            .unwrap();
+        let AcquireOccupancy::Granted(grant) = held else {
+            panic!("dev grant: {held:?}");
+        };
+        assert_eq!(
+            channel
+                .renew_account_occupancy(&alice, 0, "channel:play-holder-01")
+                .unwrap(),
+            RenewOccupancy::StaleGeneration
+        );
+        assert_eq!(
+            channel
+                .renew_account_occupancy(&alice, grant.generation, "channel:someone-else")
+                .unwrap(),
+            RenewOccupancy::WrongHolder
+        );
+        assert_eq!(
+            channel
+                .renew_account_occupancy(&login("zed"), 1, "channel:play-holder-01")
+                .unwrap(),
+            RenewOccupancy::Missing
+        );
+        let adopted = channel
+            .adopt_gameplay_occupancy(&alice, None, "channel:play-holder-01")
+            .unwrap();
+        let AcquireOccupancy::Granted(adopted) = adopted else {
+            panic!("adopt: {adopted:?}");
+        };
+        let (_lease, _) = granted(channel.admit(&alice, entry.character_id).unwrap());
+        assert_eq!(
+            channel
+                .note_account_liveness(&alice, adopted.generation, "channel:play-holder-01")
+                .unwrap(),
+            crate::LivenessNote::Stale
+        );
+        assert_eq!(
+            channel.account_occupancy_generation(&alice).unwrap(),
+            Some(adopted.generation)
+        );
+        rewind_occupancy(
+            settings,
+            "alice",
+            "created_at = clock_timestamp() - interval '13 hours'",
+        );
+        assert_eq!(
+            channel
+                .renew_account_occupancy(&alice, adopted.generation, "channel:play-holder-01")
+                .unwrap(),
+            RenewOccupancy::Renewed
+        );
+        assert!(matches!(
+            channel
+                .acquire_account_occupancy(
+                    &alice,
+                    "attempt-play-03",
+                    "credential-other",
+                    "auth:other",
+                    true,
+                )
+                .unwrap(),
+            AcquireOccupancy::Refused(OccupancyRefusal::GameplayUnresolved)
+        ));
+        channel.release_lease(&_lease).unwrap();
+        let resumed = channel
+            .resume_frontend_occupancy(
+                &alice,
+                adopted.generation,
+                "channel:play-holder-01",
+                "lobby:return-01",
+            )
+            .unwrap()
+            .expect("return to the frontend");
+        assert!(resumed > adopted.generation);
+        assert_eq!(
+            channel
+                .renew_account_occupancy(&alice, resumed, "lobby:return-01")
+                .unwrap(),
+            RenewOccupancy::Renewed
+        );
+        rewind_occupancy(
+            settings,
+            "alice",
+            "created_at = clock_timestamp() - interval '13 hours'",
+        );
+        assert_eq!(
+            channel
+                .renew_account_occupancy(&alice, resumed, "lobby:return-01")
+                .unwrap(),
+            RenewOccupancy::Expired
+        );
+        let fresh = channel
+            .acquire_account_occupancy(
+                &alice,
+                "attempt-play-04",
+                "credential-fresh",
+                "auth:fresh",
+                true,
+            )
+            .unwrap();
+        assert!(
+            matches!(fresh, AcquireOccupancy::Granted(ref next) if next.generation > resumed),
+            "{fresh:?}"
+        );
+    });
+}
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn credential_kind_keeps_development_and_password_sessions_distinct() {
+    use crate::accounts::{AccountStore, PostgresAccounts, RegisterOutcome};
+    use crate::lifecycle::CHARACTER_LEASE_RENEWAL;
+    use crate::{AcquireOccupancy, CredentialKind, RenewOccupancy};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    with_db(|_dir, settings| {
+        let _roles_live = postgres::provision_ephemeral_roles(settings).expect("roles");
+        let roles = &_roles_live;
+        PersistenceService::bootstrap_postgresql(&roles.runtime).expect("bootstrap");
+        let migration = PostgresSettings {
+            url: roles.runtime.migration_url.clone().expect("migration url"),
+            migration_url: None,
+            schema: roles.runtime.schema.clone(),
+            deployment_id: roles.runtime.deployment_id.clone(),
+        };
+        {
+            let mut admin = PersistenceService::open_postgresql(&migration).expect("migrator");
+            for name in ["alice", "bob"] {
+                assert!(admin.provision_dev_user(&login(name)).unwrap());
+            }
+        }
+        let mut channel = PersistenceService::open_postgresql(&roles.runtime).expect("runtime");
+        channel.set_durable_content_rules(rules());
+        let mut admin_client = postgres::connect_url(&settings.url).unwrap();
+        postgres::prepare_schema(&mut admin_client, &roles.runtime.schema, false).unwrap();
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let hash = crate::accounts::contract::HASH;
+        let mut auth = PostgresAccounts::open(&roles.runtime).unwrap();
+        let register = |auth: &mut PostgresAccounts, name: &str| -> u64 {
+            match auth.register(&login(name), hash, now).unwrap() {
+                RegisterOutcome::Created { account_id } => account_id,
+                other => panic!("{name} was not created: {other:?}"),
+            }
+        };
+        let dana_id = register(&mut auth, "dana");
+        register(&mut auth, "evan");
+        let fran_id = register(&mut auth, "fran");
+        register(&mut auth, "gina");
+        let hank_id = register(&mut auth, "hank");
+
+        let shared: crate::accounts::SessionId = [0xab; 16];
+        let shared_hex = crate::hex_id(&shared);
+        let dev_hex = purgatory_auth_token::random_id_hex().expect("credential");
+        assert_eq!(dev_hex.len(), 32);
+        assert_ne!(dev_hex, shared_hex);
+        auth.open_session(dana_id, shared, [1; 32], now).unwrap();
+        let fran_session: crate::accounts::SessionId = [0x11; 16];
+        auth.open_session(fran_id, fran_session, [2; 32], now)
+            .unwrap();
+        let hank_session: crate::accounts::SessionId = [0x22; 16];
+        auth.open_session(hank_id, hank_session, [3; 32], now)
+            .unwrap();
+
+        let bob = login("bob");
+        let holder = "channel:wave1-dev";
+        let granted_dev = channel
+            .acquire_account_occupancy(&bob, &dev_hex, &dev_hex, holder, true)
+            .unwrap();
+        let AcquireOccupancy::Granted(dev_grant) = granted_dev else {
+            panic!("dev grant: {granted_dev:?}");
+        };
+        assert_eq!(
+            kind_of(&mut admin_client, "bob"),
+            CredentialKind::Development.as_str()
+        );
+        assert_eq!(
+            kind_of(&mut admin_client, "dana"),
+            CredentialKind::PasswordSession.as_str()
+        );
+        let auth_holder = crate::stable_process_holder("auth");
+        let dana_generation = channel
+            .account_occupancy_generation(&login("dana"))
+            .unwrap()
+            .expect("dana occupancy");
+        assert_eq!(
+            channel
+                .renew_account_occupancy(&login("dana"), dana_generation, &auth_holder)
+                .unwrap(),
+            RenewOccupancy::Renewed
+        );
+        assert_eq!(
+            channel
+                .renew_account_occupancy(&bob, dev_grant.generation, holder)
+                .unwrap(),
+            RenewOccupancy::Renewed,
+            "the real development generator must not be classified as a password session"
+        );
+
+        claimed(&mut channel, 1);
+        let entry = channel.create_character(&bob, "Bobby").unwrap();
+        let (lease, _) = granted(channel.admit(&bob, entry.character_id).unwrap());
+        let adopted = channel
+            .adopt_gameplay_occupancy(&bob, Some(&dev_hex), holder)
+            .unwrap();
+        let AcquireOccupancy::Granted(adopted) = adopted else {
+            panic!("adopt: {adopted:?}");
+        };
+        assert_eq!(adopted.generation, dev_grant.generation);
+        assert_eq!(CHARACTER_LEASE_RENEWAL, std::time::Duration::from_secs(10));
+        let before_lease: SystemTime = admin_client
+            .query_one(
+                "SELECT expires_at FROM character_leases WHERE owner_login = 'bob'",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        for _ in 0..3 {
+            channel.renew_lease(&lease).unwrap();
+            assert_eq!(
+                channel
+                    .renew_account_occupancy(&bob, dev_grant.generation, holder)
+                    .unwrap(),
+                RenewOccupancy::Renewed
+            );
+        }
+        let after_lease: SystemTime = admin_client
+            .query_one(
+                "SELECT expires_at FROM character_leases WHERE owner_login = 'bob'",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert!(after_lease > before_lease);
+        channel.release_lease(&lease).unwrap();
+        channel
+            .release_account_occupancy(&bob, dev_grant.generation)
+            .unwrap();
+        let dana_live: bool = admin_client
+            .query_one(
+                "SELECT revoked_at IS NULL FROM account_sessions WHERE session_id = $1",
+                &[&shared.as_slice()],
+            )
+            .unwrap()
+            .get(0);
+        assert!(
+            dana_live,
+            "development logout must not revoke another account's password session"
+        );
+        assert_eq!(
+            channel
+                .renew_account_occupancy(&login("dana"), dana_generation, &auth_holder)
+                .unwrap(),
+            RenewOccupancy::Renewed
+        );
+
+        let bob_password = channel
+            .acquire_account_occupancy(&bob, &shared_hex, &shared_hex, holder, true)
+            .unwrap();
+        let AcquireOccupancy::Granted(bob_again) = bob_password else {
+            panic!("second dev grant: {bob_password:?}");
+        };
+        assert_eq!(
+            channel
+                .renew_account_occupancy(&bob, bob_again.generation, holder)
+                .unwrap(),
+            RenewOccupancy::Renewed
+        );
+        let gina = channel
+            .acquire_account_occupancy(
+                &login("gina"),
+                &shared_hex,
+                &shared_hex,
+                &auth_holder,
+                false,
+            )
+            .unwrap();
+        let AcquireOccupancy::Granted(gina_grant) = gina else {
+            panic!("gina grant: {gina:?}");
+        };
+        assert_eq!(
+            channel
+                .renew_account_occupancy(&login("gina"), gina_grant.generation, &auth_holder)
+                .unwrap(),
+            RenewOccupancy::CredentialInconsistent
+        );
+        let still_live: bool = admin_client
+            .query_one(
+                "SELECT revoked_at IS NULL FROM account_sessions WHERE session_id = $1",
+                &[&shared.as_slice()],
+            )
+            .unwrap()
+            .get(0);
+        assert!(still_live);
+
+        let missing_hex = purgatory_auth_token::random_id_hex().unwrap();
+        let evan = channel
+            .acquire_account_occupancy(
+                &login("evan"),
+                &missing_hex,
+                &missing_hex,
+                &auth_holder,
+                false,
+            )
+            .unwrap();
+        let AcquireOccupancy::Granted(evan_grant) = evan else {
+            panic!("evan grant: {evan:?}");
+        };
+        assert_eq!(
+            kind_of(&mut admin_client, "evan"),
+            CredentialKind::PasswordSession.as_str()
+        );
+        assert_eq!(
+            channel
+                .renew_account_occupancy(&login("evan"), evan_grant.generation, &auth_holder)
+                .unwrap(),
+            RenewOccupancy::CredentialMissing
+        );
+
+        admin_client
+            .execute(
+                "UPDATE account_sessions
+                 SET revoked_at = floor(extract(epoch FROM clock_timestamp()))::bigint,
+                     revoke_reason = 'logout'
+                 WHERE session_id = $1",
+                &[&fran_session.as_slice()],
+            )
+            .unwrap();
+        let fran_generation = channel
+            .account_occupancy_generation(&login("fran"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            channel
+                .renew_account_occupancy(&login("fran"), fran_generation, &auth_holder)
+                .unwrap(),
+            RenewOccupancy::CredentialRevoked
+        );
+
+        admin_client
+            .execute(
+                "UPDATE account_sessions SET created_at = 1, expires_at = 2 WHERE session_id = $1",
+                &[&hank_session.as_slice()],
+            )
+            .unwrap();
+        let hank_generation = channel
+            .account_occupancy_generation(&login("hank"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            channel
+                .renew_account_occupancy(&login("hank"), hank_generation, &auth_holder)
+                .unwrap(),
+            RenewOccupancy::CredentialExpired
+        );
+    });
+}
+
+fn kind_of(client: &mut ::postgres::Client, login_name: &str) -> String {
+    client
+        .query_one(
+            "SELECT credential_kind FROM account_occupancy WHERE owner_login = $1",
+            &[&login_name],
+        )
+        .unwrap()
+        .get(0)
+}
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn credential_kind_migration_preserves_rows_and_aborts_when_ambiguous() {
+    use crate::CredentialKind;
+
+    with_db(|_dir, settings| {
+        let roles = postgres::provision_ephemeral_roles(settings).expect("roles");
+        let migration = PostgresSettings {
+            url: roles.runtime.migration_url.clone().expect("migration url"),
+            migration_url: None,
+            schema: roles.runtime.schema.clone(),
+            deployment_id: roles.runtime.deployment_id.clone(),
+        };
+        let mut client = postgres::install_schema_prefix(&migration, 10).unwrap();
+        client
+            .batch_execute(
+                "
+                INSERT INTO dev_users (login) VALUES ('kept.dev'), ('kept.pw');
+                INSERT INTO characters (
+                    character_id, owner_login, display_name, name_key, roster_position,
+                    persistence_revision, restore_revision, restore_map_authored, restore_point_id
+                ) VALUES (
+                    '\\x0102030405060708', 'kept.dev', 'Kept', 'kept', 0,
+                    1, 1, 'town', 'gate'
+                );
+                INSERT INTO item_instances (
+                    item_instance_id, definition_content_id, quantity, state,
+                    owner_character_id, location_kind, equipment_slot
+                ) VALUES (
+                    '\\x0102030405060709', 1, 1, 'live',
+                    '\\x0102030405060708', 'equipped', 'weapon'
+                );
+                INSERT INTO item_instances (
+                    item_instance_id, definition_content_id, quantity, state,
+                    owner_character_id, location_kind, inventory_slot
+                ) VALUES (
+                    '\\x010203040506070a', 1, 1, 'live',
+                    '\\x0102030405060708', 'inventory', 0
+                );
+                INSERT INTO character_leases (
+                    owner_login, character_id, generation, expires_at, continuity, holder_channel
+                ) VALUES (
+                    'kept.dev', '\\x0102030405060708', 4,
+                    clock_timestamp() - interval '1 minute', 'settled', 1
+                );
+                INSERT INTO accounts (login, password_hash, created_at)
+                VALUES ('kept.pw', 'fixture-password-hash-0000', 10);
+                INSERT INTO account_occupancy (
+                    owner_login, generation, credential_id, attempt_id, holder_process_id,
+                    phase, created_at, expires_at, liveness_expires_at
+                ) VALUES
+                ('kept.dev', 2, 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+                 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'lobby:kept', 'authenticated',
+                 clock_timestamp(), clock_timestamp() + interval '1 hour',
+                 clock_timestamp() + interval '1 hour'),
+                ('kept.pw', 5, 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+                 'attempt-kept-pw-01', 'auth:kept', 'authenticated',
+                 clock_timestamp(), clock_timestamp() + interval '1 hour',
+                 clock_timestamp() + interval '1 hour');
+                ",
+            )
+            .unwrap();
+        postgres::migrate(&mut client).expect("credential kind migration");
+        assert_eq!(
+            kind_of(&mut client, "kept.dev"),
+            CredentialKind::Development.as_str()
+        );
+        assert_eq!(
+            kind_of(&mut client, "kept.pw"),
+            CredentialKind::PasswordSession.as_str(),
+            "a password account with no session row stays a password credential"
+        );
+        let counts: (i64, i64, i64) = {
+            let row = client
+                .query_one(
+                    "SELECT
+                        (SELECT count(*) FROM characters),
+                        (SELECT count(*) FROM item_instances),
+                        (SELECT count(*) FROM character_leases)",
+                    &[],
+                )
+                .unwrap();
+            (row.get(0), row.get(1), row.get(2))
+        };
+        assert_eq!(counts, (1, 2, 1));
+        let version: i32 = client
+            .query_one("SELECT max(version) FROM schema_migrations", &[])
+            .unwrap()
+            .get(0);
+        assert_eq!(version, 13);
+        let unbound: bool = client
+            .query_one(
+                "SELECT authority_credential_id IS NULL
+                    AND authority_occupancy_generation IS NULL
+                    AND authority_holder IS NULL
+                 FROM character_leases WHERE owner_login = 'kept.dev'",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert!(
+            unbound,
+            "the binding migration must not invent authority for an existing lease"
+        );
+        let runtime_user = postgres::database_user(&roles.runtime.url).unwrap();
+        postgres::grant_runtime(&mut client, &migration.schema, &runtime_user).unwrap();
+        let mut runtime = postgres::connect_url(&roles.runtime.url).unwrap();
+        postgres::prepare_schema(&mut runtime, &migration.schema, false).unwrap();
+        assert_eq!(
+            kind_of(&mut runtime, "kept.dev"),
+            CredentialKind::Development.as_str()
+        );
+        assert_eq!(runtime_count(&mut runtime, "item_instances"), 2);
+    });
+
+    with_db(|_dir, settings| {
+        let roles = postgres::provision_ephemeral_roles(settings).expect("roles");
+        let migration = PostgresSettings {
+            url: roles.runtime.migration_url.clone().expect("migration url"),
+            migration_url: None,
+            schema: roles.runtime.schema.clone(),
+            deployment_id: roles.runtime.deployment_id.clone(),
+        };
+        let mut client = postgres::install_schema_prefix(&migration, 10).unwrap();
+        client
+            .batch_execute(
+                "
+                INSERT INTO dev_users (login) VALUES ('own.pw'), ('other.pw');
+                INSERT INTO characters (
+                    character_id, owner_login, display_name, name_key, roster_position,
+                    persistence_revision, restore_revision, restore_map_authored, restore_point_id
+                ) VALUES (
+                    '\\x0a0b0c0d0e0f1011', 'own.pw', 'Owner', 'owner', 0,
+                    1, 1, 'town', 'gate'
+                );
+                INSERT INTO accounts (login, password_hash, created_at) VALUES
+                    ('own.pw', 'fixture-password-hash-0000', 10),
+                    ('other.pw', 'fixture-password-hash-0000', 10);
+                INSERT INTO account_sessions (
+                    session_id, account_id, created_at, expires_at
+                ) VALUES (
+                    decode('00112233445566778899aabbccddeeff', 'hex'),
+                    (SELECT account_id FROM accounts WHERE login = 'own.pw'),
+                    10, 20
+                );
+                INSERT INTO account_occupancy (
+                    owner_login, generation, credential_id, attempt_id, holder_process_id,
+                    phase, created_at, expires_at, liveness_expires_at
+                ) VALUES (
+                    'other.pw', 1, '00112233445566778899aabbccddeeff',
+                    'attempt-other-01', 'auth:other', 'authenticated',
+                    clock_timestamp(), clock_timestamp() + interval '1 hour',
+                    clock_timestamp() + interval '1 hour'
+                );
+                ",
+            )
+            .unwrap();
+        let failed = postgres::migrate(&mut client);
+        assert!(
+            failed.is_err(),
+            "a credential owned by another account must abort the migration"
+        );
+        let column: bool = client
+            .query_one(
+                "SELECT EXISTS (
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_schema = current_schema()
+                      AND table_name = 'account_occupancy'
+                      AND column_name = 'credential_kind'
+                 )",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert!(!column, "a failed migration must not leave the new column");
+        let version: i32 = client
+            .query_one("SELECT max(version) FROM schema_migrations", &[])
+            .unwrap()
+            .get(0);
+        assert_eq!(version, 10);
+        assert_eq!(runtime_count(&mut client, "characters"), 1);
+        let credential: String = client
+            .query_one(
+                "SELECT credential_id FROM account_occupancy WHERE owner_login = 'other.pw'",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(credential, "00112233445566778899aabbccddeeff");
+    });
+}
+
+fn runtime_count(client: &mut ::postgres::Client, table: &str) -> i64 {
+    client
+        .query_one(&format!("SELECT count(*) FROM {table}"), &[])
+        .unwrap()
+        .get(0)
+}
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn frontend_silence_expires_after_the_recovery_window() {
+    use crate::{AcquireOccupancy, LivenessNote, ReleaseOccupancy};
+    use std::time::{Duration, Instant};
+
+    with_db(|dir, settings| {
+        let mut lobby = open(dir, settings);
+        let alice = login("alice");
+        let held = lobby
+            .acquire_account_occupancy(
+                &alice,
+                "attempt-live-01",
+                "credential-live",
+                "lobby:live-01",
+                true,
+            )
+            .unwrap();
+        let AcquireOccupancy::Granted(grant) = held else {
+            panic!("grant: {held:?}");
+        };
+        assert_eq!(
+            lobby
+                .note_account_liveness(&alice, grant.generation, "lobby:live-01")
+                .unwrap(),
+            LivenessNote::Noted
+        );
+        let started = Instant::now();
+        std::thread::sleep(Duration::from_secs(46));
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_secs(45) && elapsed < Duration::from_secs(70),
+            "recovery wait was {elapsed:?}"
+        );
+        assert_eq!(
+            lobby
+                .note_account_liveness(&alice, grant.generation, "lobby:live-01")
+                .unwrap(),
+            LivenessNote::Stale
+        );
+        assert!(matches!(
+            lobby
+                .release_account_occupancy(&alice, grant.generation)
+                .unwrap(),
+            ReleaseOccupancy::Stale | ReleaseOccupancy::Released
+        ));
+        let next = lobby
+            .acquire_account_occupancy(
+                &alice,
+                "attempt-live-02",
+                "credential-next",
+                "auth:next",
+                true,
+            )
+            .unwrap();
+        assert!(
+            matches!(next, AcquireOccupancy::Granted(ref grant) if grant.generation > 1),
+            "{next:?}"
+        );
+    });
+}
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn postgres_restart_still_releases_the_same_generation() {
+    use crate::ReleaseOccupancy;
+
+    with_db(|dir, settings| {
+        let mut before = open(dir, settings);
+        let alice = login("alice");
+        let crate::AcquireOccupancy::Granted(grant) = before
+            .acquire_account_occupancy(
+                &alice,
+                "attempt-restart-1",
+                "credential-restart",
+                "auth:restart",
+                true,
+            )
+            .unwrap()
+        else {
+            panic!("grant");
+        };
+        let data = std::env::var("PURGATORY_TEST_PG_DATA").expect("disposable data directory");
+        let ctl = std::env::var("PURGATORY_TEST_PG_CTL").expect("pg_ctl for the disposable server");
+        let status = std::process::Command::new(ctl)
+            .args(["-D", &data, "-w", "restart"])
+            .status()
+            .expect("restart postgresql");
+        assert!(status.success(), "postgresql restart failed");
+        let mut after = open(dir, settings);
+        assert!(matches!(
+            after
+                .release_account_occupancy(&alice, grant.generation)
+                .unwrap(),
+            ReleaseOccupancy::Released
+        ));
+        assert_eq!(after.account_occupancy_generation(&alice).unwrap(), None);
+    });
+}
+
+fn dev_play(
+    service: &mut PersistenceService,
+    who: &str,
+    channel: i64,
+    holder: &str,
+) -> (LeaseAuthority, crate::OccupancyGrant, u64) {
+    use crate::AcquireOccupancy;
+    let channel_generation = claimed(service, channel);
+    let who = login(who);
+    let entry = service
+        .create_character(&who, &format!("W{who}"))
+        .unwrap_or_else(|err| panic!("create {who}: {err}"));
+    let held = service
+        .acquire_account_occupancy(
+            &who,
+            &format!("attempt-{who}-1"),
+            &format!("cred-{who}-1"),
+            holder,
+            true,
+        )
+        .unwrap();
+    let AcquireOccupancy::Granted(grant) = held else {
+        panic!("{who} occupancy: {held:?}");
+    };
+    let (lease, _) = granted(
+        service
+            .admit_bound(
+                &who,
+                entry.character_id,
+                Some(&crate::OccupancyBind {
+                    generation: grant.generation,
+                    holder: grant.holder.clone(),
+                }),
+            )
+            .unwrap_or_else(|err| panic!("admit {who}: {err}")),
+    );
+    (lease, grant, channel_generation)
+}
+
+fn lease_row(client: &mut ::postgres::Client, who: &str) -> (i64, String, bool) {
+    let row = client
+        .query_one(
+            "SELECT generation, continuity,
+                    authority_credential_id IS NOT NULL
+             FROM character_leases WHERE owner_login = $1",
+            &[&who],
+        )
+        .unwrap();
+    (row.get(0), row.get(1), row.get(2))
+}
+
+fn authority_of(client: &mut ::postgres::Client, who: &str) -> Option<(String, i64, String)> {
+    let row = client
+        .query_opt(
+            "SELECT authority_credential_id, authority_occupancy_generation, authority_holder
+             FROM character_leases WHERE owner_login = $1",
+            &[&who],
+        )
+        .unwrap()?;
+    let credential: Option<String> = row.get(0);
+    let generation: Option<i64> = row.get(1);
+    let holder: Option<String> = row.get(2);
+    Some((credential?, generation?, holder?))
+}
+
+fn character_owner(client: &mut ::postgres::Client, who: &str) -> String {
+    client
+        .query_one(
+            "SELECT owner_login FROM characters WHERE owner_login = $1",
+            &[&who],
+        )
+        .unwrap()
+        .get(0)
+}
+
+fn session_live(client: &mut ::postgres::Client, id: &[u8]) -> bool {
+    client
+        .query_one(
+            "SELECT revoked_at IS NULL AND expires_at > floor(extract(epoch FROM clock_timestamp()))::bigint
+             FROM account_sessions WHERE session_id = $1",
+            &[&id],
+        )
+        .unwrap()
+        .get(0)
+}
+
+/// Wave 1 matrix. Each label is one required recovery case. Generations and
+/// process ids are whatever the stores actually assigned.
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn gameplay_authority_binding_releases_only_the_matching_world_session() {
+    use crate::accounts::{AccountStore, OpenSessionOutcome, PostgresAccounts, RegisterOutcome};
+    use crate::{
+        AcquireOccupancy, LeaseMoveOutcome, OccupancyBind, ReleaseOccupancy, TransferAdmission,
+    };
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    with_db(|_dir, settings| {
+        let roles_live = postgres::provision_ephemeral_roles(settings).expect("roles");
+        let roles = &roles_live;
+        PersistenceService::bootstrap_postgresql(&roles.runtime).expect("bootstrap");
+        let migration = PostgresSettings {
+            url: roles.runtime.migration_url.clone().expect("migration url"),
+            migration_url: None,
+            schema: roles.runtime.schema.clone(),
+            deployment_id: roles.runtime.deployment_id.clone(),
+        };
+        {
+            let mut admin = PersistenceService::open_postgresql(&migration).expect("migrator");
+            for name in [
+                "alice", "bob", "zed", "cara", "dina", "faye", "gwen", "hope", "iris", "jade",
+                "kira", "lena", "mina", "nora", "opal", "quinn", "ruth", "sara",
+            ] {
+                assert!(admin.provision_dev_user(&login(name)).unwrap(), "{name}");
+            }
+        }
+        let mut home = PersistenceService::open_postgresql(&roles.runtime).expect("runtime");
+        home.set_durable_content_rules(rules());
+        let mut other = PersistenceService::open_postgresql(&roles.runtime).expect("successor");
+        other.set_durable_content_rules(rules());
+        let mut watch = PersistenceService::open_postgresql(&roles.runtime).expect("watcher");
+        watch.set_durable_content_rules(rules());
+        let mut admin = postgres::connect_url(&settings.url).unwrap();
+        postgres::prepare_schema(&mut admin, &roles.runtime.schema, false).unwrap();
+        let mut runtime_client = postgres::connect_url(&roles.runtime.url).unwrap();
+        postgres::prepare_schema(&mut runtime_client, &roles.runtime.schema, false).unwrap();
+        let runtime_user: String = runtime_client
+            .query_one("SELECT current_user", &[])
+            .unwrap()
+            .get(0);
+        assert!(
+            runtime_user.starts_with("p12a_r_"),
+            "recovery must run as the restricted runtime role"
+        );
+        let version: i32 = admin
+            .query_one("SELECT max(version) FROM schema_migrations", &[])
+            .unwrap()
+            .get(0);
+        assert_eq!(version, 13, "admission capacity migration");
+
+        // B1. Settled CH1 lease, newer occupancy held for a different channel.
+        let (alice_lease, alice_grant, alice_channel) =
+            dev_play(&mut home, "alice", 1, "channel:ch1-origin");
+        home.release_lease(&alice_lease).unwrap();
+        assert!(matches!(
+            home.release_account_occupancy(&login("alice"), alice_grant.generation)
+                .unwrap(),
+            ReleaseOccupancy::Released
+        ));
+        let alice_next = home
+            .acquire_account_occupancy(
+                &login("alice"),
+                "attempt-alice-2",
+                "cred-alice-2",
+                "channel:ch2-session",
+                true,
+            )
+            .unwrap();
+        let AcquireOccupancy::Granted(alice_next) = alice_next else {
+            panic!("B1 next: {alice_next:?}");
+        };
+        assert_ne!(alice_next.generation, alice_grant.generation, "B1");
+        assert_ne!(alice_next.holder, alice_grant.holder, "B1");
+        home.release_channel(1, alice_channel).unwrap();
+        let alice_live = claimed(&mut other, 1);
+        other.renew_channel(1, alice_live).unwrap();
+        assert_eq!(
+            watch.account_occupancy_generation(&login("alice")).unwrap(),
+            Some(alice_next.generation),
+            "B1 must not release the newer channel session"
+        );
+
+        // B2. Settled CH1 lease, newer session whose holder is also on CH1.
+        let (bob_lease, bob_grant, bob_channel) =
+            dev_play(&mut home, "bob", 2, "channel:ch1-first");
+        home.release_lease(&bob_lease).unwrap();
+        assert!(matches!(
+            home.release_account_occupancy(&login("bob"), bob_grant.generation)
+                .unwrap(),
+            ReleaseOccupancy::Released
+        ));
+        let bob_next = home
+            .acquire_account_occupancy(
+                &login("bob"),
+                "attempt-bob-2",
+                "cred-bob-2",
+                "channel:ch1-later",
+                true,
+            )
+            .unwrap();
+        let AcquireOccupancy::Granted(bob_next) = bob_next else {
+            panic!("B2 next: {bob_next:?}");
+        };
+        assert_ne!(bob_next.generation, bob_grant.generation, "B2");
+        home.release_channel(2, bob_channel).unwrap();
+        let bob_live = claimed(&mut other, 2);
+        other.renew_channel(2, bob_live).unwrap();
+        assert_eq!(
+            watch.account_occupancy_generation(&login("bob")).unwrap(),
+            Some(bob_next.generation),
+            "B2 must not release a newer session on the same channel"
+        );
+
+        // B3. A healthy lease survives repeated renewal.
+        let (zed_lease, zed_grant, zed_channel) = dev_play(&mut home, "zed", 3, "channel:healthy");
+        for _ in 0..3 {
+            home.renew_channel(3, zed_channel).unwrap();
+        }
+        assert_eq!(
+            watch.account_occupancy_generation(&login("zed")).unwrap(),
+            Some(zed_grant.generation),
+            "B3"
+        );
+        let (zed_next, _) = home
+            .supersede_bound(
+                &zed_lease,
+                Some(&OccupancyBind {
+                    generation: zed_grant.generation,
+                    holder: zed_grant.holder.clone(),
+                }),
+            )
+            .unwrap();
+        assert_ne!(zed_next.generation, zed_lease.generation);
+        assert_eq!(
+            authority_of(&mut admin, "zed").unwrap().1,
+            i64::try_from(zed_grant.generation).unwrap(),
+            "reconnect keeps the same world session"
+        );
+
+        // B4. The previous process's lease expires after the successor claimed.
+        let (cara_lease, cara_grant, cara_channel) =
+            dev_play(&mut home, "cara", 4, "channel:cara-holder");
+        let _ = cara_lease;
+        home.release_channel(4, cara_channel).unwrap();
+        let cara_live = claimed(&mut other, 4);
+        assert_eq!(
+            watch.account_occupancy_generation(&login("cara")).unwrap(),
+            Some(cara_grant.generation),
+            "B4 claim while the lease is live"
+        );
+        home.expire_lease_for_test(&login("cara")).unwrap();
+        other.renew_channel(4, cara_live).unwrap();
+        assert_eq!(
+            watch.account_occupancy_generation(&login("cara")).unwrap(),
+            None,
+            "B4 delayed cleanup releases the matching abandoned session"
+        );
+        assert!(
+            authority_of(&mut admin, "cara").is_none(),
+            "B4 binding cleared"
+        );
+
+        // B5. Return to character selection keeps the new lobby generation.
+        let (dina_lease, dina_grant, dina_channel) =
+            dev_play(&mut home, "dina", 5, "channel:dina-play");
+        home.release_lease(&dina_lease).unwrap();
+        let dina_lobby = home
+            .resume_frontend_occupancy(
+                &login("dina"),
+                dina_grant.generation,
+                &dina_grant.holder,
+                "lobby:dina-return",
+            )
+            .unwrap()
+            .unwrap_or_else(|err| panic!("B5 resume: {err:?}"));
+        assert_ne!(dina_lobby, dina_grant.generation, "B5");
+        home.renew_channel(5, dina_channel).unwrap();
+        assert_eq!(
+            watch.account_occupancy_generation(&login("dina")).unwrap(),
+            Some(dina_lobby),
+            "B5 lobby session survives the old gameplay binding"
+        );
+
+        // B6 and B20 use password accounts. B6 is the auth-held session.
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut auth = PostgresAccounts::open(&roles.runtime).unwrap();
+        let erin_id = match auth
+            .register(&login("erin"), crate::accounts::contract::HASH, now)
+            .unwrap()
+        {
+            RegisterOutcome::Created { account_id } => account_id,
+            other => panic!("erin register: {other:?}"),
+        };
+        let erin_first: crate::accounts::SessionId = [0x61; 16];
+        assert!(matches!(
+            auth.open_session(erin_id, erin_first, [9; 32], now)
+                .unwrap(),
+            OpenSessionOutcome::Opened
+        ));
+        let auth_holder = crate::stable_process_holder("auth");
+        let erin_generation = watch
+            .account_occupancy_generation(&login("erin"))
+            .unwrap()
+            .expect("erin occupancy");
+        let erin_channel = claimed(&mut home, 6);
+        let erin_character = home.create_character(&login("erin"), "Werin").unwrap();
+        let (erin_lease, _) = granted(
+            home.admit_bound(
+                &login("erin"),
+                erin_character.character_id,
+                Some(&OccupancyBind {
+                    generation: erin_generation,
+                    holder: auth_holder.clone(),
+                }),
+            )
+            .unwrap(),
+        );
+        home.release_lease(&erin_lease).unwrap();
+        assert!(matches!(
+            home.release_account_occupancy(&login("erin"), erin_generation)
+                .unwrap(),
+            ReleaseOccupancy::Released
+        ));
+        assert!(
+            !session_live(&mut admin, &erin_first),
+            "B6 first auth session ended"
+        );
+        let erin_second: crate::accounts::SessionId = [0x62; 16];
+        assert!(matches!(
+            auth.open_session(erin_id, erin_second, [8; 32], now)
+                .unwrap(),
+            OpenSessionOutcome::Opened
+        ));
+        let erin_auth = watch
+            .account_occupancy_generation(&login("erin"))
+            .unwrap()
+            .expect("B6 second auth session");
+        assert_ne!(erin_auth, erin_generation, "B6");
+        home.renew_channel(6, erin_channel).unwrap();
+        assert_eq!(
+            watch.account_occupancy_generation(&login("erin")).unwrap(),
+            Some(erin_auth),
+            "B6 current auth session"
+        );
+        assert!(session_live(&mut admin, &erin_second), "B6");
+
+        // B7. Unexpired live lease.
+        let (_faye_lease, faye_grant, faye_channel) =
+            dev_play(&mut home, "faye", 7, "channel:faye");
+        home.renew_channel(7, faye_channel).unwrap();
+        assert_eq!(
+            watch.account_occupancy_generation(&login("faye")).unwrap(),
+            Some(faye_grant.generation),
+            "B7"
+        );
+        assert_eq!(lease_row(&mut admin, "faye").1, "live", "B7");
+
+        // B8. Same process, expired live lease. Expiry alone does not release.
+        let (_gwen_lease, gwen_grant, gwen_channel) =
+            dev_play(&mut home, "gwen", 8, "channel:gwen");
+        home.expire_lease_for_test(&login("gwen")).unwrap();
+        home.renew_channel(8, gwen_channel).unwrap();
+        assert_eq!(
+            watch.account_occupancy_generation(&login("gwen")).unwrap(),
+            Some(gwen_grant.generation),
+            "B8 expiry alone"
+        );
+        assert_eq!(
+            lease_row(&mut admin, "gwen").1,
+            "live",
+            "B8 still unresolved"
+        );
+
+        // B9. Unexpired recovering lease is not abandoned.
+        let (_hope_lease, hope_grant, hope_channel) =
+            dev_play(&mut home, "hope", 9, "channel:hope");
+        admin
+            .execute(
+                "UPDATE character_leases
+                 SET continuity = 'recovering',
+                     expires_at = clock_timestamp() + interval '30 seconds'
+                 WHERE owner_login = 'hope'",
+                &[],
+            )
+            .unwrap();
+        home.renew_channel(9, hope_channel).unwrap();
+        assert_eq!(
+            watch.account_occupancy_generation(&login("hope")).unwrap(),
+            Some(hope_grant.generation),
+            "B9"
+        );
+        assert_eq!(lease_row(&mut admin, "hope").1, "recovering", "B9");
+
+        // B10. Expired live lease of another process, binding still matches.
+        let (_iris_lease, iris_grant, iris_channel) =
+            dev_play(&mut home, "iris", 10, "channel:iris");
+        home.release_channel(10, iris_channel).unwrap();
+        home.expire_lease_for_test(&login("iris")).unwrap();
+        let _iris_live = claimed(&mut other, 10);
+        assert_eq!(
+            watch.account_occupancy_generation(&login("iris")).unwrap(),
+            None,
+            "B10 claim settles and releases the matching session"
+        );
+        assert!(authority_of(&mut admin, "iris").is_none(), "B10");
+        let _ = iris_grant;
+
+        // B11. A second pass is a no-op, and a new healthy lease is kept.
+        other.renew_channel(10, _iris_live).unwrap();
+        assert_eq!(
+            watch.account_occupancy_generation(&login("iris")).unwrap(),
+            None,
+            "B11 repeated cleanup"
+        );
+        let iris_again = other
+            .acquire_account_occupancy(
+                &login("iris"),
+                "attempt-iris-2",
+                "cred-iris-2",
+                "channel:iris-again",
+                true,
+            )
+            .unwrap();
+        let AcquireOccupancy::Granted(iris_again) = iris_again else {
+            panic!("B11 grant: {iris_again:?}");
+        };
+        let iris_character = admin
+            .query_one(
+                "SELECT character_id FROM characters WHERE owner_login = 'iris'",
+                &[],
+            )
+            .unwrap()
+            .get::<_, Vec<u8>>(0);
+        let iris_id = purgatory_common::CharacterId::from_raw(u64::from_be_bytes(
+            iris_character.as_slice().try_into().unwrap(),
+        ));
+        let _ = granted(
+            other
+                .admit_bound(
+                    &login("iris"),
+                    iris_id,
+                    Some(&OccupancyBind {
+                        generation: iris_again.generation,
+                        holder: iris_again.holder.clone(),
+                    }),
+                )
+                .unwrap(),
+        );
+        other.renew_channel(10, _iris_live).unwrap();
+        assert_eq!(
+            watch.account_occupancy_generation(&login("iris")).unwrap(),
+            Some(iris_again.generation),
+            "B11 new healthy session"
+        );
+
+        // B12. Login waits while renewal holds the abandoned session, then grants one row.
+        let (_kira_lease, kira_grant, kira_channel) =
+            dev_play(&mut home, "kira", 12, "channel:kira");
+        home.release_channel(12, kira_channel).unwrap();
+        let kira_live = claimed(&mut other, 12);
+        home.expire_lease_for_test(&login("kira")).unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        other.set_recovery_barrier(LeaseBarrier {
+            entered: entered_tx,
+            release: release_rx,
+        });
+        let renewing = std::thread::spawn(move || {
+            let result = other.renew_channel(12, kira_live);
+            (other, result)
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(15))
+            .expect("B12 renewal reached the recovery barrier");
+        let runtime_for_login = roles.runtime.clone();
+        let logging_in = std::thread::spawn(move || {
+            let mut arriving =
+                PersistenceService::open_postgresql(&runtime_for_login).expect("login connection");
+            arriving.set_durable_content_rules(rules());
+            arriving.acquire_account_occupancy(
+                &login("kira"),
+                "attempt-kira-2",
+                "cred-kira-2",
+                "channel:kira-new",
+                true,
+            )
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while watch.sessions_waiting_on_a_lock().unwrap() == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "B12 login did not wait"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        release_tx.send(()).unwrap();
+        let (mut other, renewed) = renewing.join().unwrap();
+        renewed.expect("B12 renewal commits");
+        let arrived = logging_in.join().unwrap().unwrap();
+        let AcquireOccupancy::Granted(arrived) = arrived else {
+            panic!("B12 login: {arrived:?}");
+        };
+        assert!(arrived.generation > kira_grant.generation, "B12");
+        assert_eq!(
+            watch.account_occupancy_generation(&login("kira")).unwrap(),
+            Some(arrived.generation),
+            "B12 one live occupancy"
+        );
+        let rows: i64 = admin
+            .query_one(
+                "SELECT count(*) FROM account_occupancy WHERE owner_login = 'kira'",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(rows, 1, "B12");
+
+        // B13. Failure after the recovery statements rolls the settlement back.
+        let (_lena_lease, lena_grant, lena_channel) =
+            dev_play(&mut home, "lena", 13, "channel:lena");
+        home.release_channel(13, lena_channel).unwrap();
+        let lena_live = claimed(&mut other, 13);
+        home.expire_lease_for_test(&login("lena")).unwrap();
+        other.fail_next_recovery_commit();
+        let failed = other.renew_channel(13, lena_live).unwrap_err();
+        assert!(
+            failed
+                .to_string()
+                .contains("injected recovery interruption"),
+            "B13 {failed}"
+        );
+        assert_eq!(
+            watch.account_occupancy_generation(&login("lena")).unwrap(),
+            Some(lena_grant.generation),
+            "B13 occupancy unchanged"
+        );
+        assert_eq!(
+            lease_row(&mut admin, "lena").1,
+            "live",
+            "B13 lease unchanged"
+        );
+        assert!(
+            authority_of(&mut admin, "lena").is_some(),
+            "B13 binding unchanged"
+        );
+
+        // B14. The backend dies before commit. Durable state stays as it was.
+        let (_mina_lease, mina_grant, mina_channel) =
+            dev_play(&mut home, "mina", 14, "channel:mina");
+        home.release_channel(14, mina_channel).unwrap();
+        let mut victim = PersistenceService::open_postgresql(&roles.runtime).unwrap();
+        victim.set_durable_content_rules(rules());
+        let mina_live = claimed(&mut victim, 14);
+        home.expire_lease_for_test(&login("mina")).unwrap();
+        let mina_pid = victim.backend_pid().unwrap();
+        let (mina_entered_tx, mina_entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (mina_release_tx, mina_release_rx) = std::sync::mpsc::channel();
+        victim.set_recovery_barrier(LeaseBarrier {
+            entered: mina_entered_tx,
+            release: mina_release_rx,
+        });
+        let interrupting = std::thread::spawn(move || victim.renew_channel(14, mina_live));
+        mina_entered_rx
+            .recv_timeout(Duration::from_secs(15))
+            .expect("B14 reached the barrier");
+        let terminated: bool = admin
+            .query_one("SELECT pg_terminate_backend($1)", &[&mina_pid])
+            .unwrap()
+            .get(0);
+        assert!(terminated, "B14");
+        mina_release_tx.send(()).unwrap();
+        let interrupted = interrupting.join().unwrap();
+        assert!(
+            interrupted.is_err(),
+            "B14 commit must fail: {interrupted:?}"
+        );
+        assert_eq!(
+            watch.account_occupancy_generation(&login("mina")).unwrap(),
+            Some(mina_grant.generation),
+            "B14 occupancy unchanged"
+        );
+        assert_eq!(
+            lease_row(&mut admin, "mina").1,
+            "live",
+            "B14 lease unchanged"
+        );
+        assert!(authority_of(&mut admin, "mina").is_some(), "B14");
+
+        // B15. A newer generation of the same login is not the bound generation.
+        let (nora_lease, nora_grant, nora_channel) =
+            dev_play(&mut home, "nora", 15, "channel:nora-old");
+        home.release_lease(&nora_lease).unwrap();
+        assert!(matches!(
+            home.release_account_occupancy(&login("nora"), nora_grant.generation)
+                .unwrap(),
+            ReleaseOccupancy::Released
+        ));
+        let nora_next = home
+            .acquire_account_occupancy(
+                &login("nora"),
+                "attempt-nora-2",
+                "cred-nora-2",
+                "channel:nora-new",
+                true,
+            )
+            .unwrap();
+        let AcquireOccupancy::Granted(nora_next) = nora_next else {
+            panic!("B15: {nora_next:?}");
+        };
+        assert_ne!(nora_next.generation, nora_grant.generation, "B15");
+        home.renew_channel(15, nora_channel).unwrap();
+        assert_eq!(
+            watch.account_occupancy_generation(&login("nora")).unwrap(),
+            Some(nora_next.generation),
+            "B15"
+        );
+
+        // B16. A concurrent owner change waits, then does not land.
+        let (_opal_lease, _opal_grant, opal_channel) =
+            dev_play(&mut home, "opal", 16, "channel:opal");
+        home.release_channel(16, opal_channel).unwrap();
+        let opal_live = claimed(&mut other, 16);
+        home.expire_lease_for_test(&login("opal")).unwrap();
+        let (opal_entered_tx, opal_entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (opal_release_tx, opal_release_rx) = std::sync::mpsc::channel();
+        other.set_recovery_barrier(LeaseBarrier {
+            entered: opal_entered_tx,
+            release: opal_release_rx,
+        });
+        let opal_renew = std::thread::spawn(move || {
+            let result = other.renew_channel(16, opal_live);
+            (other, result)
+        });
+        opal_entered_rx
+            .recv_timeout(Duration::from_secs(15))
+            .expect("B16 barrier");
+        let waiter_url = roles.runtime.url.clone();
+        let waiter_schema = roles.runtime.schema.clone();
+        let owner_wait = std::thread::spawn(move || {
+            let mut client = postgres::connect_url(&waiter_url).unwrap();
+            postgres::prepare_schema(&mut client, &waiter_schema, false).unwrap();
+            let mut tx = client.transaction().unwrap();
+            tx.query_one(
+                "SELECT owner_login FROM character_leases WHERE owner_login = 'opal' FOR UPDATE",
+                &[],
+            )
+            .unwrap();
+            let owner: String = tx
+                .query_one(
+                    "SELECT owner_login FROM characters WHERE owner_login = 'opal'",
+                    &[],
+                )
+                .unwrap()
+                .get(0);
+            let rejected = tx.execute(
+                "UPDATE characters SET owner_login = 'missing-owner' WHERE owner_login = 'opal'",
+                &[],
+            );
+            let _ = tx.rollback();
+            (owner, rejected.is_err())
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while watch.sessions_waiting_on_a_lock().unwrap() == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "B16 owner change did not wait"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        opal_release_tx.send(()).unwrap();
+        let (mut other, opal_result) = opal_renew.join().unwrap();
+        opal_result.expect("B16 recovery");
+        let (owner_after_wait, rejected) = owner_wait.join().unwrap();
+        assert_eq!(owner_after_wait, "opal", "B16");
+        assert!(rejected, "B16 foreign owner is rejected");
+        assert_eq!(character_owner(&mut admin, "opal"), "opal", "B16");
+        assert_eq!(
+            watch.account_occupancy_generation(&login("opal")).unwrap(),
+            None,
+            "B16 abandoned occupancy released"
+        );
+
+        // B17. Transfer keeps the credential and retargets the binding.
+        let (quinn_lease, quinn_grant, _) = dev_play(&mut home, "quinn", 17, "channel:src-17");
+        let _dest_channel = claimed(&mut home, 18);
+        let credential_before = quinn_grant.credential_id.clone();
+        arm_transfer(&mut home, &quinn_lease);
+        let moved = home.move_lease(&lease_move(&quinn_lease, 17, 18)).unwrap();
+        let LeaseMoveOutcome::Moved {
+            generation: moved_generation,
+        } = moved
+        else {
+            panic!("B17 move: {moved:?}");
+        };
+        assert_eq!(
+            watch.account_occupancy_generation(&login("quinn")).unwrap(),
+            Some(quinn_grant.generation),
+            "B17 move does not release the world session"
+        );
+        let bound = authority_of(&mut admin, "quinn").unwrap();
+        assert_eq!(bound.0, credential_before, "B17");
+        assert_eq!(
+            bound.1,
+            i64::try_from(quinn_grant.generation).unwrap(),
+            "B17"
+        );
+        assert_eq!(bound.2, quinn_grant.holder, "B17");
+        let adopted = home
+            .adopt_gameplay_occupancy(&login("quinn"), Some(&credential_before), "channel:dst-17")
+            .unwrap();
+        let AcquireOccupancy::Granted(adopted) = adopted else {
+            panic!("B17 adopt: {adopted:?}");
+        };
+        assert_ne!(adopted.generation, quinn_grant.generation, "B17");
+        let admitted = home
+            .admit_transfer_bound(
+                &login("quinn"),
+                quinn_lease.character_id,
+                moved_generation,
+                18,
+                Some(&OccupancyBind {
+                    generation: adopted.generation,
+                    holder: adopted.holder.clone(),
+                }),
+                None,
+            )
+            .unwrap();
+        assert!(matches!(admitted, TransferAdmission::Granted { .. }), "B17");
+        let rebound = authority_of(&mut admin, "quinn").unwrap();
+        assert_eq!(rebound.0, credential_before, "B17 credential survives");
+        assert_eq!(rebound.1, i64::try_from(adopted.generation).unwrap(), "B17");
+        assert_eq!(rebound.2, "channel:dst-17", "B17 release owner");
+        assert!(matches!(
+            home.release_account_occupancy(&login("quinn"), quinn_grant.generation)
+                .unwrap(),
+            ReleaseOccupancy::Stale
+        ));
+        assert_eq!(
+            watch.account_occupancy_generation(&login("quinn")).unwrap(),
+            Some(adopted.generation),
+            "B17"
+        );
+
+        // B18. A null binding never authorizes release.
+        let ruth_channel = claimed(&mut home, 19);
+        let ruth = login("ruth");
+        let ruth_character = home.create_character(&ruth, "Wruth").unwrap();
+        let ruth_held = home
+            .acquire_account_occupancy(&ruth, "attempt-ruth-1", "cred-ruth-1", "channel:ruth", true)
+            .unwrap();
+        let AcquireOccupancy::Granted(ruth_grant) = ruth_held else {
+            panic!("B18 grant: {ruth_held:?}");
+        };
+        let (ruth_lease, _) = granted(
+            home.admit_bound(&ruth, ruth_character.character_id, None)
+                .unwrap(),
+        );
+        assert!(
+            authority_of(&mut admin, "ruth").is_none(),
+            "B18 unbound admission stores no authority"
+        );
+        home.release_lease(&ruth_lease).unwrap();
+        home.renew_channel(19, ruth_channel).unwrap();
+        assert_eq!(
+            watch.account_occupancy_generation(&ruth).unwrap(),
+            Some(ruth_grant.generation),
+            "B18 null binding"
+        );
+
+        // B19. Occupancy generation and lease generation are different numbers.
+        let sara_channel = claimed(&mut home, 20);
+        let sara = login("sara");
+        let sara_character = home.create_character(&sara, "Wsara").unwrap();
+        let first = home
+            .acquire_account_occupancy(
+                &sara,
+                "attempt-sara-1",
+                "cred-sara-1",
+                "channel:sara-1",
+                true,
+            )
+            .unwrap();
+        let AcquireOccupancy::Granted(first) = first else {
+            panic!("B19 first: {first:?}");
+        };
+        assert!(matches!(
+            home.release_account_occupancy(&sara, first.generation)
+                .unwrap(),
+            ReleaseOccupancy::Released
+        ));
+        let second = home
+            .acquire_account_occupancy(
+                &sara,
+                "attempt-sara-2",
+                "cred-sara-2",
+                "channel:sara-2",
+                true,
+            )
+            .unwrap();
+        let AcquireOccupancy::Granted(second) = second else {
+            panic!("B19 second: {second:?}");
+        };
+        assert_ne!(second.generation, first.generation, "B19");
+        let (sara_lease, _) = granted(
+            home.admit_bound(
+                &sara,
+                sara_character.character_id,
+                Some(&OccupancyBind {
+                    generation: second.generation,
+                    holder: second.holder.clone(),
+                }),
+            )
+            .unwrap(),
+        );
+        let (lease_generation, _, bound) = lease_row(&mut admin, "sara");
+        assert_ne!(
+            lease_generation,
+            i64::try_from(second.generation).unwrap(),
+            "B19 lease generation must not be copied from occupancy"
+        );
+        assert!(bound, "B19");
+        assert_eq!(
+            authority_of(&mut admin, "sara").unwrap().1,
+            i64::try_from(second.generation).unwrap(),
+            "B19 binding stores the occupancy generation"
+        );
+        home.release_channel(20, sara_channel).unwrap();
+        home.expire_lease_for_test(&sara).unwrap();
+        let _ = sara_lease;
+        let _sara_live = claimed(&mut other, 20);
+        assert_eq!(
+            watch.account_occupancy_generation(&sara).unwrap(),
+            None,
+            "B19 recovery matches occupancy generation"
+        );
+
+        // B20. The old credential must not revoke the replacement password session.
+        let tina_id = match auth
+            .register(&login("tina"), crate::accounts::contract::HASH, now)
+            .unwrap()
+        {
+            RegisterOutcome::Created { account_id } => account_id,
+            other => panic!("tina register: {other:?}"),
+        };
+        let tina_old: crate::accounts::SessionId = [0x71; 16];
+        let tina_new: crate::accounts::SessionId = [0x72; 16];
+        assert_ne!(tina_old, tina_new, "B20");
+        assert!(matches!(
+            auth.open_session(tina_id, tina_old, [4; 32], now).unwrap(),
+            OpenSessionOutcome::Opened
+        ));
+        let tina_generation = watch
+            .account_occupancy_generation(&login("tina"))
+            .unwrap()
+            .expect("tina");
+        let tina_channel = claimed(&mut home, 21);
+        let tina_character = home.create_character(&login("tina"), "Wtina").unwrap();
+        let (tina_lease, _) = granted(
+            home.admit_bound(
+                &login("tina"),
+                tina_character.character_id,
+                Some(&OccupancyBind {
+                    generation: tina_generation,
+                    holder: auth_holder.clone(),
+                }),
+            )
+            .unwrap(),
+        );
+        home.release_lease(&tina_lease).unwrap();
+        assert!(matches!(
+            home.release_account_occupancy(&login("tina"), tina_generation)
+                .unwrap(),
+            ReleaseOccupancy::Released
+        ));
+        assert!(
+            !session_live(&mut admin, &tina_old),
+            "B20 old credential ended"
+        );
+        assert!(matches!(
+            auth.open_session(tina_id, tina_new, [5; 32], now).unwrap(),
+            OpenSessionOutcome::Opened
+        ));
+        let tina_live = watch
+            .account_occupancy_generation(&login("tina"))
+            .unwrap()
+            .expect("B20 replacement");
+        assert_ne!(tina_live, tina_generation, "B20");
+        home.renew_channel(21, tina_channel).unwrap();
+        assert!(
+            session_live(&mut admin, &tina_new),
+            "B20 old binding must not revoke the new password session"
+        );
+        assert_eq!(
+            watch.account_occupancy_generation(&login("tina")).unwrap(),
+            Some(tina_live),
+            "B20"
+        );
+
+        let plan = runtime_client
+            .query(
+                "EXPLAIN SELECT owner_login, authority_credential_id,
+                        authority_occupancy_generation, authority_holder
+                 FROM character_leases
+                 WHERE holder_channel = 21
+                   AND continuity = 'settled'
+                   AND expires_at <= clock_timestamp()
+                   AND authority_credential_id IS NOT NULL
+                 ORDER BY owner_login
+                 FOR UPDATE",
+                &[],
+            )
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get::<_, String>(0))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !plan.is_empty() && plan.contains("character_leases"),
+            "recovery plan: {plan}"
+        );
+        eprintln!("PURGATORY recovery plan: {plan}");
+        let _ = (zed_channel, other);
+    });
+}
+
+fn claim_with_capacity(service: &mut PersistenceService, channel: i64, capacity: i64) -> u64 {
+    service.set_channel_capacity(capacity);
+    claimed(service, channel)
+}
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn login_versus_login_on_the_last_slot() {
+    use crate::SessionAdmission;
+    with_db(|_dir, settings| {
+        let mut home = open(_dir, settings);
+        let generation = claim_with_capacity(&mut home, 1, 1);
+        let settings = settings.clone();
+        let alice = login("alice");
+        let bob = login("bob");
+        let alpha = home.create_character(&alice, "Alpha").unwrap();
+        let beta = home.create_character(&bob, "Beta").unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for (who, character) in [(alice, alpha.character_id), (bob, beta.character_id)] {
+            let settings = settings.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let mut store = PersistenceService::open_postgresql(&settings).unwrap();
+                store.set_holder_channel_for_test(1);
+                store.remember_channel_for_test(1, generation);
+                barrier.wait();
+                store.admit(&who, character).unwrap()
+            }));
+        }
+        let outcomes: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let granted = outcomes
+            .iter()
+            .filter(|admission| matches!(admission, SessionAdmission::Granted { .. }))
+            .count();
+        let full = outcomes
+            .iter()
+            .filter(|admission| matches!(admission, SessionAdmission::Full))
+            .count();
+        assert_eq!((granted, full), (1, 1), "{outcomes:?}");
+    });
+}
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn transfer_versus_transfer_on_the_last_slot() {
+    use crate::LeaseMoveOutcome;
+    with_db(|dir, settings| {
+        let mut source_a = open(dir, settings);
+        let mut source_b = open(dir, settings);
+        claim_with_capacity(&mut source_a, 1, 1);
+        claim_with_capacity(&mut source_b, 2, 1);
+        let mut target = open(dir, settings);
+        claim_with_capacity(&mut target, 3, 1);
+        let alice = login("alice");
+        let bob = login("bob");
+        let alpha = source_a.create_character(&alice, "Alpha").unwrap();
+        let beta = source_b.create_character(&bob, "Beta").unwrap();
+        let (alice_lease, _) = granted(source_a.admit(&alice, alpha.character_id).unwrap());
+        let (bob_lease, _) = granted(source_b.admit(&bob, beta.character_id).unwrap());
+        arm_transfer(&mut source_a, &alice_lease);
+        arm_transfer(&mut source_b, &bob_lease);
+        let settings = settings.clone();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for (lease, from) in [(alice_lease, 1), (bob_lease, 2)] {
+            let settings = settings.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            let request = lease_move(&lease, from, 3);
+            handles.push(std::thread::spawn(move || {
+                let mut director = PersistenceService::open_postgresql(&settings).unwrap();
+                barrier.wait();
+                director.move_lease(&request).unwrap()
+            }));
+        }
+        let outcomes: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let moved = outcomes
+            .iter()
+            .filter(|outcome| matches!(outcome, LeaseMoveOutcome::Moved { .. }))
+            .count();
+        let full = outcomes
+            .iter()
+            .filter(|outcome| {
+                matches!(
+                    outcome,
+                    LeaseMoveOutcome::Refused(crate::LeaseMoveRefusal::ChannelFull)
+                )
+            })
+            .count();
+        assert_eq!((moved, full), (1, 1), "{outcomes:?}");
+    });
+}
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn transfer_versus_ordinary_login_on_the_last_slot() {
+    use crate::{LeaseMoveOutcome, SessionAdmission};
+    with_db(|dir, settings| {
+        let mut source = open(dir, settings);
+        let mut target = open(dir, settings);
+        claim_with_capacity(&mut source, 1, 4);
+        let target_generation = claim_with_capacity(&mut target, 2, 1);
+        let alice = login("alice");
+        let bob = login("bob");
+        let alpha = source.create_character(&alice, "Alpha").unwrap();
+        let beta = target.create_character(&bob, "Beta").unwrap();
+        let (lease, _) = granted(source.admit(&alice, alpha.character_id).unwrap());
+        arm_transfer(&mut source, &lease);
+        let settings = settings.clone();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let move_settings = settings.clone();
+        let move_barrier = std::sync::Arc::clone(&barrier);
+        let request = lease_move(&lease, 1, 2);
+        let mover = std::thread::spawn(move || {
+            let mut director = PersistenceService::open_postgresql(&move_settings).unwrap();
+            move_barrier.wait();
+            director.move_lease(&request).unwrap()
+        });
+        let login_barrier = barrier;
+        let login_settings = settings;
+        let joiner = std::thread::spawn(move || {
+            let mut store = PersistenceService::open_postgresql(&login_settings).unwrap();
+            store.set_holder_channel_for_test(2);
+            store.remember_channel_for_test(2, target_generation);
+            login_barrier.wait();
+            store.admit(&bob, beta.character_id).unwrap()
+        });
+        let moved = mover.join().unwrap();
+        let joined = joiner.join().unwrap();
+        let move_won = matches!(moved, LeaseMoveOutcome::Moved { .. });
+        let login_won = matches!(joined, SessionAdmission::Granted { .. });
+        assert!(move_won ^ login_won, "move={moved:?} login={joined:?}");
+    });
+}
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn opposite_direction_transfers_both_commit() {
+    use crate::LeaseMoveOutcome;
+    with_db(|dir, settings| {
+        let mut left = open(dir, settings);
+        let mut right = open(dir, settings);
+        claimed(&mut left, 1);
+        claimed(&mut right, 2);
+        let alice = login("alice");
+        let bob = login("bob");
+        let alpha = left.create_character(&alice, "Alpha").unwrap();
+        let beta = right.create_character(&bob, "Beta").unwrap();
+        let (alice_lease, _) = granted(left.admit(&alice, alpha.character_id).unwrap());
+        let (bob_lease, _) = granted(right.admit(&bob, beta.character_id).unwrap());
+        arm_transfer(&mut left, &alice_lease);
+        arm_transfer(&mut right, &bob_lease);
+        let settings = settings.clone();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for (lease, from, to) in [(alice_lease, 1, 2), (bob_lease.clone(), 2, 1)] {
+            let settings = settings.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            let request = lease_move(&lease, from, to);
+            handles.push(std::thread::spawn(move || {
+                let mut director = PersistenceService::open_postgresql(&settings).unwrap();
+                barrier.wait();
+                director.move_lease(&request).unwrap()
+            }));
+        }
+        let outcomes: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert!(
+            outcomes
+                .iter()
+                .all(|outcome| matches!(outcome, LeaseMoveOutcome::Moved { .. })),
+            "{outcomes:?}"
+        );
+    });
+}
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn reservation_expiry_cancel_and_a_late_move_change_nothing() {
+    use crate::{
+        LeaseMoveOutcome, LeaseMoveRefusal, TransferAdmission, TransferProof, TransferRefusal,
+    };
+    with_db(|dir, settings| {
+        let mut source = open(dir, settings);
+        let mut target = open(dir, settings);
+        let mut director = open(dir, settings);
+        claimed(&mut source, 1);
+        claimed(&mut target, 2);
+        let alice = login("alice");
+        let entry = source.create_character(&alice, "Alpha").unwrap();
+        let (lease, _) = granted(source.admit(&alice, entry.character_id).unwrap());
+        assert_eq!(
+            director.move_lease(&lease_move(&lease, 1, 1)).unwrap(),
+            LeaseMoveOutcome::Refused(LeaseMoveRefusal::SameChannel)
+        );
+        arm_transfer(&mut source, &lease);
+        assert_eq!(
+            source
+                .clear_transfer(&lease, "pending-transfer-test")
+                .unwrap(),
+            TransferProof::StillHeld
+        );
+        assert_eq!(
+            director.move_lease(&lease_move(&lease, 1, 2)).unwrap(),
+            LeaseMoveOutcome::Refused(LeaseMoveRefusal::LeaseLost)
+        );
+        source.renew_lease(&lease).unwrap();
+        arm_transfer(&mut source, &lease);
+        let LeaseMoveOutcome::Moved { generation } =
+            director.move_lease(&lease_move(&lease, 1, 2)).unwrap()
+        else {
+            panic!("reservation was not created");
+        };
+        assert_eq!(target.channel_slot_count(2).unwrap(), 1);
+        director.expire_lease_for_test(&alice).unwrap();
+        assert_eq!(
+            target
+                .admit_transfer(&alice, entry.character_id, generation, 2)
+                .unwrap(),
+            TransferAdmission::Refused(TransferRefusal::Expired)
+        );
+        assert!(matches!(
+            source.renew_lease(&lease),
+            Err(PersistError::LeaseLost)
+        ));
+    });
+}
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn a_restarted_destination_consumes_the_reservation_and_the_old_process_cannot() {
+    use crate::{LeaseMoveOutcome, TransferAdmission, TransferRefusal};
+    with_db(|dir, settings| {
+        let mut source = open(dir, settings);
+        let mut old_destination = open(dir, settings);
+        let mut restarted = open(dir, settings);
+        let mut director = open(dir, settings);
+        claimed(&mut source, 1);
+        let old_generation = claimed(&mut old_destination, 2);
+        let alice = login("alice");
+        let entry = source.create_character(&alice, "Alpha").unwrap();
+        let (lease, _) = granted(source.admit(&alice, entry.character_id).unwrap());
+        arm_transfer(&mut source, &lease);
+        let LeaseMoveOutcome::Moved { generation } =
+            director.move_lease(&lease_move(&lease, 1, 2)).unwrap()
+        else {
+            panic!("reservation was not created");
+        };
+        director.expire_channel_for_test(2).unwrap();
+        let new_generation = claimed(&mut restarted, 2);
+        assert!(new_generation > old_generation);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let old_barrier = std::sync::Arc::clone(&barrier);
+        let alice_old = alice.clone();
+        let character = entry.character_id;
+        let old = std::thread::spawn(move || {
+            old_barrier.wait();
+            old_destination
+                .admit_transfer(&alice_old, character, generation, 2)
+                .unwrap()
+        });
+        let new_barrier = barrier;
+        let alice_new = alice.clone();
+        let new = std::thread::spawn(move || {
+            new_barrier.wait();
+            restarted
+                .admit_transfer(&alice_new, character, generation, 2)
+                .unwrap()
+        });
+        let old_result = old.join().unwrap();
+        let new_result = new.join().unwrap();
+        assert_eq!(
+            old_result,
+            TransferAdmission::Refused(TransferRefusal::StaleAuthority)
+        );
+        assert!(matches!(new_result, TransferAdmission::Granted { .. }));
+    });
+}
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn the_same_ticket_does_not_create_a_second_lease() {
+    use crate::{LeaseMoveOutcome, TransferAdmission};
+    with_db(|dir, settings| {
+        let mut source = open(dir, settings);
+        let mut target = open(dir, settings);
+        let mut director = open(dir, settings);
+        claimed(&mut source, 1);
+        claimed(&mut target, 2);
+        let alice = login("alice");
+        let entry = source.create_character(&alice, "Alpha").unwrap();
+        let (lease, _) = granted(source.admit(&alice, entry.character_id).unwrap());
+        arm_transfer(&mut source, &lease);
+        let LeaseMoveOutcome::Moved { generation } =
+            director.move_lease(&lease_move(&lease, 1, 2)).unwrap()
+        else {
+            panic!("reservation was not created");
+        };
+        let first = target
+            .admit_transfer_bound(
+                &alice,
+                entry.character_id,
+                generation,
+                2,
+                None,
+                Some("ticket-jti-0001"),
+            )
+            .unwrap();
+        let TransferAdmission::Granted { authority, .. } = first else {
+            panic!("first arrival refused: {first:?}");
+        };
+        let second = target
+            .admit_transfer_bound(
+                &alice,
+                entry.character_id,
+                generation,
+                2,
+                None,
+                Some("ticket-jti-0001"),
+            )
+            .unwrap();
+        let TransferAdmission::Granted {
+            authority: again, ..
+        } = second
+        else {
+            panic!("same ticket was refused: {second:?}");
+        };
+        assert_eq!(again.generation, authority.generation);
+        assert_eq!(target.channel_slot_count(2).unwrap(), 1);
+        let other = target
+            .admit_transfer_bound(
+                &alice,
+                entry.character_id,
+                generation,
+                2,
+                None,
+                Some("ticket-jti-0002"),
+            )
+            .unwrap();
+        assert!(matches!(other, TransferAdmission::Refused(_)));
+        assert_eq!(target.channel_slot_count(2).unwrap(), 1);
+        // The consumed ticket id must not block the next reservation.
+        let mut next = open(dir, settings);
+        claimed(&mut next, 3);
+        arm_transfer(&mut target, &authority);
+        let LeaseMoveOutcome::Moved { generation: hopped } =
+            director.move_lease(&lease_move(&authority, 2, 3)).unwrap()
+        else {
+            panic!("second reservation was not created");
+        };
+        let hopped_in = next
+            .admit_transfer_bound(
+                &alice,
+                entry.character_id,
+                hopped,
+                3,
+                None,
+                Some("ticket-jti-0003"),
+            )
+            .unwrap();
+        assert!(matches!(hopped_in, TransferAdmission::Granted { .. }));
+    });
+}
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn a_full_channel_does_not_admit_or_revoke_the_password_session() {
+    use crate::accounts::{AccountStore, PostgresAccounts, RegisterOutcome};
+    use crate::{AcquireOccupancy, RenewOccupancy, SessionAdmission};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    with_db(|dir, settings| {
+        let mut home = open(dir, settings);
+        claim_with_capacity(&mut home, 1, 1);
+        let bob = login("bob");
+        let bob_character = home.create_character(&bob, "Beta").unwrap();
+        assert!(matches!(
+            home.admit(&bob, bob_character.character_id).unwrap(),
+            SessionAdmission::Granted { .. }
+        ));
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut auth = PostgresAccounts::open(settings).unwrap();
+        let account_id = match auth
+            .register(&login("carol"), crate::accounts::contract::HASH, now)
+            .unwrap()
+        {
+            RegisterOutcome::Created { account_id } => account_id,
+            other => panic!("carol account: {other:?}"),
+        };
+        let session = [0x44; 16];
+        auth.open_session(account_id, session, [9; 32], now)
+            .unwrap();
+        let credential = crate::hex_id(&session);
+        let carol = login("carol");
+        let held = home
+            .acquire_account_occupancy(&carol, &credential, &credential, "channel:wave2", false)
+            .unwrap();
+        let AcquireOccupancy::Granted(grant) = held else {
+            panic!("password occupancy: {held:?}");
+        };
+        let character = home.create_character(&carol, "Alpha").unwrap();
+        assert_eq!(
+            home.admit(&carol, character.character_id).unwrap(),
+            SessionAdmission::Full
+        );
+        assert_eq!(
+            home.renew_account_occupancy(&carol, grant.generation, &grant.holder)
+                .unwrap(),
+            RenewOccupancy::Renewed
+        );
+        assert_eq!(
+            home.account_occupancy_generation(&carol).unwrap(),
+            Some(grant.generation)
+        );
+    });
+}
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn an_uninstalled_admission_returns_authenticated_without_revoking() {
+    use crate::{AcquireOccupancy, RenewOccupancy};
+    with_db(|dir, settings| {
+        let mut home = open(dir, settings);
+        claimed(&mut home, 1);
+        let alice = login("alice");
+        let entry = home.create_character(&alice, "Alpha").unwrap();
+        let held = home
+            .acquire_account_occupancy(
+                &alice,
+                "attempt-wave2-install",
+                "cred-wave2-install",
+                "channel:wave2",
+                true,
+            )
+            .unwrap();
+        let AcquireOccupancy::Granted(grant) = held else {
+            panic!("occupancy: {held:?}");
+        };
+        let (lease, _) = granted(
+            home.admit_bound(
+                &alice,
+                entry.character_id,
+                Some(&crate::OccupancyBind {
+                    generation: grant.generation,
+                    holder: grant.holder.clone(),
+                }),
+            )
+            .unwrap(),
+        );
+        home.abandon_uninstalled(&lease).unwrap();
+        assert_eq!(
+            home.renew_account_occupancy(&alice, grant.generation, &grant.holder)
+                .unwrap(),
+            RenewOccupancy::Renewed
+        );
+        assert_eq!(
+            home.account_occupancy_generation(&alice).unwrap(),
+            Some(grant.generation)
+        );
+        let (again, _) = granted(home.admit(&alice, entry.character_id).unwrap());
+        assert!(again.generation > lease.generation);
+    });
+}
+
+/// Wave 3: time the renewal work before combining any of it. The two renewal
+/// calls stay separate transactions. The 10 second interval stays.
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn renewal_cost_is_measured_without_combining_transactions() {
+    use std::time::Instant;
+
+    use crate::{
+        AcquireOccupancy, CHARACTER_LEASE_RENEWAL, ChannelClaim, LivenessNote, RenewOccupancy,
+        SessionAdmission,
+    };
+
+    with_db(|dir, settings| {
+        assert_eq!(CHARACTER_LEASE_RENEWAL, std::time::Duration::from_secs(10));
+        let mut service = open(dir, settings);
+        let alice = login("alice");
+        let AcquireOccupancy::Granted(session) = service
+            .acquire_account_occupancy(
+                &alice,
+                "attempt-wave3-renew",
+                "credential-wave3-renew",
+                "lobby:wave3",
+                true,
+            )
+            .unwrap()
+        else {
+            panic!("occupancy");
+        };
+        let started = Instant::now();
+        let liveness = service
+            .note_account_liveness(&alice, session.generation, &session.holder)
+            .unwrap();
+        let lobby_us = started.elapsed().as_micros();
+        assert_eq!(liveness, LivenessNote::Noted);
+        let started = Instant::now();
+        assert!(service.dev_login_allowed(&alice).unwrap());
+        let credential_us = started.elapsed().as_micros();
+        let entry = service.create_character(&alice, "Alice").unwrap();
+        let ChannelClaim::Claimed { generation, .. } = service.claim_channel(7, None).unwrap()
+        else {
+            panic!("channel claim");
+        };
+        let SessionAdmission::Granted {
+            authority: Some(lease),
+            ..
+        } = service.admit(&alice, entry.character_id).unwrap()
+        else {
+            panic!("admit");
+        };
+        let started = Instant::now();
+        service.renew_lease(&lease).unwrap();
+        let lease_us = started.elapsed().as_micros();
+        let AcquireOccupancy::Granted(playing) = service
+            .adopt_gameplay_occupancy(&alice, Some(&session.credential_id), "channel:wave3")
+            .unwrap()
+        else {
+            panic!("adopt");
+        };
+        let started = Instant::now();
+        assert_eq!(
+            service
+                .renew_account_occupancy(&alice, playing.generation, &playing.holder)
+                .unwrap(),
+            RenewOccupancy::Renewed
+        );
+        let occupancy_us = started.elapsed().as_micros();
+        let started = Instant::now();
+        service.orphan_settle_for_measure(7).unwrap();
+        let orphan_us = started.elapsed().as_micros();
+        let started = Instant::now();
+        service.renew_channel(7, generation).unwrap();
+        let channel_renew_us = started.elapsed().as_micros();
+
+        let mut worker = PersistenceService::open_postgresql(settings).unwrap();
+        let authority = lease.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (job_tx, job_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            ready_tx.send(()).unwrap();
+            let _ = job_rx.recv();
+            let started = Instant::now();
+            worker.renew_lease(&authority).unwrap();
+            done_tx.send(started.elapsed().as_micros()).unwrap();
+        });
+        ready_rx.recv().unwrap();
+        let enqueued = Instant::now();
+        job_tx.send(()).unwrap();
+        let worker_sql_us = done_rx.recv().unwrap();
+        let worker_total_us = enqueued.elapsed().as_micros();
+        let worker_queue_us = worker_total_us.saturating_sub(worker_sql_us);
+
+        let mut holder = PersistenceService::open_postgresql(settings).unwrap();
+        let mut contended = PersistenceService::open_postgresql(settings).unwrap();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let hold = std::thread::spawn(move || {
+            holder
+                .hold_channel_lock_for_measure(7, std::time::Duration::from_millis(200), locked_tx)
+                .unwrap();
+        });
+        locked_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the channel lock was not taken");
+        let started = Instant::now();
+        contended.renew_channel(7, generation).unwrap();
+        let lock_wait_us = started.elapsed().as_micros();
+        hold.join().unwrap();
+        assert!(
+            lock_wait_us >= 150_000,
+            "contended channel renew finished without waiting: {lock_wait_us}us"
+        );
+        eprintln!(
+            "WAVE3_RENEWAL lease_renew_us={lease_us} occupancy_renew_us={occupancy_us} credential_check_us={credential_us} lobby_liveness_us={lobby_us} orphan_settle_us={orphan_us} channel_renew_us={channel_renew_us} lock_wait_us={lock_wait_us} worker_queue_us={worker_queue_us} worker_sql_us={worker_sql_us} lease_renewal_interval_s=10"
+        );
+    });
+}
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn an_admission_ticket_commits_once_and_replays_without_a_second_lease() {
+    use crate::{AcquireOccupancy, SessionAdmission};
+    with_db(|dir, settings| {
+        let mut channel = open(dir, settings);
+        let generation = claimed(&mut channel, 1);
+        let alice = login("alice");
+        let credential = "ab".repeat(16);
+        let entry = channel.create_character(&alice, "Ada").unwrap();
+        let grant = channel
+            .acquire_account_occupancy(&alice, &credential, &credential, "lobby:entry", true)
+            .unwrap();
+        let AcquireOccupancy::Granted(_) = grant else {
+            panic!("lobby occupancy was not granted");
+        };
+        let jti = "cd".repeat(16);
+        let first = channel
+            .admit_entry(
+                &alice,
+                entry.character_id,
+                &jti,
+                &credential,
+                "channel:entry",
+            )
+            .unwrap();
+        let SessionAdmission::Granted {
+            authority: Some(authority),
+            ..
+        } = first.admission
+        else {
+            panic!("admission did not commit: {:?}", first.admission);
+        };
+        assert_eq!(authority.generation, 1);
+        assert!(first.occupancy_generation.is_some());
+        let replay = channel
+            .admit_entry(
+                &alice,
+                entry.character_id,
+                &jti,
+                &credential,
+                "channel:entry",
+            )
+            .unwrap();
+        let SessionAdmission::Granted {
+            authority: Some(again),
+            ..
+        } = replay.admission
+        else {
+            panic!("replay did not return the lease");
+        };
+        assert_eq!(again.generation, authority.generation);
+        let other = channel
+            .admit_entry(
+                &alice,
+                entry.character_id,
+                &"ef".repeat(16),
+                &credential,
+                "channel:entry",
+            )
+            .unwrap();
+        assert!(matches!(other.admission, SessionAdmission::Held));
+        assert!(other.occupancy_generation.is_none());
+        let _ = generation;
+    });
+}
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn an_empty_development_login_cannot_occupy_a_password_account() {
+    use crate::accounts::{AccountStore, PostgresAccounts, RegisterOutcome};
+    use crate::{AcquireOccupancy, OccupancyRefusal};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    with_db(|dir, settings| {
+        let mut channel = open(dir, settings);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut auth = PostgresAccounts::open(settings).unwrap();
+        let created = auth
+            .register(&login("carol"), crate::accounts::contract::HASH, now)
+            .unwrap();
+        assert!(matches!(created, RegisterOutcome::Created { .. }));
+        assert!(!channel.dev_login_allowed(&login("carol")).unwrap());
+        let refused = channel
+            .acquire_account_occupancy(
+                &login("carol"),
+                "attempt-empty-pw-01",
+                "cred-empty-pw-00001",
+                "lobby:empty",
+                true,
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                refused,
+                AcquireOccupancy::Refused(
+                    OccupancyRefusal::NotDevLogin | OccupancyRefusal::Unregistered
+                )
+            ),
+            "empty development login entered a password account: {refused:?}"
+        );
+        assert_eq!(
+            channel
+                .account_occupancy_generation(&login("carol"))
+                .unwrap(),
+            None
+        );
+    });
+}
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn lobby_release_after_admission_keeps_gameplay_occupancy() {
+    use crate::{AcquireOccupancy, ReleaseOccupancy, RenewOccupancy, SessionAdmission};
+
+    with_db(|dir, settings| {
+        let mut channel = open(dir, settings);
+        let _generation = claimed(&mut channel, 1);
+        let alice = login("alice");
+        let credential = "ab".repeat(16);
+        let entry = channel.create_character(&alice, "Ada").unwrap();
+        let grant = channel
+            .acquire_account_occupancy(&alice, &credential, &credential, "lobby:entry", true)
+            .unwrap();
+        let AcquireOccupancy::Granted(lobby) = grant else {
+            panic!("lobby occupancy was not granted");
+        };
+        let admitted = channel
+            .admit_entry(
+                &alice,
+                entry.character_id,
+                &"cd".repeat(16),
+                &credential,
+                "channel:entry",
+            )
+            .unwrap();
+        let SessionAdmission::Granted { .. } = admitted.admission else {
+            panic!("admission did not commit: {:?}", admitted.admission);
+        };
+        let gameplay = admitted.occupancy_generation.expect("adopted generation");
+        assert_ne!(gameplay, lobby.generation);
+        assert_eq!(
+            channel
+                .release_account_occupancy(&alice, lobby.generation)
+                .unwrap(),
+            ReleaseOccupancy::Stale
+        );
+        assert_eq!(
+            channel.release_account_occupancy(&alice, gameplay).unwrap(),
+            ReleaseOccupancy::GameplayUnresolved
+        );
+        assert_eq!(
+            channel.account_occupancy_generation(&alice).unwrap(),
+            Some(gameplay)
+        );
+        assert_eq!(
+            channel
+                .renew_account_occupancy(&alice, gameplay, "channel:entry")
+                .unwrap(),
+            RenewOccupancy::Renewed
+        );
+    });
+}
+
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }

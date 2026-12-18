@@ -163,6 +163,17 @@ pub fn pose_stable(before: [f32; 2], after: [f32; 2]) -> bool {
         && (before[1] - after[1]).abs() <= POSE_STABLE_EPS
 }
 
+/// A presented pose is seeded when it matches authority. Channel arrival
+/// relocates to the authored Safe Point during black, so the Fade Out start
+/// pose is not the destination baseline.
+#[must_use]
+pub fn presented_pose_seeded(auth: Option<[f32; 2]>, presented: Option<[f32; 2]>) -> bool {
+    match (auth, presented) {
+        (Some(auth), Some(presented)) => pose_stable(auth, presented),
+        _ => false,
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 enum Phase {
     #[default]
@@ -186,7 +197,6 @@ pub struct MapFade {
     kind: TransitionKind,
     from: (u32, u32, u32),
     to: (u32, u32, u32),
-    pose_at_start: Option<[f32; 2]>,
     map_ready: bool,
     destination_ready: Option<DestinationReady>,
     membership_ready: Option<MembershipReady>,
@@ -217,11 +227,6 @@ impl MapFade {
     #[must_use]
     pub fn dest_address(&self) -> (u32, u32, u32) {
         self.to
-    }
-
-    #[must_use]
-    pub fn pose_at_start(&self) -> Option<[f32; 2]> {
-        self.pose_at_start
     }
 
     #[must_use]
@@ -260,7 +265,7 @@ impl MapFade {
         kind: TransitionKind,
         from: (u32, u32, u32),
         to: (u32, u32, u32),
-        pose: Option<[f32; 2]>,
+        _pose: Option<[f32; 2]>,
     ) -> bool {
         if !self.is_idle() {
             return false;
@@ -269,7 +274,6 @@ impl MapFade {
         self.kind = kind;
         self.from = from;
         self.to = to;
-        self.pose_at_start = pose;
         self.map_ready = false;
         self.destination_ready = None;
         self.membership_ready = None;
@@ -896,6 +900,19 @@ mod tests {
         assert!(pose_stable([-8.0, -3.0], [-8.0, -3.0]));
         assert!(pose_stable([-8.0, -3.0], [-8.02, -3.01]));
         assert!(!pose_stable([-8.0, -3.0], [10.0, -2.3]));
+    }
+
+    #[test]
+    fn safe_point_relocation_is_seeded_when_presentation_matches_authority() {
+        let start = [5.257, 3.104];
+        let safe_point = [6.317, 3.100];
+        assert!(
+            !pose_stable(start, safe_point),
+            "a Safe Point away from the fade-start pose is a real relocation"
+        );
+        assert!(presented_pose_seeded(Some(safe_point), Some(safe_point)));
+        assert!(!presented_pose_seeded(Some(start), Some(safe_point)));
+        assert!(!presented_pose_seeded(None, Some(safe_point)));
     }
 
     #[test]
