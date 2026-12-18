@@ -137,7 +137,7 @@ Queued until Ready; stagger 140 ms between spawns. Detached + `client.log` (Hub 
 
 ## Kill All vs Hub close
 
-Kill All clears pending clients/load/RV, kills workspace cargo (command line contains this repo root), `purgatory-server`, `purgatory-client`, `purgatory-load`, and sets server **Stopped**. Hub window close does **not** kill detached server/clients.
+Kill All clears pending clients/load/RV, kills workspace cargo (command line contains this repo root), `purgatory-server`, `purgatory-world-director`, `purgatory-auth`, `purgatory-lobby`, `purgatory-client`, `purgatory-load`, and sets server **Stopped**. A multi-channel Stop asks those processes to shut down, then force-stops any owned process that is still alive after the wait. Hub window close does **not** kill detached server/clients.
 
 ## Exit policy
 

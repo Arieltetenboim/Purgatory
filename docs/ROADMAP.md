@@ -10,7 +10,7 @@ The root [`PHASE`](../PHASE) file is the exact gameplay-phase marker. Parallel t
 - **Phase 12 — Character Continuity: formally closed for engineering development**
 - **Phase 13 — Multiplayer & Client Foundations** is active. See [scope and acceptance](PHASE_13_ENTRY.md) and [#145](https://github.com/Arieltetenboim/Purgatory/issues/145).
 - **Root `PHASE` is `13`**. #159 integrated 13A–13G and F1–F4. Acceptance remains open.
-- **Version:** `13.1.7` (root [`VERSION`](../VERSION)). `13.0.0` remains the Phase 13 DEV baseline, not Phase 13 completion. PROD `master` remains `12.0.0` until a later owner cut. See [`PHASE_13_PLAYER_EXPERIENCE.md`](PHASE_13_PLAYER_EXPERIENCE.md) and [`VERSIONING.md`](VERSIONING.md).
+- **Version:** `13.1.8` (root [`VERSION`](../VERSION)). `13.0.0` remains the Phase 13 DEV baseline, not Phase 13 completion. PROD `master` remains `12.0.0` until a later owner cut. See [`PHASE_13_PLAYER_EXPERIENCE.md`](PHASE_13_PLAYER_EXPERIENCE.md) and [`VERSIONING.md`](VERSIONING.md).
 - **FORGE M:** M4 implementation merged; #75 remains open for manual two-Monster visual/runtime acceptance evidence before final M4/M5 closeout
 - **Character Lab:** current Hub-launched Template V1 / visual-pack authoring path is integrated
 - **Character presentation:** smooth arm + full-body V1 owner-art path on `DEV`; Animation Lab editor **`0.4.3`** (independent of root `VERSION`)

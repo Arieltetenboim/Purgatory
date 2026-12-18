@@ -33,6 +33,8 @@ const DEFAULT_CAPACITY: u32 = 200;
 const MAX_CAPACITY: u32 = 512;
 const STOP_WAIT: Duration = Duration::from_secs(12);
 const ABORT_WAIT: Duration = Duration::from_secs(3);
+/// Extra wait after a force-stop so an asynchronous `taskkill` can be observed.
+const FORCE_STOP_GRACE: Duration = Duration::from_secs(2);
 const LIST_INTERVAL: Duration = Duration::from_secs(1);
 const STOP_RETRY: Duration = Duration::from_millis(500);
 const CONFIG_FILE: &str = "world-launch.json";
@@ -227,6 +229,8 @@ pub struct WorldRuntime {
     status_slot: Option<std::sync::Arc<std::sync::Mutex<StatusSnapshot>>>,
     status_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     infra_stop_armed: bool,
+    /// A deadline force-stop was already issued; the next deadline is the last chance.
+    stop_kill_armed: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -304,6 +308,7 @@ impl WorldRuntime {
             status_slot: None,
             status_stop: None,
             infra_stop_armed: false,
+            stop_kill_armed: false,
         }
     }
 
@@ -451,6 +456,7 @@ impl WorldRuntime {
         self.services.clear();
         self.boot = None;
         self.infra_stop_armed = false;
+        self.stop_kill_armed = false;
     }
 
     pub(crate) fn fail_build(&mut self, reason: String) {
@@ -463,6 +469,7 @@ impl WorldRuntime {
         self.restart_channel = None;
         self.restart_lobby = false;
         self.infra_stop_armed = false;
+        self.stop_kill_armed = false;
         if restart {
             self.restart_after_stop = true;
         }
@@ -575,6 +582,7 @@ impl WorldRuntime {
         self.launch_aborted = false;
         self.build_finished = false;
         self.infra_stop_armed = false;
+        self.stop_kill_armed = false;
         self.token = None;
         self.public_keys = None;
     }
@@ -937,6 +945,7 @@ impl WorldRuntime {
         } else {
             self.failure = Some("Multi-channel world did not become ready".into());
             self.launch_aborted = true;
+            self.stop_kill_armed = false;
             self.phase = Phase::Stopping {
                 deadline: now + ABORT_WAIT,
                 force_unready: true,
@@ -1124,26 +1133,13 @@ impl WorldRuntime {
             self.arm_requested_stops(ctx, now, false);
         }
         self.mark_if_gone(backend, ctx);
-        if force && now >= deadline {
-            let doomed: Vec<(WorldServiceKey, u32, Option<ProcessIdentity>)> = self
-                .services
-                .iter()
-                .filter(|svc| svc.pid.is_some() && !svc.seen_exit && !svc.became_ready)
-                .filter_map(|svc| Some((svc.key, svc.pid?, svc.identity.clone())))
-                .collect();
-            for (key, pid, expected) in doomed {
-                if !self.owned_process(backend, ctx, pid, expected.as_ref()) {
-                    self.log(format!(
-                        "Refusing to force-stop {}: pid {pid} is not a verified owned process",
-                        key.label()
-                    ));
-                    continue;
-                }
-                self.log(format!(
-                    "Stopping pid {pid}, which never became ready, so it is not left running"
-                ));
-                backend.kill_tree(pid);
-            }
+        let pending_now = self
+            .services
+            .iter()
+            .any(|svc| svc.pid.is_some() && !svc.seen_exit);
+        if pending_now && now >= deadline {
+            // The shutdown request had its wait. Do not leave the listener running.
+            self.kill_owned_still_running(backend, ctx);
             self.mark_if_gone(backend, ctx);
         }
         let pending = self
@@ -1159,7 +1155,15 @@ impl WorldRuntime {
             self.finish_stop(ctx, ok);
             return;
         }
-        if now >= deadline && !force {
+        if now >= deadline {
+            if !self.stop_kill_armed {
+                self.stop_kill_armed = true;
+                self.phase = Phase::Stopping {
+                    deadline: now + FORCE_STOP_GRACE,
+                    force_unready: force,
+                };
+                return;
+            }
             self.failure = Some(
                 "The world did not finish shutting down. Processes are still running; settlement is incomplete."
                     .into(),
@@ -1169,6 +1173,44 @@ impl WorldRuntime {
             self.pending_start = false;
             self.stop_status_worker();
         }
+    }
+
+    fn kill_owned_still_running<B: ProcessBackend>(
+        &mut self,
+        backend: &mut B,
+        ctx: &WorldLaunchContext,
+    ) {
+        let doomed: Vec<(WorldServiceKey, u32, Option<ProcessIdentity>, bool)> = self
+            .services
+            .iter()
+            .filter(|svc| svc.pid.is_some() && !svc.seen_exit)
+            .filter_map(|svc| Some((svc.key, svc.pid?, svc.identity.clone(), svc.became_ready)))
+            .collect();
+        for (key, pid, expected, became_ready) in doomed {
+            if !self.owned_process(backend, ctx, pid, expected.as_ref()) {
+                self.log(format!(
+                    "Refusing to force-stop {}: pid {pid} is not a verified owned process",
+                    key.label()
+                ));
+                continue;
+            }
+            if became_ready {
+                self.log(format!("Stopping pid {pid} because shutdown did not exit"));
+            } else {
+                self.log(format!(
+                    "Stopping pid {pid}, which never became ready, so it is not left running"
+                ));
+            }
+            backend.kill_tree(pid);
+        }
+    }
+
+    pub(crate) fn kill_tracked<B: ProcessBackend>(
+        &mut self,
+        backend: &mut B,
+        ctx: &WorldLaunchContext,
+    ) {
+        self.kill_owned_still_running(backend, ctx);
     }
 
     fn finish_stop(&mut self, ctx: &WorldLaunchContext, ok: bool) {
@@ -1183,6 +1225,7 @@ impl WorldRuntime {
         self.restart_channel = None;
         self.restart_lobby = false;
         self.infra_stop_armed = false;
+        self.stop_kill_armed = false;
         if ok {
             let restart = self.restart_after_stop;
             self.restart_after_stop = false;
@@ -1713,6 +1756,7 @@ impl WorldRuntime {
         self.launch_aborted = true;
         self.boot = None;
         self.infra_stop_armed = false;
+        self.stop_kill_armed = false;
         if self.has_live() {
             for svc in &mut self.services {
                 if svc.pid.is_some() && !svc.seen_exit {
@@ -3231,5 +3275,74 @@ mod tests {
         assert_eq!(world.services[1].population, Some((2, 200)));
         assert_eq!(world.services[1].state, ServerState::Ready);
         assert_eq!(world.services[2].population, Some((0, 200)));
+    }
+
+    #[test]
+    fn stop_force_kills_a_lobby_that_ignores_shutdown() {
+        let dir =
+            std::env::temp_dir().join(format!("purgatory-lobby-stop-{}-force", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("target").join("debug").join("purgatory-lobby.exe");
+        let identity = ProcessIdentity {
+            exe_path: exe.clone(),
+            start_time_secs: 77,
+        };
+        let mut world = WorldRuntime::from_config(
+            WorldLaunchConfig {
+                topology: WorldTopology::Multi,
+                channels: 2,
+                capacity: 200,
+            },
+            None,
+        );
+        world.services = planned_services(world.config(), false);
+        world.phase = Phase::Up;
+        let lobby = world
+            .services
+            .iter_mut()
+            .find(|svc| svc.key == WorldServiceKey::Lobby)
+            .expect("lobby");
+        lobby.pid = Some(77);
+        lobby.identity = Some(identity.clone());
+        lobby.became_ready = true;
+        lobby.state = ServerState::Ready;
+        let mut backend = crate::backend::FakeProcessBackend::new();
+        backend.alive.insert(
+            77,
+            crate::backend::FakeProc {
+                kind: crate::backend::FakeKind::Other,
+                pending_exit: None,
+                identity: Some(identity),
+            },
+        );
+        let ctx = WorldLaunchContext {
+            root: dir.clone(),
+            log_dir: dir.clone(),
+            server_exe: dir.join("server.exe"),
+            director_exe: dir.join("director.exe"),
+            lobby_exe: exe,
+            auth_exe: dir.join("auth.exe"),
+            env: Vec::new(),
+            auth_configured: false,
+        };
+        let incoming = crate::log_buffer::IncomingLog::new();
+        let now = Instant::now();
+        world.begin_stop(now, false);
+        world.poll(now, &mut backend, &incoming, &ctx);
+        assert!(
+            backend.kill_log.is_empty(),
+            "graceful stop waits before force-kill"
+        );
+        assert!(backend.is_alive(77));
+        world.poll(now + STOP_WAIT, &mut backend, &incoming, &ctx);
+        assert!(
+            backend.kill_log.contains(&77),
+            "lobby must not keep port 7770: {:?}",
+            backend.kill_log
+        );
+        assert!(!backend.is_alive(77));
+        assert!(matches!(world.phase, Phase::Idle | Phase::Failed));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

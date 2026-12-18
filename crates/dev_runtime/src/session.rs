@@ -5,8 +5,8 @@ use crate::backend::{ProcessBackend, SpawnSpec, StdProcessBackend};
 use crate::config::{
     ANIMATION_LAB_PACKAGE, ANIMATION_LAB_STEM, AUTH_STEM, CLIENT_PACKAGE, CLIENT_STAGGER,
     CLIENT_STEM, DIRECTOR_STEM, LIFECYCLE_FAST, LIFECYCLE_IDLE, LISTEN_HOST, LISTEN_PORT, LOAD_BIN,
-    LOAD_PACKAGE, LOAD_STEM, PROBE_RETRY, READY_TIMEOUT, RECOVERY_INTERVAL, SERVER_PACKAGE,
-    SERVER_STEM, UI_LOG_DRAIN,
+    LOAD_PACKAGE, LOAD_STEM, LOBBY_STEM, PROBE_RETRY, READY_TIMEOUT, RECOVERY_INTERVAL,
+    SERVER_PACKAGE, SERVER_STEM, UI_LOG_DRAIN,
 };
 use crate::health::{HealthSource, StdHealthSource};
 use crate::identity::CodeIdentity;
@@ -2396,13 +2396,18 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
         for d in loads {
             self.backend.kill_tree(d.pid);
         }
-        for stem in [DIRECTOR_STEM, AUTH_STEM] {
+        for stem in [DIRECTOR_STEM, AUTH_STEM, LOBBY_STEM] {
             for found in self
                 .backend
                 .discover_workspace(stem, &self.paths.target_prefix())
             {
                 self.backend.kill_tree(found.pid);
             }
+        }
+        let ctx = self.world_context();
+        self.world.kill_tracked(&mut self.backend, &ctx);
+        for line in self.world.take_logs() {
+            self.log_hub(&line);
         }
         self.world.abandon();
         self.seen_alive = false;
@@ -6035,6 +6040,30 @@ PURGATORY_DATABASE_ADMIN_USER=postgres
         assert_eq!(session.state, ServerState::Stopped);
         assert!(session.backend.kill_log.contains(&server_pid));
         assert!(session.backend.kill_log.contains(&client_pid));
+    }
+
+    #[test]
+    fn kill_all_stops_a_workspace_lobby() {
+        let (mut session, now) = harness(
+            "kill-lobby",
+            FakeProcessBackend::new(),
+            FakeHealthSource::none(),
+        );
+        session.backend.discovered.push(DiscoveredProcess {
+            pid: 7770,
+            exe_path: session
+                .paths
+                .target_prefix()
+                .join("debug")
+                .join(exe_name(LOBBY_STEM)),
+            args: Vec::new(),
+        });
+        session.command(HubCommand::KillAll, now);
+        assert!(
+            session.backend.kill_log.contains(&7770),
+            "Kill All must stop purgatory-lobby: {:?}",
+            session.backend.kill_log
+        );
     }
 
     #[test]
