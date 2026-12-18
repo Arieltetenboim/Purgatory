@@ -1938,6 +1938,10 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
                 "PURGATORY_LOBBY_URL".to_string(),
                 format!("http://{LISTEN_HOST}:{LOBBY_PORT}"),
             ));
+            env.push((
+                "PURGATORY_AUTH_URL".into(),
+                format!("http://{LISTEN_HOST}:{}", crate::world::AUTH_PORT),
+            ));
             self.log_hub(
                 "Launched Lobby character select. Equipped appearance comes from the Lobby roster. The ordinary +1 client remains the playable channel login and does not show that equipment.",
             );
@@ -3825,9 +3829,6 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
         if let Some(config) = &self.local_database {
             env.extend(config.runtime_env());
         }
-        let auth_configured = std::env::var("PURGATORY_AUTH_SIGNING_KEY_FILE")
-            .ok()
-            .is_some_and(|value| !value.trim().is_empty());
         WorldLaunchContext {
             root: self.paths.root.clone(),
             log_dir: self.paths.dev_log_dir(),
@@ -3836,7 +3837,8 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             lobby_exe: self.paths.lobby_exe(),
             auth_exe: self.paths.auth_exe(),
             env,
-            auth_configured,
+            // Start World provisions its own signing key.
+            auth_configured: true,
         }
     }
 
@@ -4285,6 +4287,157 @@ PURGATORY_DATABASE_ADMIN_USER=postgres
         assert_eq!(
             HubSession::<FakeProcessBackend, FakeHealthSource>::client_log_name(2),
             "client-2"
+        );
+    }
+
+    #[test]
+    fn managed_world_owns_auth_reports_health_and_retries_director_once() {
+        let (mut session, now) = harness(
+            "managed-auth",
+            FakeProcessBackend::new(),
+            FakeHealthSource::none(),
+        );
+        for path in [
+            session.paths.director_exe(),
+            session.paths.auth_exe(),
+            session.paths.lobby_exe(),
+        ] {
+            fs::write(path, b"test").unwrap();
+        }
+        session.backend.print_env_stdout =
+            "PURGATORY_DIRECTOR_PUBLIC_KEYS=d1 public\nPURGATORY_AUTH_PUBLIC_KEYS=k1 auth-public\n"
+                .into();
+        session.command(
+            HubCommand::SetWorldLaunch {
+                topology: WorldTopology::Multi,
+                channels: 2,
+                capacity: 200,
+            },
+            now,
+        );
+        let up = || {
+            Ok((1..=2)
+                .map(|id| crate::world::ListedChannel {
+                    id,
+                    players: 0,
+                    capacity: 200,
+                    status: "up".into(),
+                })
+                .collect())
+        };
+        session.world.install_test_probes(up(), true);
+        session.world.suppress_auth = false;
+        session.command(HubCommand::Start, now);
+        session.run_lifecycle(now);
+        session.run_lifecycle(now + Duration::from_millis(1));
+        assert_eq!(
+            session.state,
+            ServerState::Ready,
+            "{:?}",
+            session.last_failure
+        );
+        assert!(
+            session
+                .backend
+                .spawn_log
+                .iter()
+                .any(|line| line.contains("--generate-key") && line.contains("auth-key.pem"))
+        );
+        for marker in [
+            "PURGATORY_AUTH_SIGNING_KEY_FILE",
+            "PURGATORY_LOBBY_BIND",
+            "PURGATORY_CHANNEL_ID",
+        ] {
+            let (_, env, _) = session
+                .backend
+                .captured_env
+                .iter()
+                .find(|(_, env, _)| env.iter().any(|(k, _)| k == marker))
+                .unwrap();
+            assert!(
+                env.iter()
+                    .any(|(k, v)| k == "PURGATORY_AUTH_PUBLIC_KEYS" && v == "k1 auth-public")
+            );
+            assert_eq!(
+                env.iter()
+                    .any(|(k, v)| k == "PURGATORY_AUTH_SIGNING_KEY_FILE"
+                        && v.ends_with("auth-key.pem")),
+                marker == "PURGATORY_AUTH_SIGNING_KEY_FILE"
+            );
+        }
+        assert!(
+            session
+                .backend
+                .captured_env
+                .iter()
+                .any(|(_, env, _)| env.iter().any(|(k, _)| k == "PURGATORY_LOBBY_PUBLIC_KEYS"))
+        );
+        session.world.install_test_probes(up(), false);
+        session.run_lifecycle(now + Duration::from_secs(1));
+        assert_eq!(session.state, ServerState::Degraded);
+        assert!(
+            session
+                .snapshot(now)
+                .last_failure
+                .unwrap()
+                .contains("health probe lost")
+        );
+        session.world.install_test_probes(up(), true);
+        session.run_lifecycle(now + Duration::from_secs(2));
+        assert_eq!(session.state, ServerState::Ready);
+        assert!(session.last_failure.is_none());
+        for (step, key) in [WorldServiceKey::Lobby, WorldServiceKey::Auth]
+            .into_iter()
+            .enumerate()
+        {
+            let pid = |world: &WorldRuntime| {
+                world
+                    .views()
+                    .into_iter()
+                    .find(|s| s.key == key)
+                    .unwrap()
+                    .pid
+                    .unwrap()
+            };
+            let old = pid(&session.world);
+            session.backend.alive.remove(&old);
+            let tick = now + Duration::from_millis(2100 + 200 * step as u64);
+            session.run_lifecycle(tick);
+            assert_eq!(session.state, ServerState::Verifying);
+            assert_ne!(old, pid(&session.world));
+            session.run_lifecycle(tick + Duration::from_millis(100));
+            assert_eq!(session.state, ServerState::Ready);
+        }
+        let director = |world: &WorldRuntime| {
+            world
+                .views()
+                .into_iter()
+                .find(|s| s.key == WorldServiceKey::Director)
+                .unwrap()
+                .pid
+                .unwrap()
+        };
+        let original = director(&session.world);
+        session.backend.alive.remove(&original);
+        session
+            .world
+            .install_test_probes(Err("waiting".into()), true);
+        session.run_lifecycle(now + Duration::from_secs(3));
+        assert_eq!(session.state, ServerState::Verifying);
+        let replacement = director(&session.world);
+        assert_ne!(original, replacement);
+        session.world.install_test_probes(up(), true);
+        session.run_lifecycle(now + Duration::from_secs(4));
+        assert_eq!(session.state, ServerState::Ready);
+        session.backend.alive.remove(&replacement);
+        session.run_lifecycle(now + Duration::from_secs(5));
+        assert_eq!(session.state, ServerState::Failed);
+        assert!(
+            session
+                .snapshot(now)
+                .last_failure
+                .unwrap()
+                .contains("Director")
         );
     }
 

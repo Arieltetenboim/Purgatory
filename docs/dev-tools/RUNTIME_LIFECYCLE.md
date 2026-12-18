@@ -12,6 +12,7 @@ build complete
 ```
 
 No arbitrary sleep is a correctness mechanism. Polling is allowed only against an explicit condition with a timeout that yields **Failed** (or **Degraded** if the process is still alive after a later check fails).
+In a multi-channel world, **Degraded** names the live service whose previously successful check failed, and the Hub automatically restarts an unexpectedly exited Director, Lobby, or Auth once per service per run.
 
 A client requested while the server is Building, Starting, or Verifying is **queued**. It does not launch because a process exists or a UDP port looks busy.
 

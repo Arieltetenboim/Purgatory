@@ -181,6 +181,8 @@ struct Svc {
     session_count: Option<u32>,
     detail: String,
     became_ready: bool,
+    auto_restarted: bool,
+    recovering_since: Option<Instant>,
     shutdown_requested: bool,
     stop_file_written: bool,
     stop_write_logged: bool,
@@ -199,6 +201,7 @@ pub struct WorldRuntime {
     logs: Vec<String>,
     failure: Option<String>,
     token: Option<String>,
+    auth_public_keys: Option<String>,
     public_keys: Option<String>,
     /// Lobby admission key the Director trusts. The private key stays on the Lobby.
     lobby_public_keys: Option<String>,
@@ -214,7 +217,6 @@ pub struct WorldRuntime {
     scripted_metrics: Option<bool>,
     cached_list: Option<Result<Vec<ListedChannel>, String>>,
     next_list_at: Option<Instant>,
-    next_metrics_at: Option<Instant>,
     metrics_channels: Vec<u32>,
     lobby_ready: bool,
     lobby_sessions: Option<u32>,
@@ -278,6 +280,7 @@ impl WorldRuntime {
             logs: Vec::new(),
             failure: None,
             token: None,
+            auth_public_keys: None,
             public_keys: None,
             lobby_public_keys: None,
             build_finished: false,
@@ -292,7 +295,6 @@ impl WorldRuntime {
             scripted_metrics: None,
             cached_list: None,
             next_list_at: None,
-            next_metrics_at: None,
             metrics_channels: Vec::new(),
             lobby_ready: false,
             lobby_sessions: None,
@@ -434,6 +436,14 @@ impl WorldRuntime {
     pub(crate) fn mark_building(&mut self) {
         self.stop_status_worker();
         self.bump_status_generation();
+        // A new run must establish readiness using its own processes.
+        self.cached_list = None;
+        self.next_list_at = None;
+        self.metrics_channels.clear();
+        self.lobby_ready = false;
+        self.lobby_sessions = None;
+        self.lobby_storage = None;
+        self.auth_public_keys = None;
         self.phase = Phase::Building;
         self.failure = None;
         self.launch_aborted = false;
@@ -581,6 +591,22 @@ impl WorldRuntime {
 
     #[must_use]
     pub(crate) fn failure_message(&self) -> Option<String> {
+        if matches!(self.phase, Phase::Up) {
+            return self
+                .services
+                .iter()
+                .filter(|s| s.required && s.state != ServerState::Ready)
+                .min_by_key(|s| (s.state != ServerState::Failed, s.detail.is_empty()))
+                .map(|s| {
+                    let reason = if s.detail.is_empty() {
+                        s.state.as_str()
+                    } else {
+                        &s.detail
+                    };
+                    format!("{}: {reason}", s.key.label())
+                })
+                .or_else(|| self.failure.clone());
+        }
         self.failure.clone()
     }
 
@@ -918,6 +944,53 @@ impl WorldRuntime {
         }
     }
 
+    fn recover_services<B: ProcessBackend>(
+        &mut self,
+        now: Instant,
+        backend: &mut B,
+        incoming: &IncomingLog,
+        ctx: &WorldLaunchContext,
+    ) {
+        for index in 0..self.services.len() {
+            let svc = &mut self.services[index];
+            if !svc.seen_exit
+                || svc.shutdown_requested
+                || !svc.became_ready
+                || svc.auto_restarted
+                || matches!(svc.key, WorldServiceKey::Channel(_))
+            {
+                continue;
+            }
+            let key = svc.key;
+            svc.auto_restarted = true;
+            self.log(format!(
+                "{} exited unexpectedly. Restarting once.",
+                key.label()
+            ));
+            self.bump_status_generation();
+            let result = match key {
+                WorldServiceKey::Director => {
+                    self.cached_list = None;
+                    self.spawn_director(backend, incoming, ctx)
+                }
+                WorldServiceKey::Lobby => {
+                    self.lobby_ready = false;
+                    self.spawn_lobby(backend, incoming, ctx)
+                }
+                WorldServiceKey::Auth => self.spawn_auth(backend, incoming, ctx),
+                WorldServiceKey::Channel(_) => unreachable!(),
+            };
+            let svc = &mut self.services[index];
+            match result {
+                Ok(()) => svc.recovering_since = Some(now),
+                Err(err) => {
+                    svc.state = ServerState::Failed;
+                    svc.detail = format!("restart failed: {err}");
+                }
+            }
+        }
+    }
+
     fn poll_up<B: ProcessBackend>(
         &mut self,
         now: Instant,
@@ -930,6 +1003,19 @@ impl WorldRuntime {
         self.refresh_directory(now);
         self.refresh_metrics(now);
         self.apply_status();
+        // Never verify a replacement with the snapshot from before its spawn.
+        self.recover_services(now, backend, incoming, ctx);
+        for svc in &mut self.services {
+            if let Some(since) = svc.recovering_since {
+                if svc.state == ServerState::Ready || svc.seen_exit {
+                    svc.recovering_since = None;
+                } else if now.saturating_duration_since(since) >= READY_TIMEOUT {
+                    svc.state = ServerState::Failed;
+                    svc.detail = "restart timed out".into();
+                    svc.recovering_since = None;
+                }
+            }
+        }
         if let Some(id) = self.restart_channel {
             let failed = self.services.iter().any(|svc| {
                 svc.key == WorldServiceKey::Channel(id) && svc.state == ServerState::Failed
@@ -988,9 +1074,12 @@ impl WorldRuntime {
             .all(|svc| matches!(svc.state, ServerState::Failed | ServerState::Stopped));
         if required_failed {
             self.phase = Phase::Failed;
-            if self.failure.is_none() {
-                self.failure = Some("Multi-channel world is not available".into());
-            }
+            self.failure = self
+                .services
+                .iter()
+                .find(|s| !s.detail.is_empty())
+                .map(|s| format!("{}: {}", s.key.label(), s.detail))
+                .or_else(|| Some("Multi-channel world is not available".into()));
         }
     }
 
@@ -1237,7 +1326,61 @@ impl WorldRuntime {
         if create_token || self.token.is_none() {
             self.token = Some(load_or_create_token(&token_path)?);
         }
+        if self.wants_auth(ctx) {
+            self.ensure_auth_key(backend, ctx)?;
+        }
         self.ensure_lobby_admission_key(backend, ctx)?;
+        Ok(())
+    }
+
+    fn auth_env(&self, ctx: &WorldLaunchContext) -> Vec<(String, String)> {
+        vec![
+            (
+                "PURGATORY_AUTH_SIGNING_KEY_FILE".into(),
+                slash(&ctx.root.join("target/world/auth-key.pem")),
+            ),
+            ("PURGATORY_AUTH_KEY_ID".into(), "k1".into()),
+            (
+                "PURGATORY_AUTH_BIND".into(),
+                format!("{LISTEN_HOST}:{AUTH_PORT}"),
+            ),
+        ]
+    }
+
+    fn ensure_auth_key<B: ProcessBackend>(
+        &mut self,
+        backend: &mut B,
+        ctx: &WorldLaunchContext,
+    ) -> Result<(), String> {
+        let key = ctx.root.join("target/world/auth-key.pem");
+        let args = if key.is_file() {
+            vec!["--public-key".into()]
+        } else {
+            vec!["--generate-key".into(), slash(&key)]
+        };
+        let output = backend
+            .run_capture(SpawnSpec {
+                program: ctx.auth_exe.clone(),
+                args,
+                cwd: ctx.root.clone(),
+                env: self.auth_env(ctx),
+                env_remove: sensitive_env_remove(),
+                log_name: "auth-key",
+                ui_pump: false,
+                lifetime: ProcessLifetime::Session,
+            })
+            .map_err(|err| format!("Auth key: {err}"))?;
+        if output.exit != 0 {
+            return Err(format!("Auth key: {}", output.stderr.trim()));
+        }
+        let public = output
+            .stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("PURGATORY_AUTH_PUBLIC_KEYS="))
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+            .ok_or("Auth public key output was empty")?;
+        self.auth_public_keys = Some(public.into());
         Ok(())
     }
 
@@ -1345,6 +1488,7 @@ impl WorldRuntime {
             return Err("auth executable is missing after the build".into());
         }
         let mut env = self.common_env(ctx);
+        env.extend(self.auth_env(ctx));
         env.push((
             "PURGATORY_AUTH_DIRECTOR_URL".into(),
             format!("http://{LISTEN_HOST}:{DIRECTOR_PORT}"),
@@ -1444,6 +1588,7 @@ impl WorldRuntime {
             svc.stop_write_logged = false;
             svc.next_stop_retry = None;
             svc.became_ready = false;
+            svc.recovering_since = None;
             svc.registered = false;
             svc.population = None;
             svc.session_count = None;
@@ -1555,7 +1700,11 @@ impl WorldRuntime {
     }
 
     fn common_env(&self, ctx: &WorldLaunchContext) -> Vec<(String, String)> {
-        ctx.env.clone()
+        let mut env = ctx.env.clone();
+        if let Some(keys) = &self.auth_public_keys {
+            env.push(("PURGATORY_AUTH_PUBLIC_KEYS".into(), keys.clone()));
+        }
+        env
     }
 
     fn fail_launch(&mut self, reason: String, now: Instant) {
@@ -1671,7 +1820,7 @@ impl WorldRuntime {
                     svc.detail = "shutdown did not report a clean settlement".into();
                 }
             }
-        } else if requested || !svc.became_ready {
+        } else if requested || (!svc.became_ready && !svc.auto_restarted) {
             svc.state = ServerState::Stopped;
         } else {
             svc.state = ServerState::Failed;
@@ -1690,9 +1839,10 @@ impl WorldRuntime {
             && snap.generation == self.status_generation
         {
             let age = now.saturating_duration_since(snap.at);
-            // Validate snapshot age before applying. An expired Ready must not stick.
             if age > LIST_INTERVAL * 3 {
-                self.cached_list = Some(Err("Director status is stale".into()));
+                if !matches!(self.phase, Phase::Up) {
+                    self.cached_list = Some(Err("Director status is stale".into()));
+                }
                 return;
             }
             if let Some(list) = &snap.list {
@@ -1700,19 +1850,13 @@ impl WorldRuntime {
                 self.next_list_at = Some(snap.at + LIST_INTERVAL);
                 return;
             }
-            if self
-                .next_list_at
-                .is_some_and(|at| now.saturating_duration_since(at) > LIST_INTERVAL * 3)
-            {
-                self.cached_list = Some(Err("Director status is stale".into()));
-            }
             return;
         }
         if self.next_list_at.is_some_and(|at| now < at) && self.cached_list.is_some() {
             return;
         }
         // Prefer the background worker; do not block the UI thread on Director I/O.
-        if self.status_slot.is_none() {
+        if self.status_slot.is_none() && !matches!(self.phase, Phase::Up) {
             self.cached_list = Some(Err("Director status worker is unavailable".into()));
         }
         self.next_list_at = Some(now + LIST_INTERVAL);
@@ -1739,7 +1883,10 @@ impl WorldRuntime {
             && snap.generation == self.status_generation
         {
             let age = now.saturating_duration_since(snap.at);
-            if age > LIST_INTERVAL * 3 {
+            if snap.list.is_none() || age > LIST_INTERVAL * 3 {
+                if matches!(self.phase, Phase::Up) {
+                    return;
+                }
                 self.metrics_channels.clear();
                 self.lobby_ready = false;
                 self.lobby_sessions = None;
@@ -1750,19 +1897,7 @@ impl WorldRuntime {
             self.lobby_ready = snap.lobby_ready;
             self.lobby_sessions = snap.lobby_sessions;
             self.lobby_storage = snap.lobby_storage.clone();
-            self.next_metrics_at = Some(snap.at + LIST_INTERVAL);
-            return;
         }
-        if self.next_metrics_at.is_some_and(|at| now < at) {
-            return;
-        }
-        if self
-            .next_metrics_at
-            .is_some_and(|at| now.saturating_duration_since(at) > LIST_INTERVAL * 3)
-        {
-            self.metrics_channels.clear();
-        }
-        self.next_metrics_at = Some(now + LIST_INTERVAL);
     }
 
     fn apply_status(&mut self) {
@@ -1774,7 +1909,7 @@ impl WorldRuntime {
         let metrics_channels = self.metrics_channels.clone();
         let scripted_metrics = self.scripted_metrics.is_some();
         for svc in &mut self.services {
-            if svc.seen_exit {
+            if svc.seen_exit || (svc.auto_restarted && svc.state == ServerState::Failed) {
                 continue;
             }
             if svc.shutdown_requested {
@@ -1788,10 +1923,13 @@ impl WorldRuntime {
                         svc.state = ServerState::Ready;
                         svc.detail.clear();
                     } else if svc.pid.is_some() {
-                        svc.state = ServerState::Verifying;
+                        svc.probe_failed();
                     }
                 }
                 WorldServiceKey::Channel(id) => {
+                    if listed.is_none() && svc.became_ready {
+                        continue;
+                    }
                     let row = listed
                         .as_ref()
                         .and_then(|rows| rows.iter().find(|row| row.id == id));
@@ -1836,8 +1974,9 @@ impl WorldRuntime {
                     if svc.pid.is_some() && (scripted_metrics || self_auth_open()) {
                         svc.became_ready = true;
                         svc.state = ServerState::Ready;
+                        svc.detail.clear();
                     } else if svc.pid.is_some() {
-                        svc.state = ServerState::Verifying;
+                        svc.probe_failed();
                     }
                 }
                 WorldServiceKey::Lobby => {
@@ -1855,7 +1994,7 @@ impl WorldRuntime {
                         }
                     } else if svc.pid.is_some() {
                         svc.session_count = None;
-                        svc.state = ServerState::Verifying;
+                        svc.probe_failed();
                     }
                 }
             }
@@ -2074,6 +2213,21 @@ fn stem_matches_role(row: &ManifestRow, exe: &Path) -> bool {
 }
 
 fn aggregate_up(services: &[Svc]) -> ServerState {
+    if services
+        .iter()
+        .any(|s| s.auto_restarted && s.state == ServerState::Failed && !s.shutdown_requested)
+    {
+        return ServerState::Failed;
+    }
+    if services.iter().any(|s| s.recovering_since.is_some()) {
+        return ServerState::Verifying;
+    }
+    if services
+        .iter()
+        .any(|s| s.required && s.state == ServerState::Degraded)
+    {
+        return ServerState::Degraded;
+    }
     let any_failed = services.iter().any(|svc| svc.state == ServerState::Failed);
     let any_ready = services
         .iter()
@@ -2092,7 +2246,7 @@ fn aggregate_up(services: &[Svc]) -> ServerState {
 }
 
 fn planned_views(config: &WorldLaunchConfig) -> Vec<WorldServiceView> {
-    planned_services(config, false)
+    planned_services(config, true)
         .into_iter()
         .map(|svc| WorldServiceView {
             key: svc.key,
@@ -2118,14 +2272,23 @@ fn planned_services(config: &WorldLaunchConfig, auth: bool) -> Vec<Svc> {
             true,
         ));
     }
-    services.push(Svc::planned(WorldServiceKey::Lobby, LOBBY_PORT, false));
+    services.push(Svc::planned(WorldServiceKey::Lobby, LOBBY_PORT, true));
     if auth {
-        services.push(Svc::planned(WorldServiceKey::Auth, AUTH_PORT, false));
+        services.push(Svc::planned(WorldServiceKey::Auth, AUTH_PORT, true));
     }
     services
 }
 
 impl Svc {
+    fn probe_failed(&mut self) {
+        if self.became_ready {
+            self.state = ServerState::Degraded;
+            self.detail = "health probe lost".into();
+        } else {
+            self.state = ServerState::Verifying;
+        }
+    }
+
     fn planned(key: WorldServiceKey, port: u16, required: bool) -> Self {
         Self {
             metrics_port: match key {
@@ -2143,6 +2306,8 @@ impl Svc {
             session_count: None,
             detail: String::new(),
             became_ready: false,
+            auto_restarted: false,
+            recovering_since: None,
             shutdown_requested: false,
             stop_file_written: false,
             stop_write_logged: false,
@@ -2590,6 +2755,7 @@ mod tests {
             director_exe: dir.join("director.exe"),
             lobby_exe: exe,
             auth_exe: dir.join("auth.exe"),
+            auth_configured: false,
             env: vec![
                 (
                     "PURGATORY_DIRECTOR_SERVICE_TOKEN".into(),
@@ -2604,7 +2770,6 @@ mod tests {
                     "postgres://lobby@127.0.0.1/disposable".into(),
                 ),
             ],
-            auth_configured: false,
         };
         let mut backend = crate::backend::FakeProcessBackend::new();
         let incoming = crate::log_buffer::IncomingLog::new();
@@ -2662,8 +2827,8 @@ mod tests {
             director_exe: dir.join("director.exe"),
             lobby_exe: dir.join("lobby.exe"),
             auth_exe: dir.join("auth.exe"),
-            env: Vec::new(),
             auth_configured: false,
+            env: Vec::new(),
         };
         let spec = world.director_spec(&ctx).unwrap();
         assert!(spec.env.iter().any(|(key, value)| {
@@ -2704,6 +2869,46 @@ mod tests {
         assert!(loaded.prefers_multi());
         assert_eq!(loaded.config().channels, MAX_CHANNELS);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn late_snapshot_preserves_ready_but_fresh_missing_registration_degrades() {
+        let mut world = WorldRuntime {
+            phase: Phase::Up,
+            ..WorldRuntime::default()
+        };
+        world.config.channels = 1;
+        world.services = planned_services(&world.config, false);
+        for svc in &mut world.services {
+            svc.pid = Some(1);
+        }
+        world.cached_list = Some(Ok(vec![ListedChannel {
+            id: 1,
+            players: 0,
+            capacity: 200,
+            status: "up".into(),
+        }]));
+        world.metrics_channels = vec![1];
+        world.lobby_ready = true;
+        world.apply_status();
+        assert_eq!(world.aggregate_state(), ServerState::Ready);
+        for age in [LIST_INTERVAL * 10, Duration::ZERO] {
+            world.install_cached_status_snapshot(age, Ok(vec![]), vec![]);
+            let now = Instant::now();
+            world.refresh_directory(now);
+            world.refresh_metrics(now);
+            world.apply_status();
+            if !age.is_zero() {
+                assert_eq!(world.aggregate_state(), ServerState::Ready);
+            }
+        }
+        assert_eq!(world.aggregate_state(), ServerState::Degraded);
+        assert!(
+            world
+                .failure_message()
+                .unwrap()
+                .contains("no longer registered")
+        );
     }
 
     #[test]
@@ -2895,8 +3100,8 @@ mod tests {
             director_exe: director_exe.clone(),
             lobby_exe: target.join("purgatory-lobby.exe"),
             auth_exe: target.join("purgatory-auth.exe"),
-            env: Vec::new(),
             auth_configured: false,
+            env: Vec::new(),
         };
         world.reattach(&mut backend, &ctx);
         assert_eq!(world.services.len(), 5);
@@ -2954,8 +3159,8 @@ mod tests {
             director_exe: PathBuf::from("target/debug/purgatory-world-director.exe"),
             lobby_exe: PathBuf::from("target/debug/purgatory-lobby.exe"),
             auth_exe: PathBuf::from("target/debug/purgatory-auth.exe"),
-            env: Vec::new(),
             auth_configured: false,
+            env: Vec::new(),
         };
         world.reattach(&mut backend, &ctx);
         assert!(world.services.iter().all(|svc| svc.pid.is_none()));
@@ -2993,8 +3198,8 @@ mod tests {
             director_exe: PathBuf::from("director"),
             lobby_exe: PathBuf::from("lobby"),
             auth_exe: PathBuf::from("auth"),
-            env: Vec::new(),
             auth_configured: false,
+            env: Vec::new(),
         };
         world.arm_requested_stops(&ctx, Instant::now(), true);
         assert!(!world.services[1].stop_file_written);
