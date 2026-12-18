@@ -18,8 +18,8 @@ const AUTO_REFRESH_UNAVAILABLE: Duration = Duration::from_secs(10);
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct AdminReply {
-    channel: u32,
-    generation: u64,
+    /// Monotonic Hub binding that was current when the request was sent.
+    epoch: u64,
     is_snapshot: bool,
     result: Result<DevAdminResponse, String>,
 }
@@ -53,6 +53,10 @@ pub struct ServerCommandsState {
     /// Channel the current snapshot belongs to. Zero means none.
     bound_channel: u32,
     channel_available: bool,
+    /// Increases whenever the selected channel, process, token, or availability
+    /// changes. It is not the process generation and it does not restart when
+    /// the world is recreated.
+    binding_epoch: u64,
 }
 
 impl Default for ServerCommandsState {
@@ -82,6 +86,7 @@ impl Default for ServerCommandsState {
             bound_generation: 0,
             bound_channel: 0,
             channel_available: false,
+            binding_epoch: 0,
         }
     }
 }
@@ -612,12 +617,18 @@ impl ServerCommandsState {
             && self.token.is_some()
             && self.admin_port != 0
             && self.bound_generation != 0
+            && self.binding_epoch != 0
     }
 
     fn invalidate_admin_view(&mut self) {
         self.snapshot = None;
         self.last_transport_error = None;
         self.last_refresh = None;
+    }
+
+    fn note_binding_change(&mut self) {
+        self.binding_epoch = self.binding_epoch.saturating_add(1);
+        self.invalidate_admin_view();
     }
 
     fn bind_admin_plane(&mut self, snap: &HubSnapshot) {
@@ -631,11 +642,15 @@ impl ServerCommandsState {
             .iter()
             .find(|plane| plane.channel == self.admin_channel)
         else {
+            let was_bound = self.channel_available
+                || self.bound_generation != 0
+                || self.bound_channel != 0
+                || self.snapshot.is_some();
             self.channel_available = false;
             self.token = None;
             self.admin_port = 0;
-            if self.bound_generation != 0 || self.snapshot.is_some() || self.bound_channel != 0 {
-                self.invalidate_admin_view();
+            if was_bound {
+                self.note_binding_change();
             }
             self.bound_generation = 0;
             self.bound_channel = 0;
@@ -644,12 +659,13 @@ impl ServerCommandsState {
         let changed = self.bound_channel != plane.channel
             || self.bound_generation != plane.generation
             || self.admin_port != plane.port
+            || !self.channel_available
             || self
                 .token
                 .as_ref()
                 .is_none_or(|token| !token.matches(plane.token.as_str()));
         if changed {
-            self.invalidate_admin_view();
+            self.note_binding_change();
         }
         self.channel_available = true;
         self.admin_port = plane.port;
@@ -683,8 +699,7 @@ impl ServerCommandsState {
             return;
         }
         let is_snapshot = matches!(request, DevAdminRequest::Snapshot);
-        let channel = self.admin_channel;
-        let generation = self.bound_generation;
+        let epoch = self.binding_epoch;
         self.in_flight = self.in_flight.saturating_add(1);
         if is_snapshot {
             self.last_refresh = Some(Instant::now());
@@ -696,8 +711,7 @@ impl ServerCommandsState {
             .name("purgatory-dev-admin-client".into())
             .spawn(move || {
                 let _ = sender.send(AdminReply {
-                    channel,
-                    generation,
+                    epoch,
                     is_snapshot,
                     result: send_request(&request, token.as_ref(), port),
                 });
@@ -717,11 +731,7 @@ impl ServerCommandsState {
 
     fn deliver_reply(&mut self, reply: AdminReply) {
         self.in_flight = self.in_flight.saturating_sub(1);
-        if reply.channel != self.admin_channel
-            || reply.generation != self.bound_generation
-            || self.bound_generation == 0
-            || !self.channel_available
-        {
+        if reply.epoch != self.binding_epoch || self.binding_epoch == 0 || !self.channel_available {
             return;
         }
         match reply.result {
@@ -833,6 +843,19 @@ mod tests {
         }
     }
 
+    fn plane_with_token(channel: u32, generation: u64, label: &str) -> DevAdminPlane {
+        let mut secret = label.to_string();
+        while secret.len() < 32 {
+            secret.push('x');
+        }
+        DevAdminPlane {
+            channel,
+            port: 5000 + channel as u16,
+            token: DevAdminToken::from_configured(&secret).unwrap(),
+            generation,
+        }
+    }
+
     fn players(connection_id: u64) -> DevAdminSnapshot {
         DevAdminSnapshot {
             players: vec![DevAdminPlayer { connection_id }],
@@ -840,10 +863,9 @@ mod tests {
         }
     }
 
-    fn reply(channel: u32, generation: u64, connection_id: u64) -> AdminReply {
+    fn reply(epoch: u64, connection_id: u64) -> AdminReply {
         AdminReply {
-            channel,
-            generation,
+            epoch,
             is_snapshot: true,
             result: Ok(DevAdminResponse::Snapshot {
                 snapshot: players(connection_id),
@@ -858,7 +880,7 @@ mod tests {
             ..ServerCommandsState::default()
         };
         state.apply_admin_planes(&[plane(1, 1), plane(2, 3)]);
-        state.deliver_reply(reply(2, 3, 20));
+        state.deliver_reply(reply(state.binding_epoch, 20));
         assert!(state.commands_enabled());
         assert_eq!(
             state.status_label(ServerState::Ready, false),
@@ -876,7 +898,7 @@ mod tests {
             state.status_label(ServerState::Degraded, false),
             "DEV ADMIN UNAVAILABLE"
         );
-        state.deliver_reply(reply(1, 1, 11));
+        state.deliver_reply(reply(1, 11));
         assert!(state.snapshot.is_none());
         assert_eq!(state.admin_channel, 2);
     }
@@ -885,39 +907,101 @@ mod tests {
     fn stale_admin_replies_are_discarded_after_selection_or_generation_changes() {
         let mut state = ServerCommandsState::default();
         state.apply_admin_planes(&[plane(1, 1), plane(2, 1)]);
-        state.deliver_reply(reply(1, 1, 1));
+        let first = state.binding_epoch;
+        state.deliver_reply(reply(first, 1));
         assert_eq!(state.snapshot.as_ref().unwrap().players[0].connection_id, 1);
 
         state.admin_channel = 2;
         state.apply_admin_planes(&[plane(1, 1), plane(2, 1)]);
+        assert!(state.binding_epoch > first);
         assert!(state.snapshot.is_none());
-        state.deliver_reply(reply(1, 1, 99));
+        state.deliver_reply(reply(first, 99));
         assert!(state.snapshot.is_none());
         assert!(state.history.is_empty());
 
-        state.deliver_reply(reply(2, 1, 2));
+        let second = state.binding_epoch;
+        state.deliver_reply(reply(second, 2));
         assert_eq!(state.snapshot.as_ref().unwrap().players[0].connection_id, 2);
 
         state.apply_admin_planes(&[plane(1, 1), plane(2, 4)]);
+        assert!(state.binding_epoch > second);
         assert!(
             state.snapshot.is_none(),
             "a new process generation clears the snapshot"
         );
-        state.deliver_reply(reply(2, 1, 21));
+        state.deliver_reply(reply(second, 21));
         assert!(state.snapshot.is_none());
         state.deliver_reply(AdminReply {
-            channel: 2,
-            generation: 1,
+            epoch: second,
             is_snapshot: false,
             result: Err("stale failure".into()),
         });
         assert!(state.last_transport_error.is_none());
         assert!(state.history.is_empty());
-        state.deliver_reply(reply(2, 4, 24));
+        state.deliver_reply(reply(state.binding_epoch, 24));
         assert_eq!(
             state.snapshot.as_ref().unwrap().players[0].connection_id,
             24
         );
         assert!(state.commands_enabled());
+    }
+
+    #[test]
+    fn a_recreated_world_does_not_accept_the_previous_binding() {
+        let mut state = ServerCommandsState::default();
+        state.apply_admin_planes(&[plane_with_token(1, 1, "world-one-token")]);
+        let first = state.binding_epoch;
+        state.deliver_reply(reply(first, 1));
+        assert_eq!(state.snapshot.as_ref().unwrap().players[0].connection_id, 1);
+
+        state.apply_admin_planes(&[]);
+        assert!(state.snapshot.is_none());
+        assert!(!state.commands_enabled());
+        let gap = state.binding_epoch;
+        assert!(gap > first);
+
+        // The new world reuses process generation 1 and mints a new token.
+        state.apply_admin_planes(&[plane_with_token(1, 1, "world-two-token")]);
+        assert!(state.binding_epoch > gap);
+        assert!(state.snapshot.is_none());
+        state.deliver_reply(reply(first, 9));
+        state.deliver_reply(reply(gap, 8));
+        assert!(state.snapshot.is_none());
+        state.deliver_reply(reply(state.binding_epoch, 3));
+        assert_eq!(state.snapshot.as_ref().unwrap().players[0].connection_id, 3);
+    }
+
+    #[test]
+    fn returning_to_a_channel_rejects_replies_from_the_previous_visit() {
+        let mut state = ServerCommandsState::default();
+        state.apply_admin_planes(&[plane(1, 1), plane(2, 1)]);
+        let epoch_a = state.binding_epoch;
+        state.deliver_reply(reply(epoch_a, 1));
+        assert_eq!(state.snapshot.as_ref().unwrap().players[0].connection_id, 1);
+
+        state.admin_channel = 2;
+        state.apply_admin_planes(&[plane(1, 1), plane(2, 1)]);
+        let epoch_b = state.binding_epoch;
+        assert!(epoch_b > epoch_a);
+        assert!(state.snapshot.is_none());
+        state.deliver_reply(reply(epoch_a, 11));
+        assert!(state.snapshot.is_none());
+        state.deliver_reply(reply(epoch_b, 2));
+        assert_eq!(state.snapshot.as_ref().unwrap().players[0].connection_id, 2);
+
+        state.admin_channel = 1;
+        state.apply_admin_planes(&[plane(1, 1), plane(2, 1)]);
+        let epoch_a_again = state.binding_epoch;
+        assert!(epoch_a_again > epoch_b);
+        assert!(state.snapshot.is_none());
+        state.deliver_reply(reply(epoch_a, 11));
+        state.deliver_reply(reply(epoch_b, 12));
+        assert!(state.snapshot.is_none());
+        state.deliver_reply(reply(epoch_a_again, 13));
+        assert_eq!(
+            state.snapshot.as_ref().unwrap().players[0].connection_id,
+            13
+        );
+        assert_eq!(state.admin_channel, 1);
     }
 }
