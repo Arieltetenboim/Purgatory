@@ -17,7 +17,12 @@ const AUTO_REFRESH_CONNECTED: Duration = Duration::from_secs(2);
 const AUTO_REFRESH_UNAVAILABLE: Duration = Duration::from_secs(10);
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 
-type AdminReply = (bool, Result<DevAdminResponse, String>);
+struct AdminReply {
+    channel: u32,
+    generation: u64,
+    is_snapshot: bool,
+    result: Result<DevAdminResponse, String>,
+}
 
 pub struct ServerCommandsState {
     snapshot: Option<DevAdminSnapshot>,
@@ -40,8 +45,14 @@ pub struct ServerCommandsState {
     /// Per-channel DEV_ADMIN token of the channel this card is talking to.
     token: Option<DevAdminToken>,
     /// Channel whose admin plane this card uses. Not the move-command destination.
+    /// Kept when that channel has no plane.
     admin_channel: u32,
     admin_port: u16,
+    /// Process generation of the plane currently bound. Zero means unbound.
+    bound_generation: u64,
+    /// Channel the current snapshot belongs to. Zero means none.
+    bound_channel: u32,
+    channel_available: bool,
 }
 
 impl Default for ServerCommandsState {
@@ -68,6 +79,9 @@ impl Default for ServerCommandsState {
             token: None,
             admin_channel: 1,
             admin_port: 0,
+            bound_generation: 0,
+            bound_channel: 0,
+            channel_available: false,
         }
     }
 }
@@ -84,24 +98,13 @@ impl ServerCommandsState {
 
         let _ = hub_card(ui, "CMD", "Server Commands", |ui| {
             ui.horizontal(|ui| {
-                let connected = self.snapshot.is_some() && self.last_transport_error.is_none();
-                let world_ready = matches!(
-                    snap.server_state,
-                    ServerState::Ready | ServerState::Degraded
-                );
-                let (label, color) = if connected {
-                    ("DEV ADMIN CONNECTED", theme::success())
-                } else if multi_world && world_ready {
-                    ("DEV ADMIN UNAVAILABLE", theme::warning())
-                } else if snap.process_alive {
-                    ("DEV ADMIN UNAVAILABLE", theme::destructive())
-                } else if multi_world {
-                    ("DEV ADMIN IDLE", theme::muted())
-                } else {
-                    ("SERVER OFFLINE", theme::muted())
+                let (label, color) = match self.status_label(snap.server_state, snap.process_alive) {
+                    "DEV ADMIN CONNECTED" => ("DEV ADMIN CONNECTED", theme::success()),
+                    "DEV ADMIN IDLE" => ("DEV ADMIN IDLE", theme::muted()),
+                    _ => ("DEV ADMIN UNAVAILABLE", theme::warning()),
                 };
                 ui.colored_label(color, RichText::new(label).strong());
-                if multi_world && !connected {
+                if multi_world && label != "DEV ADMIN CONNECTED" {
                     ui.label(
                         RichText::new("World status is above; this card is only the optional DEV admin plane.")
                             .font(theme::subtitle_font())
@@ -116,7 +119,7 @@ impl ServerCommandsState {
                     self.send(DevAdminRequest::Snapshot);
                 }
             });
-            if snap.dev_admin_planes.len() > 1 {
+            if snap.world_channels > 1 {
                 ui.horizontal(|ui| {
                     ui.label("Admin channel");
                     let mut channel = self.admin_channel;
@@ -124,11 +127,19 @@ impl ServerCommandsState {
                     ui.add(egui::DragValue::new(&mut channel).range(1..=max_channel));
                     if channel != self.admin_channel {
                         self.admin_channel = channel;
-                        self.snapshot = None;
-                        self.last_transport_error = None;
                         self.bind_admin_plane(snap);
                     }
                 });
+            }
+            if !self.channel_available && !matches!(snap.server_state, ServerState::Stopped) {
+                ui.colored_label(
+                    theme::warning(),
+                    format!(
+                        "Channel {} DEV admin is unavailable. Commands stay disabled until that channel is started again.",
+                        self.admin_channel
+                    ),
+                );
+                return;
             }
 
             if let Some(error) = &self.last_transport_error {
@@ -583,33 +594,72 @@ impl ServerCommandsState {
         });
     }
 
+    fn status_label(&self, server_state: ServerState, process_alive: bool) -> &'static str {
+        let connected = self.snapshot.is_some()
+            && self.last_transport_error.is_none()
+            && self.channel_available;
+        if connected {
+            "DEV ADMIN CONNECTED"
+        } else if matches!(server_state, ServerState::Stopped) && !process_alive {
+            "DEV ADMIN IDLE"
+        } else {
+            "DEV ADMIN UNAVAILABLE"
+        }
+    }
+
+    fn commands_enabled(&self) -> bool {
+        self.channel_available
+            && self.token.is_some()
+            && self.admin_port != 0
+            && self.bound_generation != 0
+    }
+
+    fn invalidate_admin_view(&mut self) {
+        self.snapshot = None;
+        self.last_transport_error = None;
+        self.last_refresh = None;
+    }
+
     fn bind_admin_plane(&mut self, snap: &HubSnapshot) {
-        let Some(plane) = snap
-            .dev_admin_planes
+        self.apply_admin_planes(&snap.dev_admin_planes);
+    }
+
+    /// Bind only the selected channel. A missing plane leaves the selection in
+    /// place and drops the snapshot. It does not adopt another channel.
+    fn apply_admin_planes(&mut self, planes: &[purgatory_dev_runtime::DevAdminPlane]) {
+        let Some(plane) = planes
             .iter()
             .find(|plane| plane.channel == self.admin_channel)
-            .or(snap.dev_admin_planes.first())
         else {
+            self.channel_available = false;
             self.token = None;
             self.admin_port = 0;
+            if self.bound_generation != 0 || self.snapshot.is_some() || self.bound_channel != 0 {
+                self.invalidate_admin_view();
+            }
+            self.bound_generation = 0;
+            self.bound_channel = 0;
             return;
         };
-        if self.admin_port != plane.port {
-            self.snapshot = None;
+        let changed = self.bound_channel != plane.channel
+            || self.bound_generation != plane.generation
+            || self.admin_port != plane.port
+            || self
+                .token
+                .as_ref()
+                .is_none_or(|token| !token.matches(plane.token.as_str()));
+        if changed {
+            self.invalidate_admin_view();
         }
-        self.admin_channel = plane.channel;
+        self.channel_available = true;
         self.admin_port = plane.port;
+        self.bound_channel = plane.channel;
+        self.bound_generation = plane.generation;
         self.token = Some(plane.token.clone());
     }
 
-    fn maybe_refresh(&mut self, snap: &HubSnapshot) {
-        let armed = self.token.is_some() && self.admin_port != 0;
-        if !armed && !snap.process_alive {
-            if self.in_flight == 0 {
-                self.snapshot = None;
-                self.last_transport_error = None;
-                self.last_refresh = None;
-            }
+    fn maybe_refresh(&mut self, _snap: &HubSnapshot) {
+        if !self.commands_enabled() {
             return;
         }
         if self.in_flight > 0 {
@@ -629,7 +679,12 @@ impl ServerCommandsState {
     }
 
     fn send(&mut self, request: DevAdminRequest) {
+        if !self.commands_enabled() {
+            return;
+        }
         let is_snapshot = matches!(request, DevAdminRequest::Snapshot);
+        let channel = self.admin_channel;
+        let generation = self.bound_generation;
         self.in_flight = self.in_flight.saturating_add(1);
         if is_snapshot {
             self.last_refresh = Some(Instant::now());
@@ -640,7 +695,12 @@ impl ServerCommandsState {
         if std::thread::Builder::new()
             .name("purgatory-dev-admin-client".into())
             .spawn(move || {
-                let _ = sender.send((is_snapshot, send_request(&request, token.as_ref(), port)));
+                let _ = sender.send(AdminReply {
+                    channel,
+                    generation,
+                    is_snapshot,
+                    result: send_request(&request, token.as_ref(), port),
+                });
             })
             .is_err()
         {
@@ -650,24 +710,35 @@ impl ServerCommandsState {
     }
 
     fn poll(&mut self) {
-        while let Ok((is_snapshot, result)) = self.receiver.try_recv() {
-            self.in_flight = self.in_flight.saturating_sub(1);
-            match result {
-                Ok(DevAdminResponse::Snapshot { snapshot }) => {
-                    self.snapshot = Some(snapshot);
-                    self.last_transport_error = None;
-                }
-                Ok(DevAdminResponse::Command { ok, message }) => {
-                    self.last_transport_error = None;
-                    self.push_history(format!("{} {message}", if ok { 'V' } else { 'X' }));
-                    self.last_refresh = None;
-                }
-                Err(error) => {
-                    self.snapshot = None;
-                    self.last_transport_error = Some(error.clone());
-                    if !is_snapshot {
-                        self.push_history(format!("X {error}"));
-                    }
+        while let Ok(reply) = self.receiver.try_recv() {
+            self.deliver_reply(reply);
+        }
+    }
+
+    fn deliver_reply(&mut self, reply: AdminReply) {
+        self.in_flight = self.in_flight.saturating_sub(1);
+        if reply.channel != self.admin_channel
+            || reply.generation != self.bound_generation
+            || self.bound_generation == 0
+            || !self.channel_available
+        {
+            return;
+        }
+        match reply.result {
+            Ok(DevAdminResponse::Snapshot { snapshot }) => {
+                self.snapshot = Some(snapshot);
+                self.last_transport_error = None;
+            }
+            Ok(DevAdminResponse::Command { ok, message }) => {
+                self.last_transport_error = None;
+                self.push_history(format!("{} {message}", if ok { 'V' } else { 'X' }));
+                self.last_refresh = None;
+            }
+            Err(error) => {
+                self.snapshot = None;
+                self.last_transport_error = Some(error.clone());
+                if !reply.is_snapshot {
+                    self.push_history(format!("X {error}"));
                 }
             }
         }
@@ -741,4 +812,112 @@ fn send_request(
         return Err("DEV admin closed without a response".into());
     }
     serde_json::from_str(line.trim_end()).map_err(|err| format!("decode command result: {err}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use purgatory_common::DevAdminPlayer;
+    use purgatory_dev_runtime::DevAdminPlane;
+
+    fn token(channel: u32) -> DevAdminToken {
+        DevAdminToken::from_configured(&format!("{channel:032}")).unwrap()
+    }
+
+    fn plane(channel: u32, generation: u64) -> DevAdminPlane {
+        DevAdminPlane {
+            channel,
+            port: 5000 + channel as u16,
+            token: token(channel),
+            generation,
+        }
+    }
+
+    fn players(connection_id: u64) -> DevAdminSnapshot {
+        DevAdminSnapshot {
+            players: vec![DevAdminPlayer { connection_id }],
+            ..DevAdminSnapshot::default()
+        }
+    }
+
+    fn reply(channel: u32, generation: u64, connection_id: u64) -> AdminReply {
+        AdminReply {
+            channel,
+            generation,
+            is_snapshot: true,
+            result: Ok(DevAdminResponse::Snapshot {
+                snapshot: players(connection_id),
+            }),
+        }
+    }
+
+    #[test]
+    fn a_missing_admin_channel_is_not_replaced() {
+        let mut state = ServerCommandsState {
+            admin_channel: 2,
+            ..ServerCommandsState::default()
+        };
+        state.apply_admin_planes(&[plane(1, 1), plane(2, 3)]);
+        state.deliver_reply(reply(2, 3, 20));
+        assert!(state.commands_enabled());
+        assert_eq!(
+            state.status_label(ServerState::Ready, false),
+            "DEV ADMIN CONNECTED"
+        );
+
+        state.apply_admin_planes(&[plane(1, 1)]);
+        assert_eq!(state.admin_channel, 2);
+        assert!(!state.channel_available);
+        assert!(state.token.is_none());
+        assert_eq!(state.admin_port, 0);
+        assert!(state.snapshot.is_none());
+        assert!(!state.commands_enabled());
+        assert_eq!(
+            state.status_label(ServerState::Degraded, false),
+            "DEV ADMIN UNAVAILABLE"
+        );
+        state.deliver_reply(reply(1, 1, 11));
+        assert!(state.snapshot.is_none());
+        assert_eq!(state.admin_channel, 2);
+    }
+
+    #[test]
+    fn stale_admin_replies_are_discarded_after_selection_or_generation_changes() {
+        let mut state = ServerCommandsState::default();
+        state.apply_admin_planes(&[plane(1, 1), plane(2, 1)]);
+        state.deliver_reply(reply(1, 1, 1));
+        assert_eq!(state.snapshot.as_ref().unwrap().players[0].connection_id, 1);
+
+        state.admin_channel = 2;
+        state.apply_admin_planes(&[plane(1, 1), plane(2, 1)]);
+        assert!(state.snapshot.is_none());
+        state.deliver_reply(reply(1, 1, 99));
+        assert!(state.snapshot.is_none());
+        assert!(state.history.is_empty());
+
+        state.deliver_reply(reply(2, 1, 2));
+        assert_eq!(state.snapshot.as_ref().unwrap().players[0].connection_id, 2);
+
+        state.apply_admin_planes(&[plane(1, 1), plane(2, 4)]);
+        assert!(
+            state.snapshot.is_none(),
+            "a new process generation clears the snapshot"
+        );
+        state.deliver_reply(reply(2, 1, 21));
+        assert!(state.snapshot.is_none());
+        state.deliver_reply(AdminReply {
+            channel: 2,
+            generation: 1,
+            is_snapshot: false,
+            result: Err("stale failure".into()),
+        });
+        assert!(state.last_transport_error.is_none());
+        assert!(state.history.is_empty());
+        state.deliver_reply(reply(2, 4, 24));
+        assert_eq!(
+            state.snapshot.as_ref().unwrap().players[0].connection_id,
+            24
+        );
+        assert!(state.commands_enabled());
+    }
 }

@@ -143,6 +143,10 @@ pub struct DevAdminPlane {
     pub channel: u32,
     pub port: u16,
     pub token: purgatory_common::DevAdminToken,
+    /// Increases every time this channel process is spawned. A restart or a
+    /// new token is a new generation. Reattached processes stay at zero and
+    /// are not published here.
+    pub generation: u64,
 }
 
 struct ChannelProbe {
@@ -202,6 +206,9 @@ struct Svc {
     /// Set only for a channel this Hub spawned. Reattachment does not invent one.
     admin_token: Option<purgatory_common::DevAdminToken>,
     admin_port: Option<u16>,
+    /// Spawn count for this channel. Not cleared when the process exits, so
+    /// the next spawn cannot reuse a generation the Hub already sent.
+    admin_generation: u64,
 }
 
 pub struct WorldRuntime {
@@ -724,6 +731,7 @@ impl WorldRuntime {
                     channel,
                     port: svc.admin_port?,
                     token: svc.admin_token.clone()?,
+                    generation: svc.admin_generation,
                 })
             })
             .collect()
@@ -1580,6 +1588,12 @@ impl WorldRuntime {
     ) -> Result<(), String> {
         let token = purgatory_common::DevAdminToken::generate();
         let admin_port = channel_admin_port(index);
+        let generation = self
+            .services
+            .iter()
+            .find(|svc| svc.key == WorldServiceKey::Channel(index))
+            .map(|svc| svc.admin_generation.saturating_add(1))
+            .unwrap_or(1);
         let spec = self.channel_spec(index, ctx, &token)?;
         self.handshake_ok.remove(&index);
         self.probe_retry.remove(&index);
@@ -1598,6 +1612,7 @@ impl WorldRuntime {
         {
             svc.admin_token = Some(token);
             svc.admin_port = Some(admin_port);
+            svc.admin_generation = generation;
         }
         Ok(())
     }
@@ -1720,6 +1735,7 @@ impl WorldRuntime {
             svc.log_offset = 0;
             svc.admin_token = None;
             svc.admin_port = None;
+            svc.admin_generation = 0;
         }
         self.log(format!(
             "Started {} pid {pid} (see {}.log — historical lines above a RUN separator are prior sessions)",
@@ -2616,6 +2632,7 @@ impl Svc {
             log_offset: 0,
             admin_token: None,
             admin_port: None,
+            admin_generation: 0,
         }
     }
 }

@@ -5767,6 +5767,12 @@ PURGATORY_DATABASE_ADMIN_USER=postgres
             .token
             .as_str()
             .to_string();
+        let generation_1 = before
+            .dev_admin_planes
+            .iter()
+            .find(|plane| plane.channel == 1)
+            .unwrap()
+            .generation;
         let channel_2 = before
             .dev_admin_planes
             .iter()
@@ -5775,6 +5781,12 @@ PURGATORY_DATABASE_ADMIN_USER=postgres
             .token
             .as_str()
             .to_string();
+        let generation_2 = before
+            .dev_admin_planes
+            .iter()
+            .find(|plane| plane.channel == 2)
+            .unwrap()
+            .generation;
         let pid = before
             .world_services
             .iter()
@@ -5807,22 +5819,25 @@ PURGATORY_DATABASE_ADMIN_USER=postgres
             session.tick(now);
         }
         let after = session.snapshot(now);
-        let next_1 = after
+        let next_plane_1 = after
             .dev_admin_planes
             .iter()
             .find(|plane| plane.channel == 1)
-            .expect("channel 1 admin plane")
-            .token
-            .as_str();
-        let next_2 = after
+            .expect("channel 1 admin plane");
+        let next_plane_2 = after
             .dev_admin_planes
             .iter()
             .find(|plane| plane.channel == 2)
-            .unwrap()
-            .token
-            .as_str();
-        assert_ne!(next_1, channel_1);
-        assert_eq!(next_2, channel_2);
-        assert!(after.dev_admin_token.unwrap().matches(next_1));
+            .unwrap();
+        assert_ne!(next_plane_1.token.as_str(), channel_1);
+        assert_eq!(next_plane_2.token.as_str(), channel_2);
+        assert!(next_plane_1.generation > generation_1);
+        assert_eq!(next_plane_2.generation, generation_2);
+        assert!(
+            after
+                .dev_admin_token
+                .unwrap()
+                .matches(next_plane_1.token.as_str())
+        );
     }
 }
