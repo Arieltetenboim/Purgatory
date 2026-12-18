@@ -1,7 +1,5 @@
 use eframe::egui;
-use purgatory_dev_runtime::{
-    HubCommand, HubSnapshot, ProcessOrigin, ServerState, WorldServiceKey, WorldTopology,
-};
+use purgatory_dev_runtime::{HubCommand, HubSnapshot, ServerState, WorldServiceKey};
 
 use crate::theme;
 use crate::ui::layout::{
@@ -23,48 +21,31 @@ pub fn show(
         "Dedicated server control. Closing the Hub must not stop a Ready server.",
     );
 
-    if snap.world_topology == WorldTopology::Multi {
-        if let Some(command) = world_overview(ui, snap) {
-            cmd = Some(command);
-        }
-        ui.add_space(theme::CARD_GAP);
-        if let Some(command) = server_configuration(ui, snap) {
-            cmd = Some(command);
-        }
-        ui.add_space(theme::CARD_GAP);
-        if let Some(command) = infrastructure_services(ui, snap) {
-            cmd = Some(command);
-        }
-        ui.add_space(theme::CARD_GAP);
-        if let Some(command) = lobby_service(ui, snap) {
-            cmd = Some(command);
-        }
-        ui.add_space(theme::CARD_GAP);
-        if let Some(command) = channel_management(ui, snap) {
-            cmd = Some(command);
-        }
-        ui.add_space(theme::CARD_GAP);
-        if let Some(command) = multi_diagnostics(ui, snap) {
-            cmd = Some(command);
-        }
-        ui.add_space(theme::CARD_GAP);
-        server_commands.show_for_world(ui, snap);
-    } else {
-        if let Some(command) = server_configuration(ui, snap) {
-            cmd = Some(command);
-        }
-        ui.add_space(theme::CARD_GAP);
-        ui.colored_label(
-            theme::muted(),
-            "Single Server keeps the channel-hosted frontend. The Lobby uses the same frontend contract and is supervised with Multi-Channel World.",
-        );
-        ui.add_space(theme::CARD_GAP);
-        if let Some(command) = single_server_card(ui, snap) {
-            cmd = Some(command);
-        }
-        ui.add_space(theme::CARD_GAP);
-        server_commands.show(ui, snap);
+    if let Some(command) = world_overview(ui, snap) {
+        cmd = Some(command);
     }
+    ui.add_space(theme::CARD_GAP);
+    if let Some(command) = server_configuration(ui, snap) {
+        cmd = Some(command);
+    }
+    ui.add_space(theme::CARD_GAP);
+    if let Some(command) = infrastructure_services(ui, snap) {
+        cmd = Some(command);
+    }
+    ui.add_space(theme::CARD_GAP);
+    if let Some(command) = lobby_service(ui, snap) {
+        cmd = Some(command);
+    }
+    ui.add_space(theme::CARD_GAP);
+    if let Some(command) = channel_management(ui, snap) {
+        cmd = Some(command);
+    }
+    ui.add_space(theme::CARD_GAP);
+    if let Some(command) = multi_diagnostics(ui, snap) {
+        cmd = Some(command);
+    }
+    ui.add_space(theme::CARD_GAP);
+    server_commands.show_for_world(ui, snap);
 
     ui.add_space(theme::CARD_GAP);
     let _ = hub_card(ui, "≡", "Server Log", |ui| {
@@ -77,11 +58,7 @@ pub fn show(
             "server_log_console",
             &snap.server_log_lines,
             "SERVER",
-            if snap.world_topology == WorldTopology::Multi {
-                "(empty — start the Multi-Channel World or wait for service output)"
-            } else {
-                "(empty — start the server or wait for output)"
-            },
+            "(empty — start the world or wait for service output)",
         ) {
             cmd = Some(HubCommand::ClearServerLog);
         }
@@ -144,7 +121,7 @@ fn world_overview(ui: &mut egui::Ui, snap: &HubSnapshot) -> Option<HubCommand> {
                         theme::state_color(snap.server_state),
                     );
                     ui.label(
-                        egui::RichText::new("Multi-Channel World")
+                        egui::RichText::new("World")
                             .font(theme::subtitle_font())
                             .color(theme::muted()),
                     );
@@ -225,164 +202,6 @@ fn world_actions(ui: &mut egui::Ui, snap: &HubSnapshot, cmd: &mut Option<HubComm
     }
 }
 
-fn single_server_card(ui: &mut egui::Ui, snap: &HubSnapshot) -> Option<HubCommand> {
-    let mut cmd = None;
-    let _ = hub_card(ui, "▣", "Server", |ui| {
-        table_row(ui, 8.0, &[1.0, 0.42], |row| {
-            row.cell(|ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    status_badge(
-                        ui,
-                        &snap.server_state.as_str().to_ascii_uppercase(),
-                        theme::state_color(snap.server_state),
-                    );
-                    if snap.server_state == ServerState::Stopped {
-                        ui.label(
-                            egui::RichText::new("not running")
-                                .font(theme::subtitle_font())
-                                .color(theme::muted()),
-                        );
-                    } else if snap.server_state == ServerState::Failed {
-                        ui.label(
-                            egui::RichText::new("failed")
-                                .font(theme::subtitle_font())
-                                .color(theme::destructive()),
-                        );
-                    }
-                });
-            });
-            row.cell(|ui| server_actions(ui, snap, &mut cmd));
-        });
-
-        ui.add_space(4.0);
-
-        let pid = snap
-            .pid
-            .map(|p| p.to_string())
-            .unwrap_or_else(|| "—".into());
-        let origin = snap
-            .process_origin
-            .map(ProcessOrigin::as_str)
-            .unwrap_or("—");
-        let alive = if snap.process_alive { "yes" } else { "no" };
-        let job = status::job_label(snap.job);
-        let build = if snap.build_line.is_empty() {
-            "—"
-        } else {
-            snap.build_line.as_str()
-        };
-
-        metric_flow(
-            ui,
-            &[
-                ("Endpoint", snap.endpoint.as_str(), true),
-                ("PID", pid.as_str(), true),
-                ("Origin", origin, false),
-                ("Job", job.as_str(), false),
-                ("Health", snap.health.as_ui(), false),
-                ("Probe", snap.connection.as_ui(), false),
-                ("Listener", snap.listener.as_ui(), false),
-                ("Alive", alive, false),
-                ("Profile", snap.build_profile.as_str(), false),
-                ("Build", build, true),
-            ],
-        );
-
-        if let Some(fail) = &snap.last_failure {
-            ui.add_space(2.0);
-            ui.colored_label(
-                theme::state_color(ServerState::Failed),
-                egui::RichText::new(fail).font(theme::subtitle_font()),
-            );
-        } else if matches!(
-            snap.server_state,
-            ServerState::Verifying | ServerState::Starting
-        ) && !snap.connection_reason.is_empty()
-        {
-            ui.add_space(2.0);
-            ui.colored_label(
-                theme::muted(),
-                egui::RichText::new(format!("Probe: {}", snap.connection_reason))
-                    .font(theme::subtitle_font()),
-            );
-        }
-        if snap.phase78_gate_active {
-            ui.add_space(2.0);
-            ui.colored_label(
-                theme::muted(),
-                egui::RichText::new(
-                    "Phase 7.8 gate active — Hub will not adopt/probe ladder servers",
-                )
-                .font(theme::subtitle_font()),
-            );
-        }
-        if !snap.cargo_found {
-            ui.add_space(2.0);
-            ui.colored_label(
-                theme::state_color(ServerState::Degraded),
-                egui::RichText::new("cargo not on PATH").font(theme::subtitle_font()),
-            );
-        }
-    });
-    cmd
-}
-
-fn server_actions(ui: &mut egui::Ui, snap: &HubSnapshot, cmd: &mut Option<HubCommand>) {
-    match snap.server_state {
-        ServerState::Stopped | ServerState::Failed => {
-            let response = fill_button(ui, snap.can_start, btn_primary("Start"));
-            if response
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(
-                    "Build and start the dedicated server, then verify readiness before marking it Ready.",
-                )
-                .clicked()
-            {
-                *cmd = Some(HubCommand::Start);
-            }
-        }
-        ServerState::Ready | ServerState::Degraded => {
-            table_row(ui, 6.0, &[1.0, 1.0], |row| {
-                row.cell(|ui| {
-                    let response = fill_button(ui, snap.can_restart, btn_ghost("Restart"));
-                    if response
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text(
-                            "Stop the current server and start it again through the normal readiness checks.",
-                        )
-                        .clicked()
-                    {
-                        *cmd = Some(HubCommand::Restart);
-                    }
-                });
-                row.cell(|ui| {
-                    let response = fill_button(ui, snap.can_stop, btn_destructive("Stop"));
-                    if response
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text(
-                            "Stop the dedicated server. Detached clients are not stopped.",
-                        )
-                        .clicked()
-                    {
-                        *cmd = Some(HubCommand::Stop);
-                    }
-                });
-            });
-        }
-        _ => {
-            let response = fill_button(ui, snap.can_stop, btn_ghost("Stop"));
-            if response
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text("Cancel the current server lifecycle operation and stop the server.")
-                .clicked()
-            {
-                *cmd = Some(HubCommand::Stop);
-            }
-        }
-    }
-}
-
 fn server_configuration(ui: &mut egui::Ui, snap: &HubSnapshot) -> Option<HubCommand> {
     let mut cmd = None;
     let _ = hub_card(ui, "⚙", "Server Configuration", |ui| {
@@ -410,18 +229,27 @@ fn configuration_body(
     ui.add_enabled_ui(editable, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            for topology in [WorldTopology::Single, WorldTopology::Multi] {
-                if ui
-                    .selectable_label(snap.world_topology == topology, topology.as_str())
-                    .clicked()
-                    && snap.world_topology != topology
-                {
-                    *cmd = Some(HubCommand::SetWorldLaunch {
-                        topology,
-                        channels: snap.world_channels,
-                        capacity: snap.world_capacity,
-                    });
-                }
+            ui.label("Channels");
+            let mut channels = snap.world_channels;
+            if ui
+                .add(egui::DragValue::new(&mut channels).range(1..=9))
+                .changed()
+            {
+                *cmd = Some(HubCommand::SetWorldLaunch {
+                    channels,
+                    capacity: snap.world_capacity,
+                });
+            }
+            ui.label("Capacity / channel");
+            let mut capacity = snap.world_capacity;
+            if ui
+                .add(egui::DragValue::new(&mut capacity).range(1..=512))
+                .changed()
+            {
+                *cmd = Some(HubCommand::SetWorldLaunch {
+                    channels: snap.world_channels,
+                    capacity,
+                });
             }
             ui.separator();
             ui.label(
@@ -430,46 +258,13 @@ fn configuration_body(
                     .color(theme::muted()),
             );
         });
-        if snap.world_topology == WorldTopology::Multi {
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                ui.label("Channels");
-                let mut channels = snap.world_channels;
-                if ui
-                    .add(egui::DragValue::new(&mut channels).range(2..=9))
-                    .changed()
-                {
-                    *cmd = Some(HubCommand::SetWorldLaunch {
-                        topology: WorldTopology::Multi,
-                        channels,
-                        capacity: snap.world_capacity,
-                    });
-                }
-                ui.label("Capacity / channel");
-                let mut capacity = snap.world_capacity;
-                if ui
-                    .add(egui::DragValue::new(&mut capacity).range(1..=512))
-                    .changed()
-                {
-                    *cmd = Some(HubCommand::SetWorldLaunch {
-                        topology: WorldTopology::Multi,
-                        channels: snap.world_channels,
-                        capacity,
-                    });
-                }
-            });
-        }
     });
     if !editable {
         ui.colored_label(
             theme::body(),
             egui::RichText::new(format!(
-                "{} · {} channels · capacity {} · {}",
-                snap.world_topology.as_str(),
-                snap.world_channels,
-                snap.world_capacity,
-                snap.build_profile
+                "{} channels · capacity {} · {}",
+                snap.world_channels, snap.world_capacity, snap.build_profile
             ))
             .font(theme::subtitle_font()),
         );
@@ -695,7 +490,7 @@ fn multi_diagnostics(ui: &mut egui::Ui, snap: &HubSnapshot) -> Option<HubCommand
     let _ = hub_card(ui, "…", "Diagnostics", |ui| {
         ui.colored_label(
             theme::muted(),
-            "World status comes from Director registration and per-channel health. Single-server Alive/Listener probes do not apply to Multi-Channel mode.",
+            "World status comes from Director registration and per-channel health.",
         );
         ui.add_space(4.0);
         let job = status::job_label(snap.job);

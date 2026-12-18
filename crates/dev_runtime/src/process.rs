@@ -141,7 +141,6 @@ pub struct ServerLaunchOptions {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BuildReason {
-    StartServer,
     ProbePrep,
     ValidatePrep,
     OpenClient,
@@ -154,7 +153,6 @@ impl BuildReason {
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::StartServer => "start-server",
             Self::ProbePrep => "probe-prep",
             Self::ValidatePrep => "runtime-val-prep",
             Self::OpenClient => "open-client",

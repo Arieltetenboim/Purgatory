@@ -27,7 +27,7 @@ pub const AUTH_PORT: u16 = 7780;
 /// Lobby listen port (`apps/lobby` `DEFAULT_BIND`).
 pub const LOBBY_PORT: u16 = 7770;
 const CHANNEL_STRIDE: u16 = 10;
-const MIN_CHANNELS: u32 = 2;
+const MIN_CHANNELS: u32 = 1;
 const MAX_CHANNELS: u32 = 9;
 const DEFAULT_CAPACITY: u32 = 200;
 const MAX_CAPACITY: u32 = 512;
@@ -40,42 +40,28 @@ const STOP_RETRY: Duration = Duration::from_millis(500);
 const CONFIG_FILE: &str = "world-launch.json";
 const MANIFEST_FILE: &str = "world-services.json";
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WorldTopology {
-    #[default]
-    Single,
-    Multi,
-}
-
-impl WorldTopology {
-    #[must_use]
-    pub fn is_multi(self) -> bool {
-        matches!(self, Self::Multi)
-    }
-
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Single => "Single Server",
-            Self::Multi => "Multi-Channel World",
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorldLaunchConfig {
-    pub topology: WorldTopology,
+    /// Gameplay channels. One world always runs Auth, the Lobby, and the Director.
+    #[serde(default = "default_channel_count")]
     pub channels: u32,
+    #[serde(default = "default_capacity")]
     pub capacity: u32,
+}
+
+fn default_channel_count() -> u32 {
+    MIN_CHANNELS
+}
+
+fn default_capacity() -> u32 {
+    DEFAULT_CAPACITY
 }
 
 impl Default for WorldLaunchConfig {
     fn default() -> Self {
         Self {
-            topology: WorldTopology::Single,
-            channels: MIN_CHANNELS,
-            capacity: DEFAULT_CAPACITY,
+            channels: default_channel_count(),
+            capacity: default_capacity(),
         }
     }
 }
@@ -262,14 +248,14 @@ impl WorldRuntime {
                 Err(err) => Self::from_config(
                     WorldLaunchConfig::default(),
                     Some(format!(
-                        "Server Configuration file is invalid ({err}); using Single Server"
+                        "Server Configuration file is invalid ({err}); using one channel"
                     )),
                 ),
             },
             Err(err) => Self::from_config(
                 WorldLaunchConfig::default(),
                 Some(format!(
-                    "Could not read Server Configuration ({err}); using Single Server"
+                    "Could not read Server Configuration ({err}); using one channel"
                 )),
             ),
         }
@@ -317,6 +303,18 @@ impl WorldRuntime {
     }
 
     #[cfg(test)]
+    pub(crate) fn install_test_material(&mut self, root: &std::path::Path) {
+        let dir = root.join("target").join("world");
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join("director-ticket-key.pem"), b"test");
+        let _ = std::fs::write(dir.join("auth-key.pem"), b"test");
+        let _ = std::fs::write(dir.join("lobby-admission-key.pem"), b"test");
+        self.public_keys = Some("d1 test-public-entry".into());
+        self.lobby_public_keys = Some("l1 lobby-public".into());
+        self.auth_public_keys = Some("k1 auth-public".into());
+    }
+
+    #[cfg(test)]
     pub(crate) fn install_test_probes(
         &mut self,
         list: Result<Vec<ListedChannel>, String>,
@@ -358,11 +356,6 @@ impl WorldRuntime {
     #[must_use]
     pub fn config(&self) -> &WorldLaunchConfig {
         &self.config
-    }
-
-    #[must_use]
-    pub fn prefers_multi(&self) -> bool {
-        self.config.topology.is_multi()
     }
 
     #[must_use]
@@ -633,9 +626,6 @@ impl WorldRuntime {
 
     #[must_use]
     pub fn views(&self) -> Vec<WorldServiceView> {
-        if !self.prefers_multi() {
-            return Vec::new();
-        }
         if self.services.is_empty() {
             return planned_views(&self.config);
         }
@@ -675,9 +665,6 @@ impl WorldRuntime {
         backend: &mut B,
         ctx: &WorldLaunchContext,
     ) {
-        if !self.prefers_multi() {
-            return;
-        }
         let path = ctx.log_dir.join(MANIFEST_FILE);
         let Ok(text) = std::fs::read_to_string(&path) else {
             return;
@@ -2052,9 +2039,6 @@ impl WorldRuntime {
     }
 
     fn write_manifest(&self, ctx: &WorldLaunchContext) {
-        if !self.prefers_multi() {
-            return;
-        }
         let services: Vec<ManifestRow> = self
             .services
             .iter()
@@ -2750,6 +2734,16 @@ mod tests {
     fn channel_ports_follow_the_world_script() {
         assert_eq!(channel_game_port(1), 5001);
         assert_eq!(channel_metrics_port(1), 5002);
+        assert_eq!(WorldLaunchConfig::default().channels, 1);
+        assert_eq!(
+            WorldLaunchConfig {
+                channels: 0,
+                capacity: 1
+            }
+            .normalized()
+            .channels,
+            1
+        );
         assert_eq!(channel_game_port(2), 5011);
         assert_eq!(channel_metrics_port(2), 5012);
         assert_eq!(channel_game_port(3), 5021);
@@ -2761,7 +2755,6 @@ mod tests {
     fn lobby_is_planned_apart_from_gameplay_population() {
         let world = WorldRuntime::from_config(
             WorldLaunchConfig {
-                topology: WorldTopology::Multi,
                 channels: 2,
                 capacity: 1,
             },
@@ -2896,7 +2889,6 @@ mod tests {
         world
             .set_config(
                 WorldLaunchConfig {
-                    topology: WorldTopology::Multi,
                     channels: 99,
                     capacity: 9_999,
                 },
@@ -2906,11 +2898,11 @@ mod tests {
         assert_eq!(world.config().channels, MAX_CHANNELS);
         assert_eq!(world.config().capacity, MAX_CAPACITY);
         let text = std::fs::read_to_string(dir.join(CONFIG_FILE)).unwrap();
-        assert!(text.contains("\"multi\""));
+        assert!(text.contains("\"channels\""));
+        assert!(!text.contains("topology"));
         assert!(!text.to_ascii_lowercase().contains("token"));
         assert!(!text.contains("PRIVATE"));
         let loaded = WorldRuntime::load(&dir);
-        assert!(loaded.prefers_multi());
         assert_eq!(loaded.config().channels, MAX_CHANNELS);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2959,7 +2951,6 @@ mod tests {
     fn stale_status_snapshot_is_not_applied_as_ready() {
         let mut world = WorldRuntime::from_config(
             WorldLaunchConfig {
-                topology: WorldTopology::Multi,
                 channels: 2,
                 capacity: 200,
             },
@@ -3004,7 +2995,6 @@ mod tests {
         assert!(listed.is_empty());
         let mut world = WorldRuntime::from_config(
             WorldLaunchConfig {
-                topology: WorldTopology::Multi,
                 channels: 2,
                 capacity: 200,
             },
@@ -3036,7 +3026,6 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let mut world = WorldRuntime::from_config(
             WorldLaunchConfig {
-                topology: WorldTopology::Multi,
                 channels: 3,
                 capacity: 200,
             },
@@ -3175,7 +3164,6 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let mut world = WorldRuntime::from_config(
             WorldLaunchConfig {
-                topology: WorldTopology::Multi,
                 channels: 2,
                 capacity: 200,
             },
@@ -3221,7 +3209,6 @@ mod tests {
     fn shutdown_write_failure_does_not_claim_delivery() {
         let mut world = WorldRuntime::from_config(
             WorldLaunchConfig {
-                topology: WorldTopology::Multi,
                 channels: 2,
                 capacity: 200,
             },
@@ -3259,7 +3246,6 @@ mod tests {
         assert_eq!(listed[1].players, 0);
         let mut world = WorldRuntime::from_config(
             WorldLaunchConfig {
-                topology: WorldTopology::Multi,
                 channels: 2,
                 capacity: 200,
             },
@@ -3290,7 +3276,6 @@ mod tests {
         };
         let mut world = WorldRuntime::from_config(
             WorldLaunchConfig {
-                topology: WorldTopology::Multi,
                 channels: 2,
                 capacity: 200,
             },

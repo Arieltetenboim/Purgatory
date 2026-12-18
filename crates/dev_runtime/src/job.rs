@@ -160,7 +160,6 @@ pub enum HubCommand {
     },
     /// Hub Server Configuration. Applied to the next launch.
     SetWorldLaunch {
-        topology: crate::world::WorldTopology,
         channels: u32,
         capacity: u32,
     },

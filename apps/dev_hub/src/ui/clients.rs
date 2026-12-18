@@ -1,5 +1,5 @@
 use eframe::egui;
-use purgatory_dev_runtime::{HubCommand, HubSnapshot, ServerState, WorldTopology};
+use purgatory_dev_runtime::{HubCommand, HubSnapshot, ServerState};
 
 use crate::theme;
 use crate::ui::layout::{
@@ -61,10 +61,7 @@ fn clients_overview(ui: &mut egui::Ui, snap: &HubSnapshot) -> Option<HubCommand>
     } else {
         "0".into()
     };
-    let world = match snap.world_topology {
-        WorldTopology::Multi => format!("Multi · {}", snap.server_state.as_str()),
-        WorldTopology::Single => format!("Single · {}", snap.server_state.as_str()),
-    };
+    let world = snap.server_state.as_str().to_string();
     let _ = hub_card(ui, "C", "Clients Overview", |ui| {
         metric_flow(
             ui,

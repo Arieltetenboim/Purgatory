@@ -69,11 +69,6 @@ impl Default for ServerCommandsState {
 }
 
 impl ServerCommandsState {
-    pub fn show(&mut self, ui: &mut egui::Ui, snap: &HubSnapshot) {
-        self.show_inner(ui, snap, false);
-    }
-
-    /// Multi-channel world: do not treat missing single-server Alive as world offline.
     pub fn show_for_world(&mut self, ui: &mut egui::Ui, snap: &HubSnapshot) {
         self.show_inner(ui, snap, true);
     }

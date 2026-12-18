@@ -4,7 +4,6 @@
 use eframe::egui::Color32;
 use purgatory_dev_runtime::{
     CheckStatus, HubSnapshot, ListenerDiag, ServerState, ValidationState, WorldServiceKey,
-    WorldTopology,
 };
 
 use crate::theme;
@@ -68,135 +67,68 @@ fn server_vm(snap: &HubSnapshot) -> StatusModuleVm {
     let badge = state.as_str().to_ascii_uppercase();
     let badge_color = theme::state_color(state);
     let mut metrics = Vec::new();
-    let multi = snap.world_topology == WorldTopology::Multi;
-
-    let (headline, detail) = if multi {
-        let ready = snap
-            .world_services
-            .iter()
-            .filter(|svc| {
-                matches!(svc.key, WorldServiceKey::Channel(_)) && svc.state == ServerState::Ready
-            })
-            .count();
-        match state {
-            ServerState::Stopped => ("Multi-channel world is stopped.".to_string(), None),
-            ServerState::Failed => (
-                "Multi-channel world failed.".to_string(),
-                snap.last_failure.clone(),
+    let ready = snap
+        .world_services
+        .iter()
+        .filter(|svc| {
+            matches!(svc.key, WorldServiceKey::Channel(_)) && svc.state == ServerState::Ready
+        })
+        .count();
+    let (headline, detail) = match state {
+        ServerState::Stopped => ("World is stopped.".to_string(), None),
+        ServerState::Failed => ("World failed.".to_string(), snap.last_failure.clone()),
+        ServerState::Building => ("Building world binaries…".to_string(), None),
+        ServerState::Starting | ServerState::Verifying => (
+            format!(
+                "Bringing world online ({ready}/{} channels ready)…",
+                snap.world_channels
             ),
-            ServerState::Building => ("Building world binaries…".to_string(), None),
-            ServerState::Starting | ServerState::Verifying => (
-                format!(
-                    "Bringing world online ({ready}/{} channels ready)…",
-                    snap.world_channels
-                ),
-                snap.last_failure.clone(),
+            snap.last_failure.clone(),
+        ),
+        ServerState::Stopping => ("Stopping world…".to_string(), None),
+        ServerState::Ready => (
+            format!("World ready ({ready}/{} channels).", snap.world_channels),
+            None,
+        ),
+        ServerState::Degraded => (
+            format!(
+                "World degraded ({ready}/{} channels ready).",
+                snap.world_channels
             ),
-            ServerState::Stopping => ("Stopping multi-channel world…".to_string(), None),
-            ServerState::Ready => (
-                format!(
-                    "Multi-channel world ready ({ready}/{} channels).",
-                    snap.world_channels
-                ),
-                None,
-            ),
-            ServerState::Degraded => (
-                format!(
-                    "Multi-channel world degraded ({ready}/{} channels ready).",
-                    snap.world_channels
-                ),
-                snap.last_failure.clone(),
-            ),
-        }
-    } else {
-        match state {
-            ServerState::Stopped => ("Server is not running.".to_string(), None),
-            ServerState::Failed => ("Server failed.".to_string(), snap.last_failure.clone()),
-            ServerState::Building => ("Building server binary…".to_string(), None),
-            ServerState::Starting => ("Starting server process…".to_string(), None),
-            ServerState::Verifying => (
-                "Verifying readiness…".to_string(),
-                (!snap.connection_reason.is_empty()).then(|| snap.connection_reason.clone()),
-            ),
-            ServerState::Stopping => ("Stopping server…".to_string(), None),
-            ServerState::Ready => ("Server is ready.".to_string(), None),
-            ServerState::Degraded => ("Server is degraded.".to_string(), snap.last_failure.clone()),
-        }
+            snap.last_failure.clone(),
+        ),
     };
-
-    if multi {
-        metrics.push(MetricVm {
-            key: "Topology",
-            value: "Multi-Channel".into(),
-            mono: false,
-        });
-        let ready = snap
-            .world_services
-            .iter()
-            .filter(|svc| {
-                matches!(svc.key, WorldServiceKey::Channel(_)) && svc.state == ServerState::Ready
-            })
-            .count();
-        metrics.push(MetricVm {
-            key: "Channels",
-            value: format!("{ready} / {}", snap.world_channels),
-            mono: false,
-        });
-        let mut online = 0u32;
-        let mut known = false;
-        for svc in &snap.world_services {
-            if let Some((players, _)) = svc.population {
-                online = online.saturating_add(players);
-                known = true;
-            }
-        }
-        metrics.push(MetricVm {
-            key: "Online",
-            value: if known {
-                online.to_string()
-            } else {
-                "—".into()
-            },
-            mono: false,
-        });
-    } else {
-        metrics.push(MetricVm {
-            key: "Endpoint",
-            value: snap.endpoint.clone(),
-            mono: true,
-        });
-        if let Some(pid) = snap.pid {
-            metrics.push(MetricVm {
-                key: "PID",
-                value: pid.to_string(),
-                mono: true,
-            });
-        }
-        if matches!(state, ServerState::Ready | ServerState::Degraded) {
-            metrics.push(MetricVm {
-                key: "Health",
-                value: health_label(snap.health),
-                mono: false,
-            });
+    metrics.push(MetricVm {
+        key: "Channels",
+        value: format!("{ready} / {}", snap.world_channels),
+        mono: false,
+    });
+    let mut online = 0u32;
+    let mut known = false;
+    for svc in &snap.world_services {
+        if let Some((players, _)) = svc.population {
+            online = online.saturating_add(players);
+            known = true;
         }
     }
+    metrics.push(MetricVm {
+        key: "Online",
+        value: if known {
+            online.to_string()
+        } else {
+            "—".into()
+        },
+        mono: false,
+    });
 
     StatusModuleVm {
         icon: "S",
-        title: if multi { "World" } else { "Server" },
+        title: "World",
         badge,
         badge_color,
         headline,
         detail,
         metrics,
-    }
-}
-
-fn health_label(h: CheckStatus) -> String {
-    match h {
-        CheckStatus::Pass => "Healthy".into(),
-        CheckStatus::Fail => "Unhealthy".into(),
-        CheckStatus::Unknown => "Unknown".into(),
     }
 }
 

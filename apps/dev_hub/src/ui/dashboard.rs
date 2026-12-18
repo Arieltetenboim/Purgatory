@@ -259,22 +259,20 @@ fn clients_panel(
     dashboard_card(ui, "C", "Clients", 148.0, |ui| {
         project_row(ui, "Running", &snap.client_count.to_string(), true);
         project_row(ui, "Queued", &snap.pending_clients.to_string(), true);
-        if snap.world_topology == purgatory_dev_runtime::WorldTopology::Multi {
-            let ready = snap
-                .world_services
-                .iter()
-                .filter(|svc| {
-                    matches!(svc.key, purgatory_dev_runtime::WorldServiceKey::Channel(_))
-                        && svc.state == purgatory_dev_runtime::ServerState::Ready
-                })
-                .count();
-            project_row(
-                ui,
-                "Channels",
-                &format!("{ready} / {}", snap.world_channels),
-                true,
-            );
-        }
+        let ready = snap
+            .world_services
+            .iter()
+            .filter(|svc| {
+                matches!(svc.key, purgatory_dev_runtime::WorldServiceKey::Channel(_))
+                    && svc.state == purgatory_dev_runtime::ServerState::Ready
+            })
+            .count();
+        project_row(
+            ui,
+            "Channels",
+            &format!("{ready} / {}", snap.world_channels),
+            true,
+        );
         ui.add_space(12.0);
         table_row(ui, 8.0, &[1.0, 1.0], |row| {
             row.cell(|ui| {

@@ -220,7 +220,7 @@ A Lobby session is not a gameplay lease. Population is the channel heartbeat `pl
 | Outcome unknown | Client does not open a second socket. It retries the same ticket, then reads authoritative channel state. | No automatic second admission |
 | Lobby session expires or disconnects during admission | Outstanding ticket expires. A committed lease stays with the channel. | Lobby does not release a lease |
 | In-game transfer | Stays on `channel_ticket` and the source lease. | Not an admission and not the Lobby key |
-| Single Server | One directory row. Same ticket rules. Hub Single Server keeps the channel-hosted frontend until L5. | No second gameplay connection |
+| One world, 1–9 channels | Same ticket rules. The Hub always runs Auth, the Lobby, and the Director. Channel count is configuration, not a second launch mode. | No second gameplay connection |
 | Gameplay protocol | Hello credential kind `4` is the admission ticket. `PROTOCOL_VERSION` is 40. The ordinary client still sends a session token, a development login, or a transfer ticket. | Kind `4` is refused before version 40 |
 
 The Lobby still does not receive the Director signing key or the administrative service token. The enrolled Lobby key signs only the admission-request statement.
@@ -245,11 +245,9 @@ Character storage reconnects with a bounded backoff after a failed open or a los
 
 Gameplay population is the channel heartbeat `players` count. Lobby sessions are a separate counter with their own cap. Browsing does not increment `players`. A full channel still accepts Lobby sessions. All channels full still accepts Lobby sessions. Restarting a channel process does not drop Lobby sessions. The next directory read shows that channel down, then up, which is not a Lobby disconnect.
 
-## Topologies
+## World runtime
 
-**Single Server.** One channel process. The same Lobby API returns a directory of that one channel when a Director is present. Hub Single Server mode keeps today's channel-hosted frontend until L5. It does not grow a second gameplay connection.
-
-**Multi-Channel.** Hub supervises Director, Lobby, each channel, and Auth as separate processes. Lobby logs are `lobby.log`. Lobby may stay up while every channel is full or restarting.
+The Hub has one world lifecycle. Start, Stop, Restart, Kill All, monitoring, recovery, and process reattachment all go through `WorldRuntime`. Auth, the Lobby, and the Director always run. The operator chooses 1–9 gameplay channels. One channel is one directory row and the same ticket rules. Lobby logs are `lobby.log`. The Lobby may stay up while every channel is full or restarting. The ordinary playable client still uses the channel-hosted frontend until that path is removed.
 
 ## Deployment endpoints
 
