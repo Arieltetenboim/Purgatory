@@ -200,6 +200,8 @@ pub struct WorldRuntime {
     failure: Option<String>,
     token: Option<String>,
     public_keys: Option<String>,
+    /// Lobby admission key the Director trusts. The private key stays on the Lobby.
+    lobby_public_keys: Option<String>,
     build_finished: bool,
     restart_after_stop: bool,
     pending_start: bool,
@@ -277,6 +279,7 @@ impl WorldRuntime {
             failure: None,
             token: None,
             public_keys: None,
+            lobby_public_keys: None,
             build_finished: false,
             restart_after_stop: false,
             pending_start: false,
@@ -1234,6 +1237,62 @@ impl WorldRuntime {
         if create_token || self.token.is_none() {
             self.token = Some(load_or_create_token(&token_path)?);
         }
+        self.ensure_lobby_admission_key(backend, ctx)?;
+        Ok(())
+    }
+
+    /// The Lobby signs the admission request. The Director verifies that key.
+    fn ensure_lobby_admission_key<B: ProcessBackend>(
+        &mut self,
+        backend: &mut B,
+        ctx: &WorldLaunchContext,
+    ) -> Result<(), String> {
+        if self
+            .lobby_public_keys
+            .as_ref()
+            .is_some_and(|value| !value.is_empty())
+        {
+            return Ok(());
+        }
+        let key = ctx
+            .root
+            .join("target")
+            .join("world")
+            .join("lobby-admission-key.pem");
+        let mut env = ctx.env.clone();
+        env.push(("PURGATORY_DIRECTOR_KEY_ID".into(), "l1".into()));
+        let args = if key.is_file() {
+            env.push(("PURGATORY_DIRECTOR_SIGNING_KEY_FILE".into(), slash(&key)));
+            vec!["--public-key".into()]
+        } else {
+            vec![
+                "--generate-key".into(),
+                key.display().to_string(),
+                "--key-id".into(),
+                "l1".into(),
+            ]
+        };
+        let output = backend.run_capture(SpawnSpec {
+            program: ctx.director_exe.clone(),
+            args,
+            cwd: ctx.root.clone(),
+            env,
+            env_remove: sensitive_env_remove(),
+            log_name: "lobby-key",
+            ui_pump: false,
+            lifetime: ProcessLifetime::Session,
+        })?;
+        if output.exit != 0 {
+            return Err("could not create the Lobby admission key".into());
+        }
+        self.lobby_public_keys = public_keys_from_output(&output.stdout);
+        if self
+            .lobby_public_keys
+            .as_ref()
+            .is_none_or(|value| value.is_empty())
+        {
+            return Err("Lobby admission public key output was empty".into());
+        }
         Ok(())
     }
 
@@ -1329,13 +1388,20 @@ impl WorldRuntime {
             "PURGATORY_SHUTDOWN_FILE".into(),
             slash(&shutdown_file(ctx, "lobby")),
         ));
-        // The public channel list needs no Director credential. The signing key
-        // and service token stay on the Director process.
+        // The channel list needs no Director credential. The Lobby keeps its
+        // own admission key. The Director service token stays off this process.
         env.retain(|(key, _)| {
             key != "PURGATORY_DIRECTOR_SERVICE_TOKEN"
                 && key != "PURGATORY_DIRECTOR_SIGNING_KEY_FILE"
                 && key != "PURGATORY_DIRECTOR_SIGNING_KEY"
         });
+        let lobby_key = ctx
+            .root
+            .join("target")
+            .join("world")
+            .join("lobby-admission-key.pem");
+        env.push(("PURGATORY_LOBBY_SIGNING_KEY_FILE".into(), slash(&lobby_key)));
+        env.push(("PURGATORY_LOBBY_KEY_ID".into(), "l1".into()));
         let spec = SpawnSpec {
             program: ctx.lobby_exe.clone(),
             args: Vec::new(),
@@ -1408,6 +1474,12 @@ impl WorldRuntime {
             self.token
                 .clone()
                 .ok_or("Director service token is missing")?,
+        ));
+        env.push((
+            "PURGATORY_LOBBY_PUBLIC_KEYS".into(),
+            self.lobby_public_keys
+                .clone()
+                .ok_or("Lobby admission public key is missing")?,
         ));
         env.push((
             "PURGATORY_SHUTDOWN_FILE".into(),
@@ -2548,6 +2620,13 @@ mod tests {
         );
         assert!(env.iter().any(|(key, _)| key == "PURGATORY_DATABASE_URL"));
         assert!(env.iter().any(|(key, _)| key == "PURGATORY_LOBBY_BIND"));
+        assert!(env.iter().any(|(key, value)| {
+            key == "PURGATORY_LOBBY_SIGNING_KEY_FILE" && value.ends_with("lobby-admission-key.pem")
+        }));
+        assert!(
+            env.iter()
+                .any(|(key, value)| key == "PURGATORY_LOBBY_KEY_ID" && value == "l1")
+        );
         assert!(
             removed
                 .iter()
@@ -2560,6 +2639,38 @@ mod tests {
                 .spawn_lobby(&mut backend, &incoming, &missing)
                 .is_err()
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn director_spawn_receives_the_lobby_admission_key() {
+        let dir = std::env::temp_dir().join(format!(
+            "purgatory-director-lobby-key-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut world = WorldRuntime {
+            token: Some("director-service-token-0123456789".into()),
+            lobby_public_keys: Some("l1:lobby-public".into()),
+            ..WorldRuntime::default()
+        };
+        let ctx = WorldLaunchContext {
+            root: dir.clone(),
+            log_dir: dir.clone(),
+            server_exe: dir.join("server.exe"),
+            director_exe: dir.join("director.exe"),
+            lobby_exe: dir.join("lobby.exe"),
+            auth_exe: dir.join("auth.exe"),
+            env: Vec::new(),
+            auth_configured: false,
+        };
+        let spec = world.director_spec(&ctx).unwrap();
+        assert!(spec.env.iter().any(|(key, value)| {
+            key == "PURGATORY_LOBBY_PUBLIC_KEYS" && value == "l1:lobby-public"
+        }));
+        world.lobby_public_keys = None;
+        assert!(world.director_spec(&ctx).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

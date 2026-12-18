@@ -286,7 +286,7 @@ L2 routes on that contract: `POST /v1/sessions` (development login or an existin
 | L6 | Remove the channel-hosted frontend | No |
 | L7 | Final acceptance | No |
 
-L3 uses the ADR-0089 amendment: the Lobby may call `purgatory-persistence` only through the character frontend worker. That worker reads `roster_cards` and calls the existing `create_character`. Equipped appearance is the content id and slot of committed `item_instances` rows, not a second table and not an item instance id. The Lobby does not take a lease. The Hub **Lobby** button sets `PURGATORY_LOBBY_URL` and opens that screen. The ordinary **+1** client does not, and its character select still has no roster equipment. Enter World on the Lobby screen does not open a channel.
+L3 uses the ADR-0089 amendment: the Lobby may call `purgatory-persistence` only through the character frontend worker. That worker reads `roster_cards` and calls the existing `create_character`. Equipped appearance is the content id and slot of committed `item_instances` rows, not a second table and not an item instance id. The Lobby does not take a lease. The Hub **Lobby** button sets `PURGATORY_LOBBY_URL` and opens that screen. A Hub world launch gives the Lobby `PURGATORY_LOBBY_SIGNING_KEY_FILE` (`target/world/lobby-admission-key.pem`, key id `l1`) and gives the Director `PURGATORY_LOBBY_PUBLIC_KEYS` for that key. Enter World on that screen requests one admission ticket. The ordinary **+1** client does not set `PURGATORY_LOBBY_URL`.
 
 ## Horizontal scale
 
