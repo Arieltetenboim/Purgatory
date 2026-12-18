@@ -3034,6 +3034,7 @@ impl ClientApp {
                     if let Some(lobby) = self.lobby.as_mut() {
                         lobby.notice = error.notice().to_string();
                     }
+                    self.frontend_runtime.login_rejected();
                     if self.admission_character.is_some() && self.pending_admission.is_none() {
                         self.admission_character = None;
                         self.frontend_runtime.enter_rejected(

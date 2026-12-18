@@ -696,6 +696,13 @@ impl FrontendRuntime {
         }
     }
 
+    /// A rejected Lobby login must leave the form usable. Pending ignores input.
+    pub(crate) fn login_rejected(&mut self) {
+        if self.session == FrontendSession::Pending {
+            self.session = FrontendSession::Disconnected;
+        }
+    }
+
     pub(crate) fn disconnected(&mut self, scene: &mut FrontendScene) {
         self.handoff = EnterHandoff::Idle;
         self.enter_rejection = None;
@@ -732,6 +739,17 @@ impl FrontendRuntime {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_rejected_login_returns_the_form() {
+        let mut runtime = super::FrontendRuntime::new();
+        runtime.session = super::FrontendSession::Pending;
+        runtime.login_rejected();
+        assert_eq!(runtime.session, super::FrontendSession::Disconnected);
+        runtime.session = super::FrontendSession::Ready;
+        runtime.login_rejected();
+        assert_eq!(runtime.session, super::FrontendSession::Ready);
+    }
+
     #[test]
     fn frontend_character_name_contract() {
         for name in ["ABC", "abc123", "Ab3", "Abc123Def456"] {

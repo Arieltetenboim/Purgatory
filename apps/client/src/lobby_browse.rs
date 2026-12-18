@@ -422,6 +422,22 @@ impl LobbyBrowse {
     }
 }
 
+/// Account login uses `PURGATORY_AUTH_URL` when it is set. An unset value uses
+/// the same loopback default as the channel account client.
+fn auth_loopback() -> Result<(String, u16), LobbyError> {
+    let configured = std::env::var("PURGATORY_AUTH_URL").unwrap_or_default();
+    auth_loopback_from(configured.trim())
+}
+
+fn auth_loopback_from(url: &str) -> Result<(String, u16), LobbyError> {
+    let url = if url.is_empty() {
+        "http://127.0.0.1:7780"
+    } else {
+        url
+    };
+    parse_loopback(url).ok_or(LobbyError::AuthUnavailable)
+}
+
 fn parse_loopback(url: &str) -> Option<(String, u16)> {
     let rest = url.strip_prefix("http://")?;
     let (host, port) = rest.split_once(':')?;
@@ -780,12 +796,7 @@ fn account_session(
     password: &str,
     register: bool,
 ) -> Result<OpenSession, LobbyError> {
-    let Some(url) = std::env::var("PURGATORY_AUTH_URL").ok() else {
-        return Err(LobbyError::AuthUnavailable);
-    };
-    let Some((host, port)) = parse_loopback(url.trim()) else {
-        return Err(LobbyError::AuthUnavailable);
-    };
+    let (host, port) = auth_loopback()?;
     let body = serde_json::json!({ "username": username, "password": password }).to_string();
     if register {
         let (status, text) = http(&host, port, "POST", "/v1/register", Some(&body))
@@ -1135,6 +1146,19 @@ fn http(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unset_auth_url_uses_the_loopback_account_service() {
+        assert_eq!(
+            auth_loopback_from("").unwrap(),
+            ("127.0.0.1".to_string(), 7780)
+        );
+        assert_eq!(
+            auth_loopback_from("http://127.0.0.1:7780").unwrap(),
+            ("127.0.0.1".to_string(), 7780)
+        );
+        assert!(auth_loopback_from("http://203.0.113.8:7780").is_err());
+    }
 
     #[test]
     fn an_empty_password_on_a_password_account_is_not_a_development_login() {
