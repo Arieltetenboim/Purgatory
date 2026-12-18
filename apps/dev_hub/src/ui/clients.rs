@@ -98,7 +98,9 @@ fn launch_controls(ui: &mut egui::Ui, snap: &HubSnapshot) -> Option<HubCommand> 
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             if compact_action(ui, snap.can_request_clients, btn_primary("+1"), 56.0)
-                .on_hover_text("Queue one native game client (F6).")
+                .on_hover_text(
+                    "Queue one playable client. It signs in through the Lobby and enters with an admission ticket.",
+                )
                 .clicked()
             {
                 cmd = Some(HubCommand::RequestClients { count: 1 });
@@ -116,14 +118,6 @@ fn launch_controls(ui: &mut egui::Ui, snap: &HubSnapshot) -> Option<HubCommand> 
                 cmd = Some(HubCommand::RequestClients { count: 3 });
             }
             ui.separator();
-            if compact_action(ui, snap.can_request_clients, btn_ghost("Lobby"), 72.0)
-                .on_hover_text(
-                    "Launch the Lobby character screen. It shows roster equipment and stops before Enter World. Ordinary +1 remains the playable channel login.",
-                )
-                .clicked()
-            {
-                cmd = Some(HubCommand::RequestLobbyFrontend);
-            }
             let test_label = if snap.multiplayer_test_mode {
                 "Test Mode On"
             } else {

@@ -81,8 +81,6 @@ pub struct HubSession<B: ProcessBackend, H: HealthSource> {
     pending_clients: u32,
     multiplayer_test: bool,
     multiplayer_grant: Option<String>,
-    pending_lobby_client: bool,
-    lobby_client_launch: bool,
     pending_animation_lab: bool,
     client_serial: u32,
     client_stagger_until: Instant,
@@ -370,8 +368,6 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             pending_clients: 0,
             multiplayer_test: false,
             multiplayer_grant: None,
-            pending_lobby_client: false,
-            lobby_client_launch: false,
             pending_animation_lab: false,
             client_serial: 0,
             client_stagger_until: now,
@@ -444,7 +440,6 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             HubCommand::OpenLastReport => self.request_open_last_report(),
             HubCommand::RequestClients { count } => self.request_clients(count, now),
             HubCommand::SetMultiplayerTest { enabled } => self.set_multiplayer_test(enabled),
-            HubCommand::RequestLobbyFrontend => self.request_lobby_frontend(now),
             HubCommand::StopClient { pid } => self.request_stop_client(pid),
             HubCommand::StopClients => self.request_stop_clients(),
             HubCommand::QualityGate => self.request_quality_gate(),
@@ -1211,11 +1206,13 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             return false;
         }
         let argv = job.argv.clone();
+        let mut env = self.child_env();
+        env.extend(self.player_entry_env());
         let spec = SpawnSpec {
             program: self.paths.load_exe(),
             args: argv,
             cwd: self.paths.root.clone(),
-            env: self.child_env(),
+            env,
             env_remove: inherited_database_keys(),
             log_name: "load",
             ui_pump: false,
@@ -1539,66 +1536,6 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
         CommandOutcome::Accepted
     }
 
-    fn request_lobby_frontend(&mut self, now: Instant) -> CommandOutcome {
-        if self.cargo_path.is_none() {
-            self.log_hub("cargo is not on PATH");
-            return CommandOutcome::Ignored;
-        }
-        self.pending_lobby_client = true;
-        self.log_hub(
-            "Lobby character select queued. This client talks to the Lobby and does not join a gameplay channel. Ordinary +1 remains the playable login.",
-        );
-        self.drain_lobby_client(now, false);
-        CommandOutcome::Accepted
-    }
-
-    /// Launch the Lobby inspection client without waiting for a gameplay server.
-    fn drain_lobby_client(&mut self, now: Instant, skip_rebuild: bool) {
-        if !self.pending_lobby_client {
-            return;
-        }
-        if self
-            .build
-            .as_ref()
-            .is_some_and(|build| build.reason == BuildReason::OpenClient)
-        {
-            return;
-        }
-        let locked = self.client_exe_locked_or_running();
-        if !skip_rebuild && !locked {
-            if self.build.is_some() {
-                return;
-            }
-            if let Some(cargo) = self.cargo_path.clone() {
-                let id = self.alloc_job();
-                self.set_running(id, JobOp::Build);
-                if self.start_build(cargo, &[CLIENT_PACKAGE], BuildReason::OpenClient, id, now) {
-                    self.log_hub("Lobby character select waits for a fresh client build");
-                    return;
-                }
-                self.clear_job();
-            }
-        }
-        if !self.paths.client_exe().is_file() {
-            self.pending_lobby_client = false;
-            self.log_hub("Lobby character select FAILED: client executable missing");
-            return;
-        }
-        if locked {
-            self.log_hub(
-                "WARNING: client already running; launching the existing exe for Lobby select. Stop clients first to pick up a new build.",
-            );
-        }
-        self.lobby_client_launch = true;
-        if self.start_one_client() {
-            self.pending_lobby_client = false;
-        } else {
-            self.lobby_client_launch = false;
-            self.pending_lobby_client = false;
-            self.log_hub("Lobby character select FAILED");
-        }
-    }
-
     fn drain_client_queue(&mut self, now: Instant) {
         self.drain_client_queue_inner(now, false);
     }
@@ -1677,7 +1614,23 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             "PURGATORY_DIRECTOR_URL".to_string(),
             format!("http://{LISTEN_HOST}:{DIRECTOR_PORT}"),
         ));
+        env.extend(self.player_entry_env());
         env
+    }
+
+    /// Lobby and Auth addresses for a playable client or a player-standing bot.
+    /// The readiness probe does not use this environment.
+    fn player_entry_env(&self) -> Vec<(String, String)> {
+        vec![
+            (
+                "PURGATORY_LOBBY_URL".to_string(),
+                format!("http://{LISTEN_HOST}:{LOBBY_PORT}"),
+            ),
+            (
+                "PURGATORY_AUTH_URL".to_string(),
+                format!("http://{LISTEN_HOST}:{}", crate::world::AUTH_PORT),
+            ),
+        ]
     }
 
     fn start_one_client(&mut self) -> bool {
@@ -1713,20 +1666,16 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
                 "Multiplayer Test Mode launching slot {n}. The grant is not written to the log."
             ));
         }
-        if self.lobby_client_launch {
-            self.lobby_client_launch = false;
-            env.push((
-                "PURGATORY_LOBBY_URL".to_string(),
-                format!("http://{LISTEN_HOST}:{LOBBY_PORT}"),
-            ));
-            env.push((
-                "PURGATORY_AUTH_URL".into(),
-                format!("http://{LISTEN_HOST}:{}", crate::world::AUTH_PORT),
-            ));
-            self.log_hub(
-                "Launched Lobby character select. Equipped appearance comes from the Lobby roster. The ordinary +1 client remains the playable channel login and does not show that equipment.",
-            );
-        }
+        let lobby = env
+            .iter()
+            .find(|(key, _)| key == "PURGATORY_LOBBY_URL")
+            .map(|(_, value)| value.clone())
+            .unwrap_or_else(|| "missing".to_string());
+        let auth = env
+            .iter()
+            .find(|(key, _)| key == "PURGATORY_AUTH_URL")
+            .map(|(_, value)| value.clone())
+            .unwrap_or_else(|| "missing".to_string());
         let spec = SpawnSpec {
             program: exe.clone(),
             args: Vec::new(),
@@ -1751,7 +1700,7 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
                 });
                 self.last_client_live = self.clients.len();
                 self.log_hub(&format!(
-                    "Opening client {n} pid={pid} log={log_name}.log EXE={}",
+                    "Opening client {n} pid={pid} log={log_name}.log lobby={lobby} auth={auth} EXE={}",
                     exe.display()
                 ));
                 true
@@ -2277,11 +2226,13 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             return true;
         }
         let argv = job.argv.clone();
+        let mut env = self.child_env();
+        env.extend(self.player_entry_env());
         let spec = SpawnSpec {
             program: self.paths.load_exe(),
             args: argv,
             cwd: self.paths.root.clone(),
-            env: self.child_env(),
+            env,
             env_remove: inherited_database_keys(),
             log_name: "load",
             ui_pump: false,
@@ -2845,10 +2796,8 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
                             "Client build failed; launching existing exe (Stop clients first to rebuild)",
                         );
                         self.drain_client_queue_inner(now, true);
-                        self.drain_lobby_client(now, true);
                     } else {
                         self.log_hub("Client build failed; queued clients not launched");
-                        self.pending_lobby_client = false;
                     }
                 }
                 BuildReason::Rebuild => {
@@ -2887,7 +2836,6 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             BuildReason::OpenClient => {
                 self.clear_job();
                 self.drain_client_queue_inner(now, true);
-                self.drain_lobby_client(now, true);
             }
             BuildReason::OpenAnimationLab => {
                 self.clear_job();
@@ -3491,6 +3439,18 @@ PURGATORY_DATABASE_ADMIN_USER=postgres
                 .all(|(key, _)| key != "PURGATORY_DIRECTOR_SERVICE_TOKEN")
         );
         assert!(env.iter().all(|(key, _)| !key.contains("DATABASE")));
+        assert!(
+            env.iter().any(|(key, value)| {
+                key == "PURGATORY_LOBBY_URL" && value == "http://127.0.0.1:7770"
+            }),
+            "{env:?}"
+        );
+        assert!(
+            env.iter().any(|(key, value)| {
+                key == "PURGATORY_AUTH_URL" && value == "http://127.0.0.1:7780"
+            }),
+            "{env:?}"
+        );
     }
 
     #[test]

@@ -1,9 +1,11 @@
-//! Lobby frontend. Enter World asks the Lobby for one admission ticket and the
-//! app opens that destination. The ordinary client, without `PURGATORY_LOBBY_URL`,
-//! remains the playable channel login.
+//! Lobby frontend. Every playable login opens a Lobby session. Enter World asks
+//! the Lobby for one admission ticket and the app opens that destination.
+//! A missing or unreachable Lobby is a recoverable notice. This client does not
+//! connect directly to a channel.
 //!
-//! Set `PURGATORY_LOBBY_URL` (Hub: Lobby select). Account login also needs
-//! `PURGATORY_AUTH_URL`. Both must be loopback.
+//! The Hub sets `PURGATORY_LOBBY_URL`. Account login also uses `PURGATORY_AUTH_URL`
+//! (loopback `127.0.0.1:7780` when that variable is unset). Both addresses must
+//! be loopback.
 
 use std::io::{Read, Write};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -78,6 +80,8 @@ pub(crate) enum LobbyError {
     NotOwned,
     AuthRejected,
     AuthUnavailable,
+    /// `PURGATORY_LOBBY_URL` is missing or not a loopback address.
+    NotConfigured,
     Other,
 }
 
@@ -116,7 +120,10 @@ impl LobbyError {
             Self::AccountAlreadyLoggedIn => "This account is already logged in.",
             Self::AttemptUnavailable => "Could not start a login attempt. Try again.",
             Self::Unreachable => {
-                "The Lobby is not reachable. Start it from the Hub before Lobby select."
+                "The Lobby is not reachable. Start the world from the Hub and try again."
+            }
+            Self::NotConfigured => {
+                "The Lobby address is not configured. This client does not connect directly to a channel."
             }
             Self::AdmissionInFlight => {
                 "Entry is already in progress. Enter World retries that admission."
@@ -215,23 +222,31 @@ pub(crate) struct LobbyBrowse {
 }
 
 impl LobbyBrowse {
+    /// Always a Lobby frontend. A missing address still returns a client that
+    /// reports [`LobbyError::NotConfigured`] instead of opening a channel.
     pub(crate) fn from_env() -> Option<Self> {
-        let url = std::env::var("PURGATORY_LOBBY_URL").ok()?;
-        let url = url.trim();
-        if url.is_empty() {
-            return None;
-        }
-        let (host, port) = parse_loopback(url)?;
+        let configured = lobby_endpoint(std::env::var("PURGATORY_LOBBY_URL").ok().as_deref());
         let (jobs_tx, jobs_rx) = channel();
         let (replies_tx, replies_rx) = channel();
-        let worker_host = host.clone();
-        thread::Builder::new()
+        let notice = match &configured {
+            Ok((host, port)) => {
+                println!(
+                    "PURGATORY lobby frontend {host}:{port}. Enter World requests an admission ticket."
+                );
+                "Lobby character select. Enter World asks for an admission ticket.".into()
+            }
+            Err(error) => error.notice().to_string(),
+        };
+        let worker_ok = thread::Builder::new()
             .name("lobby-browse".into())
-            .spawn(move || worker(worker_host, port, jobs_rx, replies_tx))
-            .ok()?;
-        println!(
-            "PURGATORY lobby frontend {host}:{port}. Enter World requests an admission ticket."
-        );
+            .spawn(move || match configured {
+                Ok((host, port)) => worker(host, port, jobs_rx, replies_tx),
+                Err(error) => refuse_worker(error, jobs_rx, replies_tx),
+            })
+            .is_ok();
+        if !worker_ok {
+            return None;
+        }
         Some(Self {
             jobs: jobs_tx,
             replies: replies_rx,
@@ -244,7 +259,7 @@ impl LobbyBrowse {
             ids_before_create: Vec::new(),
             session: None,
             reconcile: None,
-            notice: "Lobby character select. Enter World asks for an admission ticket.".into(),
+            notice,
         })
     }
 
@@ -448,6 +463,14 @@ fn parse_loopback(url: &str) -> Option<(String, u16)> {
     Some((host.to_string(), port))
 }
 
+/// A playable client needs a loopback Lobby. Anything else is not a channel login.
+fn lobby_endpoint(value: Option<&str>) -> Result<(String, u16), LobbyError> {
+    let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Err(LobbyError::NotConfigured);
+    };
+    parse_loopback(value).ok_or(LobbyError::NotConfigured)
+}
+
 const LANE_SESSION: u8 = 0;
 const LANE_DIRECTORY: u8 = 1;
 const LANE_ROSTER: u8 = 2;
@@ -481,6 +504,40 @@ fn failed(epoch: u64, lane: u8, id: u64, error: LobbyError) -> Reply {
         lane,
         id,
         event: LobbyEvent::Failed { error },
+    }
+}
+
+fn job_address(job: &Job) -> (u64, u8, u64) {
+    match job {
+        Job::OpenDev { epoch, id, .. }
+        | Job::Directory { epoch, id }
+        | Job::OpenAccount { epoch, id, .. } => (*epoch, LANE_DIRECTORY, *id),
+        Job::Roster { epoch, id, .. } => (*epoch, LANE_ROSTER, *id),
+        Job::Create { epoch, id, .. } => (*epoch, LANE_CREATE, *id),
+        Job::Enter { epoch, id, .. } => (*epoch, LANE_ENTER, *id),
+        Job::Close { epoch, id } => (*epoch, LANE_SESSION, *id),
+    }
+}
+
+fn refuse_worker(error: LobbyError, jobs: Receiver<Job>, replies: Sender<Reply>) {
+    while let Ok(job) = jobs.recv() {
+        let (epoch, lane, id) = job_address(&job);
+        let event = if matches!(job, Job::Close { .. }) {
+            LobbyEvent::Closed
+        } else {
+            LobbyEvent::Failed { error }
+        };
+        if replies
+            .send(Reply {
+                epoch,
+                lane,
+                id,
+                event,
+            })
+            .is_err()
+        {
+            break;
+        }
     }
 }
 
@@ -1117,7 +1174,7 @@ fn http(
     body: Option<&str>,
 ) -> Result<(u16, String), String> {
     let mut stream = std::net::TcpStream::connect((host, port)).map_err(|_| {
-        "The Lobby is not reachable. Start it from the Hub before Lobby select.".to_string()
+        "The Lobby is not reachable. Start the world from the Hub and try again.".to_string()
     })?;
     stream
         .set_read_timeout(Some(std::time::Duration::from_secs(5)))
@@ -1146,6 +1203,24 @@ fn http(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_lobby_address_is_a_notice_and_not_a_channel_login() {
+        let missing = lobby_endpoint(None).unwrap_err();
+        let blank = lobby_endpoint(Some("  ")).unwrap_err();
+        let remote = lobby_endpoint(Some("http://203.0.113.8:7770")).unwrap_err();
+        assert_eq!(missing, LobbyError::NotConfigured);
+        assert_eq!(blank, missing);
+        assert_eq!(remote, missing);
+        assert!(!missing.ends_session());
+        let notice = missing.notice();
+        assert!(notice.contains("not configured"));
+        assert!(notice.contains("does not connect directly to a channel"));
+        assert_eq!(
+            lobby_endpoint(Some("http://127.0.0.1:7770")).unwrap(),
+            ("127.0.0.1".to_string(), 7770)
+        );
+    }
 
     #[test]
     fn an_unset_auth_url_uses_the_loopback_account_service() {

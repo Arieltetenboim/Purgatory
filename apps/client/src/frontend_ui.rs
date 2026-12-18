@@ -181,29 +181,6 @@ impl FrontendUi {
         Some((username.to_string(), self.password.clone(), self.register))
     }
 
-    /// Connect request for a chosen authoritative channel (DEV or Account).
-    pub(crate) fn take_account_login_for_channel(
-        &mut self,
-        username: &str,
-        channel: u32,
-    ) -> Option<crate::network::LoginRequest> {
-        if self.password.is_empty() {
-            if !self.login_form().can_continue(username) {
-                return None;
-            }
-            return Some(crate::network::LoginRequest::Dev {
-                name: username.to_string(),
-                preferred_channel: Some(channel),
-            });
-        }
-        Some(crate::network::LoginRequest::Account {
-            username: username.to_string(),
-            password: std::mem::take(&mut self.password),
-            register: self.register,
-            preferred_channel: Some(channel),
-        })
-    }
-
     #[allow(dead_code, clippy::collapsible_if, clippy::too_many_arguments)]
     pub(crate) fn key(
         &mut self,
@@ -2716,17 +2693,5 @@ mod tests {
             })
             .collect();
         assert_eq!(selectable, vec![1]);
-    }
-
-    #[test]
-    fn selecting_channel_builds_dev_login_with_preferred_destination() {
-        let mut ui = FrontendUi::default();
-        assert_eq!(
-            ui.take_account_login_for_channel("dev.local", 2),
-            Some(crate::network::LoginRequest::Dev {
-                name: "dev.local".into(),
-                preferred_channel: Some(2),
-            })
-        );
     }
 }

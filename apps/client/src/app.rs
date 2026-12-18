@@ -70,7 +70,7 @@ use crate::input::{ActionState, IntentNet};
 use crate::interp::{InterpolationBuffer, PresentationPose, interpolated_or_replica_pose};
 #[cfg(feature = "dev-diagnostics")]
 use crate::jitter_forensics::{CameraJitterMode, ForensicPush, ForensicTrace};
-use crate::lifecycle::{ChannelAdmission, ClientLifecycle, ClientScreen};
+use crate::lifecycle::{ClientLifecycle, ClientScreen};
 use crate::local_presentation::{
     FrameLocalPose, LocalPresentation, compose_local_render_pose, remainder_alpha,
 };
@@ -446,7 +446,6 @@ struct ClientApp {
     /// Connect is sent only after that attempt's terminal event, so the
     /// live session cannot consume the command and a stale disconnect
     /// cannot clear the destination.
-    pending_channel_login: Option<LoginRequest>,
     /// Ticket already issued for this Lobby entry. Retried until Welcome.
     pending_admission: Option<LoginRequest>,
     admission_tries: u8,
@@ -903,7 +902,6 @@ impl ClientApp {
             drop_seq: 0,
             display: DisplayController::new(),
             dev_login: purgatory_common::DEFAULT_DEV_LOGIN.to_string(),
-            pending_channel_login: None,
             pending_admission: None,
             admission_tries: 0,
             admission_character: None,
@@ -1257,9 +1255,6 @@ impl ClientApp {
                             }
                         }
                     }
-                    NetworkEvent::AccountDirectory { directory, .. } => self
-                        .frontend_runtime
-                        .account_directory_ready(directory, &mut self.frontend_scene),
                     NetworkEvent::ChannelDirectory { directory, .. } => {
                         if self.frontend_runtime.login_directory.is_none()
                             || self.frontend_runtime.visible_stage()
@@ -1299,10 +1294,7 @@ impl ClientApp {
                         self.close_channel_transfer_dialog();
                         self.pending_membership_world_reset = false;
                         self.membership_held_frames.clear();
-                        if let Some(login) = self.pending_channel_login.take() {
-                            self.spawn_channel_admission(login);
-                        } else if self.retry_or_keep_admission(failure) {
-                        } else {
+                        if !self.retry_or_keep_admission(failure) {
                             self.frontend_runtime.disconnected(&mut self.frontend_scene);
                         }
                     }
@@ -3060,10 +3052,12 @@ impl ClientApp {
                 self.frontend_ui.account_discover_request(&self.dev_login)
             {
                 self.frontend_runtime.retire_account_operations();
-                if let Some(lobby) = self.lobby.as_mut() {
-                    lobby.abandon_create();
-                    lobby.open_account(username, password, register);
-                }
+                let Some(lobby) = self.lobby.as_mut() else {
+                    self.frontend_runtime.login_rejected();
+                    return;
+                };
+                lobby.abandon_create();
+                lobby.open_account(username, password, register);
                 self.frontend_runtime.session = FrontendSession::Pending;
                 return;
             }
@@ -3071,10 +3065,12 @@ impl ClientApp {
                 self.frontend_ui.take_login_request(&self.dev_login)
             {
                 self.frontend_runtime.retire_account_operations();
-                if let Some(lobby) = self.lobby.as_mut() {
-                    lobby.abandon_create();
-                    lobby.open_dev(name);
-                }
+                let Some(lobby) = self.lobby.as_mut() else {
+                    self.frontend_runtime.login_rejected();
+                    return;
+                };
+                lobby.abandon_create();
+                lobby.open_dev(name);
                 self.frontend_runtime.session = FrontendSession::Pending;
             }
             return;
@@ -3126,85 +3122,7 @@ impl ClientApp {
         if self.frontend_runtime.handoff != crate::frontend_runtime::EnterHandoff::Idle {
             return;
         }
-        use crate::frontend_runtime::{CreationState, FrontendAction, FrontendSession};
-        if self.lobby.is_some() {
-            self.lobby_frontend_action(action);
-            return;
-        }
-        if action == FrontendAction::ContinueFromLogin
-            && self.frontend_runtime.session != FrontendSession::Ready
-        {
-            if self
-                .frontend_ui
-                .account_discover_request(&self.dev_login)
-                .is_some()
-            {
-                self.request_account_discover();
-            } else if purgatory_common::DevLogin::parse(&self.dev_login).is_ok() {
-                self.frontend_runtime.retire_account_operations();
-                self.request_connect();
-            }
-            return;
-        }
-        if action == FrontendAction::Back
-            && self.frontend_runtime.visible_stage()
-                == Some(crate::frontend_runtime::FrontendStage::ChannelSelect)
-        {
-            self.request_disconnect();
-            return;
-        }
-        let can_create = self.frontend_runtime.character_area.can_create();
-        let selected_before = self.frontend_runtime.selected_channel();
-        self.frontend_runtime.act(action, &mut self.frontend_scene);
-        if let FrontendAction::SelectChannel(channel) = action {
-            let selected_now = self.frontend_runtime.selected_channel() == Some(channel);
-            if selected_now
-                && selected_before != Some(channel)
-                && (self.frontend_runtime.account_channel != Some(channel)
-                    || self.frontend_runtime.session != FrontendSession::Ready)
-            {
-                self.request_connect_selected_channel(channel);
-            }
-        }
-        if action == FrontendAction::RetryChannels
-            && self.frontend_runtime.begin_channel_discovery()
-        {
-            let sent = self
-                .network
-                .as_ref()
-                .is_some_and(|net| net.request_list_channels());
-            if sent {
-                self.note_channel_list_request();
-            } else {
-                self.frontend_runtime.finish_channel_discovery();
-            }
-        }
-        if action == FrontendAction::CreateCharacter
-            && can_create
-            && self.frontend_runtime.character_area.creation == CreationState::Pending
-        {
-            let name = self
-                .frontend_runtime
-                .character_area
-                .draft
-                .as_ref()
-                .unwrap()
-                .name
-                .clone();
-            let sent = self.network.as_ref().is_some_and(|net| {
-                net.try_send(NetworkCommand::CreateCharacter {
-                    attempt_id: self.lifecycle.view().active_attempt,
-                    name,
-                })
-            });
-            if !sent {
-                self.frontend_runtime.create_result(
-                    &purgatory_protocol::CreateCharacterResult::Rejected(
-                        purgatory_protocol::CharacterCreateRejection::StorageFailure,
-                    ),
-                );
-            }
-        }
+        self.lobby_frontend_action(action);
     }
 
     fn begin_lobby_entry(&mut self, character_id: purgatory_common::CharacterId) {
@@ -3310,152 +3228,7 @@ impl ClientApp {
         true
     }
 
-    fn request_connect(&mut self) {
-        if !self.lifecycle.view().can_connect() {
-            return;
-        }
-        let Some(login) = self.frontend_ui.take_login_request(&self.dev_login) else {
-            return;
-        };
-        let Some(id) = self.lifecycle.try_begin_connect() else {
-            return;
-        };
-        self.frontend_runtime.session = crate::frontend_runtime::FrontendSession::Pending;
-        println!("PURGATORY connect requested attempt={id}");
-        let sent = self.network.as_ref().is_some_and(|net| {
-            net.try_send(NetworkCommand::Connect {
-                attempt_id: id,
-                login: login.clone(),
-            })
-        });
-        if !sent {
-            eprintln!("PURGATORY connection failed attempt={id} reason=command dropped");
-            self.lifecycle.fail_unsent_connect();
-            self.frontend_runtime.disconnected(&mut self.frontend_scene);
-        }
-    }
-
-    fn request_account_discover(&mut self) {
-        if !self.lifecycle.view().can_connect() {
-            return;
-        }
-        let Some((username, password, register)) =
-            self.frontend_ui.account_discover_request(&self.dev_login)
-        else {
-            return;
-        };
-        let Some(id) = self.lifecycle.try_begin_connect() else {
-            return;
-        };
-        self.frontend_runtime.session = crate::frontend_runtime::FrontendSession::Pending;
-        self.frontend_runtime.login_directory = None;
-        let _ = self.frontend_runtime.begin_channel_discovery();
-        println!("PURGATORY account discover requested attempt={id}");
-        let sent = self.network.as_ref().is_some_and(|net| {
-            net.try_send(NetworkCommand::DiscoverAccount {
-                attempt_id: id,
-                username,
-                password,
-                register,
-            })
-        });
-        if !sent {
-            eprintln!("PURGATORY account discover failed attempt={id} reason=command dropped");
-            self.lifecycle.fail_unsent_connect();
-            self.frontend_runtime.disconnected(&mut self.frontend_scene);
-        }
-    }
-
-    fn request_connect_selected_channel(&mut self, channel: u32) {
-        if self.frontend_runtime.account_channel == Some(channel)
-            && self.frontend_runtime.session == crate::frontend_runtime::FrontendSession::Ready
-        {
-            self.frontend_runtime.request(
-                crate::frontend_runtime::FrontendStage::CharacterSelect,
-                &mut self.frontend_scene,
-            );
-            return;
-        }
-        if self.pending_channel_login.is_some() || self.lifecycle.channel_admission_blocked() {
-            eprintln!("PURGATORY channel {channel} not started reason=connection in progress");
-            return;
-        }
-        let Some(login) = self
-            .frontend_ui
-            .take_account_login_for_channel(&self.dev_login, channel)
-        else {
-            eprintln!("PURGATORY channel {channel} not started reason=login unavailable");
-            return;
-        };
-        match self.lifecycle.begin_channel_admission() {
-            ChannelAdmission::Retire(previous) => {
-                // Keep the destination until the retired attempt ends. Connect
-                // is queued only after that terminal event.
-                self.pending_channel_login = Some(login);
-                self.frontend_runtime.session = crate::frontend_runtime::FrontendSession::Pending;
-                self.frontend_runtime.login_directory = None;
-                println!("PURGATORY channel {channel} retiring attempt={previous}");
-                let sent = self
-                    .network
-                    .as_ref()
-                    .is_some_and(|net| net.try_send(NetworkCommand::Disconnect));
-                if !sent {
-                    eprintln!("PURGATORY channel {channel} failed reason=disconnect dropped");
-                    self.pending_channel_login = None;
-                    let _ = self.lifecycle.request_disconnect();
-                    self.frontend_runtime.disconnected(&mut self.frontend_scene);
-                }
-            }
-            ChannelAdmission::Begin(id) => self.send_channel_connect(id, login),
-            ChannelAdmission::Busy => {
-                eprintln!("PURGATORY channel {channel} not started reason=connection in progress");
-                self.frontend_runtime.disconnected(&mut self.frontend_scene);
-            }
-        }
-    }
-
-    fn spawn_channel_admission(&mut self, login: LoginRequest) {
-        match self.lifecycle.begin_channel_admission() {
-            ChannelAdmission::Begin(id) => self.send_channel_connect(id, login),
-            other => {
-                eprintln!("PURGATORY channel admission failed reason={other:?}");
-                self.frontend_runtime.disconnected(&mut self.frontend_scene);
-            }
-        }
-    }
-
-    fn send_channel_connect(
-        &mut self,
-        id: crate::network::state::ConnectionAttemptId,
-        login: LoginRequest,
-    ) {
-        let channel = match &login {
-            LoginRequest::Dev {
-                preferred_channel, ..
-            }
-            | LoginRequest::Account {
-                preferred_channel, ..
-            } => *preferred_channel,
-            LoginRequest::Admission { channel, .. } => Some(*channel),
-        };
-        self.frontend_runtime.session = crate::frontend_runtime::FrontendSession::Pending;
-        self.frontend_runtime.login_directory = None;
-        println!("PURGATORY connect channel={channel:?} attempt={id}");
-        let sent = self.network.as_ref().is_some_and(|net| {
-            net.try_send(NetworkCommand::Connect {
-                attempt_id: id,
-                login,
-            })
-        });
-        if !sent {
-            eprintln!("PURGATORY connection failed attempt={id} reason=command dropped");
-            self.lifecycle.fail_unsent_connect();
-            self.frontend_runtime.disconnected(&mut self.frontend_scene);
-        }
-    }
-
     fn request_disconnect(&mut self) {
-        self.pending_channel_login = None;
         self.pending_admission = None;
         self.admission_character = None;
         self.admission_tries = 0;
@@ -6365,7 +6138,9 @@ impl ClientApp {
                         }
                     }
                 }
-                DebugCommand::Connect => self.request_connect(),
+                DebugCommand::Connect => {
+                    self.frontend_action(crate::frontend_runtime::FrontendAction::ContinueFromLogin)
+                }
                 DebugCommand::Disconnect => self.request_disconnect(),
                 DebugCommand::SetChannel(channel) => {
                     if self.channel_actions_blocked() {

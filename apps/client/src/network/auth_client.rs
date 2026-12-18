@@ -134,10 +134,6 @@ pub(crate) struct ChannelEntry {
     pub(crate) name: String,
     pub(crate) address: String,
     pub(crate) server_name: String,
-    #[serde(default)]
-    pub(crate) players: Option<u32>,
-    #[serde(default)]
-    pub(crate) capacity: Option<u32>,
     /// `up`, `full`, or `down` when the list comes from the Director.
     #[serde(default)]
     pub(crate) status: Option<String>,
@@ -262,55 +258,6 @@ pub(crate) fn select_dev_channel(
         return Err(DevChannelReject::NoAddress);
     }
     Ok(channel)
-}
-
-#[must_use]
-pub(crate) fn directory_from_entries(
-    entries: &[ChannelEntry],
-) -> purgatory_protocol::ChannelDirectory {
-    let mut channels: Vec<_> = entries
-        .iter()
-        .filter(|entry| purgatory_protocol::channel_id_valid(entry.id))
-        .map(|entry| {
-            let status = match entry.status.as_deref() {
-                Some("full") => purgatory_protocol::ChannelDirectoryRowStatus::Full,
-                Some("down") => purgatory_protocol::ChannelDirectoryRowStatus::Down,
-                _ => {
-                    if entry
-                        .capacity
-                        .zip(entry.players)
-                        .is_some_and(|(cap, players)| cap > 0 && players >= cap)
-                    {
-                        purgatory_protocol::ChannelDirectoryRowStatus::Full
-                    } else {
-                        purgatory_protocol::ChannelDirectoryRowStatus::Up
-                    }
-                }
-            };
-            purgatory_protocol::ChannelDirectoryRow {
-                id: entry.id,
-                name: entry.name.clone(),
-                // 0 means unknown on the wire when capacity is also 0; UI treats
-                // missing auth fields as unknown via capacity == 0 && players == 0
-                // only when both were absent — callers pass through Options.
-                players: entry.players.unwrap_or(0),
-                capacity: entry.capacity.unwrap_or(0),
-                status,
-            }
-        })
-        .collect();
-    channels.sort_by_key(|row| row.id);
-    channels.dedup_by_key(|row| row.id);
-    let availability = if channels.is_empty() {
-        purgatory_protocol::ChannelDirectoryAvailability::Unavailable
-    } else {
-        purgatory_protocol::ChannelDirectoryAvailability::Ok
-    };
-    purgatory_protocol::ChannelDirectory {
-        availability,
-        current_channel: 0,
-        channels,
-    }
 }
 
 async fn get_timeout(
@@ -528,8 +475,6 @@ mod tests {
             name: format!("Channel {id}"),
             address: address.into(),
             server_name: "localhost".into(),
-            players: Some(0),
-            capacity: Some(2),
             status: Some(status.into()),
         }
     }

@@ -12,6 +12,7 @@ pub mod cli;
 pub mod controller;
 pub mod dashboard;
 pub mod endpoint;
+pub mod lobby_entry;
 pub mod log;
 pub mod metrics;
 pub mod prng;

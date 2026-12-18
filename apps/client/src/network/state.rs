@@ -76,6 +76,10 @@ pub enum NetworkCommand {
         character_id: purgatory_common::CharacterId,
         channel: u32,
     },
+    /// Channel-session character creation. The playable client creates through
+    /// the Lobby. This command stays so a connected session can still create
+    /// until the legacy channel Hello is removed.
+    #[cfg_attr(not(test), allow(dead_code))]
     CreateCharacter {
         attempt_id: ConnectionAttemptId,
         name: String,
@@ -83,14 +87,6 @@ pub enum NetworkCommand {
     Connect {
         attempt_id: ConnectionAttemptId,
         login: LoginRequest,
-    },
-    /// Account HTTP sign-in only: returns the authoritative channel directory
-    /// without opening a gameplay session.
-    DiscoverAccount {
-        attempt_id: ConnectionAttemptId,
-        username: String,
-        password: String,
-        register: bool,
     },
     Disconnect,
     Shutdown,
@@ -281,11 +277,6 @@ pub enum NetworkEvent {
         attempt_id: ConnectionAttemptId,
         directory: purgatory_protocol::ChannelDirectory,
     },
-    /// Account sign-in succeeded; gameplay connect has not started.
-    AccountDirectory {
-        attempt_id: ConnectionAttemptId,
-        directory: purgatory_protocol::ChannelDirectory,
-    },
 }
 
 impl NetworkEvent {
@@ -314,8 +305,7 @@ impl NetworkEvent {
             | Self::ChannelTransferStarted { attempt_id, .. }
             | Self::ChannelChanged { attempt_id, .. }
             | Self::ChannelChangeRejected { attempt_id, .. }
-            | Self::ChannelDirectory { attempt_id, .. }
-            | Self::AccountDirectory { attempt_id, .. } => attempt_id,
+            | Self::ChannelDirectory { attempt_id, .. } => attempt_id,
         }
     }
 
@@ -704,14 +694,6 @@ impl NetworkView {
                 if self.transferring_to.is_none() && directory.current_channel != 0 {
                     self.channel = Some(directory.current_channel);
                 }
-            }
-            NetworkEvent::AccountDirectory { directory, .. } => {
-                // Directory discovery finished; release the connect attempt so
-                // the selected channel can open a real gameplay session next.
-                self.channel_directory = Some(directory.clone());
-                self.state = ConnectionState::Disconnected;
-                self.active_attempt = ConnectionAttemptId::NONE;
-                self.counters.lifecycle_events = self.counters.lifecycle_events.saturating_add(1);
             }
         }
     }

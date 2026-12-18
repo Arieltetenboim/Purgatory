@@ -79,6 +79,15 @@ pub struct BotSession {
     pub attempt_to_welcome_us: Option<u64>,
 }
 
+struct ChannelHello {
+    server: SocketAddr,
+    server_name: String,
+    credential: HelloCredential,
+    enter_character: Option<purgatory_common::CharacterId>,
+    channel: u32,
+    frontend_only: bool,
+}
+
 impl BotSession {
     pub fn new(bot_id: u32, profile: BotProfile, seed: u64) -> Self {
         Self {
@@ -117,8 +126,30 @@ impl BotSession {
         server: SocketAddr,
         dev_login: &str,
     ) -> Result<(), String> {
-        self.connect_session(endpoint, server, dev_login, false)
-            .await
+        let channel = crate::lobby_entry::channel_for_game_port(server.port()).ok_or_else(|| {
+            "Player entry needs a channel game port. It does not connect with a development login."
+                .to_string()
+        })?;
+        let grant = crate::lobby_entry::admit_development(dev_login, channel).await?;
+        let character = purgatory_common::CharacterId::from_raw(grant.character_id);
+        let result = self
+            .connect_session(
+                endpoint,
+                dev_login,
+                ChannelHello {
+                    server: grant.address,
+                    server_name: grant.server_name.clone(),
+                    credential: HelloCredential::AdmissionTicket(grant.ticket.clone()),
+                    enter_character: Some(character),
+                    channel: grant.channel,
+                    frontend_only: false,
+                },
+            )
+            .await;
+        if result.is_ok() {
+            crate::lobby_entry::retire(&grant.session).await;
+        }
+        result
     }
 
     pub(crate) async fn connect_frontend(
@@ -127,16 +158,26 @@ impl BotSession {
         server: SocketAddr,
         dev_login: &str,
     ) -> Result<(), String> {
-        self.connect_session(endpoint, server, dev_login, true)
-            .await
+        self.connect_session(
+            endpoint,
+            dev_login,
+            ChannelHello {
+                server,
+                server_name: "localhost".to_string(),
+                credential: HelloCredential::DevLogin(dev_login.to_string()),
+                enter_character: None,
+                channel: 0,
+                frontend_only: true,
+            },
+        )
+        .await
     }
 
     async fn connect_session(
         &mut self,
         endpoint: &Endpoint,
-        server: SocketAddr,
         dev_login: &str,
-        frontend_only: bool,
+        hello: ChannelHello,
     ) -> Result<(), String> {
         self.state = SessionState::Connecting;
         self.login = dev_login.to_string();
@@ -154,7 +195,7 @@ impl BotSession {
 
         let attempt = Instant::now();
         let connecting = endpoint
-            .connect(server, "localhost")
+            .connect(hello.server, &hello.server_name)
             .map_err(|e| format!("connect error: {e}"))?;
 
         let connection = tokio::time::timeout(HANDSHAKE_TIMEOUT, connecting)
@@ -171,19 +212,17 @@ impl BotSession {
             .await
             .map_err(|e| format!("open bi stream: {e}"))?;
 
-        let build = if frontend_only && dev_login == crate::PROBE_DEV_LOGIN {
+        let build = if hello.frontend_only && dev_login == crate::PROBE_DEV_LOGIN {
             crate::probe_client_build()
         } else {
             client_build()
         };
-        let hello = ClientControl::Hello(Hello {
+        let hello_message = ClientControl::Hello(Hello {
             protocol_version: PROTOCOL_VERSION,
             client_build: build,
-            // Load bots use development logins: they run against servers
-            // built with the `dev-login` feature (ADR-0079).
-            credential: HelloCredential::DevLogin(dev_login.to_string()),
+            credential: hello.credential,
         });
-        write_client_control(&mut send, &hello).await?;
+        write_client_control(&mut send, &hello_message).await?;
 
         let mut control_msg =
             tokio::time::timeout(HANDSHAKE_TIMEOUT, read_server_control(&mut recv))
@@ -196,31 +235,24 @@ impl BotSession {
                     )
                 })?;
 
-        if !frontend_only && let ServerControl::FrontendSessionReady(ready) = &control_msg {
+        if !hello.frontend_only
+            && let ServerControl::FrontendSessionReady(ready) = &control_msg
+        {
             let connection_id = ready.connection_id;
-            let character_id = if let Some(character) = ready.roster.first() {
+            let character_id = if let Some(character_id) = hello.enter_character {
+                character_id
+            } else if let Some(character) = ready.roster.first() {
                 character.character_id
             } else {
-                let hash = dev_login.bytes().fold(0xcbf29ce484222325_u64, |h, b| {
-                    (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
-                });
-                let name = format!("B{:011}", hash % 100_000_000_000);
-                write_client_control(&mut send, &ClientControl::CreateCharacter { name }).await?;
-                match tokio::time::timeout(HANDSHAKE_TIMEOUT, read_server_control(&mut recv))
-                    .await
-                    .map_err(|_| "create timeout")??
-                {
-                    ServerControl::CreateCharacterResult(
-                        purgatory_protocol::CreateCharacterResult::Created { roster },
-                    ) => roster.first().ok_or("empty created roster")?.character_id,
-                    result => return Err(format!("bot creation failed: {result:?}")),
-                }
+                return Err(
+                    "player entry has no Lobby character. Channel login is not used.".into(),
+                );
             };
             write_client_control(
                 &mut send,
                 &ClientControl::EnterCharacter {
                     character_id,
-                    channel: 0,
+                    channel: hello.channel,
                 },
             )
             .await?;

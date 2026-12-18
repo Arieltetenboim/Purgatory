@@ -1720,9 +1720,12 @@ impl Controller {
                 )?;
                 challenger.close().await;
             }
-            Err(_)
+            Err(err)
                 if challenger.last_disconnect
-                    == Some(purgatory_protocol::DisconnectReasonCode::AlreadyConnected) =>
+                    == Some(purgatory_protocol::DisconnectReasonCode::AlreadyConnected)
+                    || err.contains("lease_held")
+                    || err.contains("admission_in_flight")
+                    || err.contains("account_already_logged_in") =>
             {
                 self.metrics.already_connected_rejects =
                     self.metrics.already_connected_rejects.saturating_add(1);

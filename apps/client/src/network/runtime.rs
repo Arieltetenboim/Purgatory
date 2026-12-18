@@ -76,13 +76,6 @@ enum RuntimeCommand {
         epoch: u64,
         login: LoginRequest,
     },
-    DiscoverAccount {
-        attempt_id: ConnectionAttemptId,
-        epoch: u64,
-        username: String,
-        password: String,
-        register: bool,
-    },
 }
 
 /// Gameplay messages on the reliable control stream. Drained in order; never
@@ -304,16 +297,6 @@ impl EventSink {
                         directory.channels.len()
                     ));
                 }
-                NetworkEvent::AccountDirectory {
-                    attempt_id,
-                    directory,
-                } => {
-                    self.trace(&format!(
-                        "attempt={attempt_id} AccountDirectory availability={:?} rows={}",
-                        directory.availability,
-                        directory.channels.len()
-                    ));
-                }
             }
         }
         if !event.is_lifecycle() {
@@ -497,23 +480,6 @@ impl NetworkHandle {
                         attempt_id,
                         epoch,
                         login,
-                    })
-                    .is_ok()
-            }
-            NetworkCommand::DiscoverAccount {
-                attempt_id,
-                username,
-                password,
-                register,
-            } => {
-                let epoch = self.control.borrow().disconnect_epoch;
-                self.commands
-                    .try_send(RuntimeCommand::DiscoverAccount {
-                        attempt_id,
-                        epoch,
-                        username,
-                        password,
-                        register,
                     })
                     .is_ok()
             }
@@ -825,47 +791,6 @@ async fn network_loop(
                         endpoint.close(0u32.into(), b"shutdown");
                         break;
                     }
-                    Some(RuntimeCommand::DiscoverAccount {
-                        attempt_id,
-                        epoch,
-                        username,
-                        password,
-                        register,
-                    }) => {
-                        if session_cut(&control, epoch).is_some() {
-                            continue;
-                        }
-                        let _ = events
-                            .emit(NetworkEvent::Connecting { attempt_id }, &control)
-                            .await;
-                        match discover_account_directory(&trust, &username, &password, register)
-                            .await
-                        {
-                            Ok(directory) => {
-                                let _ = events
-                                    .emit(
-                                        NetworkEvent::AccountDirectory {
-                                            attempt_id,
-                                            directory,
-                                        },
-                                        &control,
-                                    )
-                                    .await;
-                            }
-                            Err((kind, detail)) => {
-                                eprintln!(
-                                    "PURGATORY account discover failed attempt={attempt_id} reason={} detail={detail}",
-                                    kind.debug_label()
-                                );
-                                let _ = events
-                                    .emit(
-                                        NetworkEvent::Disconnected { attempt_id, kind },
-                                        &control,
-                                    )
-                                    .await;
-                            }
-                        }
-                    }
                     Some(RuntimeCommand::Connect {
                         attempt_id,
                         epoch,
@@ -1091,7 +1016,7 @@ async fn run_session(
                         )
                         .await;
                     }
-                    Some(RuntimeCommand::Connect { .. } | RuntimeCommand::DiscoverAccount { .. }) => {}
+                    Some(RuntimeCommand::Connect { .. }) => {}
                 }
             }
             changed = control.changed() => {
@@ -1238,7 +1163,7 @@ async fn handshake_and_live(
                             connection.close(0u32.into(), b"cancel");
                             return Ok(AfterSession::Shutdown);
                         }
-                        Some(RuntimeCommand::Connect { .. } | RuntimeCommand::DiscoverAccount { .. }) => {}
+                        Some(RuntimeCommand::Connect { .. }) => {}
                     }
                 }
                 _ = inputs.recv() => {
@@ -1293,7 +1218,7 @@ async fn handshake_and_live(
                         connection.close(0u32.into(), b"cancel");
                         return Ok(AfterSession::Shutdown);
                     }
-                    Some(RuntimeCommand::Connect { .. } | RuntimeCommand::DiscoverAccount { .. }) => {}
+                    Some(RuntimeCommand::Connect { .. }) => {}
                 }
             }
             _ = inputs.recv() => {
@@ -1675,7 +1600,7 @@ async fn live_loop(
                                 .map_err(|kind| NetworkEvent::Disconnected { attempt_id, kind })?;
                         }
                     },
-                    Some(RuntimeCommand::Connect { .. } | RuntimeCommand::DiscoverAccount { .. }) => {}
+                    Some(RuntimeCommand::Connect { .. }) => {}
                     None => {
                         connection.close(0u32.into(), b"client");
                         return Ok(AfterSession::Shutdown);
@@ -2293,31 +2218,6 @@ fn select_account_channel(
         NetworkFailureKind::AuthUnavailable,
         "channel selection required".to_string(),
     ))
-}
-
-async fn discover_account_directory(
-    trust: &Result<ServerTrust, String>,
-    username: &str,
-    password: &str,
-    register: bool,
-) -> Result<purgatory_protocol::ChannelDirectory, (NetworkFailureKind, String)> {
-    let trust = trust_for_connect(trust)?;
-    let auth =
-        AuthEndpoint::from_env().map_err(|err| (NetworkFailureKind::AuthUnavailable, err))?;
-    let signed = super::auth_client::sign_in(&auth, trust, username, password, register)
-        .await
-        .map_err(|failure| match failure {
-            AuthFailure::Rejected(code) if code == "account_already_logged_in" => {
-                (NetworkFailureKind::AccountAlreadyLoggedIn, code)
-            }
-            AuthFailure::Rejected(code) => (NetworkFailureKind::LoginRejected, code),
-            AuthFailure::Unavailable(why) => (NetworkFailureKind::AuthUnavailable, why),
-            AuthFailure::Untrusted => (
-                NetworkFailureKind::TlsNotConfigured,
-                "account service".into(),
-            ),
-        })?;
-    Ok(super::auth_client::directory_from_entries(&signed.channels))
 }
 
 /// QUIC client configuration for `address`, verified per [`ServerTrust`].

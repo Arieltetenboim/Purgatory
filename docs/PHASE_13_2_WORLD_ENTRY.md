@@ -1,6 +1,6 @@
 # Phase 13.2 — World entry and channel separation
 
-**Status: L0–L4 are implemented on `phase13/continue-from-dev`. L4 admission tickets are on the server: the Lobby requests one, the Director signs it, and the channel verifies and admits it. L5 connects Enter World on the Lobby frontend (`PURGATORY_LOBBY_URL`) to that ticket and retires the Lobby session after Welcome. The ordinary client, without that variable, still enters through the channel-hosted frontend. L6–L7 are not started. Root `VERSION` is `13.1.9`. `PHASE` stays `13`. Gameplay `PROTOCOL_VERSION` is 40. Lobby `LOBBY_API_VERSION` stays 2. Migration `0011_credential_kind.sql` stores whether an occupancy credential is `development` or `password_session`. Migration `0012_gameplay_authority.sql` stores the World Session that admitted a character. Those migrations are not the admission ticket.**
+**Status: L0–L4 are implemented on `phase13/continue-from-dev`. L4 admission tickets are on the server: the Lobby requests one, the Director signs it, and the channel verifies and admits it. L5 connects Enter World on the Lobby frontend (`PURGATORY_LOBBY_URL`) to that ticket and retires the Lobby session after Welcome. L6C makes every playable client and player-standing load bot enter that way. A missing Lobby is a recoverable notice, not a channel login. The channel still accepts a legacy player Hello until L6D. L6D and L7 are not started. Root `VERSION` is `13.1.9`. `PHASE` stays `13`. Gameplay `PROTOCOL_VERSION` is 40. Lobby `LOBBY_API_VERSION` stays 2. Migration `0011_credential_kind.sql` stores whether an occupancy credential is `development` or `password_session`. Migration `0012_gameplay_authority.sql` stores the World Session that admitted a character. Those migrations are not the admission ticket.**
 
 This document is the Phase 13.2 design. ADR-0089 is the decision. L5–L7 are not authorization to continue.
 
@@ -10,9 +10,9 @@ When the owner accepts the full migration (L3 roster, L4 admission tickets, L5 c
 
 ## Current ownership
 
-Today the pre-gameplay frontend lives on the gameplay channel connection. After Hello the same QUIC session carries login, channel presentation, character roster, character creation, and then authoritative gameplay. The World Director already owns the channel registry, heartbeats, population, transfer compare-and-set, and Director-signed transfer tickets (ADR-0081..0083). Auth owns accounts and session tokens (ADR-0079). PostgreSQL owns durable identity, leases, and settlement (ADR-0073, ADR-0075, ADR-0086, ADR-0087). One account has one live gameplay character.
+Playable entry is Client to Lobby, then one admission ticket, then one channel connection. The channel still accepts a legacy player Hello until L6D. The World Director owns the channel registry, heartbeats, population, transfer compare-and-set, and Director-signed tickets (ADR-0081..0083). Auth owns accounts and session tokens (ADR-0079). PostgreSQL owns durable identity, leases, and settlement (ADR-0073, ADR-0075, ADR-0086, ADR-0087). One account has one live gameplay character.
 
-That channel-hosted frontend is preserved until a later cutover. This pass adds a Lobby beside it. It does not remove the channel frontend and it does not make the client hold two permanent gameplay sockets.
+The client does not hold two permanent gameplay sockets. The Lobby browsing session is retired after Welcome.
 
 ## Target
 
@@ -94,7 +94,7 @@ One active gameplay character per account stays mandatory. The Lobby must not ac
 
 Two tickets, one signing envelope (`pgt1`, Ed25519, ADR-0079 / ADR-0083). Different `typ` values. Channels verify with the Director's public keys. The Lobby never holds the Director signing key.
 
-**Admission ticket** (`typ` = `admission_ticket`, L4). The Director mints it when the Lobby presents a signed admission request. A client launched with `PURGATORY_LOBBY_URL` requests one from Enter World. A client without that variable does not. Initial entry. The character has no live gameplay holder. Claims bind destination channel, character id, account id (0 for a development login), login, expiry, `jti`, and the target channel generation observed when the ticket was signed. Replay is one use (`jti` stored on the destination, same idea as `consumed_session_tokens`). A generation change on the destination invalidates the ticket. Failure before the destination commits admission leaves no lease. Failure after the destination has committed is the existing lease expiry / ADR-0087 settlement path, not a Lobby rollback. Lost acknowledgements retry the same ticket until expiry. A second concurrent admission for the same character loses the compare-and-set.
+**Admission ticket** (`typ` = `admission_ticket`, L4). The Director mints it when the Lobby presents a signed admission request. Enter World requests one. A client without a Lobby address shows a notice and does not open a channel. Initial entry. The character has no live gameplay holder. Claims bind destination channel, character id, account id (0 for a development login), login, expiry, `jti`, and the target channel generation observed when the ticket was signed. Replay is one use (`jti` stored on the destination, same idea as `consumed_session_tokens`). A generation change on the destination invalidates the ticket. Failure before the destination commits admission leaves no lease. Failure after the destination has committed is the existing lease expiry / ADR-0087 settlement path, not a Lobby rollback. Lost acknowledgements retry the same ticket until expiry. A second concurrent admission for the same character loses the compare-and-set.
 
 **Transfer ticket** (`typ` = `channel_ticket`, already shipped). Moves an existing live lease (ADR-0083, ADR-0086). The source already holds gameplay authority. The Director advances the generation and the destination admits that generation. This is not an admission ticket and must not be minted by the Lobby.
 
@@ -102,7 +102,7 @@ The Lobby never takes a character lease in order to transfer it.
 
 ### L4 sequence
 
-The server path below is implemented. A Lobby-launched client calls Enter World, connects with the ticket, and closes the Lobby session after Welcome. A client without `PURGATORY_LOBBY_URL` still enters through the channel-hosted frontend.
+The server path below is implemented. A playable client calls Enter World, connects with the ticket, and closes the Lobby session after Welcome. Without a Lobby address it shows a notice and does not open a channel.
 
 The Lobby does not mint the ticket and does not hold the Director signing key or the Director service token. The destination channel is the verifier. Gameplay authority stays on that channel. This sequence is the initial-admission design. It is not a transfer.
 
@@ -247,7 +247,7 @@ Gameplay population is the channel heartbeat `players` count. Lobby sessions are
 
 ## World runtime
 
-The Hub has one world lifecycle. Start, Stop, Restart, Kill All, monitoring, recovery, and process reattachment all go through `WorldRuntime`. Auth, the Lobby, and the Director always run. The operator chooses 1–9 gameplay channels. One channel is one directory row and the same ticket rules. A channel is Ready only after the Director lists it, its metrics answer, and `purgatory-load --probe` completes a handshake against that channel's game port. Each channel the Hub starts gets its own DEV admin token and loopback admin port (game port + 2). Server Commands uses that plane. A reattached process does not receive a token the Hub did not mint. The Director stays on 7790 and does not serve DEV admin. Lobby logs are `lobby.log`. The Lobby may stay up while every channel is full or restarting. The ordinary playable client still uses the channel-hosted frontend until that path is removed.
+The Hub has one world lifecycle. Start, Stop, Restart, Kill All, monitoring, recovery, and process reattachment all go through `WorldRuntime`. Auth, the Lobby, and the Director always run. The operator chooses 1–9 gameplay channels. One channel is one directory row and the same ticket rules. A channel is Ready only after the Director lists it, its metrics answer, and `purgatory-load --probe` completes a handshake against that channel's game port. Each channel the Hub starts gets its own DEV admin token and loopback admin port (game port + 2). Server Commands uses that plane. A reattached process does not receive a token the Hub did not mint. The Director stays on 7790 and does not serve DEV admin. Lobby logs are `lobby.log`. The Lobby may stay up while every channel is full or restarting. The ordinary playable client enters through the Lobby. Hub +1 sets `PURGATORY_LOBBY_URL` and `PURGATORY_AUTH_URL`. The readiness probe does not.
 
 ## Deployment endpoints
 
@@ -284,7 +284,7 @@ L2 routes on that contract: `POST /v1/sessions` (development login or an existin
 | L6 | Remove the channel-hosted frontend | No |
 | L7 | Final acceptance | No |
 
-L3 uses the ADR-0089 amendment: the Lobby may call `purgatory-persistence` only through the character frontend worker. That worker reads `roster_cards` and calls the existing `create_character`. Equipped appearance is the content id and slot of committed `item_instances` rows, not a second table and not an item instance id. The Lobby does not take a lease. The Hub **Lobby** button sets `PURGATORY_LOBBY_URL` and opens that screen. A Hub world launch gives the Lobby `PURGATORY_LOBBY_SIGNING_KEY_FILE` (`target/world/lobby-admission-key.pem`, key id `l1`) and gives the Director `PURGATORY_LOBBY_PUBLIC_KEYS` for that key. Enter World on that screen requests one admission ticket. The ordinary **+1** client does not set `PURGATORY_LOBBY_URL`.
+L3 uses the ADR-0089 amendment: the Lobby may call `purgatory-persistence` only through the character frontend worker. That worker reads `roster_cards` and calls the existing `create_character`. Equipped appearance is the content id and slot of committed `item_instances` rows, not a second table and not an item instance id. The Lobby does not take a lease. A Hub world launch gives the Lobby `PURGATORY_LOBBY_SIGNING_KEY_FILE` (`target/world/lobby-admission-key.pem`, key id `l1`) and gives the Director `PURGATORY_LOBBY_PUBLIC_KEYS` for that key. Enter World requests one admission ticket. Ordinary **+1** sets `PURGATORY_LOBBY_URL` and `PURGATORY_AUTH_URL` and waits until the world is Ready.
 
 ## Horizontal scale
 
@@ -384,7 +384,7 @@ Launch, from the repository root, on revision `ff0e00d6` or a descendant that ha
 3. Generate an auth key with `purgatory-auth --generate-key` into an untracked file. Export `PURGATORY_AUTH_SIGNING_KEY_FILE` and the printed `PURGATORY_AUTH_PUBLIC_KEYS`. Set `PURGATORY_CHANNEL_CAPACITY=1` and `PURGATORY_DIRECTOR_URL=http://127.0.0.1:7790`.
 4. From that environment, run `scripts/start_world.sh --channels 2`. It starts the Director on `127.0.0.1:7790`, channel 1 on `127.0.0.1:5001`, channel 2 on `127.0.0.1:5011`, and auth on `127.0.0.1:7780`. In another terminal with the same variables, run `cargo run -p purgatory-lobby`. The Lobby listens on `127.0.0.1:7770`.
 
-Play from the Developer Hub. Ordinary launch keeps one client on `Global\Purgatory.GameClient`, so a second ordinary client is refused. Turn on **Test Mode** and launch two dev clients, each with its own account. Test Mode changes only the local mutex. It does not authorize a second session for the same account. The seated client has `PURGATORY_AUTH_URL=http://127.0.0.1:7780` and `PURGATORY_CLIENT_CHANNELS=2`, and does not have `PURGATORY_LOBBY_URL`. The browser client has `PURGATORY_LOBBY_URL=http://127.0.0.1:7770` as well. Escape opens Settings. Change Channel is the channel window. `J` is Basic Strike. Authored Basic Strike lasts 15 ticks, so it can expire during a move. On a dev build, an empty password field submits a development login when the name is a development user. It does not submit that empty string as an account password. An account password that is empty or wrong is rejected by Auth.
+Play from the Developer Hub. Ordinary launch keeps one client on `Global\Purgatory.GameClient`, so a second ordinary client is refused. Turn on **Test Mode** and launch two dev clients, each with its own account. Test Mode changes only the local mutex. It does not authorize a second session for the same account. The seated client has `PURGATORY_AUTH_URL=http://127.0.0.1:7780`, `PURGATORY_LOBBY_URL=http://127.0.0.1:7770`, and `PURGATORY_CLIENT_CHANNELS=2`. Escape opens Settings. Change Channel is the channel window. `J` is Basic Strike. Authored Basic Strike lasts 15 ticks, so it can expire during a move. On a dev build, an empty password field submits a development login when the name is a development user. It does not submit that empty string as an account password. An account password that is empty or wrong is rejected by Auth.
 
 | Step | Do | Pass | Fail |
 |---|---|---|---|
