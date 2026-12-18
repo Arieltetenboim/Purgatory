@@ -5,8 +5,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, RichText};
 use purgatory_common::{
-    DEFAULT_DEV_ADMIN_PORT, DEV_ADMIN_PORT_ENV, DevAdminAuth, DevAdminRequest, DevAdminResponse,
-    DevAdminSnapshot, DevAdminToken,
+    DevAdminAuth, DevAdminRequest, DevAdminResponse, DevAdminSnapshot, DevAdminToken,
 };
 use purgatory_dev_runtime::{HubSnapshot, ServerState};
 
@@ -38,8 +37,11 @@ pub struct ServerCommandsState {
     in_flight: usize,
     last_refresh: Option<Instant>,
     last_transport_error: Option<String>,
-    /// Per-launch DEV_ADMIN token of the server this Hub started.
+    /// Per-channel DEV_ADMIN token of the channel this card is talking to.
     token: Option<DevAdminToken>,
+    /// Channel whose admin plane this card uses. Not the move-command destination.
+    admin_channel: u32,
+    admin_port: u16,
 }
 
 impl Default for ServerCommandsState {
@@ -64,6 +66,8 @@ impl Default for ServerCommandsState {
             last_refresh: None,
             last_transport_error: None,
             token: None,
+            admin_channel: 1,
+            admin_port: 0,
         }
     }
 }
@@ -74,7 +78,7 @@ impl ServerCommandsState {
     }
 
     fn show_inner(&mut self, ui: &mut egui::Ui, snap: &HubSnapshot, multi_world: bool) {
-        self.token = snap.dev_admin_token.clone();
+        self.bind_admin_plane(snap);
         self.poll();
         self.maybe_refresh(snap);
 
@@ -112,6 +116,20 @@ impl ServerCommandsState {
                     self.send(DevAdminRequest::Snapshot);
                 }
             });
+            if snap.dev_admin_planes.len() > 1 {
+                ui.horizontal(|ui| {
+                    ui.label("Admin channel");
+                    let mut channel = self.admin_channel;
+                    let max_channel = snap.world_channels.max(1);
+                    ui.add(egui::DragValue::new(&mut channel).range(1..=max_channel));
+                    if channel != self.admin_channel {
+                        self.admin_channel = channel;
+                        self.snapshot = None;
+                        self.last_transport_error = None;
+                        self.bind_admin_plane(snap);
+                    }
+                });
+            }
 
             if let Some(error) = &self.last_transport_error {
                 ui.colored_label(theme::destructive(), error);
@@ -129,7 +147,7 @@ impl ServerCommandsState {
             let Some(snapshot) = self.snapshot.clone() else {
                 ui.colored_label(
                     theme::muted(),
-                    "Start the server, then Refresh. Commands are delivered over the local DEV admin channel.",
+                    "Start the world, then Refresh. Commands go to that channel's DEV admin port.",
                 );
                 return;
             };
@@ -565,8 +583,28 @@ impl ServerCommandsState {
         });
     }
 
+    fn bind_admin_plane(&mut self, snap: &HubSnapshot) {
+        let Some(plane) = snap
+            .dev_admin_planes
+            .iter()
+            .find(|plane| plane.channel == self.admin_channel)
+            .or(snap.dev_admin_planes.first())
+        else {
+            self.token = None;
+            self.admin_port = 0;
+            return;
+        };
+        if self.admin_port != plane.port {
+            self.snapshot = None;
+        }
+        self.admin_channel = plane.channel;
+        self.admin_port = plane.port;
+        self.token = Some(plane.token.clone());
+    }
+
     fn maybe_refresh(&mut self, snap: &HubSnapshot) {
-        if !snap.process_alive {
+        let armed = self.token.is_some() && self.admin_port != 0;
+        if !armed && !snap.process_alive {
             if self.in_flight == 0 {
                 self.snapshot = None;
                 self.last_transport_error = None;
@@ -598,10 +636,11 @@ impl ServerCommandsState {
         }
         let sender = self.sender.clone();
         let token = self.token.clone();
+        let port = self.admin_port;
         if std::thread::Builder::new()
             .name("purgatory-dev-admin-client".into())
             .spawn(move || {
-                let _ = sender.send((is_snapshot, send_request(&request, token.as_ref())));
+                let _ = sender.send((is_snapshot, send_request(&request, token.as_ref(), port)));
             })
             .is_err()
         {
@@ -656,16 +695,18 @@ fn selected_content_label(
 fn send_request(
     request: &DevAdminRequest,
     token: Option<&DevAdminToken>,
+    port: u16,
 ) -> Result<DevAdminResponse, String> {
     let Some(token) = token else {
         return Err(
-            "DEV admin token unknown: start the server from this Hub to use Server Commands".into(),
+            "DEV admin token unknown: start the world from this Hub to use Server Commands".into(),
         );
     };
-    let port = std::env::var(DEV_ADMIN_PORT_ENV)
-        .ok()
-        .and_then(|value| value.parse::<u16>().ok())
-        .unwrap_or(DEFAULT_DEV_ADMIN_PORT);
+    if port == 0 {
+        return Err(
+            "DEV admin port unknown: start the world from this Hub to use Server Commands".into(),
+        );
+    }
     let addr = ("127.0.0.1", port)
         .to_socket_addrs()
         .map_err(|err| format!("DEV admin address: {err}"))?

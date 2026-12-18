@@ -2,9 +2,14 @@
 //!
 //! Port layout matches `scripts/start_world.sh` and the Director / channel
 //! environment contracts: Director `127.0.0.1:7790`, channel n on
-//! `5001 + 10*(n-1)`. One server build is launched once per channel.
+//! `5001 + 10*(n-1)`. That channel's metrics port is the game port plus one.
+//! Its DEV admin listener is the game port plus two, so it never shares the
+//! Director port. One server build is launched once per channel. A channel
+//! is Ready only after Director registration, metrics, and a QUIC readiness
+//! handshake against that channel's game port.
 //! Secrets stay in `target/world` and are never written into Hub preferences.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -14,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::backend::{ProcessBackend, ProcessIdentity, SpawnSpec};
 use crate::config::{
     AUTH_PACKAGE, DIRECTOR_PACKAGE, LISTEN_HOST, LISTEN_PORT, LOAD_PACKAGE, LOBBY_PACKAGE,
-    READY_TIMEOUT, SERVER_PACKAGE,
+    PROBE_RETRY, READY_TIMEOUT, SERVER_PACKAGE,
 };
 use crate::health::poll_metrics_at;
 use crate::log_buffer::IncomingLog;
@@ -128,6 +133,21 @@ pub(crate) struct WorldLaunchContext {
     pub auth_exe: PathBuf,
     pub env: Vec<(String, String)>,
     pub auth_configured: bool,
+    pub load_exe: PathBuf,
+}
+
+/// Loopback DEV admin plane for one Hub-started channel. The token is not
+/// written to the world manifest or to Hub logs.
+#[derive(Clone, Debug)]
+pub struct DevAdminPlane {
+    pub channel: u32,
+    pub port: u16,
+    pub token: purgatory_common::DevAdminToken,
+}
+
+struct ChannelProbe {
+    channel: u32,
+    pid: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -179,6 +199,9 @@ struct Svc {
     registered: bool,
     log_offset: u64,
     log_name: &'static str,
+    /// Set only for a channel this Hub spawned. Reattachment does not invent one.
+    admin_token: Option<purgatory_common::DevAdminToken>,
+    admin_port: Option<u16>,
 }
 
 pub struct WorldRuntime {
@@ -203,6 +226,12 @@ pub struct WorldRuntime {
     pub(crate) suppress_auth: bool,
     scripted_list: Option<Result<Vec<ListedChannel>, String>>,
     scripted_metrics: Option<bool>,
+    /// Test shortcut. Production boots leave this false and wait for `purgatory-load --probe`.
+    scripted_handshake: bool,
+    handshake_ok: BTreeSet<u32>,
+    probes: Vec<ChannelProbe>,
+    probe_retry: BTreeMap<u32, Instant>,
+    probe_missing_logged: bool,
     cached_list: Option<Result<Vec<ListedChannel>, String>>,
     next_list_at: Option<Instant>,
     metrics_channels: Vec<u32>,
@@ -283,6 +312,11 @@ impl WorldRuntime {
             suppress_auth: false,
             scripted_list: None,
             scripted_metrics: None,
+            scripted_handshake: false,
+            handshake_ok: BTreeSet::new(),
+            probes: Vec::new(),
+            probe_retry: BTreeMap::new(),
+            probe_missing_logged: false,
             cached_list: None,
             next_list_at: None,
             metrics_channels: Vec::new(),
@@ -324,6 +358,13 @@ impl WorldRuntime {
         self.suppress_auth = true;
         self.scripted_list = Some(list);
         self.scripted_metrics = Some(metrics_ok);
+        self.scripted_handshake = true;
+    }
+
+    /// The next polls must spawn a real `--probe` before a channel can be Ready.
+    #[cfg(test)]
+    pub(crate) fn require_live_handshakes(&mut self) {
+        self.scripted_handshake = false;
     }
 
     #[cfg(test)]
@@ -447,6 +488,10 @@ impl WorldRuntime {
         self.launch_aborted = false;
         self.pending_start = false;
         self.services.clear();
+        self.handshake_ok.clear();
+        self.probes.clear();
+        self.probe_retry.clear();
+        self.probe_missing_logged = false;
         self.boot = None;
         self.infra_stop_armed = false;
         self.stop_kill_armed = false;
@@ -578,6 +623,9 @@ impl WorldRuntime {
         self.stop_kill_armed = false;
         self.token = None;
         self.public_keys = None;
+        self.handshake_ok.clear();
+        self.probes.clear();
+        self.probe_retry.clear();
     }
 
     pub(crate) fn take_logs(&mut self) -> Vec<String> {
@@ -656,6 +704,27 @@ impl WorldRuntime {
                     && svc.pid.is_some()
                     && !svc.seen_exit
                     && !svc.shutdown_requested,
+            })
+            .collect()
+    }
+
+    /// Admin planes for channels this process spawned and that are still running.
+    #[must_use]
+    pub(crate) fn admin_planes(&self) -> Vec<DevAdminPlane> {
+        self.services
+            .iter()
+            .filter_map(|svc| {
+                let WorldServiceKey::Channel(channel) = svc.key else {
+                    return None;
+                };
+                if svc.seen_exit || svc.pid.is_none() {
+                    return None;
+                }
+                Some(DevAdminPlane {
+                    channel,
+                    port: svc.admin_port?,
+                    token: svc.admin_token.clone()?,
+                })
             })
             .collect()
     }
@@ -755,7 +824,7 @@ impl WorldRuntime {
             self.poll_boot(now, backend, incoming, ctx);
         }
         if matches!(self.phase, Phase::Verify { .. }) {
-            self.poll_verify(now, backend, ctx);
+            self.poll_verify(now, backend, incoming, ctx);
         }
         if matches!(self.phase, Phase::Up) {
             self.poll_up(now, backend, incoming, ctx);
@@ -851,7 +920,7 @@ impl WorldRuntime {
                 BootStep::Done => {
                     self.boot = None;
                     self.phase = Phase::Verify { since: now };
-                    self.log("World processes started. Waiting for Director registration and health probes.");
+                    self.log("World processes started. Waiting for Director registration, metrics, and the readiness handshake.");
                     return;
                 }
             }
@@ -862,6 +931,7 @@ impl WorldRuntime {
         &mut self,
         now: Instant,
         backend: &mut B,
+        incoming: &IncomingLog,
         ctx: &WorldLaunchContext,
     ) {
         let since = match self.phase {
@@ -872,6 +942,7 @@ impl WorldRuntime {
         self.mark_if_gone(backend, ctx);
         self.refresh_directory(now);
         self.refresh_metrics(now);
+        self.poll_handshakes(now, backend, incoming, ctx);
         self.apply_status();
         // Missing required slots stay Failed; a live Ready subset becomes Degraded Up.
         if self
@@ -998,6 +1069,7 @@ impl WorldRuntime {
         self.mark_if_gone(backend, ctx);
         self.refresh_directory(now);
         self.refresh_metrics(now);
+        self.poll_handshakes(now, backend, incoming, ctx);
         self.apply_status();
         // Never verify a replacement with the snapshot from before its spawn.
         self.recover_services(now, backend, incoming, ctx);
@@ -1092,6 +1164,7 @@ impl WorldRuntime {
             } => (deadline, force_unready),
             _ => return,
         };
+        self.stop_probes(backend);
         for svc in &mut self.services {
             if matches!(svc.key, WorldServiceKey::Channel(_)) && svc.pid.is_some() && !svc.seen_exit
             {
@@ -1197,6 +1270,7 @@ impl WorldRuntime {
         backend: &mut B,
         ctx: &WorldLaunchContext,
     ) {
+        self.stop_probes(backend);
         self.kill_owned_still_running(backend, ctx);
     }
 
@@ -1208,6 +1282,9 @@ impl WorldRuntime {
         }
         let _ = std::fs::remove_file(ctx.log_dir.join(MANIFEST_FILE));
         self.services.clear();
+        self.handshake_ok.clear();
+        self.probes.clear();
+        self.probe_retry.clear();
         self.boot = None;
         self.restart_channel = None;
         self.restart_lobby = false;
@@ -1283,6 +1360,9 @@ impl WorldRuntime {
             }
             if !udp_port_free(metrics) {
                 busy.push(metrics);
+            }
+            if !tcp_port_free(channel_admin_port(index)) {
+                busy.push(channel_admin_port(index));
             }
         }
         if busy.is_empty() {
@@ -1498,14 +1578,28 @@ impl WorldRuntime {
         incoming: &IncomingLog,
         ctx: &WorldLaunchContext,
     ) -> Result<(), String> {
-        let spec = self.channel_spec(index, ctx)?;
+        let token = purgatory_common::DevAdminToken::generate();
+        let admin_port = channel_admin_port(index);
+        let spec = self.channel_spec(index, ctx, &token)?;
+        self.handshake_ok.remove(&index);
+        self.probe_retry.remove(&index);
+        self.stop_probe_for(index, backend);
         self.spawn_into(
             WorldServiceKey::Channel(index),
             spec,
             backend,
             incoming,
             ctx,
-        )
+        )?;
+        if let Some(svc) = self
+            .services
+            .iter_mut()
+            .find(|svc| svc.key == WorldServiceKey::Channel(index))
+        {
+            svc.admin_token = Some(token);
+            svc.admin_port = Some(admin_port);
+        }
+        Ok(())
     }
 
     fn spawn_auth<B: ProcessBackend>(
@@ -1624,6 +1718,8 @@ impl WorldRuntime {
             svc.session_count = None;
             svc.detail.clear();
             svc.log_offset = 0;
+            svc.admin_token = None;
+            svc.admin_port = None;
         }
         self.log(format!(
             "Started {} pid {pid} (see {}.log — historical lines above a RUN separator are prior sessions)",
@@ -1672,7 +1768,12 @@ impl WorldRuntime {
         })
     }
 
-    fn channel_spec(&self, index: u32, ctx: &WorldLaunchContext) -> Result<SpawnSpec, String> {
+    fn channel_spec(
+        &self,
+        index: u32,
+        ctx: &WorldLaunchContext,
+        admin_token: &purgatory_common::DevAdminToken,
+    ) -> Result<SpawnSpec, String> {
         let port = channel_game_port(index);
         let metrics = channel_metrics_port(index);
         let log_name = channel_log_name(index);
@@ -1717,12 +1818,22 @@ impl WorldRuntime {
             "PURGATORY_SHUTDOWN_FILE".into(),
             slash(&shutdown_file(ctx, log_name)),
         ));
+        // `env_remove` is applied after `env`, so these keys must stay out of
+        // the strip list or the child never sees the token this spawn just set.
+        env.push((
+            purgatory_common::DEV_ADMIN_TOKEN_ENV.into(),
+            admin_token.as_str().to_string(),
+        ));
+        env.push((
+            purgatory_common::DEV_ADMIN_PORT_ENV.into(),
+            channel_admin_port(index).to_string(),
+        ));
         Ok(SpawnSpec {
             program: ctx.server_exe.clone(),
             args: Vec::new(),
             cwd: ctx.root.clone(),
             env,
-            env_remove: sensitive_env_remove(),
+            env_remove: inherited_secrets_remove(),
             log_name,
             ui_pump: false,
             lifetime: ProcessLifetime::Detached,
@@ -1820,7 +1931,24 @@ impl WorldRuntime {
         for (index, pid) in pending {
             let gone = backend.try_wait(pid).is_some() || !backend.is_alive(pid);
             if gone {
+                let channel = match self.services[index].key {
+                    WorldServiceKey::Channel(id) => Some(id),
+                    _ => None,
+                };
                 self.classify_exit(index, ctx);
+                if let Some(id) = channel {
+                    self.handshake_ok.remove(&id);
+                    if let Some(svc) = self
+                        .services
+                        .iter_mut()
+                        .find(|svc| svc.key == WorldServiceKey::Channel(id))
+                    {
+                        svc.admin_token = None;
+                        svc.admin_port = None;
+                    }
+                    self.stop_probe_for(id, backend);
+                    self.probe_retry.remove(&id);
+                }
             }
         }
     }
@@ -1931,6 +2059,142 @@ impl WorldRuntime {
         }
     }
 
+    fn poll_handshakes<B: ProcessBackend>(
+        &mut self,
+        now: Instant,
+        backend: &mut B,
+        incoming: &IncomingLog,
+        ctx: &WorldLaunchContext,
+    ) {
+        if self.scripted_handshake {
+            return;
+        }
+        let finished: Vec<(ChannelProbe, Option<i32>)> = self
+            .probes
+            .drain(..)
+            .map(|probe| {
+                let exit = backend.try_wait(probe.pid);
+                (probe, exit)
+            })
+            .collect();
+        self.probes.clear();
+        for (probe, exit) in finished {
+            match exit {
+                Some(0) => {
+                    self.handshake_ok.insert(probe.channel);
+                    self.log(format!(
+                        "Channel {} readiness handshake succeeded",
+                        probe.channel
+                    ));
+                }
+                Some(code) => {
+                    self.handshake_ok.remove(&probe.channel);
+                    self.probe_retry.insert(probe.channel, now + PROBE_RETRY);
+                    self.log(format!(
+                        "Channel {} readiness handshake failed (exit {code})",
+                        probe.channel
+                    ));
+                }
+                None => self.probes.push(probe),
+            }
+        }
+        if !matches!(self.phase, Phase::Verify { .. } | Phase::Up) {
+            return;
+        }
+        let due: Vec<u32> = self
+            .services
+            .iter()
+            .filter_map(|svc| {
+                let WorldServiceKey::Channel(id) = svc.key else {
+                    return None;
+                };
+                if svc.pid.is_none() || svc.seen_exit || svc.shutdown_requested {
+                    return None;
+                }
+                if self.handshake_ok.contains(&id)
+                    || self.probes.iter().any(|probe| probe.channel == id)
+                {
+                    return None;
+                }
+                if self.probe_retry.get(&id).is_some_and(|at| now < *at) {
+                    return None;
+                }
+                Some(id)
+            })
+            .collect();
+        for id in due {
+            self.spawn_probe(id, now, backend, incoming, ctx);
+        }
+    }
+
+    fn spawn_probe<B: ProcessBackend>(
+        &mut self,
+        channel: u32,
+        now: Instant,
+        backend: &mut B,
+        incoming: &IncomingLog,
+        ctx: &WorldLaunchContext,
+    ) {
+        if !ctx.load_exe.is_file() {
+            if !self.probe_missing_logged {
+                self.probe_missing_logged = true;
+                self.log(format!(
+                    "Readiness probe executable missing: {}",
+                    ctx.load_exe.display()
+                ));
+            }
+            return;
+        }
+        let port = channel_game_port(channel);
+        let spec = SpawnSpec {
+            program: ctx.load_exe.clone(),
+            args: vec![
+                "--probe".to_string(),
+                "--server".to_string(),
+                format!("{LISTEN_HOST}:{port}"),
+            ],
+            cwd: ctx.root.clone(),
+            env: ctx.env.clone(),
+            env_remove: sensitive_env_remove(),
+            log_name: probe_log_name(channel),
+            ui_pump: false,
+            lifetime: ProcessLifetime::Session,
+        };
+        match backend.spawn(spec, incoming, &ctx.log_dir) {
+            Ok(pid) => {
+                self.probes.push(ChannelProbe { channel, pid });
+                self.log(format!(
+                    "Channel {channel} readiness handshake started against {LISTEN_HOST}:{port}"
+                ));
+            }
+            Err(err) => {
+                self.probe_retry.insert(channel, now + PROBE_RETRY);
+                self.log(format!(
+                    "Channel {channel} readiness handshake failed to start: {err}"
+                ));
+            }
+        }
+    }
+
+    fn stop_probe_for<B: ProcessBackend>(&mut self, channel: u32, backend: &mut B) {
+        let mut kept = Vec::new();
+        for probe in self.probes.drain(..) {
+            if probe.channel == channel {
+                backend.kill_tree(probe.pid);
+            } else {
+                kept.push(probe);
+            }
+        }
+        self.probes = kept;
+    }
+
+    fn stop_probes<B: ProcessBackend>(&mut self, backend: &mut B) {
+        for probe in self.probes.drain(..) {
+            backend.kill_tree(probe.pid);
+        }
+        self.probe_retry.clear();
+    }
+
     fn apply_status(&mut self) {
         let listed = self
             .cached_list
@@ -1939,6 +2203,8 @@ impl WorldRuntime {
             .cloned();
         let metrics_channels = self.metrics_channels.clone();
         let scripted_metrics = self.scripted_metrics.is_some();
+        let scripted_handshake = self.scripted_handshake;
+        let handshake_ok = self.handshake_ok.clone();
         for svc in &mut self.services {
             if svc.seen_exit || (svc.auto_restarted && svc.state == ServerState::Failed) {
                 continue;
@@ -1968,15 +2234,20 @@ impl WorldRuntime {
                         Some(row) if status_ready(&row.status) => {
                             svc.population = Some((row.players, row.capacity));
                             svc.registered = true;
-                            if metrics_channels.contains(&id) {
+                            let metrics = metrics_channels.contains(&id);
+                            let handshake = scripted_handshake || handshake_ok.contains(&id);
+                            if metrics && handshake {
                                 svc.became_ready = true;
                                 svc.state = ServerState::Ready;
                                 svc.detail.clear();
-                            } else if svc.became_ready {
+                            } else if svc.became_ready && !metrics {
                                 svc.state = ServerState::Degraded;
                                 svc.detail = "health probe lost".into();
                             } else {
                                 svc.state = ServerState::Verifying;
+                                if metrics && !handshake {
+                                    svc.detail = "waiting for the readiness handshake".into();
+                                }
                             }
                         }
                         Some(_) => {
@@ -2343,6 +2614,8 @@ impl Svc {
             seen_exit: false,
             registered: false,
             log_offset: 0,
+            admin_token: None,
+            admin_port: None,
         }
     }
 }
@@ -2355,6 +2628,28 @@ pub fn channel_game_port(index: u32) -> u16 {
 #[must_use]
 pub fn channel_metrics_port(index: u32) -> u16 {
     channel_game_port(index).saturating_add(1)
+}
+
+/// Loopback DEV admin port for channel `index`. Game port + 2 stays inside
+/// the channel stride and does not use the Director port.
+#[must_use]
+pub fn channel_admin_port(index: u32) -> u16 {
+    channel_game_port(index).saturating_add(2)
+}
+
+fn probe_log_name(index: u32) -> &'static str {
+    match index {
+        1 => "probe-1",
+        2 => "probe-2",
+        3 => "probe-3",
+        4 => "probe-4",
+        5 => "probe-5",
+        6 => "probe-6",
+        7 => "probe-7",
+        8 => "probe-8",
+        9 => "probe-9",
+        _ => "probe",
+    }
 }
 
 fn log_name_of(key: WorldServiceKey) -> &'static str {
@@ -2429,11 +2724,19 @@ fn udp_port_free(port: u16) -> bool {
 }
 
 fn sensitive_env_remove() -> Vec<String> {
+    let mut keys = inherited_secrets_remove();
+    keys.push(purgatory_common::DEV_ADMIN_TOKEN_ENV.into());
+    keys.push(purgatory_common::DEV_ADMIN_PORT_ENV.into());
+    keys
+}
+
+/// Secrets stripped from a channel child. The DEV admin token and port are
+/// omitted because this spawn sets that channel's own values, and `env_remove`
+/// runs after `env`.
+fn inherited_secrets_remove() -> Vec<String> {
     vec![
         "PURGATORY_DATABASE_MIGRATION_URL".into(),
         "PURGATORY_DATABASE_ADMIN_URL".into(),
-        purgatory_common::DEV_ADMIN_TOKEN_ENV.into(),
-        purgatory_common::DEV_ADMIN_PORT_ENV.into(),
     ]
 }
 
@@ -2734,6 +3037,8 @@ mod tests {
     fn channel_ports_follow_the_world_script() {
         assert_eq!(channel_game_port(1), 5001);
         assert_eq!(channel_metrics_port(1), 5002);
+        assert_eq!(channel_admin_port(1), 5003);
+        assert_ne!(channel_admin_port(1), DIRECTOR_PORT);
         assert_eq!(WorldLaunchConfig::default().channels, 1);
         assert_eq!(
             WorldLaunchConfig {
@@ -2746,6 +3051,7 @@ mod tests {
         );
         assert_eq!(channel_game_port(2), 5011);
         assert_eq!(channel_metrics_port(2), 5012);
+        assert_eq!(channel_admin_port(2), 5013);
         assert_eq!(channel_game_port(3), 5021);
         assert_eq!(DIRECTOR_PORT, 7790);
         assert_eq!(LOBBY_PORT, 7770);
@@ -2807,6 +3113,7 @@ mod tests {
                     "postgres://lobby@127.0.0.1/disposable".into(),
                 ),
             ],
+            load_exe: PathBuf::from("purgatory-load"),
         };
         let mut backend = crate::backend::FakeProcessBackend::new();
         let incoming = crate::log_buffer::IncomingLog::new();
@@ -2866,6 +3173,7 @@ mod tests {
             auth_exe: dir.join("auth.exe"),
             auth_configured: false,
             env: Vec::new(),
+            load_exe: PathBuf::from("purgatory-load"),
         };
         let spec = world.director_spec(&ctx).unwrap();
         assert!(spec.env.iter().any(|(key, value)| {
@@ -2926,6 +3234,7 @@ mod tests {
         }]));
         world.metrics_channels = vec![1];
         world.lobby_ready = true;
+        world.scripted_handshake = true;
         world.apply_status();
         assert_eq!(world.aggregate_state(), ServerState::Ready);
         for age in [LIST_INTERVAL * 10, Duration::ZERO] {
@@ -3135,6 +3444,7 @@ mod tests {
             auth_exe: target.join("purgatory-auth.exe"),
             auth_configured: false,
             env: Vec::new(),
+            load_exe: PathBuf::from("purgatory-load"),
         };
         world.reattach(&mut backend, &ctx);
         assert_eq!(world.services.len(), 5);
@@ -3150,6 +3460,12 @@ mod tests {
         assert_eq!(world.services[4].key, WorldServiceKey::Lobby);
         assert!(world.services[4].pid.is_none());
         assert!(!backend.kill_log.contains(&99));
+        assert!(
+            world.admin_planes().is_empty(),
+            "a reattached channel has no DEV admin token this Hub did not mint"
+        );
+        assert_ne!(world.services[1].state, ServerState::Ready);
+        assert_ne!(world.services[3].state, ServerState::Ready);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3193,6 +3509,7 @@ mod tests {
             auth_exe: PathBuf::from("target/debug/purgatory-auth.exe"),
             auth_configured: false,
             env: Vec::new(),
+            load_exe: PathBuf::from("purgatory-load"),
         };
         world.reattach(&mut backend, &ctx);
         assert!(world.services.iter().all(|svc| svc.pid.is_none()));
@@ -3231,6 +3548,7 @@ mod tests {
             auth_exe: PathBuf::from("auth"),
             auth_configured: false,
             env: Vec::new(),
+            load_exe: PathBuf::from("purgatory-load"),
         };
         world.arm_requested_stops(&ctx, Instant::now(), true);
         assert!(!world.services[1].stop_file_written);
@@ -3257,10 +3575,57 @@ mod tests {
         }
         world.cached_list = Some(Ok(listed));
         world.metrics_channels = vec![1, 2];
+        world.scripted_handshake = true;
         world.apply_status();
         assert_eq!(world.services[1].population, Some((2, 200)));
         assert_eq!(world.services[1].state, ServerState::Ready);
         assert_eq!(world.services[2].population, Some((0, 200)));
+    }
+
+    #[test]
+    fn registration_and_metrics_without_a_handshake_are_not_ready() {
+        for channels in [1, 2] {
+            let mut world = WorldRuntime::from_config(
+                WorldLaunchConfig {
+                    channels,
+                    capacity: 200,
+                },
+                None,
+            );
+            world.phase = Phase::Verify {
+                since: Instant::now(),
+            };
+            world.services = planned_services(world.config(), false);
+            for svc in &mut world.services {
+                svc.pid = Some(1);
+            }
+            world.cached_list = Some(Ok((1..=channels)
+                .map(|id| ListedChannel {
+                    id,
+                    players: 0,
+                    capacity: 200,
+                    status: "up".into(),
+                })
+                .collect()));
+            world.metrics_channels = (1..=channels).collect();
+            world.lobby_ready = true;
+            world.apply_status();
+            assert_ne!(world.aggregate_state(), ServerState::Ready);
+            assert!(world.services.iter().any(|svc| {
+                matches!(svc.key, WorldServiceKey::Channel(_))
+                    && svc.detail.contains("readiness handshake")
+            }));
+            world.handshake_ok.extend(1..=channels);
+            world.apply_status();
+            for id in 1..=channels {
+                let svc = world
+                    .services
+                    .iter()
+                    .find(|svc| svc.key == WorldServiceKey::Channel(id))
+                    .unwrap();
+                assert_eq!(svc.state, ServerState::Ready);
+            }
+        }
     }
 
     #[test]
@@ -3310,6 +3675,7 @@ mod tests {
             auth_exe: dir.join("auth.exe"),
             env: Vec::new(),
             auth_configured: false,
+            load_exe: PathBuf::from("purgatory-load"),
         };
         let incoming = crate::log_buffer::IncomingLog::new();
         let now = Instant::now();

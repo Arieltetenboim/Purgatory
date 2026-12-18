@@ -490,7 +490,7 @@ fn multi_diagnostics(ui: &mut egui::Ui, snap: &HubSnapshot) -> Option<HubCommand
     let _ = hub_card(ui, "…", "Diagnostics", |ui| {
         ui.colored_label(
             theme::muted(),
-            "World status comes from Director registration and per-channel health.",
+            "World status comes from Director registration, per-channel metrics, and a readiness handshake.",
         );
         ui.add_space(4.0);
         let job = status::job_label(snap.job);

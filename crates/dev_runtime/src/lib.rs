@@ -48,4 +48,4 @@ pub use validation::{
     RunSummaryBrief, StatusReasonView, ValidationDuration, ValidationLastResult,
     ValidationLiveStatus, ValidationPreset, ValidationSpec, ValidationState, read_capacity_live,
 };
-pub use world::{WorldLaunchConfig, WorldServiceKey, WorldServiceView};
+pub use world::{DevAdminPlane, WorldLaunchConfig, WorldServiceKey, WorldServiceView};

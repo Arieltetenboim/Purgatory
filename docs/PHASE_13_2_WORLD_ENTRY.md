@@ -247,7 +247,7 @@ Gameplay population is the channel heartbeat `players` count. Lobby sessions are
 
 ## World runtime
 
-The Hub has one world lifecycle. Start, Stop, Restart, Kill All, monitoring, recovery, and process reattachment all go through `WorldRuntime`. Auth, the Lobby, and the Director always run. The operator chooses 1–9 gameplay channels. One channel is one directory row and the same ticket rules. Lobby logs are `lobby.log`. The Lobby may stay up while every channel is full or restarting. The ordinary playable client still uses the channel-hosted frontend until that path is removed.
+The Hub has one world lifecycle. Start, Stop, Restart, Kill All, monitoring, recovery, and process reattachment all go through `WorldRuntime`. Auth, the Lobby, and the Director always run. The operator chooses 1–9 gameplay channels. One channel is one directory row and the same ticket rules. A channel is Ready only after the Director lists it, its metrics answer, and `purgatory-load --probe` completes a handshake against that channel's game port. Each channel the Hub starts gets its own DEV admin token and loopback admin port (game port + 2). Server Commands uses that plane. A reattached process does not receive a token the Hub did not mint. The Director stays on 7790 and does not serve DEV admin. Lobby logs are `lobby.log`. The Lobby may stay up while every channel is full or restarting. The ordinary playable client still uses the channel-hosted frontend until that path is removed.
 
 ## Deployment endpoints
 

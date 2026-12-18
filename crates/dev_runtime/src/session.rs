@@ -105,9 +105,6 @@ pub struct HubSession<B: ProcessBackend, H: HealthSource> {
     /// Administrator password held only so Hub logs can redact it. Cleared when the
     /// Create or Reset operation ends. Never written to the local configuration file.
     database_admin_secret: Option<String>,
-    /// Per-launch DEV_ADMIN secret for the server this Hub started (ADR-0085).
-    /// Regenerated on every server start; `None` until the first start.
-    dev_admin_token: Option<purgatory_common::DevAdminToken>,
     world: WorldRuntime,
     /// Last StartServer/StartWorld cargo included the load package; skip mtime-only probe rebuild.
     probe_co_built_with_server: bool,
@@ -204,9 +201,11 @@ pub struct HubSnapshot {
     pub database_status: String,
     pub database_detail: String,
     pub database_busy: bool,
-    /// Token for the DEV_ADMIN plane of the server this Hub launched. `None`
-    /// for an adopted server, whose token the Hub never saw. `Debug` redacts it.
+    /// DEV admin token for channel 1 when this Hub spawned that channel.
+    /// A reattached channel stays `None`. `Debug` redacts the value.
     pub dev_admin_token: Option<purgatory_common::DevAdminToken>,
+    /// One plane per Hub-started channel that is still running.
+    pub dev_admin_planes: Vec<crate::world::DevAdminPlane>,
     pub world_channels: u32,
     pub world_capacity: u32,
     pub world_config_locked: bool,
@@ -362,7 +361,6 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             validation: None,
             load: None,
             server_launch: ServerLaunchOptions::default(),
-            dev_admin_token: None,
             validation_restart_after_stop: false,
             load_restart_after_stop: false,
             server_log,
@@ -509,7 +507,7 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
         self.poll_database(now);
         let pending = self.incoming.drain(UI_LOG_DRAIN);
         for (name, line) in pending {
-            if name == "probe" {
+            if name.starts_with("probe") {
                 continue;
             }
             let line = self.redact_secrets(&line);
@@ -624,6 +622,11 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
         let server_log_selected = self.server_log.selected();
         let load_log_lines = self.redact_many(self.load_log.view_lines());
         let client_log_lines = self.redact_many(self.client_log.view_lines());
+        let dev_admin_planes = self.world.admin_planes();
+        let dev_admin_token = dev_admin_planes
+            .iter()
+            .find(|plane| plane.channel == 1)
+            .map(|plane| plane.token.clone());
         let last_failure = if matches!(self.state, ServerState::Failed | ServerState::Degraded) {
             self.last_failure
                 .as_deref()
@@ -714,7 +717,8 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             database_status: self.database_status.clone(),
             database_detail: self.redact_secrets(&self.database_detail),
             database_busy: self.database_pid.is_some() || self.database_shutdown_deadline.is_some(),
-            dev_admin_token: self.dev_admin_token.clone(),
+            dev_admin_token,
+            dev_admin_planes,
             world_channels: self.world.config().channels,
             world_capacity: self.world.config().capacity,
             world_config_locked: self.world.config_locked(),
@@ -2049,7 +2053,6 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
     /// Forgets the tracked server and the DEV_ADMIN token that belonged to it.
     fn release_adopted_server_for_phase78_gate(&mut self) {
         self.stop_probe();
-        self.dev_admin_token = None;
         if let Some(t) = self.tracked.take() {
             self.backend.detach(t.pid);
             self.log_hub(&format!(
@@ -2143,7 +2146,6 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             self.remember_intentional_stop(d.pid);
             self.backend.kill_tree(d.pid);
         }
-        self.dev_admin_token = None;
         if let Some(t) = self.tracked.take() {
             self.remember_intentional_stop(t.pid);
             self.backend.kill_tree(t.pid);
@@ -2970,11 +2972,21 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
         if let Some(secret) = &self.database_reset_admin_password {
             extras.push(secret.as_str());
         }
-        extras.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
-        extras.dedup();
-        if let Some(token) = self.world.secret_token() {
+        let director_token = self.world.secret_token().map(str::to_string);
+        let admin_tokens: Vec<String> = self
+            .world
+            .admin_planes()
+            .iter()
+            .map(|plane| plane.token.as_str().to_string())
+            .collect();
+        if let Some(token) = director_token.as_deref() {
             extras.push(token);
         }
+        for token in &admin_tokens {
+            extras.push(token.as_str());
+        }
+        extras.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+        extras.dedup();
         for secret in extras {
             if secret.len() >= 4 {
                 text = text.replace(secret, "[redacted]");
@@ -3035,6 +3047,7 @@ impl<B: ProcessBackend, H: HealthSource> HubSession<B, H> {
             env,
             // Start World provisions its own signing key.
             auth_configured: true,
+            load_exe: self.paths.load_exe(),
         }
     }
 
@@ -3723,8 +3736,28 @@ PURGATORY_DATABASE_ADMIN_USER=postgres
                         && env
                             .iter()
                             .any(|(key, _)| key == "PURGATORY_DIRECTOR_SERVICE_TOKEN")
-                        && removed.iter().any(|key| key == "PURGATORY_DEV_ADMIN_TOKEN")
+                        && env.iter().any(|(key, value)| {
+                            key == "PURGATORY_DEV_ADMIN_TOKEN" && value.len() >= 32
+                        })
+                        && env.iter().any(|(key, value)| {
+                            key == "PURGATORY_DEV_ADMIN_PORT" && value == "5003"
+                        })
+                        && removed.iter().all(|key| key != "PURGATORY_DEV_ADMIN_TOKEN")
                 })
+        );
+        assert!(
+            session
+                .backend
+                .captured_env
+                .iter()
+                .any(|(spawned, env, removed)| {
+                    spawned.contains("purgatory-world-director")
+                        && env
+                            .iter()
+                            .all(|(key, _)| key != "PURGATORY_DEV_ADMIN_TOKEN")
+                        && removed.iter().any(|key| key == "PURGATORY_DEV_ADMIN_TOKEN")
+                }),
+            "the Director must not own a channel DEV admin token"
         );
 
         session.world.install_test_probes(
@@ -5470,5 +5503,326 @@ PURGATORY_DATABASE_ADMIN_USER=postgres
                 .iter()
                 .any(|key| key == "PURGATORY_DATABASE_ADMIN_URL")
         );
+    }
+
+    fn boot_channels(
+        session: &mut HubSession<FakeProcessBackend, FakeHealthSource>,
+        now: Instant,
+        channels: u32,
+        live_handshake: bool,
+    ) -> Instant {
+        let _ = fs::write(session.paths.director_exe(), b"director");
+        let _ = fs::write(session.paths.auth_exe(), b"auth");
+        let root = session.paths.root.clone();
+        session.world.install_test_material(&root);
+        session
+            .world
+            .set_config(
+                crate::world::WorldLaunchConfig {
+                    channels,
+                    capacity: 200,
+                },
+                &session.paths.dev_log_dir(),
+            )
+            .unwrap();
+        session.world.install_test_probes(
+            Ok((1..=channels)
+                .map(|id| crate::world::ListedChannel {
+                    id,
+                    players: 0,
+                    capacity: 200,
+                    status: "up".into(),
+                })
+                .collect()),
+            true,
+        );
+        if live_handshake {
+            session.world.require_live_handshakes();
+        }
+        session.command(HubCommand::Start, now);
+        let mut now = now;
+        for _ in 0..8 {
+            now += LIFECYCLE_FAST;
+            session.tick(now);
+        }
+        now
+    }
+
+    fn probe_lines(session: &HubSession<FakeProcessBackend, FakeHealthSource>) -> Vec<String> {
+        session
+            .backend
+            .spawn_log
+            .iter()
+            .filter(|line| line.contains("--probe"))
+            .cloned()
+            .collect()
+    }
+
+    #[test]
+    fn each_channel_stays_verifying_until_its_handshake_succeeds() {
+        for channels in [1, 2] {
+            let mut backend = FakeProcessBackend::new();
+            backend.probe_exit = Some(0);
+            let (mut session, now) = harness(
+                &format!("handshake-ok-{channels}"),
+                backend,
+                FakeHealthSource::none(),
+            );
+            boot_channels(&mut session, now, channels, true);
+            assert_eq!(session.state, ServerState::Ready, "channels={channels}");
+            let probes = probe_lines(&session);
+            for id in 1..=channels {
+                let port = crate::world::channel_game_port(id);
+                assert!(
+                    probes
+                        .iter()
+                        .any(|line| line.contains(&format!("127.0.0.1:{port}"))),
+                    "channel {id} was not probed: {probes:?}"
+                );
+            }
+            let detached = session
+                .backend
+                .lifetimes
+                .iter()
+                .filter(|life| **life == ProcessLifetime::Detached)
+                .count();
+            assert_eq!(
+                detached,
+                2 + channels as usize,
+                "director, lobby, and channels stay detached"
+            );
+            let session_owned = session
+                .backend
+                .lifetimes
+                .iter()
+                .filter(|life| **life == ProcessLifetime::Session)
+                .count();
+            assert!(
+                session_owned >= channels as usize,
+                "each readiness probe is a Hub session process"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_handshake_does_not_mark_the_world_ready() {
+        for channels in [1, 2] {
+            let mut backend = FakeProcessBackend::new();
+            backend.probe_exit = Some(1);
+            let (mut session, now) = harness(
+                &format!("handshake-fail-{channels}"),
+                backend,
+                FakeHealthSource::none(),
+            );
+            boot_channels(&mut session, now, channels, true);
+            assert_ne!(session.state, ServerState::Ready);
+            assert!(!probe_lines(&session).is_empty());
+            let snap = session.snapshot(now);
+            assert!(
+                snap.world_services.iter().any(|svc| {
+                    matches!(svc.key, WorldServiceKey::Channel(_))
+                        && svc.detail.contains("readiness handshake")
+                }),
+                "{:?}",
+                snap.world_services
+                    .iter()
+                    .map(|svc| svc.detail.clone())
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn stopping_the_world_kills_in_flight_probes_and_not_the_channels() {
+        let (mut session, now) = harness(
+            "probe-cancel",
+            FakeProcessBackend::new(),
+            FakeHealthSource::none(),
+        );
+        let now = boot_channels(&mut session, now, 2, true);
+        let probes = probe_lines(&session);
+        assert!(probes.iter().any(|line| line.contains("127.0.0.1:5001")));
+        assert!(probes.iter().any(|line| line.contains("127.0.0.1:5011")));
+        let probe_pids: Vec<u32> = session
+            .backend
+            .alive
+            .iter()
+            .filter(|(_, proc)| proc.kind == crate::backend::FakeKind::Probe)
+            .map(|(pid, _)| *pid)
+            .collect();
+        assert_eq!(probe_pids.len(), 2);
+        let channel_pids: Vec<u32> = session
+            .world
+            .views()
+            .into_iter()
+            .filter(|view| matches!(view.key, WorldServiceKey::Channel(_)))
+            .filter_map(|view| view.pid)
+            .collect();
+        assert_eq!(channel_pids.len(), 2);
+        session.command(HubCommand::Stop, now);
+        let now = now + LIFECYCLE_FAST;
+        session.tick(now);
+        for pid in &probe_pids {
+            assert!(
+                session.backend.kill_log.contains(pid),
+                "probe {pid} was still running"
+            );
+        }
+        for pid in &channel_pids {
+            assert!(
+                !session.backend.kill_log.contains(pid),
+                "channel {pid} was killed with the probe"
+            );
+        }
+        assert_ne!(session.state, ServerState::Ready);
+    }
+
+    #[test]
+    fn each_hub_started_channel_gets_its_own_admin_plane() {
+        for channels in [1, 2] {
+            let (mut session, now) = harness(
+                &format!("admin-plane-{channels}"),
+                FakeProcessBackend::new(),
+                FakeHealthSource::none(),
+            );
+            boot_channels(&mut session, now, channels, false);
+            assert_eq!(session.state, ServerState::Ready);
+            let snap = session.snapshot(now);
+            assert_eq!(snap.dev_admin_planes.len(), channels as usize);
+            let mut secrets = Vec::new();
+            for id in 1..=channels {
+                let plane = snap
+                    .dev_admin_planes
+                    .iter()
+                    .find(|plane| plane.channel == id)
+                    .unwrap();
+                assert_eq!(plane.port, crate::world::channel_admin_port(id));
+                assert_ne!(plane.port, DIRECTOR_PORT);
+                assert!(plane.token.as_str().len() >= 32);
+                secrets.push(plane.token.as_str().to_string());
+                let (_, env, removed) = session
+                    .backend
+                    .captured_env
+                    .iter()
+                    .find(|(line, env, _)| {
+                        line.contains("purgatory-server")
+                            && env.iter().any(|(key, value)| {
+                                key == "PURGATORY_CHANNEL_ID" && value == &id.to_string()
+                            })
+                    })
+                    .unwrap();
+                let env_token = env
+                    .iter()
+                    .find(|(key, _)| key == "PURGATORY_DEV_ADMIN_TOKEN")
+                    .unwrap()
+                    .1
+                    .clone();
+                assert!(plane.token.matches(&env_token));
+                assert!(env.iter().any(|(key, value)| {
+                    key == "PURGATORY_DEV_ADMIN_PORT" && value == &plane.port.to_string()
+                }));
+                assert!(removed.iter().all(|key| key != "PURGATORY_DEV_ADMIN_TOKEN"));
+            }
+            if channels > 1 {
+                assert_ne!(secrets[0], secrets[1]);
+            }
+            assert!(snap.dev_admin_token.unwrap().matches(&secrets[0]));
+            assert!(
+                session
+                    .backend
+                    .captured_env
+                    .iter()
+                    .any(|(line, env, removed)| {
+                        line.contains("purgatory-world-director")
+                            && env
+                                .iter()
+                                .all(|(key, _)| key != "PURGATORY_DEV_ADMIN_TOKEN")
+                            && removed.iter().any(|key| key == "PURGATORY_DEV_ADMIN_TOKEN")
+                    })
+            );
+            let snap = session.snapshot(now);
+            for secret in &secrets {
+                assert!(
+                    snap.log_lines.iter().all(|line| !line.contains(secret)),
+                    "DEV admin token reached the Hub log"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn restarting_one_channel_replaces_only_its_admin_token() {
+        let (mut session, now) = harness(
+            "admin-restart",
+            FakeProcessBackend::new(),
+            FakeHealthSource::none(),
+        );
+        let now = boot_channels(&mut session, now, 2, false);
+        let before = session.snapshot(now);
+        let channel_1 = before
+            .dev_admin_planes
+            .iter()
+            .find(|plane| plane.channel == 1)
+            .unwrap()
+            .token
+            .as_str()
+            .to_string();
+        let channel_2 = before
+            .dev_admin_planes
+            .iter()
+            .find(|plane| plane.channel == 2)
+            .unwrap()
+            .token
+            .as_str()
+            .to_string();
+        let pid = before
+            .world_services
+            .iter()
+            .find(|svc| svc.key == WorldServiceKey::Channel(1))
+            .unwrap()
+            .pid
+            .unwrap();
+        session.command(
+            HubCommand::RestartWorldService {
+                key: WorldServiceKey::Channel(1),
+            },
+            now,
+        );
+        let mut now = now + LIFECYCLE_FAST;
+        session.tick(now);
+        let mut log = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(session.paths.dev_log_dir().join("channel-1.log"))
+            .unwrap();
+        use std::io::Write as _;
+        writeln!(
+            log,
+            "PURGATORY persistence shutdown drained pid={pid} save_failures=0"
+        )
+        .unwrap();
+        session.backend.alive.get_mut(&pid).unwrap().pending_exit = Some(0);
+        for _ in 0..4 {
+            now += LIFECYCLE_FAST;
+            session.tick(now);
+        }
+        let after = session.snapshot(now);
+        let next_1 = after
+            .dev_admin_planes
+            .iter()
+            .find(|plane| plane.channel == 1)
+            .expect("channel 1 admin plane")
+            .token
+            .as_str();
+        let next_2 = after
+            .dev_admin_planes
+            .iter()
+            .find(|plane| plane.channel == 2)
+            .unwrap()
+            .token
+            .as_str();
+        assert_ne!(next_1, channel_1);
+        assert_eq!(next_2, channel_2);
+        assert!(after.dev_admin_token.unwrap().matches(next_1));
     }
 }
