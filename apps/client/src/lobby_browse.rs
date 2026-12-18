@@ -1,8 +1,9 @@
-//! Lobby inspection path. It stops before Enter World and does not open a channel.
+//! Lobby frontend. Enter World asks the Lobby for one admission ticket and the
+//! app opens that destination. The ordinary client, without `PURGATORY_LOBBY_URL`,
+//! remains the playable channel login.
 //!
-//! Set `PURGATORY_LOBBY_URL` (Hub: Lobby select). The ordinary client, without
-//! that variable, remains the playable channel login and does not receive
-//! roster equipment.
+//! Set `PURGATORY_LOBBY_URL` (Hub: Lobby select). Account login also needs
+//! `PURGATORY_AUTH_URL`. Both must be loopback.
 
 use std::io::{Read, Write};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -41,6 +42,18 @@ enum Job {
         epoch: u64,
         id: u64,
     },
+    OpenAccount {
+        epoch: u64,
+        id: u64,
+        username: String,
+        password: String,
+        register: bool,
+    },
+    Enter {
+        epoch: u64,
+        id: u64,
+        character_id: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,6 +71,11 @@ pub(crate) enum LobbyError {
     AccountAlreadyLoggedIn,
     AttemptUnavailable,
     Unreachable,
+    AdmissionInFlight,
+    ChannelUnavailable,
+    NotOwned,
+    AuthRejected,
+    AuthUnavailable,
     Other,
 }
 
@@ -95,6 +113,15 @@ impl LobbyError {
             Self::Unreachable => {
                 "The Lobby is not reachable. Start it from the Hub before Lobby select."
             }
+            Self::AdmissionInFlight => {
+                "Entry is already in progress. Enter World retries that admission."
+            }
+            Self::ChannelUnavailable => {
+                "That channel cannot take this character. The Lobby session stays open."
+            }
+            Self::NotOwned => "That character is not on this account.",
+            Self::AuthRejected => "The account name or password was rejected.",
+            Self::AuthUnavailable => "The account service is not reachable.",
             Self::Other => "The Lobby rejected the request.",
         }
     }
@@ -146,6 +173,13 @@ pub(crate) enum LobbyEvent {
         error: LobbyError,
     },
     Closed,
+    /// One admission ticket for the character the player already selected.
+    Admitted {
+        channel: u32,
+        address: String,
+        server_name: String,
+        ticket: String,
+    },
 }
 
 struct Reply {
@@ -167,6 +201,7 @@ pub(crate) struct LobbyBrowse {
     directory_id: u64,
     roster_id: u64,
     create_id: u64,
+    enter_id: u64,
     known_ids: Vec<u64>,
     ids_before_create: Vec<u64>,
     session: Option<OpenSession>,
@@ -190,7 +225,7 @@ impl LobbyBrowse {
             .spawn(move || worker(worker_host, port, jobs_rx, replies_tx))
             .ok()?;
         println!(
-            "PURGATORY lobby frontend {host}:{port}. Character select uses the Lobby roster. Enter World is not connected. Launch without PURGATORY_LOBBY_URL for the playable channel login."
+            "PURGATORY lobby frontend {host}:{port}. Enter World requests an admission ticket."
         );
         Some(Self {
             jobs: jobs_tx,
@@ -199,12 +234,12 @@ impl LobbyBrowse {
             directory_id: 0,
             roster_id: 0,
             create_id: 0,
+            enter_id: 0,
             known_ids: Vec::new(),
             ids_before_create: Vec::new(),
             session: None,
             reconcile: None,
-            notice: "Lobby character select. Development login. Enter World waits for admission."
-                .into(),
+            notice: "Lobby character select. Enter World asks for an admission ticket.".into(),
         })
     }
 
@@ -217,6 +252,24 @@ impl LobbyBrowse {
         self.roster_id = self.roster_id.saturating_add(1);
         self.create_id = self.create_id.saturating_add(1);
         self.send(Job::OpenDev { epoch, id, login });
+    }
+
+    pub(crate) fn open_account(&mut self, username: String, password: String, register: bool) {
+        self.session = None;
+        self.reconcile = None;
+        self.notice = "Signing in.".into();
+        let epoch = self.bump_epoch();
+        let id = self.bump_directory();
+        self.roster_id = self.roster_id.saturating_add(1);
+        self.create_id = self.create_id.saturating_add(1);
+        self.enter_id = self.enter_id.saturating_add(1);
+        self.send(Job::OpenAccount {
+            epoch,
+            id,
+            username,
+            password,
+            register,
+        });
     }
 
     pub(crate) fn refresh_directory(&mut self) {
@@ -298,18 +351,36 @@ impl LobbyBrowse {
         self.send(Job::Close { epoch, id });
     }
 
-    pub(crate) fn hold_enter_world(&mut self) {
-        self.notice =
-            "Enter World is not connected. This Lobby session did not join a channel.".into();
+    pub(crate) fn enter(&mut self, character_id: u64) {
+        if self.session.is_none() || character_id == 0 {
+            self.notice = "Select a character before entering the world.".into();
+            return;
+        }
+        self.notice = "Requesting admission.".into();
+        let epoch = self.epoch;
+        let id = self.bump_enter();
+        self.send(Job::Enter {
+            epoch,
+            id,
+            character_id,
+        });
+    }
+
+    fn bump_enter(&mut self) -> u64 {
+        self.enter_id = self.enter_id.saturating_add(1);
+        self.enter_id
     }
 
     pub(crate) fn poll(&mut self) -> Option<LobbyEvent> {
         let reply = self.replies.try_recv().ok()?;
         if !reply_is_current(
-            self.epoch,
-            self.directory_id,
-            self.roster_id,
-            self.create_id,
+            ReplyCursor {
+                epoch: self.epoch,
+                directory_id: self.directory_id,
+                roster_id: self.roster_id,
+                create_id: self.create_id,
+                enter_id: self.enter_id,
+            },
             reply.epoch,
             reply.lane,
             reply.id,
@@ -360,23 +431,25 @@ const LANE_SESSION: u8 = 0;
 const LANE_DIRECTORY: u8 = 1;
 const LANE_ROSTER: u8 = 2;
 const LANE_CREATE: u8 = 3;
+const LANE_ENTER: u8 = 4;
 
-fn reply_is_current(
+struct ReplyCursor {
     epoch: u64,
     directory_id: u64,
     roster_id: u64,
     create_id: u64,
-    reply_epoch: u64,
-    lane: u8,
-    id: u64,
-) -> bool {
-    if reply_epoch != epoch {
+    enter_id: u64,
+}
+
+fn reply_is_current(cursor: ReplyCursor, reply_epoch: u64, lane: u8, id: u64) -> bool {
+    if reply_epoch != cursor.epoch {
         return false;
     }
     match lane {
-        LANE_DIRECTORY => id == directory_id,
-        LANE_ROSTER => id == roster_id,
-        LANE_CREATE => id == create_id,
+        LANE_DIRECTORY => id == cursor.directory_id,
+        LANE_ROSTER => id == cursor.roster_id,
+        LANE_CREATE => id == cursor.create_id,
+        LANE_ENTER => id == cursor.enter_id,
         _ => true,
     }
 }
@@ -420,25 +493,8 @@ fn worker(host: String, port: u16, jobs: Receiver<Job>, replies: Sender<Reply>) 
                     Err(error) => failed(epoch, LANE_DIRECTORY, id, error),
                     Ok(attempt) => match open_dev(&host, port, &login, &attempt) {
                         Ok(opened) => {
-                            let generation = opened.generation;
-                            let session_id = opened.id.clone();
-                            match directory(&host, port, &session_id, generation) {
-                                Err(error) if error.ends_session() => {
-                                    failed(epoch, LANE_DIRECTORY, id, error)
-                                }
-                                listed => {
-                                    pending_attempt = None;
-                                    session = Some(opened);
-                                    Reply {
-                                        epoch,
-                                        lane: LANE_DIRECTORY,
-                                        id,
-                                        event: LobbyEvent::SignedIn {
-                                            directory: listed.ok(),
-                                        },
-                                    }
-                                }
-                            }
+                            pending_attempt = None;
+                            signed_in(&host, port, epoch, id, opened, &mut session)
                         }
                         Err(error) => failed(epoch, LANE_DIRECTORY, id, error),
                     },
@@ -462,6 +518,40 @@ fn worker(host: String, port: u16, jobs: Receiver<Job>, replies: Sender<Reply>) 
                 session.as_ref(),
                 Some(name),
             ),
+            Job::OpenAccount {
+                epoch,
+                id,
+                username,
+                password,
+                register,
+            } => {
+                session = None;
+                match account_session(&host, port, &username, &password, register) {
+                    Ok(opened) => signed_in(&host, port, epoch, id, opened, &mut session),
+                    Err(error) => failed(epoch, LANE_DIRECTORY, id, error),
+                }
+            }
+            Job::Enter {
+                epoch,
+                id,
+                character_id,
+            } => match session.as_ref() {
+                Some(open) => match post_enter(&host, port, open, character_id) {
+                    Ok(grant) => Reply {
+                        epoch,
+                        lane: LANE_ENTER,
+                        id,
+                        event: LobbyEvent::Admitted {
+                            channel: grant.channel,
+                            address: grant.address,
+                            server_name: grant.server_name,
+                            ticket: grant.ticket,
+                        },
+                    },
+                    Err(error) => failed(epoch, LANE_ENTER, id, error),
+                },
+                None => failed(epoch, LANE_ENTER, id, LobbyError::Other),
+            },
             Job::Close { epoch, id } => {
                 if let Some(open) = session.take() {
                     let _ = http(
@@ -596,14 +686,133 @@ fn roster_job(
     }
 }
 
-fn open_dev(host: &str, port: u16, login: &str, attempt: &str) -> Result<OpenSession, LobbyError> {
-    let body = serde_json::json!({"kind": "dev", "login": login, "attempt": attempt}).to_string();
-    let (status, text) = http(host, port, "POST", "/v1/sessions", Some(&body))
+fn signed_in(
+    host: &str,
+    port: u16,
+    epoch: u64,
+    id: u64,
+    opened: OpenSession,
+    session: &mut Option<OpenSession>,
+) -> Reply {
+    let generation = opened.generation;
+    let session_id = opened.id.clone();
+    match directory(host, port, &session_id, generation) {
+        Err(error) if error.ends_session() => failed(epoch, LANE_DIRECTORY, id, error),
+        listed => {
+            *session = Some(opened);
+            Reply {
+                epoch,
+                lane: LANE_DIRECTORY,
+                id,
+                event: LobbyEvent::SignedIn {
+                    directory: listed.ok(),
+                },
+            }
+        }
+    }
+}
+
+struct AdmissionGrant {
+    channel: u32,
+    address: String,
+    server_name: String,
+    ticket: String,
+}
+
+fn post_enter(
+    host: &str,
+    port: u16,
+    session: &OpenSession,
+    character_id: u64,
+) -> Result<AdmissionGrant, LobbyError> {
+    let body = serde_json::json!({ "character_id": character_id }).to_string();
+    let (status, text) = http(
+        host,
+        port,
+        "POST",
+        &format!(
+            "/v1/sessions/{}/enter?generation={}",
+            session.id, session.generation
+        ),
+        Some(&body),
+    )
+    .map_err(|_| LobbyError::Unreachable)?;
+    parse_admission(status, &text)
+}
+
+fn parse_admission(status: u16, text: &str) -> Result<AdmissionGrant, LobbyError> {
+    let json = serde_json::from_str::<serde_json::Value>(text).unwrap_or_default();
+    if status != 200 {
+        return Err(error_code(&json));
+    }
+    let channel = json["channel"].as_u64().unwrap_or(0) as u32;
+    let address = json["address"].as_str().unwrap_or("").trim().to_string();
+    let server_name = json["server_name"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let ticket = json["ticket"].as_str().unwrap_or("").trim().to_string();
+    if !purgatory_protocol::channel_id_valid(channel)
+        || address.is_empty()
+        || server_name.is_empty()
+        || ticket.is_empty()
+    {
+        return Err(LobbyError::Other);
+    }
+    Ok(AdmissionGrant {
+        channel,
+        address,
+        server_name,
+        ticket,
+    })
+}
+
+fn account_session(
+    lobby_host: &str,
+    lobby_port: u16,
+    username: &str,
+    password: &str,
+    register: bool,
+) -> Result<OpenSession, LobbyError> {
+    let Some(url) = std::env::var("PURGATORY_AUTH_URL").ok() else {
+        return Err(LobbyError::AuthUnavailable);
+    };
+    let Some((host, port)) = parse_loopback(url.trim()) else {
+        return Err(LobbyError::AuthUnavailable);
+    };
+    let body = serde_json::json!({ "username": username, "password": password }).to_string();
+    if register {
+        let (status, text) = http(&host, port, "POST", "/v1/register", Some(&body))
+            .map_err(|_| LobbyError::AuthUnavailable)?;
+        if status != 200 && status != 201 {
+            let json = serde_json::from_str::<serde_json::Value>(&text).unwrap_or_default();
+            return Err(auth_error(&json));
+        }
+    }
+    let (status, text) = http(&host, port, "POST", "/v1/login", Some(&body))
+        .map_err(|_| LobbyError::AuthUnavailable)?;
+    let json = serde_json::from_str::<serde_json::Value>(&text).unwrap_or_default();
+    if status != 200 {
+        return Err(auth_error(&json));
+    }
+    let Some(token) = json["session_token"]
+        .as_str()
+        .filter(|token| !token.is_empty())
+    else {
+        return Err(LobbyError::AuthUnavailable);
+    };
+    let body = serde_json::json!({ "kind": "account", "token": token }).to_string();
+    let (status, text) = http(lobby_host, lobby_port, "POST", "/v1/sessions", Some(&body))
         .map_err(|_| LobbyError::Unreachable)?;
     let json = serde_json::from_str::<serde_json::Value>(&text).unwrap_or_default();
     if status != 200 {
         return Err(error_code(&json));
     }
+    session_from_open(&json)
+}
+
+fn session_from_open(json: &serde_json::Value) -> Result<OpenSession, LobbyError> {
     let Some(id) = json["session_id"].as_str().filter(|id| !id.is_empty()) else {
         return Err(LobbyError::Other);
     };
@@ -614,6 +823,27 @@ fn open_dev(host: &str, port: u16, login: &str, attempt: &str) -> Result<OpenSes
         id: id.to_string(),
         generation,
     })
+}
+
+fn auth_error(json: &serde_json::Value) -> LobbyError {
+    match json["error"].as_str() {
+        Some("account_already_logged_in") => LobbyError::AccountAlreadyLoggedIn,
+        Some(
+            "invalid_credentials" | "locked" | "rate_limited" | "login_taken" | "weak_password",
+        ) => LobbyError::AuthRejected,
+        _ => LobbyError::AuthUnavailable,
+    }
+}
+
+fn open_dev(host: &str, port: u16, login: &str, attempt: &str) -> Result<OpenSession, LobbyError> {
+    let body = serde_json::json!({"kind": "dev", "login": login, "attempt": attempt}).to_string();
+    let (status, text) = http(host, port, "POST", "/v1/sessions", Some(&body))
+        .map_err(|_| LobbyError::Unreachable)?;
+    let json = serde_json::from_str::<serde_json::Value>(&text).unwrap_or_default();
+    if status != 200 {
+        return Err(error_code(&json));
+    }
+    session_from_open(&json)
 }
 
 fn directory(
@@ -845,6 +1075,19 @@ fn error_code(json: &serde_json::Value) -> LobbyError {
         Some("invalid_name") => LobbyError::InvalidName,
         Some("outcome_unknown") => LobbyError::OutcomeUnknown,
         Some("roster_invalid") => LobbyError::RosterInvalid,
+        Some("admission_in_flight") => LobbyError::AdmissionInFlight,
+        Some(
+            "channel_full"
+            | "channel_down"
+            | "stale_generation"
+            | "unknown_channel"
+            | "directory_unavailable"
+            | "director_unavailable"
+            | "lease_held"
+            | "no_intent",
+        ) => LobbyError::ChannelUnavailable,
+        Some("not_owned") => LobbyError::NotOwned,
+        Some("admission_unconfigured") => LobbyError::AuthUnavailable,
         _ => LobbyError::Other,
     }
 }
@@ -889,12 +1132,101 @@ mod tests {
 
     #[test]
     fn a_directory_refresh_does_not_retire_a_roster_reply() {
-        assert!(reply_is_current(1, 4, 2, 7, 1, LANE_ROSTER, 2));
-        assert!(!reply_is_current(1, 4, 3, 7, 1, LANE_DIRECTORY, 3));
-        assert!(reply_is_current(1, 4, 3, 7, 1, LANE_DIRECTORY, 4));
-        assert!(!reply_is_current(2, 4, 2, 7, 1, LANE_ROSTER, 2));
-        assert!(reply_is_current(1, 9, 3, 2, 1, LANE_CREATE, 2));
-        assert!(!reply_is_current(1, 9, 3, 4, 1, LANE_CREATE, 2));
+        let current = |enter| ReplyCursor {
+            epoch: 1,
+            directory_id: 4,
+            roster_id: 2,
+            create_id: 7,
+            enter_id: enter,
+        };
+        assert!(reply_is_current(current(3), 1, LANE_ROSTER, 2));
+        assert!(!reply_is_current(current(3), 1, LANE_DIRECTORY, 3));
+        assert!(reply_is_current(current(3), 1, LANE_DIRECTORY, 4));
+        assert!(!reply_is_current(
+            ReplyCursor {
+                epoch: 2,
+                ..current(3)
+            },
+            1,
+            LANE_ROSTER,
+            2
+        ));
+        assert!(reply_is_current(
+            ReplyCursor {
+                directory_id: 9,
+                roster_id: 3,
+                create_id: 2,
+                ..current(3)
+            },
+            1,
+            LANE_CREATE,
+            2
+        ));
+        assert!(!reply_is_current(
+            ReplyCursor {
+                directory_id: 9,
+                roster_id: 3,
+                create_id: 4,
+                ..current(3)
+            },
+            1,
+            LANE_CREATE,
+            2
+        ));
+        assert!(reply_is_current(
+            ReplyCursor {
+                directory_id: 9,
+                roster_id: 3,
+                create_id: 4,
+                enter_id: 5,
+                ..current(3)
+            },
+            1,
+            LANE_ENTER,
+            5
+        ));
+        assert!(!reply_is_current(
+            ReplyCursor {
+                directory_id: 9,
+                roster_id: 3,
+                create_id: 4,
+                enter_id: 5,
+                ..current(3)
+            },
+            1,
+            LANE_ENTER,
+            4
+        ));
+    }
+
+    #[test]
+    fn an_admission_grant_keeps_the_ticket_channel_and_address() {
+        let grant = match parse_admission(
+            200,
+            r#"{"lobby_api":2,"channel":2,"address":"127.0.0.1:5011","server_name":"localhost","generation":4,"ticket":"pgt1.ticket"}"#,
+        ) {
+            Ok(grant) => grant,
+            Err(_) => panic!("admission grant"),
+        };
+        assert_eq!(grant.channel, 2);
+        assert_eq!(grant.address, "127.0.0.1:5011");
+        assert_eq!(grant.server_name, "localhost");
+        assert_eq!(grant.ticket, "pgt1.ticket");
+        assert!(matches!(
+            parse_admission(409, r#"{"error":"admission_in_flight"}"#),
+            Err(LobbyError::AdmissionInFlight)
+        ));
+        assert!(matches!(
+            parse_admission(409, r#"{"error":"channel_full"}"#),
+            Err(LobbyError::ChannelUnavailable)
+        ));
+        assert!(
+            parse_admission(
+                200,
+                r#"{"channel":2,"address":"","server_name":"localhost","ticket":"x"}"#
+            )
+            .is_err()
+        );
     }
 
     #[test]

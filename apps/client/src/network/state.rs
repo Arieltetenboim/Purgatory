@@ -121,6 +121,15 @@ pub enum LoginRequest {
         /// exactly one channel.
         preferred_channel: Option<u32>,
     },
+    /// Lobby admission ticket for one character on one destination channel.
+    /// The ticket is retried until Welcome or a refusal. It is not a second login.
+    Admission {
+        address: String,
+        server_name: String,
+        channel: u32,
+        ticket: Vec<u8>,
+        character_id: purgatory_common::CharacterId,
+    },
 }
 
 impl std::fmt::Debug for LoginRequest {
@@ -145,6 +154,20 @@ impl std::fmt::Debug for LoginRequest {
                 .field("password", &"<redacted>")
                 .field("register", register)
                 .field("preferred_channel", preferred_channel)
+                .finish(),
+            Self::Admission {
+                address,
+                server_name,
+                channel,
+                character_id,
+                ..
+            } => f
+                .debug_struct("Admission")
+                .field("address", address)
+                .field("server_name", server_name)
+                .field("channel", channel)
+                .field("ticket", &"<redacted>")
+                .field("character_id", character_id)
                 .finish(),
         }
     }

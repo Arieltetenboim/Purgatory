@@ -1,12 +1,12 @@
 # Phase 13.2 — World entry and channel separation
 
-**Status: L0–L3 roster and creation are implemented on `phase13/continue-from-dev`. L4 admission tickets are implemented on the server: the Lobby requests one, the Director signs it, and the channel verifies and admits it. The ordinary client still enters through the channel-hosted frontend. L5–L7 are not started. Root `VERSION` stays `13.1.1`. `PHASE` stays `13`. Gameplay `PROTOCOL_VERSION` is 40. Lobby `LOBBY_API_VERSION` stays 2. Migration `0011_credential_kind.sql` stores whether an occupancy credential is `development` or `password_session`. Migration `0012_gameplay_authority.sql` stores the World Session that admitted a character. Those migrations are not the admission ticket.**
+**Status: L0–L4 are implemented on `phase13/continue-from-dev`. L4 admission tickets are on the server: the Lobby requests one, the Director signs it, and the channel verifies and admits it. L5 connects Enter World on the Lobby frontend (`PURGATORY_LOBBY_URL`) to that ticket and retires the Lobby session after Welcome. The ordinary client, without that variable, still enters through the channel-hosted frontend. L6–L7 are not started. Root `VERSION` is `13.1.6`. `PHASE` stays `13`. Gameplay `PROTOCOL_VERSION` is 40. Lobby `LOBBY_API_VERSION` stays 2. Migration `0011_credential_kind.sql` stores whether an occupancy credential is `development` or `password_session`. Migration `0012_gameplay_authority.sql` stores the World Session that admitted a character. Those migrations are not the admission ticket.**
 
 This document is the Phase 13.2 design. ADR-0089 is the decision. L5–L7 are not authorization to continue.
 
 ## Proposed milestone label
 
-When the owner accepts the full migration (L3 roster, L4 admission tickets, L5 client cutover, L6 legacy frontend removal, L7 acceptance), the human-facing label for that milestone is **`13.2.0`**. This pass does not bump `VERSION`. `13.1.1` remains the label until that acceptance.
+When the owner accepts the full migration (L3 roster, L4 admission tickets, L5 client cutover, L6 legacy frontend removal, L7 acceptance), the human-facing label for that milestone is **`13.2.0`**. Root `VERSION` stays `13.1.6` until that acceptance.
 
 ## Current ownership
 
@@ -94,7 +94,7 @@ One active gameplay character per account stays mandatory. The Lobby must not ac
 
 Two tickets, one signing envelope (`pgt1`, Ed25519, ADR-0079 / ADR-0083). Different `typ` values. Channels verify with the Director's public keys. The Lobby never holds the Director signing key.
 
-**Admission ticket** (`typ` = `admission_ticket`, L4). The Director mints it when the Lobby presents a signed admission request. The ordinary client does not request one yet. Initial entry. The character has no live gameplay holder. Claims bind destination channel, character id, account id (0 for a development login), login, expiry, `jti`, and the target channel generation observed when the ticket was signed. Replay is one use (`jti` stored on the destination, same idea as `consumed_session_tokens`). A generation change on the destination invalidates the ticket. Failure before the destination commits admission leaves no lease. Failure after the destination has committed is the existing lease expiry / ADR-0087 settlement path, not a Lobby rollback. Lost acknowledgements retry the same ticket until expiry. A second concurrent admission for the same character loses the compare-and-set.
+**Admission ticket** (`typ` = `admission_ticket`, L4). The Director mints it when the Lobby presents a signed admission request. A client launched with `PURGATORY_LOBBY_URL` requests one from Enter World. A client without that variable does not. Initial entry. The character has no live gameplay holder. Claims bind destination channel, character id, account id (0 for a development login), login, expiry, `jti`, and the target channel generation observed when the ticket was signed. Replay is one use (`jti` stored on the destination, same idea as `consumed_session_tokens`). A generation change on the destination invalidates the ticket. Failure before the destination commits admission leaves no lease. Failure after the destination has committed is the existing lease expiry / ADR-0087 settlement path, not a Lobby rollback. Lost acknowledgements retry the same ticket until expiry. A second concurrent admission for the same character loses the compare-and-set.
 
 **Transfer ticket** (`typ` = `channel_ticket`, already shipped). Moves an existing live lease (ADR-0083, ADR-0086). The source already holds gameplay authority. The Director advances the generation and the destination admits that generation. This is not an admission ticket and must not be minted by the Lobby.
 
@@ -102,7 +102,7 @@ The Lobby never takes a character lease in order to transfer it.
 
 ### L4 sequence
 
-The server path below is implemented. The ordinary client still enters through the channel-hosted frontend, so it does not call Enter World or send this ticket. Retiring the Lobby connection is L5.
+The server path below is implemented. A Lobby-launched client calls Enter World, connects with the ticket, and closes the Lobby session after Welcome. A client without `PURGATORY_LOBBY_URL` still enters through the channel-hosted frontend.
 
 The Lobby does not mint the ticket and does not hold the Director signing key or the Director service token. The destination channel is the verifier. Gameplay authority stays on that channel. This sequence is the initial-admission design. It is not a transfer.
 
@@ -411,6 +411,8 @@ Owner acceptance, 2026-12-17, revision `ff0e00d6`:
 | Test Mode slots: four clients, close one, launch again | Pass |
 
 Wave 5 was not started with this acceptance. L4 is the server admission ticket and does not replace the client path these rows exercised.
+
+Owner confirmation on 2026-12-18: the remaining manual checks appear correct, and issue #162 is resolved. Code on this branch agrees. `C` opens Attributes (the 13A contract) and does not send a channel id. Settings → Change Channel opens the channel window. That window lists `ChannelDirectory` rows and selects `row.id`. The same `ChangeChannel` message is what a directory row click sends. Current, full, and down rows are not selectable. The picker that invented destination ids was removed in `c7b4e911`. The seven native rows above remain the recorded visual evidence; they were not re-run for this confirmation. No separate visual observation was added.
 
 ## Recorded for later waves
 

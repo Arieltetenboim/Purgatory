@@ -447,6 +447,10 @@ struct ClientApp {
     /// live session cannot consume the command and a stale disconnect
     /// cannot clear the destination.
     pending_channel_login: Option<LoginRequest>,
+    /// Ticket already issued for this Lobby entry. Retried until Welcome.
+    pending_admission: Option<LoginRequest>,
+    admission_tries: u8,
+    admission_character: Option<purgatory_common::CharacterId>,
 
     #[cfg(feature = "dev-diagnostics")]
     rf_elapsed: f32,
@@ -900,6 +904,9 @@ impl ClientApp {
             display: DisplayController::new(),
             dev_login: purgatory_common::DEFAULT_DEV_LOGIN.to_string(),
             pending_channel_login: None,
+            pending_admission: None,
+            admission_tries: 0,
+            admission_character: None,
 
             #[cfg(feature = "dev-diagnostics")]
             rf_elapsed: 0.0,
@@ -1271,7 +1278,10 @@ impl ClientApp {
                         self.frontend_runtime.finish_channel_discovery();
                         self.channel_list_inflight = false;
                     }
-                    NetworkEvent::GameplayReady { .. } => self.frontend_runtime.gameplay_ready(),
+                    NetworkEvent::GameplayReady { .. } => {
+                        self.frontend_runtime.gameplay_ready();
+                        self.finish_lobby_admission();
+                    }
                     NetworkEvent::CharacterEnterRejected { reason, .. } => {
                         self.frontend_runtime.enter_rejected(reason)
                     }
@@ -1279,11 +1289,19 @@ impl ClientApp {
                         self.frontend_runtime.create_result(&result)
                     }
                     NetworkEvent::Disconnected { .. } | NetworkEvent::Rejected { .. } => {
+                        let failure = match &frontend_event {
+                            NetworkEvent::Disconnected { kind, .. } => *kind,
+                            NetworkEvent::Rejected { reason, .. } => {
+                                crate::network::NetworkFailureKind::from_disconnect(reason)
+                            }
+                            _ => crate::network::NetworkFailureKind::InternalNetworkError,
+                        };
                         self.close_channel_transfer_dialog();
                         self.pending_membership_world_reset = false;
                         self.membership_held_frames.clear();
                         if let Some(login) = self.pending_channel_login.take() {
                             self.spawn_channel_admission(login);
+                        } else if self.retry_or_keep_admission(failure) {
                         } else {
                             self.frontend_runtime.disconnected(&mut self.frontend_scene);
                         }
@@ -2954,6 +2972,32 @@ impl ClientApp {
                     lobby.roster(channel);
                 }
             }
+            LobbyEvent::Admitted {
+                channel,
+                address,
+                server_name,
+                ticket,
+            } => {
+                let Some(character_id) = self.admission_character else {
+                    if let Some(lobby) = self.lobby.as_mut() {
+                        lobby.notice = "Admission arrived without a selected character.".into();
+                    }
+                    self.frontend_runtime.enter_rejected(
+                        purgatory_protocol::CharacterEnterRejection::InvalidSelection,
+                    );
+                    return;
+                };
+                let login = LoginRequest::Admission {
+                    address,
+                    server_name,
+                    channel,
+                    ticket: ticket.into_bytes(),
+                    character_id,
+                };
+                self.pending_admission = Some(login.clone());
+                self.admission_tries = 0;
+                self.start_admission_connect(login);
+            }
             LobbyEvent::Failed { error } => {
                 let pending = self.frontend_runtime.create_in_flight();
                 if error.ends_session() {
@@ -2990,6 +3034,12 @@ impl ClientApp {
                     if let Some(lobby) = self.lobby.as_mut() {
                         lobby.notice = error.notice().to_string();
                     }
+                    if self.admission_character.is_some() && self.pending_admission.is_none() {
+                        self.admission_character = None;
+                        self.frontend_runtime.enter_rejected(
+                            purgatory_protocol::CharacterEnterRejection::GameplayEnterFailure,
+                        );
+                    }
                 }
             }
             LobbyEvent::Closed => {}
@@ -2999,22 +3049,21 @@ impl ClientApp {
     fn lobby_frontend_action(&mut self, action: crate::frontend_runtime::FrontendAction) {
         use crate::frontend_runtime::{CreationState, FrontendAction, FrontendSession};
         if action == FrontendAction::EnterWorld {
-            if let Some(lobby) = self.lobby.as_mut() {
-                lobby.hold_enter_world();
-            }
+            self.frontend_runtime.act(action, &mut self.frontend_scene);
             return;
         }
         if action == FrontendAction::ContinueFromLogin
             && self.frontend_runtime.session != FrontendSession::Ready
         {
-            if self
-                .frontend_ui
-                .account_discover_request(&self.dev_login)
-                .is_some()
+            if let Some((username, password, register)) =
+                self.frontend_ui.account_discover_request(&self.dev_login)
             {
+                self.frontend_runtime.retire_account_operations();
                 if let Some(lobby) = self.lobby.as_mut() {
-                    lobby.notice = "Account login stays on the ordinary client. This Lobby screen uses development login.".into();
+                    lobby.abandon_create();
+                    lobby.open_account(username, password, register);
                 }
+                self.frontend_runtime.session = FrontendSession::Pending;
                 return;
             }
             if let Some(crate::network::state::LoginRequest::Dev { name, .. }) =
@@ -3157,6 +3206,109 @@ impl ClientApp {
         }
     }
 
+    fn begin_lobby_entry(&mut self, character_id: purgatory_common::CharacterId) {
+        self.admission_character = Some(character_id);
+        if let Some(login) = self.pending_admission.clone() {
+            self.admission_tries = 0;
+            self.start_admission_connect(login);
+            return;
+        }
+        if let Some(lobby) = self.lobby.as_mut() {
+            lobby.enter(character_id.raw());
+        }
+    }
+
+    fn start_admission_connect(&mut self, login: LoginRequest) {
+        if !self.lifecycle.view().can_connect() {
+            return;
+        }
+        let Some(id) = self.lifecycle.try_begin_connect() else {
+            return;
+        };
+        self.frontend_runtime.session = crate::frontend_runtime::FrontendSession::Pending;
+        println!("PURGATORY admission connect attempt={id}");
+        let sent = self.network.as_ref().is_some_and(|net| {
+            net.try_send(NetworkCommand::Connect {
+                attempt_id: id,
+                login,
+            })
+        });
+        if !sent {
+            eprintln!("PURGATORY admission connect failed attempt={id} reason=command dropped");
+            self.lifecycle.fail_unsent_connect();
+            self.frontend_runtime
+                .enter_rejected(purgatory_protocol::CharacterEnterRejection::GameplayEnterFailure);
+        }
+    }
+
+    fn finish_lobby_admission(&mut self) {
+        if self.pending_admission.is_none() && self.admission_character.is_none() {
+            return;
+        }
+        self.pending_admission = None;
+        self.admission_character = None;
+        self.admission_tries = 0;
+        if let Some(lobby) = self.lobby.as_mut() {
+            lobby.close();
+        }
+    }
+
+    /// Keep the Lobby session. Retry the same ticket once after a lost reply.
+    /// A refusal drops the ticket so the next Enter World can ask for another.
+    fn retry_or_keep_admission(&mut self, kind: crate::network::NetworkFailureKind) -> bool {
+        use crate::network::NetworkFailureKind as Kind;
+        if self.pending_admission.is_none() && self.admission_character.is_none() {
+            return false;
+        }
+        if matches!(kind, Kind::ClientRequestedDisconnect | Kind::LocalShutdown) {
+            self.pending_admission = None;
+            self.admission_character = None;
+            self.admission_tries = 0;
+            return false;
+        }
+        let refused = matches!(
+            kind,
+            Kind::Unauthenticated
+                | Kind::ProtocolRejected
+                | Kind::VersionMismatch
+                | Kind::MalformedMessage
+                | Kind::UnexpectedMessage
+                | Kind::AlreadyConnected
+                | Kind::AccountAlreadyLoggedIn
+                | Kind::UnknownUser
+        );
+        if refused {
+            self.pending_admission = None;
+            self.admission_tries = 0;
+        }
+        let retryable = matches!(
+            kind,
+            Kind::ConnectFailed
+                | Kind::TransportLost
+                | Kind::HandshakeTimeout
+                | Kind::IdleTimeout
+                | Kind::InternalNetworkError
+        );
+        if retryable
+            && self.admission_tries < 1
+            && let Some(login) = self.pending_admission.clone()
+        {
+            self.admission_tries = self.admission_tries.saturating_add(1);
+            self.start_admission_connect(login);
+            return true;
+        }
+        self.frontend_runtime
+            .enter_rejected(purgatory_protocol::CharacterEnterRejection::GameplayEnterFailure);
+        if let Some(lobby) = self.lobby.as_mut() {
+            lobby.notice = if self.pending_admission.is_some() {
+                "The channel did not confirm entry. Enter World retries this admission.".into()
+            } else {
+                "The channel refused entry. The Lobby session is still open.".into()
+            };
+        }
+        true
+    }
+
     fn request_connect(&mut self) {
         if !self.lifecycle.view().can_connect() {
             return;
@@ -3283,6 +3435,7 @@ impl ClientApp {
             | LoginRequest::Account {
                 preferred_channel, ..
             } => *preferred_channel,
+            LoginRequest::Admission { channel, .. } => Some(*channel),
         };
         self.frontend_runtime.session = crate::frontend_runtime::FrontendSession::Pending;
         self.frontend_runtime.login_directory = None;
@@ -3302,6 +3455,9 @@ impl ClientApp {
 
     fn request_disconnect(&mut self) {
         self.pending_channel_login = None;
+        self.pending_admission = None;
+        self.admission_character = None;
+        self.admission_tries = 0;
         let before = self.lifecycle.screen();
         let should_send = self.lifecycle.request_disconnect();
         self.frontend_runtime.disconnected(&mut self.frontend_scene);
@@ -4545,12 +4701,7 @@ impl ClientApp {
         }
         if let Some(character_id) = self.frontend_runtime.advance_handoff(frame_dt) {
             if self.lobby.is_some() {
-                if let Some(lobby) = self.lobby.as_mut() {
-                    lobby.hold_enter_world();
-                }
-                self.frontend_runtime.enter_rejected(
-                    purgatory_protocol::CharacterEnterRejection::GameplayEnterFailure,
-                );
+                self.begin_lobby_entry(character_id);
             } else if let Some(channel) = self.frontend_runtime.selected_channel() {
                 let sent = self.network.as_ref().is_some_and(|net| {
                     net.try_send(NetworkCommand::EnterCharacter {

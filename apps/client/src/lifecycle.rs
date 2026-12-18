@@ -770,7 +770,8 @@ mod tests {
                 assert_eq!(name, "alt.client");
                 assert_eq!(preferred_channel, Some(2));
             }
-            crate::network::LoginRequest::Account { .. } => {
+            crate::network::LoginRequest::Account { .. }
+            | crate::network::LoginRequest::Admission { .. } => {
                 panic!("DEV selection must stay a development login")
             }
         }

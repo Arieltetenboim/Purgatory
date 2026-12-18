@@ -1117,6 +1117,12 @@ async fn run_session(
             .await;
     }
 
+    let admission = target.direct_enter.and_then(|character_id| {
+        target.channel.map(|channel| TransferMode {
+            channel,
+            character_id,
+        })
+    });
     match handshake_and_live(
         connection,
         attempt_id,
@@ -1129,6 +1135,7 @@ async fn run_session(
         control,
         impairment,
         transfer,
+        admission,
     )
     .await
     {
@@ -1206,6 +1213,7 @@ async fn handshake_and_live(
     control: &mut watch::Receiver<Control>,
     impairment: &mut ImpairmentNet,
     transfer: Option<TransferMode>,
+    admission: Option<TransferMode>,
 ) -> Result<AfterSession, NetworkEvent> {
     let (mut send, recv) = {
         let open_bi = connection.open_bi();
@@ -1313,7 +1321,7 @@ async fn handshake_and_live(
         _ => None,
     };
     let gameplay_ready = matches!(&control_msg, Ok(ServerControl::Welcome(_)));
-    if transfer.is_some() && gameplay_ready {
+    if (transfer.is_some() || admission.is_some()) && gameplay_ready {
         // A ticket always lands on character select first.
         connection.close(0u32.into(), b"handshake");
         return Err(NetworkEvent::Disconnected {
@@ -1323,7 +1331,9 @@ async fn handshake_and_live(
     }
     match control_msg {
         // A channel change enters its character without the frontend.
-        Ok(ServerControl::FrontendSessionReady(_)) if transfer.is_some() => {}
+        Ok(ServerControl::FrontendSessionReady(_)) if transfer.is_some() || admission.is_some() => {
+            // The character is entered in the live loop. Do not open the channel frontend.
+        }
         Ok(ServerControl::FrontendSessionReady(ready)) => {
             events
                 .emit(
@@ -1451,6 +1461,7 @@ async fn handshake_and_live(
         gameplay_ready,
         session_id.expect("accepted session identity"),
         transfer,
+        admission,
     )
     .await
 }
@@ -1572,6 +1583,7 @@ async fn live_loop(
     mut gameplay_ready: bool,
     session_id: purgatory_protocol::ConnectionId,
     transfer: Option<TransferMode>,
+    admission: Option<TransferMode>,
 ) -> Result<AfterSession, NetworkEvent> {
     let mut ping = tokio::time::interval(PING_INTERVAL);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1583,8 +1595,13 @@ async fn live_loop(
     // The character this session entered, for a later channel change.
     let mut entered: Option<purgatory_common::CharacterId> = None;
     // A channel change enters at once and must finish in time.
-    let mut transfer_deadline = None;
-    if let Some(mode) = transfer {
+    let mut entry_deadline = None;
+    let entry_timeout = if transfer.is_some() {
+        NetworkFailureKind::TransferFailed
+    } else {
+        NetworkFailureKind::HandshakeTimeout
+    };
+    if let Some(mode) = transfer.or(admission) {
         write_client_control(
             &mut send,
             &ClientControl::EnterCharacter {
@@ -1596,7 +1613,7 @@ async fn live_loop(
         .map_err(|kind| NetworkEvent::Disconnected { attempt_id, kind })?;
         entering = true;
         entered = Some(mode.character_id);
-        transfer_deadline = Some(tokio::time::Instant::now() + TRANSFER_ENTRY_TIMEOUT);
+        entry_deadline = Some(tokio::time::Instant::now() + TRANSFER_ENTRY_TIMEOUT);
     }
 
     loop {
@@ -1752,7 +1769,7 @@ async fn live_loop(
                         gameplay_ready = true;
                         match transfer {
                             Some(mode) => {
-                                transfer_deadline = None;
+                                entry_deadline = None;
                                 events.emit(NetworkEvent::ChannelChanged {
                                     attempt_id,
                                     channel: mode.channel,
@@ -1760,6 +1777,7 @@ async fn live_loop(
                                 }, control).await;
                             }
                             None => {
+                                entry_deadline = None;
                                 events.emit(NetworkEvent::GameplayReady { attempt_id }, control).await;
                             }
                         }
@@ -1793,6 +1811,7 @@ async fn live_loop(
                                 address,
                                 server_name: to.server_name,
                                 credential: HelloCredential::TransferTicket(to.ticket),
+                                direct_enter: None,
                             },
                             character_id,
                         })));
@@ -1899,15 +1918,15 @@ async fn live_loop(
                 }
             }
             _ = async {
-                match transfer_deadline {
+                match entry_deadline {
                     Some(at) => tokio::time::sleep_until(at).await,
                     None => std::future::pending::<()>().await,
                 }
             } => {
-                connection.close(0u32.into(), b"transfer timeout");
+                connection.close(0u32.into(), b"entry timeout");
                 return Err(NetworkEvent::Disconnected {
                     attempt_id,
-                    kind: NetworkFailureKind::TransferFailed,
+                    kind: entry_timeout,
                 });
             }
             _ = ping.tick() => {
@@ -2048,6 +2067,9 @@ struct SessionTarget {
     /// TLS server name verified against the certificate.
     server_name: String,
     credential: HelloCredential,
+    /// Enter this character as soon as the channel accepts the Hello.
+    /// Used by an admission ticket. A transfer uses `TransferMode` instead.
+    direct_enter: Option<purgatory_common::CharacterId>,
 }
 
 /// The trust anchors to connect with, or why there are none: a CA file that
@@ -2081,6 +2103,7 @@ async fn resolve_target(
             address: config.server,
             server_name: "localhost".into(),
             credential: HelloCredential::DevLogin(name.clone()),
+            direct_enter: None,
         }),
         LoginRequest::Dev {
             name,
@@ -2131,6 +2154,30 @@ async fn resolve_target(
                 address,
                 server_name: channel.server_name.clone(),
                 credential: HelloCredential::SessionToken(signed.session_token.into_bytes()),
+                direct_enter: None,
+            })
+        }
+        LoginRequest::Admission {
+            address,
+            server_name,
+            channel,
+            ticket,
+            character_id,
+        } => {
+            let socket = tokio::net::lookup_host(address.as_str())
+                .await
+                .ok()
+                .and_then(|mut found| found.find(std::net::SocketAddr::is_ipv4))
+                .ok_or((
+                    NetworkFailureKind::ConnectFailed,
+                    format!("admission address {address}"),
+                ))?;
+            Ok(SessionTarget {
+                channel: Some(*channel),
+                address: socket,
+                server_name: server_name.clone(),
+                credential: HelloCredential::AdmissionTicket(ticket.clone()),
+                direct_enter: Some(*character_id),
             })
         }
     }
@@ -2189,6 +2236,7 @@ async fn resolve_dev_channel(
         address,
         server_name: channel.server_name.clone(),
         credential: HelloCredential::DevLogin(name.to_string()),
+        direct_enter: None,
     })
 }
 
