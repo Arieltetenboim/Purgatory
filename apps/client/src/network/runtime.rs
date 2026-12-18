@@ -1329,10 +1329,20 @@ async fn handshake_and_live(
             kind: NetworkFailureKind::UnexpectedMessage,
         });
     }
+    // A direct Welcome already published Connected. A frontend session publishes
+    // it through FrontendSessionReady. Admission and transfer swallow that
+    // message, so Welcome in the live loop must publish Connected itself.
+    let session_announced = match &control_msg {
+        Ok(ServerControl::Welcome(_)) => true,
+        Ok(ServerControl::FrontendSessionReady(_)) => transfer.is_none() && admission.is_none(),
+        _ => false,
+    };
     match control_msg {
         // A channel change enters its character without the frontend.
         Ok(ServerControl::FrontendSessionReady(_)) if transfer.is_some() || admission.is_some() => {
             // The character is entered in the live loop. Do not open the channel frontend.
+            // Connected is emitted with Welcome: this message has no tick rate, and
+            // GameplayReady is only legal once the session is Connected.
         }
         Ok(ServerControl::FrontendSessionReady(ready)) => {
             events
@@ -1459,6 +1469,7 @@ async fn handshake_and_live(
         control,
         impairment,
         gameplay_ready,
+        session_announced,
         session_id.expect("accepted session identity"),
         transfer,
         admission,
@@ -1581,6 +1592,7 @@ async fn live_loop(
     control: &mut watch::Receiver<Control>,
     impairment: &mut ImpairmentNet,
     mut gameplay_ready: bool,
+    session_announced: bool,
     session_id: purgatory_protocol::ConnectionId,
     transfer: Option<TransferMode>,
     admission: Option<TransferMode>,
@@ -1767,6 +1779,24 @@ async fn live_loop(
                         && welcome.connection_id == session_id && welcome.protocol_version == PROTOCOL_VERSION => {
                         entering = false;
                         gameplay_ready = true;
+                        if !session_announced {
+                            let channel = transfer
+                                .as_ref()
+                                .or(admission.as_ref())
+                                .map(|mode| mode.channel);
+                            events
+                                .emit(
+                                    NetworkEvent::Connected {
+                                        attempt_id,
+                                        connection_id: welcome.connection_id,
+                                        protocol_version: welcome.protocol_version,
+                                        server_tick_rate: welcome.server_tick_rate,
+                                        channel,
+                                    },
+                                    control,
+                                )
+                                .await;
+                        }
                         match transfer {
                             Some(mode) => {
                                 entry_deadline = None;
@@ -3101,6 +3131,8 @@ mod tests {
         FrontendEnter,
         /// FrontendSessionReady → ListChannels → ChannelDirectory (pre-Welcome).
         FrontendListChannels,
+        /// Admission ticket: FrontendSessionReady is not a frontend, then EnterCharacter → Welcome.
+        AdmissionEnter,
         Immediate,
         Delayed,
         TwoFrames,
@@ -3291,6 +3323,7 @@ mod tests {
             UniAfterWelcome::Frontend
                 | UniAfterWelcome::FrontendEnter
                 | UniAfterWelcome::FrontendListChannels
+                | UniAfterWelcome::AdmissionEnter
         ) {
             let ready =
                 ServerControl::FrontendSessionReady(purgatory_protocol::FrontendSessionReady {
@@ -3350,6 +3383,30 @@ mod tests {
                 let _ = connection.closed().await;
                 return;
             }
+            if matches!(mode, UniAfterWelcome::AdmissionEnter) {
+                let mut prefix = [0; 4];
+                recv.read_exact(&mut prefix).await.unwrap();
+                let mut bytes = vec![0; peek_frame_len(&prefix).unwrap() as usize];
+                recv.read_exact(&mut bytes).await.unwrap();
+                assert_eq!(
+                    purgatory_protocol::decode_client_control(&bytes).unwrap(),
+                    ClientControl::EnterCharacter {
+                        character_id: purgatory_common::CharacterId::from_raw(73),
+                        channel: 1,
+                    }
+                );
+                assert!(write_welcome_frame(&mut send).await);
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                let mut uni = connection.open_uni().await.unwrap();
+                let bytes = encode_gameplay_frame(
+                    &encode_replication_frame(&sample_replication_frame()).unwrap(),
+                )
+                .unwrap();
+                uni.write_all(&bytes).await.unwrap();
+                let _ = connection.closed().await;
+                drop(uni);
+                return;
+            }
             let mut prefix = [0; 4];
             recv.read_exact(&mut prefix).await.unwrap();
             let mut bytes = vec![0; peek_frame_len(&prefix).unwrap() as usize];
@@ -3402,7 +3459,8 @@ mod tests {
         match mode {
             UniAfterWelcome::Frontend
             | UniAfterWelcome::FrontendEnter
-            | UniAfterWelcome::FrontendListChannels => unreachable!(),
+            | UniAfterWelcome::FrontendListChannels
+            | UniAfterWelcome::AdmissionEnter => unreachable!(),
             UniAfterWelcome::Immediate => {
                 let _ = write_snapshot_uni(&connection).await;
             }
@@ -3930,6 +3988,76 @@ mod tests {
         assert!(gameplay && received_frame);
         assert_eq!(lifecycle.screen(), crate::lifecycle::ClientScreen::Game);
         assert_eq!(lifecycle.view().active_attempt, expected);
+        assert!(handle.try_send(NetworkCommand::Shutdown));
+        drop(handle);
+        server.stop();
+    }
+
+    #[test]
+    fn admission_welcome_connects_before_gameplay_ready() {
+        let mut server = SnapshotScriptServer::start(UniAfterWelcome::AdmissionEnter);
+        let mut handle = NetworkHandle::start(ClientEndpointConfig {
+            server: server.addr,
+            ..ClientEndpointConfig::dev()
+        })
+        .expect("start");
+        let mut lifecycle = crate::lifecycle::ClientLifecycle::new(server.addr);
+        let expected = lifecycle.try_begin_connect().unwrap();
+        assert!(handle.try_send(NetworkCommand::Connect {
+            attempt_id: expected,
+            login: LoginRequest::Admission {
+                address: server.addr.to_string(),
+                server_name: "localhost".into(),
+                channel: 1,
+                ticket: b"ticket".to_vec(),
+                character_id: purgatory_common::CharacterId::from_raw(73),
+            },
+        }));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut connected = false;
+        let mut gameplay = false;
+        let mut received_frame = false;
+        while Instant::now() < deadline && !received_frame {
+            let mut events = Vec::new();
+            handle.poll(|event| events.push(event));
+            for event in events {
+                match &event {
+                    NetworkEvent::FrontendSessionReady { .. } => {
+                        panic!("admission must not open the channel frontend");
+                    }
+                    NetworkEvent::Connected { attempt_id, .. } => {
+                        assert_eq!(*attempt_id, expected);
+                        connected = true;
+                    }
+                    NetworkEvent::GameplayReady { attempt_id } => {
+                        assert_eq!(*attempt_id, expected);
+                        gameplay = true;
+                    }
+                    NetworkEvent::Disconnected { kind, .. } => {
+                        panic!("unexpected disconnect: {kind:?}")
+                    }
+                    _ => {}
+                }
+                assert!(
+                    lifecycle.apply(event),
+                    "admission lifecycle rejected an event"
+                );
+            }
+            for frame in handle.poll_frames() {
+                assert!(gameplay);
+                let mut replica = crate::replica::ReplicatedWorld::new();
+                replica.apply_frame(frame);
+                assert!(replica.local_entity().is_some());
+                received_frame = true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(connected && gameplay && received_frame);
+        assert_eq!(
+            lifecycle.view().state,
+            crate::network::state::ConnectionState::Connected
+        );
+        assert_eq!(lifecycle.screen(), crate::lifecycle::ClientScreen::Game);
         assert!(handle.try_send(NetworkCommand::Shutdown));
         drop(handle);
         server.stop();
