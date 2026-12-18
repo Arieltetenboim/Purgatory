@@ -62,6 +62,8 @@ pub(crate) enum LobbyError {
     SessionExpired,
     StaleSession,
     Unregistered,
+    /// A password account was submitted as a development login.
+    NotDevelopmentLogin,
     NameTaken,
     RosterFull,
     InvalidName,
@@ -98,6 +100,9 @@ impl LobbyError {
             Self::SessionExpired => "The Lobby session expired.",
             Self::StaleSession => "The Lobby session changed. Sign in again.",
             Self::Unregistered => "This development login is not registered.",
+            Self::NotDevelopmentLogin => {
+                "This account needs its password. An empty password is not a development login."
+            }
             Self::NameTaken => "That character name is already used.",
             Self::RosterFull => "This account already has three characters.",
             Self::InvalidName => "That character name is not allowed.",
@@ -1070,6 +1075,7 @@ fn error_code(json: &serde_json::Value) -> LobbyError {
         Some("session_expired") => LobbyError::SessionExpired,
         Some("stale_session") => LobbyError::StaleSession,
         Some("unregistered") => LobbyError::Unregistered,
+        Some("not_development_login") => LobbyError::NotDevelopmentLogin,
         Some("name_taken") => LobbyError::NameTaken,
         Some("roster_full") => LobbyError::RosterFull,
         Some("invalid_name") => LobbyError::InvalidName,
@@ -1129,6 +1135,20 @@ fn http(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_password_on_a_password_account_is_not_a_development_login() {
+        assert_eq!(
+            error_code(&serde_json::json!({"error": "not_development_login"})),
+            LobbyError::NotDevelopmentLogin
+        );
+        assert!(!LobbyError::NotDevelopmentLogin.ends_session());
+        assert!(
+            LobbyError::NotDevelopmentLogin
+                .notice()
+                .contains("password")
+        );
+    }
 
     #[test]
     fn a_directory_refresh_does_not_retire_a_roster_reply() {

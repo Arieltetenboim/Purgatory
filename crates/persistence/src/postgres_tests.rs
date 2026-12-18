@@ -6854,6 +6854,106 @@ fn an_admission_ticket_commits_once_and_replays_without_a_second_lease() {
     });
 }
 
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn an_empty_development_login_cannot_occupy_a_password_account() {
+    use crate::accounts::{AccountStore, PostgresAccounts, RegisterOutcome};
+    use crate::{AcquireOccupancy, OccupancyRefusal};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    with_db(|dir, settings| {
+        let mut channel = open(dir, settings);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut auth = PostgresAccounts::open(settings).unwrap();
+        let created = auth
+            .register(&login("carol"), crate::accounts::contract::HASH, now)
+            .unwrap();
+        assert!(matches!(created, RegisterOutcome::Created { .. }));
+        assert!(!channel.dev_login_allowed(&login("carol")).unwrap());
+        let refused = channel
+            .acquire_account_occupancy(
+                &login("carol"),
+                "attempt-empty-pw-01",
+                "cred-empty-pw-00001",
+                "lobby:empty",
+                true,
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                refused,
+                AcquireOccupancy::Refused(
+                    OccupancyRefusal::NotDevLogin | OccupancyRefusal::Unregistered
+                )
+            ),
+            "empty development login entered a password account: {refused:?}"
+        );
+        assert_eq!(
+            channel
+                .account_occupancy_generation(&login("carol"))
+                .unwrap(),
+            None
+        );
+    });
+}
+
+#[test]
+#[ignore = "requires PURGATORY_TEST_DATABASE_URL and does not use Purgatory_dev"]
+fn lobby_release_after_admission_keeps_gameplay_occupancy() {
+    use crate::{AcquireOccupancy, ReleaseOccupancy, RenewOccupancy, SessionAdmission};
+
+    with_db(|dir, settings| {
+        let mut channel = open(dir, settings);
+        let _generation = claimed(&mut channel, 1);
+        let alice = login("alice");
+        let credential = "ab".repeat(16);
+        let entry = channel.create_character(&alice, "Ada").unwrap();
+        let grant = channel
+            .acquire_account_occupancy(&alice, &credential, &credential, "lobby:entry", true)
+            .unwrap();
+        let AcquireOccupancy::Granted(lobby) = grant else {
+            panic!("lobby occupancy was not granted");
+        };
+        let admitted = channel
+            .admit_entry(
+                &alice,
+                entry.character_id,
+                &"cd".repeat(16),
+                &credential,
+                "channel:entry",
+            )
+            .unwrap();
+        let SessionAdmission::Granted { .. } = admitted.admission else {
+            panic!("admission did not commit: {:?}", admitted.admission);
+        };
+        let gameplay = admitted.occupancy_generation.expect("adopted generation");
+        assert_ne!(gameplay, lobby.generation);
+        assert_eq!(
+            channel
+                .release_account_occupancy(&alice, lobby.generation)
+                .unwrap(),
+            ReleaseOccupancy::Stale
+        );
+        assert_eq!(
+            channel.release_account_occupancy(&alice, gameplay).unwrap(),
+            ReleaseOccupancy::GameplayUnresolved
+        );
+        assert_eq!(
+            channel.account_occupancy_generation(&alice).unwrap(),
+            Some(gameplay)
+        );
+        assert_eq!(
+            channel
+                .renew_account_occupancy(&alice, gameplay, "channel:entry")
+                .unwrap(),
+            RenewOccupancy::Renewed
+        );
+    });
+}
+
 struct KillOnDrop(std::process::Child);
 
 impl Drop for KillOnDrop {

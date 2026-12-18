@@ -1702,4 +1702,75 @@ mod tests {
         assert_eq!(status, StatusCode::CONFLICT, "{again}");
         assert_eq!(again["error"], "admission_in_flight");
     }
+
+    #[tokio::test]
+    async fn a_full_channel_refuses_entry_and_leaves_the_lobby_session_usable() {
+        use purgatory_auth_token::SigningKey;
+        use purgatory_world_link::{ChannelList, ChannelState, ChannelStatus};
+
+        let scripted = Arc::new(ScriptedDirectory::default());
+        *scripted.list.lock().unwrap() = Some(ChannelList {
+            channels: vec![ChannelStatus {
+                id: 1,
+                name: "Channel 1".into(),
+                address: "127.0.0.1:5001".into(),
+                server_name: "localhost".into(),
+                players: 1,
+                capacity: 1,
+                reserved: 0,
+                generation: 3,
+                status: ChannelState::Full,
+            }],
+        });
+        let mut state = LobbyState::new(4, DirectorySource::Scripted(scripted));
+        state.set_signer(
+            SigningKey::from_pkcs8_pem("l1", &SigningKey::generate_pkcs8_pem().unwrap()).unwrap(),
+        );
+        let app = router(state);
+        let (status, opened) = send(
+            &app,
+            "POST",
+            "/v1/sessions",
+            Some(json!({"kind":"dev","login":"dev.ada"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{opened}");
+        let id = opened["session_id"].as_str().unwrap();
+        let generation = opened["generation"].as_u64().unwrap();
+        let (status, created) = send(
+            &app,
+            "POST",
+            &format!("/v1/sessions/{id}/characters"),
+            Some(json!({"generation": generation, "name": "Ada"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        let character_id = created["characters"][0]["character_id"].as_u64().unwrap();
+        let (status, _) = send(
+            &app,
+            "POST",
+            &format!("/v1/sessions/{id}/intent"),
+            Some(json!({"generation": generation, "channel": 1})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, entered) = send(
+            &app,
+            "POST",
+            &format!("/v1/sessions/{id}/enter?generation={generation}"),
+            Some(json!({"character_id": character_id})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{entered}");
+        assert_eq!(entered["error"], "channel_full");
+        let (status, roster) = send(
+            &app,
+            "GET",
+            &format!("/v1/sessions/{id}/roster?generation={generation}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{roster}");
+        assert_eq!(roster["characters"][0]["character_id"], character_id);
+    }
 }
