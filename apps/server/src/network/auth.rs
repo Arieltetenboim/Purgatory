@@ -5,7 +5,10 @@
 //! the account and session must be live and the token id unused. A
 //! development login is accepted only when the server allows it (the
 //! `dev-login` feature) and the name is a development user that is not an
-//! account. The game below this point keeps using the login name.
+//! account. The Hub readiness probe uses the reserved name `dev.probe` with a
+//! `purgatory-probe` build and is not that login: it completes when development
+//! login is disabled and never takes a slot. The game below this point keeps
+//! using the login name.
 //!
 //! A channel ticket (protocol v37, ADR-0083) is verified with the World
 //! Director's public keys (`PURGATORY_DIRECTOR_PUBLIC_KEYS`) and must name
@@ -369,6 +372,23 @@ pub(crate) async fn resolve(
             })
         }
         HelloCredential::DevLogin(text) => {
+            // The Hub probe is not a development login. It must still complete
+            // when player development login is disabled, and it never takes a slot.
+            if let Ok(login) = DevLogin::parse(text) {
+                let readiness_probe = login.as_str() == READINESS_PROBE_LOGIN
+                    && hello.client_build.starts_with(READINESS_PROBE_BUILD_PREFIX);
+                if readiness_probe {
+                    return Ok(Identity {
+                        login,
+                        readiness_probe: true,
+                        method: "readiness_probe",
+                        account_id: 0,
+                        session_id: String::new(),
+                        arrival: None,
+                        release_generation: None,
+                    });
+                }
+            }
             if !abuse.allow_dev_login {
                 return Err(unauthenticated("development login is disabled"));
             }
@@ -378,15 +398,13 @@ pub(crate) async fn resolve(
                     "dev_login",
                 ))
             })?;
-            let readiness_probe = login.as_str() == READINESS_PROBE_LOGIN
-                && hello.client_build.starts_with(READINESS_PROBE_BUILD_PREFIX);
-            if login.as_str() == READINESS_PROBE_LOGIN && !readiness_probe {
+            if login.as_str() == READINESS_PROBE_LOGIN {
                 return Err(Refusal::Reject(DisconnectReason::new(
                     DisconnectReasonCode::UnknownUser,
                     "dev_login",
                 )));
             }
-            let release_generation = if let Some(worker) = persist.filter(|_| !readiness_probe) {
+            let release_generation = if let Some(worker) = persist {
                 match worker.dev_login_allowed(login.clone()).await {
                     Ok(true) => {}
                     Ok(false) => {
@@ -403,12 +421,8 @@ pub(crate) async fn resolve(
             };
             Ok(Identity {
                 login,
-                readiness_probe,
-                method: if readiness_probe {
-                    "readiness_probe"
-                } else {
-                    "dev_login"
-                },
+                readiness_probe: false,
+                method: "dev_login",
                 account_id: 0,
                 session_id: String::new(),
                 arrival: None,
@@ -428,6 +442,27 @@ mod tests {
         assert_eq!(parse_hex16("ab"), None);
         assert_eq!(parse_hex16(&"zz".repeat(16)), None);
         assert_eq!(parse_hex16(&"é".repeat(16)), None);
+    }
+
+    #[tokio::test]
+    async fn readiness_probe_completes_while_development_login_is_disabled() {
+        let hello = Hello {
+            protocol_version: purgatory_protocol::PROTOCOL_VERSION,
+            client_build: "purgatory-probe/1".into(),
+            credential: HelloCredential::DevLogin(READINESS_PROBE_LOGIN.into()),
+        };
+        let abuse = NetworkAbuseConfig {
+            allow_dev_login: false,
+            ..NetworkAbuseConfig::DEV
+        };
+        let identity = match resolve(&hello, &abuse, None, None, None).await {
+            Ok(identity) => identity,
+            Err(_) => panic!("probe must resolve while development login is disabled"),
+        };
+        assert!(identity.readiness_probe);
+        assert!(identity.arrival.is_none());
+        assert!(identity.release_generation.is_none());
+        assert_eq!(identity.method, "readiness_probe");
     }
 
     #[test]

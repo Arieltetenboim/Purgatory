@@ -5254,7 +5254,7 @@ async fn tokens_are_refused_when_no_public_key_is_configured() {
 }
 
 #[tokio::test]
-async fn development_login_and_the_probe_are_refused_when_disabled() {
+async fn development_login_is_refused_when_disabled_but_the_probe_still_connects() {
     let fixture = TokenFixture::new();
     let abuse = NetworkAbuseConfig {
         allow_dev_login: false,
@@ -5269,7 +5269,21 @@ async fn development_login_and_the_probe_are_refused_when_disabled() {
     let (_c, _s, _r, reply) =
         hello_with(&server, HelloCredential::DevLogin("dev.user".into())).await;
     expect_unauthenticated(&reply, "development login is disabled");
-    // The readiness probe is a development login too.
+    // A player build cannot use the reserved probe name, even while development login is off.
+    let client = connect(server.addr).await;
+    let (mut send, mut recv) = client.conn.open_bi().await.unwrap();
+    write_control(
+        &mut send,
+        ClientControl::Hello(Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_build: "purgatory-client/1".into(),
+            credential: HelloCredential::DevLogin("dev.probe".into()),
+        }),
+    )
+    .await;
+    let reply = read_server_control(&mut recv).await.unwrap();
+    expect_unauthenticated(&reply, "development login is disabled");
+    // The Hub probe still completes, and it cannot enter, create, or take a slot.
     let client = connect(server.addr).await;
     let (mut send, mut recv) = client.conn.open_bi().await.unwrap();
     write_control(
@@ -5281,8 +5295,43 @@ async fn development_login_and_the_probe_are_refused_when_disabled() {
         }),
     )
     .await;
-    let reply = read_server_control(&mut recv).await.unwrap();
-    expect_unauthenticated(&reply, "development login is disabled");
+    match read_server_control(&mut recv).await.unwrap() {
+        ServerControl::FrontendSessionReady(ready) => {
+            assert!(ready.roster.is_empty(), "{:?}", ready.roster);
+        }
+        other => panic!("probe must answer while development login is off, got {other:?}"),
+    }
+    write_control(
+        &mut send,
+        ClientControl::CreateCharacter {
+            name: "Probe".into(),
+        },
+    )
+    .await;
+    match read_server_control(&mut recv).await.unwrap() {
+        ServerControl::CreateCharacterResult(
+            purgatory_protocol::CreateCharacterResult::Rejected(
+                purgatory_protocol::CharacterCreateRejection::Unregistered,
+            ),
+        ) => {}
+        other => panic!("probe must not create a character, got {other:?}"),
+    }
+    write_control(
+        &mut send,
+        ClientControl::EnterCharacter {
+            character_id: purgatory_common::CharacterId::from_raw(1),
+            channel: 1,
+        },
+    )
+    .await;
+    match read_server_control(&mut recv).await.unwrap() {
+        ServerControl::EnterCharacterRejected(
+            purgatory_protocol::CharacterEnterRejection::NotOwned,
+        ) => {}
+        other => panic!("probe must not enter gameplay, got {other:?}"),
+    }
+    let probe = DevLogin::parse("dev.probe").unwrap();
+    assert!(!persist.dev_login_allowed(probe).await.unwrap());
     // Tokens still work on the same server.
     let (account_id, session) = fixture.account(&persist, "acct.five").await;
     let token = fixture.token(
