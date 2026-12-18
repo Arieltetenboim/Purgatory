@@ -1,12 +1,12 @@
 # Phase 13.2 — World entry and channel separation
 
-**Status: L0–L4 are implemented on `phase13/continue-from-dev`. L4 admission tickets are on the server: the Lobby requests one, the Director signs it, and the channel verifies and admits it. L5 connects Enter World on the Lobby frontend (`PURGATORY_LOBBY_URL`) to that ticket and retires the Lobby session after Welcome. The ordinary client, without that variable, still enters through the channel-hosted frontend. L6–L7 are not started. Root `VERSION` is `13.1.6`. `PHASE` stays `13`. Gameplay `PROTOCOL_VERSION` is 40. Lobby `LOBBY_API_VERSION` stays 2. Migration `0011_credential_kind.sql` stores whether an occupancy credential is `development` or `password_session`. Migration `0012_gameplay_authority.sql` stores the World Session that admitted a character. Those migrations are not the admission ticket.**
+**Status: L0–L4 are implemented on `phase13/continue-from-dev`. L4 admission tickets are on the server: the Lobby requests one, the Director signs it, and the channel verifies and admits it. L5 connects Enter World on the Lobby frontend (`PURGATORY_LOBBY_URL`) to that ticket and retires the Lobby session after Welcome. The ordinary client, without that variable, still enters through the channel-hosted frontend. L6–L7 are not started. Root `VERSION` is `13.1.7`. `PHASE` stays `13`. Gameplay `PROTOCOL_VERSION` is 40. Lobby `LOBBY_API_VERSION` stays 2. Migration `0011_credential_kind.sql` stores whether an occupancy credential is `development` or `password_session`. Migration `0012_gameplay_authority.sql` stores the World Session that admitted a character. Those migrations are not the admission ticket.**
 
 This document is the Phase 13.2 design. ADR-0089 is the decision. L5–L7 are not authorization to continue.
 
 ## Proposed milestone label
 
-When the owner accepts the full migration (L3 roster, L4 admission tickets, L5 client cutover, L6 legacy frontend removal, L7 acceptance), the human-facing label for that milestone is **`13.2.0`**. Root `VERSION` stays `13.1.6` until that acceptance.
+When the owner accepts the full migration (L3 roster, L4 admission tickets, L5 client cutover, L6 legacy frontend removal, L7 acceptance), the human-facing label for that milestone is **`13.2.0`**. Root `VERSION` stays below `13.2.0` until that acceptance.
 
 ## Current ownership
 
