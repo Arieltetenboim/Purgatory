@@ -1,0 +1,114 @@
+{
+  "panel_frame": {
+    "file": "assets/hub_panel_frame.png",
+    "source_size": {
+      "w": 256,
+      "h": 256
+    },
+    "mode": "RGBA",
+    "source_corner_margin_px": {
+      "left": 38,
+      "right": 38,
+      "top": 38,
+      "bottom": 38
+    },
+    "source_rail_thickness_px": {
+      "left": 18,
+      "right": 18,
+      "top": 19,
+      "bottom": 18
+    },
+    "transparent_interior_px": {
+      "x0": 44,
+      "y0": 44,
+      "x1": 212,
+      "y1": 212,
+      "guaranteed_alpha_zero": true
+    },
+    "recommended_ui_scale": 0.45,
+    "recommended_display_rail_px": "8-9 px (target range 6-10 px)",
+    "recommended_compact_scale": 0.4,
+    "recommended_compact_rail_px": "7-8 px",
+    "interior_fill_inset_px": 5,
+    "interior_chamfer_px": 9
+  },
+  "buttons": {
+    "files": [
+      "assets/hub_button_primary.png",
+      "assets/hub_button_secondary.png",
+      "assets/hub_button_danger.png",
+      "assets/hub_button_dark.png"
+    ],
+    "source_size": {
+      "w": 384,
+      "h": 96
+    },
+    "mode": "RGBA",
+    "scaling_mode": "horizontal_3_slice_with_proportional_height",
+    "source_cap_margin_px": {
+      "left": 43,
+      "right": 43,
+      "top": 14,
+      "bottom": 14
+    },
+    "recommended_ui_heights_px": {
+      "compact_row": 28,
+      "toolbar": 34,
+      "standard": 38,
+      "hero": 44
+    }
+  },
+  "tiles": {
+    "hub_background_tile.png": {
+      "size": [
+        512,
+        512
+      ],
+      "seam_lr": 2.16,
+      "seam_tb": 3.08,
+      "role": "outer_backdrop"
+    },
+    "hub_wood_tile.png": {
+      "size": [
+        512,
+        512
+      ],
+      "seam_lr": 1.36,
+      "seam_tb": 3.15,
+      "role": "sidebar_headers_toolbars_statusbar"
+    },
+    "hub_parchment_tile.png": {
+      "size": [
+        512,
+        512
+      ],
+      "seam_lr": 2.92,
+      "seam_tb": 2.59,
+      "role": "card_interiors_tables"
+    }
+  },
+  "overlays": {
+    "hub_banner.png": {
+      "size": [
+        2560,
+        400
+      ],
+      "role": "top_panoramic_header"
+    },
+    "hub_logo_plaque.png": {
+      "size": [
+        800,
+        240
+      ],
+      "role": "brand_logo_plaque_zero_text"
+    },
+    "hub_corner_foliage.png": {
+      "size": [
+        256,
+        256
+      ],
+      "anchor": "top_left",
+      "role": "selective_hero_card_corner_overlay"
+    }
+  }
+}

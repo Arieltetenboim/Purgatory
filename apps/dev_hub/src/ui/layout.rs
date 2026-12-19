@@ -2,6 +2,8 @@
 
 use eframe::egui::{self, Align, Color32, Layout, RichText, Sense, Stroke, Vec2};
 
+use crate::assets::{self, ButtonKind, ButtonVisual, HubArt};
+use crate::log_select::LogSelection;
 use crate::navigation::NavIcon;
 use crate::theme;
 
@@ -36,12 +38,13 @@ impl PageOutcome {
 }
 
 pub fn page_header(ui: &mut egui::Ui, title: &str, blurb: &str) {
+    theme::wood_scope(ui);
     ui.add(
         egui::Label::new(
             RichText::new(title)
                 .font(theme::title_font())
                 .strong()
-                .color(theme::body()),
+                .color(theme::cream()),
         )
         .wrap(),
     );
@@ -51,7 +54,7 @@ pub fn page_header(ui: &mut egui::Ui, title: &str, blurb: &str) {
             egui::Label::new(
                 RichText::new(blurb)
                     .font(theme::subtitle_font())
-                    .color(theme::muted()),
+                    .color(theme::cream_muted()),
             )
             .wrap(),
         );
@@ -170,18 +173,15 @@ pub fn fit_viewport(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::U
 
 /// Button that fills its table cell. The label is centered and ellipsizes
 /// instead of growing the cell.
-pub fn fill_button(ui: &mut egui::Ui, enabled: bool, button: egui::Button<'_>) -> egui::Response {
+pub fn fill_button(ui: &mut egui::Ui, enabled: bool, button: HubButton) -> egui::Response {
     let width = ui.available_width().max(0.0);
-    let height = theme::BTN_MIN_H.max(30.0);
+    let height = theme::BTN_MIN_H.max(32.0);
     ui.allocate_ui_with_layout(
         Vec2::new(width, height),
         Layout::top_down(Align::Center),
         |ui| {
             let width = ui.available_width().max(0.0);
-            ui.add_enabled(
-                enabled,
-                button.truncate().min_size(Vec2::new(width, height)),
-            )
+            ui.add(button.enabled(enabled).min_size(Vec2::new(width, height)))
         },
     )
     .inner
@@ -249,16 +249,32 @@ fn column_span(plan: &ColumnPlan) -> f32 {
 }
 
 pub fn chip(ui: &mut egui::Ui, text: &str) {
+    chip_colored(
+        ui,
+        text,
+        Color32::from_rgb(42, 30, 22),
+        theme::brass(),
+        theme::cream(),
+    );
+}
+
+pub fn chip_colored(
+    ui: &mut egui::Ui,
+    text: &str,
+    fill: Color32,
+    stroke: Color32,
+    text_color: Color32,
+) {
     egui::Frame::new()
-        .fill(Color32::from_rgb(28, 34, 42))
-        .stroke(theme::card_stroke())
-        .corner_radius(10.0)
+        .fill(fill)
+        .stroke(egui::Stroke::new(1.0, stroke))
+        .corner_radius(4.0)
         .inner_margin(egui::Margin::symmetric(8, 3))
         .show(ui, |ui| {
             ui.label(
                 RichText::new(text)
                     .font(theme::subtitle_font())
-                    .color(theme::muted()),
+                    .color(text_color),
             );
         });
 }
@@ -304,7 +320,11 @@ pub fn metric_row(ui: &mut egui::Ui, key: &str, value: &str, mono: bool) {
             } else {
                 text = text.font(theme::subtitle_font());
             }
-            ui.add(egui::Label::new(text).wrap().selectable(true));
+            ui.add(
+                egui::Label::new(text.color(theme::ink()))
+                    .wrap()
+                    .selectable(true),
+            );
         });
     });
 }
@@ -338,16 +358,36 @@ pub fn hub_card(
     title: &str,
     add_contents: impl FnOnce(&mut egui::Ui),
 ) -> egui::InnerResponse<()> {
-    egui::Frame::new()
-        .fill(theme::card_fill_elevated())
-        .stroke(theme::card_stroke())
-        .corner_radius(theme::CARD_RADIUS)
-        .inner_margin(theme::CARD_PAD)
+    framed_card(ui, icon, title, false, add_contents)
+}
+
+pub fn framed_card(
+    ui: &mut egui::Ui,
+    icon: &str,
+    title: &str,
+    foliage: bool,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) -> egui::InnerResponse<()> {
+    let pad = theme::CARD_PAD + theme::PANEL_DISPLAY_MARGIN * 0.45;
+    let bg_id = ui.id().with(("hub_card_bg", title, icon));
+    if let Some(rect) = ui.data(|data| data.get_temp::<egui::Rect>(bg_id)) {
+        assets::paint_panel(ui, rect, true, foliage);
+    } else {
+        let preview =
+            egui::Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), 48.0));
+        ui.painter().rect_filled(preview, 2.0, theme::parchment());
+    }
+    let inner = egui::Frame::new()
+        .inner_margin(egui::Margin::same(pad as i8))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
+            theme::parchment_scope(ui);
             module_title(ui, icon, title);
             add_contents(ui);
-        })
+        });
+    ui.data_mut(|data| data.insert_temp(bg_id, inner.response.rect));
+    ui.ctx().request_repaint();
+    inner
 }
 
 pub fn metric_tile(ui: &mut egui::Ui, label: &str, value: &str) {
@@ -370,43 +410,132 @@ pub fn module_title(ui: &mut egui::Ui, icon: &str, title: &str) {
         ui.label(
             RichText::new(title)
                 .font(theme::section_font())
-                .color(theme::muted())
+                .color(theme::ink())
                 .strong(),
         );
     });
     ui.add_space(2.0);
 }
 
-pub fn btn_primary(label: &str) -> egui::Button<'static> {
-    egui::Button::new(
-        RichText::new(label.to_owned())
-            .strong()
-            .color(Color32::WHITE),
-    )
-    .fill(theme::accent())
-    .stroke(Stroke::NONE)
-    .min_size(Vec2::new(0.0, theme::BTN_MIN_H))
-    .corner_radius(6.0)
+#[derive(Clone)]
+pub struct HubButton {
+    label: String,
+    kind: ButtonKind,
+    min_size: Vec2,
+    enabled: bool,
 }
 
-pub fn btn_ghost(label: &str) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(label.to_owned()).color(theme::body()))
-        .fill(Color32::from_rgb(28, 34, 42))
-        .stroke(theme::card_stroke())
-        .min_size(Vec2::new(0.0, theme::BTN_MIN_H))
-        .corner_radius(6.0)
+impl HubButton {
+    pub fn min_size(mut self, size: Vec2) -> Self {
+        self.min_size = size;
+        self
+    }
+
+    /// Paint the authored disabled state without egui's extra 50% fade.
+    /// Disabled button PNGs are already translucent; a second fade hides the label.
+    pub fn enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
 }
 
-pub fn btn_destructive(label: &str) -> egui::Button<'static> {
-    egui::Button::new(
-        RichText::new(label.to_owned())
-            .strong()
-            .color(theme::destructive()),
-    )
-    .fill(theme::destructive_fill())
-    .stroke(Stroke::new(1.0, theme::destructive().gamma_multiply(0.7)))
-    .min_size(Vec2::new(0.0, theme::BTN_MIN_H))
-    .corner_radius(6.0)
+impl egui::Widget for HubButton {
+    fn ui(self, ui: &mut egui::Ui) -> egui::Response {
+        let height = self.min_size.y.max(theme::BTN_MIN_H);
+        let width = if self.min_size.x > 0.0 {
+            self.min_size.x
+        } else {
+            ui.available_width().max(72.0)
+        };
+        let enabled = self.enabled && ui.is_enabled();
+        let sense = if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        };
+        let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), sense);
+        let visual = if !enabled {
+            ButtonVisual::Disabled
+        } else if response.is_pointer_button_down_on() {
+            ButtonVisual::Pressed
+        } else if response.hovered() {
+            ButtonVisual::Hover
+        } else {
+            ButtonVisual::Normal
+        };
+        let art = HubArt::get(ui.ctx());
+        if let Some(texture) = art.as_ref().and_then(|art| art.button(self.kind, visual)) {
+            assets::paint_button_slice(ui.painter(), texture, rect);
+        } else {
+            let fill = match self.kind {
+                ButtonKind::Primary => theme::brass(),
+                ButtonKind::Secondary => theme::parchment(),
+                ButtonKind::Danger => theme::destructive_fill(),
+                ButtonKind::Dark => theme::panel(),
+            };
+            ui.painter().rect_filled(rect, 4.0, fill);
+        }
+        if response.has_focus() {
+            ui.painter().rect_stroke(
+                rect.expand(1.0),
+                3.0,
+                Stroke::new(1.5, theme::brass()),
+                egui::StrokeKind::Outside,
+            );
+        }
+        let mut text_pos = rect.center();
+        if visual == ButtonVisual::Pressed {
+            text_pos.y += 1.0;
+        }
+        ui.painter().text(
+            text_pos,
+            egui::Align2::CENTER_CENTER,
+            &self.label,
+            theme::section_font(),
+            assets::button_text_color(self.kind, visual),
+        );
+        if !enabled {
+            response.on_hover_cursor(egui::CursorIcon::NotAllowed)
+        } else {
+            response.on_hover_cursor(egui::CursorIcon::PointingHand)
+        }
+    }
+}
+
+pub fn btn_primary(label: &str) -> HubButton {
+    HubButton {
+        label: label.to_owned(),
+        kind: ButtonKind::Primary,
+        min_size: Vec2::new(0.0, theme::BTN_MIN_H),
+        enabled: true,
+    }
+}
+
+pub fn btn_ghost(label: &str) -> HubButton {
+    HubButton {
+        label: label.to_owned(),
+        kind: ButtonKind::Secondary,
+        min_size: Vec2::new(0.0, theme::BTN_MIN_H),
+        enabled: true,
+    }
+}
+
+pub fn btn_dark(label: &str) -> HubButton {
+    HubButton {
+        label: label.to_owned(),
+        kind: ButtonKind::Dark,
+        min_size: Vec2::new(0.0, theme::BTN_MIN_H),
+        enabled: true,
+    }
+}
+
+pub fn btn_destructive(label: &str) -> HubButton {
+    HubButton {
+        label: label.to_owned(),
+        kind: ButtonKind::Danger,
+        min_size: Vec2::new(0.0, theme::BTN_MIN_H),
+        enabled: true,
+    }
 }
 
 pub fn nav_item(ui: &mut egui::Ui, selected: bool, icon: NavIcon, label: &str) -> egui::Response {
@@ -415,37 +544,40 @@ pub fn nav_item(ui: &mut egui::Ui, selected: bool, icon: NavIcon, label: &str) -
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
     let painter = ui.painter();
     if selected {
-        painter.rect_filled(rect, 6.0, theme::nav_active_fill());
+        painter.rect_filled(rect, 4.0, theme::nav_active_fill());
         let bar = egui::Rect::from_min_size(
             egui::pos2(rect.left(), rect.top() + 4.0),
             Vec2::new(3.0, h - 8.0),
         );
-        painter.rect_filled(bar, 1.5, theme::accent());
+        painter.rect_filled(bar, 1.5, theme::brass());
     } else if resp.hovered() {
-        painter.rect_filled(rect, 6.0, Color32::from_rgb(24, 30, 38));
+        painter.rect_filled(rect, 4.0, Color32::from_rgb(74, 52, 36));
     }
 
     let color = if selected {
-        theme::body()
+        theme::cream()
     } else {
-        theme::muted()
+        theme::cream_muted()
     };
     let icon_rect = egui::Rect::from_center_size(
-        egui::pos2(rect.left() + 17.0, rect.center().y),
-        Vec2::splat(14.0),
+        egui::pos2(rect.left() + 18.0, rect.center().y),
+        Vec2::splat(18.0),
     );
-    paint_nav_icon(painter, icon_rect, icon, color);
+    if HubArt::get(ui.ctx())
+        .and_then(|art| art.atlas.clone())
+        .is_some()
+    {
+        assets::paint_atlas_icon(painter, icon_rect, assets::nav_icon_index(icon));
+    } else {
+        paint_nav_icon(painter, icon_rect, icon, color);
+    }
 
     painter.text(
-        egui::pos2(rect.left() + 35.0, rect.center().y),
+        egui::pos2(rect.left() + 40.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
         label,
         theme::section_font(),
-        if selected {
-            theme::body()
-        } else {
-            Color32::from_rgb(170, 176, 186)
-        },
+        color,
     );
     resp
 }
@@ -615,6 +747,82 @@ pub fn format_mb(v: f64) -> String {
     format!("{v:.1} MiB")
 }
 
+pub fn copy_requested(ui: &egui::Ui) -> bool {
+    ui.input(|input| {
+        input
+            .events
+            .iter()
+            .any(|event| matches!(event, egui::Event::Copy))
+            || (input.key_pressed(egui::Key::C)
+                && (input.modifiers.command || input.modifiers.ctrl))
+    })
+}
+
+pub fn selectable_log_rows(ui: &mut egui::Ui, id_salt: &str, lines: &[String]) {
+    theme::log_scope(ui);
+    let sel_id = egui::Id::new(format!("{id_salt}_row_selection"));
+    let mut selection = ui
+        .ctx()
+        .data_mut(|data| data.get_temp::<LogSelection>(sel_id).unwrap_or_default());
+    selection.sync_lines(lines);
+
+    if !selection.selected.is_empty() && copy_requested(ui) {
+        ui.ctx().copy_text(selection.selected_text(lines));
+    }
+
+    ui.horizontal(|ui| {
+        let enabled = !selection.selected.is_empty();
+        if ui
+            .add(btn_dark("Copy Selected").enabled(enabled))
+            .on_hover_text("Copy the selected log rows. Ctrl+C does the same.")
+            .clicked()
+        {
+            ui.ctx().copy_text(selection.selected_text(lines));
+        }
+        ui.colored_label(
+            theme::cream_muted(),
+            "Click, Ctrl+Click, or Shift+Click to select rows.",
+        );
+    });
+    ui.add_space(4.0);
+
+    for (index, line) in lines.iter().enumerate() {
+        let selected = selection.selected.contains(&index);
+        let (rect, response) = ui.allocate_exact_size(
+            Vec2::new(ui.available_width().max(0.0), 18.0),
+            Sense::click(),
+        );
+        if selected {
+            ui.painter().rect_filled(rect, 0.0, theme::selection_fill());
+            ui.painter().rect_stroke(
+                rect,
+                0.0,
+                Stroke::new(1.0, theme::brass()),
+                egui::StrokeKind::Inside,
+            );
+        }
+        ui.painter().text(
+            egui::pos2(rect.left() + 4.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            line,
+            theme::mono_small(),
+            theme::log_color(line),
+        );
+        if response.clicked() {
+            let (ctrl, shift) = ui.input(|input| {
+                (
+                    input.modifiers.command || input.modifiers.ctrl,
+                    input.modifiers.shift,
+                )
+            });
+            selection.click(index, ctrl, shift, lines.len());
+        }
+    }
+
+    ui.ctx()
+        .data_mut(|data| data.insert_temp(sel_id, selection));
+}
+
 pub fn log_scroll_view(
     ui: &mut egui::Ui,
     id_salt: &str,
@@ -623,29 +831,26 @@ pub fn log_scroll_view(
     max_height: f32,
 ) {
     let height = max_height.max(96.0);
-    egui::ScrollArea::both()
-        .id_salt(id_salt)
-        .max_height(height)
-        .min_scrolled_height((height * 0.75).min(height))
-        .auto_shrink([false, false])
-        .stick_to_bottom(true)
+    egui::Frame::new()
+        .fill(theme::log_bg())
+        .stroke(theme::card_stroke())
+        .inner_margin(egui::Margin::symmetric(6, 4))
         .show(ui, |ui| {
-            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-            if lines.is_empty() {
-                ui.colored_label(theme::muted(), empty);
-                return;
-            }
-            for line in lines {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(line)
-                            .font(theme::mono_small())
-                            .color(theme::log_color(line)),
-                    )
-                    .wrap_mode(egui::TextWrapMode::Extend)
-                    .selectable(true),
-                );
-            }
+            theme::log_scope(ui);
+            egui::ScrollArea::both()
+                .id_salt(id_salt)
+                .max_height(height)
+                .min_scrolled_height((height * 0.75).min(height))
+                .auto_shrink([false, false])
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                    if lines.is_empty() {
+                        ui.colored_label(theme::cream_muted(), empty);
+                        return;
+                    }
+                    selectable_log_rows(ui, id_salt, lines);
+                });
         });
 }
 
@@ -667,7 +872,7 @@ pub fn log_panel(
             );
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui.add(btn_ghost("Clear")).clicked() {
+            if ui.add(btn_dark("Clear")).clicked() {
                 clear = true;
             }
         });
@@ -786,7 +991,7 @@ pub fn metrics_chart(
     let (rect, _resp) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 4.0, theme::bg());
+    painter.rect_filled(rect, 4.0, theme::log_bg());
     painter.rect_stroke(rect, 4.0, theme::card_stroke(), egui::StrokeKind::Inside);
     let left_axis = 52.0;
     let bottom_axis = 22.0;
@@ -802,7 +1007,7 @@ pub fn metrics_chart(
     let span_v = (axis_max - axis_min).abs().max(1e-6);
     let span_t = (t1 - t0).abs().max(1e-6);
     let grid = Color32::from_rgb(45, 50, 58);
-    let axis = Color32::from_rgb(120, 128, 140);
+    let axis = theme::cream_muted();
     let font = theme::mono_small();
     for i in 0..=4 {
         let frac = i as f32 / 4.0;

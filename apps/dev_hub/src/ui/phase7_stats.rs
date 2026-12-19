@@ -140,10 +140,10 @@ pub fn show(ui: &mut egui::Ui, snap: &HubSnapshot) -> PageOutcome {
         }
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            if ui.button("RUN PHASE 7.8 GATE").clicked() {
+            if ui.add(layout::btn_primary("RUN PHASE 7.8 GATE")).clicked() {
                 gate_cmd = Some(HubCommand::Phase78Gate);
             }
-            if ui.button("OPEN LOAD LOGS").clicked() {
+            if ui.add(layout::btn_dark("OPEN LOAD LOGS")).clicked() {
                 gate_cmd = Some(HubCommand::OpenLoadLogs);
             }
         });

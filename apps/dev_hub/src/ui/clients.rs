@@ -152,11 +152,11 @@ fn launch_controls(ui: &mut egui::Ui, snap: &HubSnapshot) -> Option<HubCommand> 
 fn compact_action(
     ui: &mut egui::Ui,
     enabled: bool,
-    button: egui::Button<'_>,
+    button: crate::ui::layout::HubButton,
     width: f32,
 ) -> egui::Response {
-    let height = theme::BTN_MIN_H.max(30.0);
-    ui.add_enabled(enabled, button.min_size(egui::vec2(width, height)))
+    let height = theme::BTN_MIN_H.max(32.0);
+    ui.add(button.enabled(enabled).min_size(egui::vec2(width, height)))
 }
 
 fn active_clients(ui: &mut egui::Ui, snap: &HubSnapshot) -> Option<HubCommand> {

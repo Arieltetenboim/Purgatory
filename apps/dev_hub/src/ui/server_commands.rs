@@ -10,7 +10,7 @@ use purgatory_common::{
 use purgatory_dev_runtime::{HubSnapshot, ServerState};
 
 use crate::theme;
-use crate::ui::layout::{btn_destructive, btn_ghost, btn_primary, hub_card};
+use crate::ui::layout::{btn_destructive, btn_ghost, btn_primary, hub_card, selectable_log_rows};
 
 const HISTORY_CAP: usize = 64;
 const AUTO_REFRESH_CONNECTED: Duration = Duration::from_secs(2);
@@ -273,7 +273,7 @@ impl ServerCommandsState {
                         }
                     });
                 let enabled = ready && self.selected_player.is_some() && self.selected_npc.is_some();
-                let response = ui.add_enabled(enabled, btn_primary("Spawn near player"));
+                let response = ui.add(btn_primary("Spawn near player").enabled(enabled));
                 if response
                     .on_hover_text(
                         "Spawn the selected authored NPC near the selected player's authoritative position.",
@@ -310,7 +310,7 @@ impl ServerCommandsState {
                     });
                 let enabled = ready && self.selected_player.is_some() && self.selected_monster.is_some();
                 if ui
-                    .add_enabled(enabled, btn_primary("Spawn near player"))
+                    .add(btn_primary("Spawn near player").enabled(enabled))
                     .on_hover_text("Spawn the selected authored Monster near the selected player's authoritative position.")
                     .clicked()
                     && let (Some(connection_id), Some(monster_content_id)) =
@@ -350,7 +350,7 @@ impl ServerCommandsState {
                 ui.add(egui::DragValue::new(&mut self.item_quantity).range(1..=999));
                 let enabled =
                     ready && self.selected_player.is_some() && self.selected_item.is_some();
-                let response = ui.add_enabled(enabled, btn_primary("Spawn near player"));
+                let response = ui.add(btn_primary("Spawn near player").enabled(enabled));
                 if response
                     .on_hover_text(
                         "Spawn an authoritative world-drop near the selected player's server position. Quantity must not exceed the authored stack limit.",
@@ -400,7 +400,7 @@ impl ServerCommandsState {
                 let fact_ready =
                     ready && self.selected_player.is_some() && !snapshot.facts.is_empty();
                 if ui
-                    .add_enabled(fact_ready, btn_primary("Set Fact"))
+                    .add(btn_primary("Set Fact").enabled(fact_ready))
                     .on_hover_text("Set the selected authored boolean fact for this player.")
                     .clicked()
                     && let Some(connection_id) = self.selected_player
@@ -412,7 +412,7 @@ impl ServerCommandsState {
                     });
                 }
                 if ui
-                    .add_enabled(fact_ready, btn_ghost("Clear Fact"))
+                    .add(btn_ghost("Clear Fact").enabled(fact_ready))
                     .on_hover_text(
                         "Remove the selected fact entry for this player; reads fall back to false.",
                     )
@@ -436,7 +436,7 @@ impl ServerCommandsState {
                 ui.label("NPC Met");
                 let npc_ready = ready && self.selected_player.is_some() && self.selected_npc.is_some();
                 if ui
-                    .add_enabled(npc_ready, btn_ghost("Mark selected NPC met"))
+                    .add(btn_ghost("Mark selected NPC met").enabled(npc_ready))
                     .on_hover_text("Mark the selected authored NPC as met for this player.")
                     .clicked()
                     && let (Some(connection_id), Some(npc_content_id)) =
@@ -452,9 +452,9 @@ impl ServerCommandsState {
                     });
                 }
                 if ui
-                    .add_enabled(
-                        ready && self.selected_player.is_some(),
-                        btn_destructive("Reset Narrative"),
+                    .add(
+                        btn_destructive("Reset Narrative")
+                            .enabled(ready && self.selected_player.is_some()),
                     )
                     .on_hover_text(
                         "Reset only the selected player's transient narrative state, restore Welcome defaults, and close any active dialogue.",
@@ -470,7 +470,7 @@ impl ServerCommandsState {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Player").strong());
                 if ui
-                    .add_enabled(ready, btn_ghost("Reset to Spawn"))
+                    .add(btn_ghost("Reset to Spawn").enabled(ready))
                     .on_hover_text(
                         "Reset the selected player through the existing authoritative DEV reset path.",
                     )
@@ -529,9 +529,10 @@ impl ServerCommandsState {
                         }
                     });
                 if ui
-                    .add_enabled(
-                        ready && self.selected_player.is_some() && self.selected_map.is_some(),
-                        btn_primary("Transition"),
+                    .add(
+                        btn_primary("Transition").enabled(
+                            ready && self.selected_player.is_some() && self.selected_map.is_some(),
+                        ),
                     )
                     .on_hover_text(
                         "Server-authoritative map transition. Preserves channel/instance and uses normal map/replication/input transition barriers.",
@@ -550,7 +551,7 @@ impl ServerCommandsState {
                 ui.label("Channel");
                 ui.add(egui::DragValue::new(&mut self.channel).range(1..=999));
                 if ui
-                    .add_enabled(ready, btn_ghost("Apply Channel"))
+                    .add(btn_ghost("Apply Channel").enabled(ready))
                     .on_hover_text(
                         "Move the selected player to this DEV channel through server authority.",
                     )
@@ -569,7 +570,7 @@ impl ServerCommandsState {
         let _ = hub_card(ui, "LOG", "Server Commands Log", |ui| {
             ui.horizontal(|ui| {
                 if ui
-                    .add_enabled(!self.history.is_empty(), btn_ghost("Copy"))
+                    .add(btn_ghost("Copy").enabled(!self.history.is_empty()))
                     .on_hover_text("Copy the entire Server Commands log.")
                     .clicked()
                 {
@@ -585,16 +586,7 @@ impl ServerCommandsState {
                 .max_height(150.0)
                 .stick_to_bottom(true)
                 .show(ui, |ui| {
-                    for line in &self.history {
-                        let color = if line.starts_with("V ") {
-                            theme::success()
-                        } else if line.starts_with("X ") {
-                            theme::destructive()
-                        } else {
-                            theme::body()
-                        };
-                        ui.colored_label(color, RichText::new(line).font(theme::mono_small()));
-                    }
+                    selectable_log_rows(ui, "server_commands_history", &self.history);
                 });
         });
     }

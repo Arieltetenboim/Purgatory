@@ -3,7 +3,7 @@ use purgatory_dev_runtime::{HubCommand, HubSnapshot, ServerState, WorldServiceKe
 
 use crate::theme;
 use crate::ui::layout::{
-    self, btn_destructive, btn_ghost, btn_primary, fill_button, hub_card, metric_flow,
+    self, btn_dark, btn_destructive, btn_ghost, btn_primary, fill_button, hub_card, metric_flow,
     status_badge, table_row,
 };
 use crate::ui::server_commands::ServerCommandsState;
@@ -315,10 +315,10 @@ fn lobby_service(ui: &mut egui::Ui, snap: &HubSnapshot) -> Option<HubCommand> {
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            if lobby.can_restart && ui.small_button("Restart").clicked() {
+            if lobby.can_restart && ui.add(btn_ghost("Restart")).clicked() {
                 cmd = Some(HubCommand::RestartWorldService { key: lobby.key });
             }
-            if lobby.can_stop && ui.small_button("Stop").clicked() {
+            if lobby.can_stop && ui.add(btn_destructive("Stop")).clicked() {
                 cmd = Some(HubCommand::StopWorldService { key: lobby.key });
             }
         });
@@ -434,10 +434,10 @@ fn service_table(
                     row.cell(|ui| {
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
-                            if svc.can_restart && ui.small_button("Restart").clicked() {
+                            if svc.can_restart && ui.add(btn_ghost("Restart")).clicked() {
                                 *cmd = Some(HubCommand::RestartWorldService { key: svc.key });
                             }
-                            if !svc.detail.is_empty() && ui.small_button("Clear").clicked() {
+                            if !svc.detail.is_empty() && ui.add(btn_dark("Clear")).clicked() {
                                 *cmd =
                                     Some(HubCommand::ClearWorldServiceDiagnostic { key: svc.key });
                             }

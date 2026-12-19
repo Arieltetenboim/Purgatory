@@ -81,33 +81,10 @@ fn dashboard_card(
     min_height: f32,
     add_contents: impl FnOnce(&mut egui::Ui),
 ) -> egui::InnerResponse<()> {
-    egui::Frame::new()
-        .fill(theme::card_fill_elevated())
-        .stroke(theme::card_stroke())
-        .corner_radius(theme::CARD_RADIUS)
-        .inner_margin(egui::Margin::same(12))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.set_min_height(min_height);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                if !icon.is_empty() {
-                    ui.label(
-                        RichText::new(icon)
-                            .font(theme::state_font())
-                            .color(theme::muted()),
-                    );
-                }
-                ui.label(
-                    RichText::new(title)
-                        .font(theme::state_font())
-                        .color(theme::body())
-                        .strong(),
-                );
-            });
-            ui.add_space(9.0);
-            add_contents(ui);
-        })
+    layout::framed_card(ui, icon, title, true, |ui| {
+        ui.set_min_height(min_height);
+        add_contents(ui);
+    })
 }
 
 fn action_response(response: egui::Response, tooltip: &str) -> egui::Response {
@@ -551,7 +528,7 @@ fn quick_actions(
 
         table_row(ui, 8.0, &[1.0, 1.0, 1.0], |row| {
             row.cell(|ui| {
-                let response = rebuild_button(ui);
+                let response = fill_button(ui, true, crate::ui::layout::btn_dark("Rebuild"));
                 if action_response(
                     response,
                     "Rebuild available Hub binaries. Running or locked executables are skipped rather than forcibly stopped.",
@@ -562,9 +539,11 @@ fn quick_actions(
                 }
             });
             row.cell(|ui| {
-                ui.menu_button("Quality Gate", |ui| {
+                let response = fill_button(ui, true, btn_ghost("Quality Gate"));
+                egui::Popup::menu(&response).show(|ui| {
+                    theme::parchment_scope(ui);
                     for (name, description) in gate_profiles() {
-                        if ui.button(name).on_hover_text(description).clicked() {
+                        if ui.add(btn_ghost(name)).on_hover_text(description).clicked() {
                             let _ = tool_launch::launch_quality_gate(name);
                             ui.close();
                         }
@@ -623,112 +602,38 @@ fn quick_actions(
     });
 }
 
-fn rebuild_button(ui: &mut egui::Ui) -> egui::Response {
-    let size = Vec2::new(ui.available_width().max(0.0), theme::BTN_MIN_H.max(30.0));
-    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
-    let fill = if response.hovered() {
-        egui::Color32::from_rgb(34, 40, 48)
-    } else {
-        egui::Color32::from_rgb(28, 34, 42)
-    };
-    ui.painter().rect_filled(rect, 6.0, fill);
-    ui.painter()
-        .rect_stroke(rect, 6.0, theme::card_stroke(), egui::StrokeKind::Inside);
-
-    let galley =
-        ui.painter()
-            .layout_no_wrap("Rebuild".to_owned(), theme::section_font(), theme::body());
-    let group_w = 15.0 + galley.size().x;
-    let icon_center = egui::pos2(rect.center().x - group_w * 0.5 + 3.0, rect.center().y);
-    let stroke = egui::Stroke::new(1.5, theme::body());
-    ui.painter().line_segment(
-        [
-            egui::pos2(icon_center.x - 3.0, icon_center.y + 4.0),
-            egui::pos2(icon_center.x + 3.0, icon_center.y - 4.0),
-        ],
-        stroke,
-    );
-    ui.painter().rect_stroke(
-        egui::Rect::from_center_size(
-            egui::pos2(icon_center.x + 4.0, icon_center.y - 5.0),
-            Vec2::new(7.0, 4.0),
-        ),
-        1.0,
-        stroke,
-        egui::StrokeKind::Inside,
-    );
-    ui.painter().galley(
-        egui::pos2(
-            icon_center.x + 12.0,
-            rect.center().y - galley.size().y * 0.5,
-        ),
-        galley,
-        theme::body(),
-    );
-    response
-}
-
 fn activity_panel(
     ui: &mut egui::Ui,
     snap: &purgatory_dev_runtime::HubSnapshot,
     outcome: &mut PageOutcome,
 ) {
-    egui::Frame::new()
-        .fill(theme::card_fill_elevated())
-        .stroke(theme::card_stroke())
-        .corner_radius(theme::CARD_RADIUS)
-        .inner_margin(egui::Margin::same(12))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            table_row(ui, 8.0, &[1.0, 0.34], |row| {
-                row.cell(|ui| {
-                    table_row(ui, 8.0, &[0.22, 0.78], |title| {
-                        title.cell(|ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new("LOG")
-                                        .font(theme::subtitle_font())
-                                        .color(theme::muted()),
-                                )
-                                .truncate(),
-                            );
-                        });
-                        title.cell(|ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new("Recent Activity")
-                                        .font(theme::state_font())
-                                        .color(theme::body())
-                                        .strong(),
-                                )
-                                .truncate(),
-                            );
-                        });
-                    });
-                });
-                row.cell(|ui| {
-                    let response = fill_button(ui, true, btn_ghost("Open Logs"));
-                    if action_response(
-                        response,
-                        "Open the full Logs page, including isolated Quality Gate output.",
-                    )
-                    .clicked()
-                    {
-                        outcome.navigate = Some(HubPage::Logs);
-                    }
-                });
+    layout::framed_card(ui, "LOG", "Recent Activity", false, |ui| {
+        ui.set_width(ui.available_width());
+        table_row(ui, 8.0, &[1.0, 0.34], |row| {
+            row.cell(|_| {});
+            row.cell(|ui| {
+                let response = fill_button(ui, true, btn_ghost("Open Logs"));
+                if action_response(
+                    response,
+                    "Open the full Logs page, including isolated Quality Gate output.",
+                )
+                .clicked()
+                {
+                    outcome.navigate = Some(HubPage::Logs);
+                }
             });
-            ui.add_space(7.0);
-            if log_console::show(
-                ui,
-                "dashboard_activity",
-                &snap.log_lines,
-                "INFO",
-                "No activity yet.",
-            ) {
-                outcome.command = Some(purgatory_dev_runtime::HubCommand::ClearActivityLog);
-            }
         });
+        ui.add_space(7.0);
+        if log_console::show(
+            ui,
+            "dashboard_activity",
+            &snap.log_lines,
+            "INFO",
+            "No activity yet.",
+        ) {
+            outcome.command = Some(purgatory_dev_runtime::HubCommand::ClearActivityLog);
+        }
+    });
 }
 
 #[cfg(test)]

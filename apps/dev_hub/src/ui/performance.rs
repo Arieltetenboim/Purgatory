@@ -73,13 +73,13 @@ pub fn show(
         start,
         HubCommand::StopLoad,
         |ui, cmd| {
-            if ui.button("ANALYZE LAST RUN").clicked() {
+            if ui.add(layout::btn_ghost("ANALYZE LAST RUN")).clicked() {
                 *cmd = Some(HubCommand::AnalyzeLastRun);
             }
-            if ui.button("LOAD LOGS").clicked() {
+            if ui.add(layout::btn_dark("LOAD LOGS")).clicked() {
                 *cmd = Some(HubCommand::OpenLoadLogs);
             }
-            if ui.button("LAST REPORT").clicked() {
+            if ui.add(layout::btn_ghost("LAST REPORT")).clicked() {
                 *cmd = Some(HubCommand::OpenLastReport);
             }
         },

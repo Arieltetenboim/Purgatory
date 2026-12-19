@@ -84,13 +84,13 @@ pub fn show_run(
                 "STOP LOAD"
             };
             if ui
-                .add_enabled(model.can_start, egui::Button::new(start_label))
+                .add(layout::btn_primary(start_label).enabled(model.can_start))
                 .clicked()
             {
                 cmd = Some(start_cmd.clone());
             }
             if ui
-                .add_enabled(model.can_stop, egui::Button::new(stop_label))
+                .add(layout::btn_destructive(stop_label).enabled(model.can_stop))
                 .clicked()
             {
                 cmd = Some(stop_cmd);

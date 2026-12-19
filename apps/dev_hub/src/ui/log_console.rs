@@ -1,8 +1,8 @@
-use eframe::egui::text::{LayoutJob, TextFormat};
 use eframe::egui::{self, Vec2};
 
+use crate::log_select::LogSelection;
 use crate::theme;
-use crate::ui::layout::{btn_ghost, fill_button, table_row};
+use crate::ui::layout::{btn_dark, btn_ghost, copy_requested, fill_button, table_row};
 
 /// Shared selectable, color-tagged, vertically resizable Hub log console.
 /// Returns true when Clear is clicked.
@@ -18,8 +18,9 @@ pub fn show(
     let mut auto_scroll = ui
         .ctx()
         .data_mut(|data| data.get_temp::<bool>(auto_scroll_id).unwrap_or(true));
+    let display_lines = decorate_lines(lines, default_kind);
 
-    table_row(ui, 8.0, &[1.3, 0.7, 0.7], |row| {
+    table_row(ui, 8.0, &[1.0, 0.7, 0.7, 0.7], |row| {
         row.cell(|ui| {
             if ui.checkbox(&mut auto_scroll, "Auto-scroll").changed() {
                 ui.ctx()
@@ -31,7 +32,23 @@ pub fn show(
                 .on_hover_text("Copy the entire visible log to the clipboard.")
                 .clicked()
             {
-                ui.ctx().copy_text(decorate(lines, default_kind));
+                ui.ctx().copy_text(display_lines.join("\n"));
+            }
+        });
+        row.cell(|ui| {
+            let sel_id = egui::Id::new(format!("{id_salt}_row_selection"));
+            let selection = ui
+                .ctx()
+                .data(|data| data.get_temp::<LogSelection>(sel_id).unwrap_or_default());
+            if fill_button(
+                ui,
+                !selection.selected.is_empty(),
+                btn_dark("Copy Selected"),
+            )
+            .on_hover_text("Copy only the selected log rows.")
+            .clicked()
+            {
+                ui.ctx().copy_text(selection.selected_text(&display_lines));
             }
         });
         row.cell(|ui| {
@@ -54,39 +71,24 @@ pub fn show(
             ui.set_min_width(full_width);
             ui.set_max_width(full_width);
             egui::Frame::new()
-                .fill(theme::bg())
+                .fill(theme::log_bg())
                 .stroke(theme::card_stroke())
-                .corner_radius(5.0)
+                .corner_radius(4.0)
                 .inner_margin(egui::Margin::symmetric(8, 6))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    if lines.is_empty() {
-                        ui.colored_label(theme::muted(), empty);
+                    theme::log_scope(ui);
+                    if display_lines.is_empty() {
+                        ui.colored_label(theme::cream_muted(), empty);
                         return;
                     }
-
-                    let display_text = decorate(lines, default_kind);
-                    let mut readonly = display_text.as_str();
-                    let mut layouter =
-                        |ui: &egui::Ui, text: &dyn egui::TextBuffer, wrap_width: f32| {
-                            let mut job = layout_job(text.as_str());
-                            job.wrap.max_width = wrap_width;
-                            ui.fonts_mut(|fonts| fonts.layout_job(job))
-                        };
 
                     egui::ScrollArea::vertical()
                         .id_salt(format!("{id_salt}_scroll"))
                         .auto_shrink([false, false])
                         .stick_to_bottom(auto_scroll)
                         .show(ui, |ui| {
-                            let text_width = ui.available_width().max(0.0);
-                            ui.add_sized(
-                                [text_width, ui.available_height().max(140.0)],
-                                egui::TextEdit::multiline(&mut readonly)
-                                    .font(theme::mono_small())
-                                    .desired_width(text_width)
-                                    .layouter(&mut layouter),
-                            );
+                            paint_selectable_rows(ui, id_salt, &display_lines);
                         });
                 });
         });
@@ -94,7 +96,98 @@ pub fn show(
     clear
 }
 
-fn decorate(lines: &[String], default_kind: &'static str) -> String {
+fn paint_selectable_rows(ui: &mut egui::Ui, id_salt: &str, lines: &[String]) {
+    let sel_id = egui::Id::new(format!("{id_salt}_row_selection"));
+    let mut selection = ui
+        .ctx()
+        .data_mut(|data| data.get_temp::<LogSelection>(sel_id).unwrap_or_default());
+    selection.sync_lines(lines);
+
+    if !selection.selected.is_empty() && copy_requested(ui) {
+        ui.ctx().copy_text(selection.selected_text(lines));
+    }
+
+    for (index, line) in lines.iter().enumerate() {
+        let selected = selection.selected.contains(&index);
+        let (rect, response) = ui.allocate_exact_size(
+            Vec2::new(ui.available_width().max(0.0), 18.0),
+            egui::Sense::click(),
+        );
+        if selected {
+            ui.painter().rect_filled(rect, 0.0, theme::selection_fill());
+            ui.painter().rect_stroke(
+                rect,
+                0.0,
+                egui::Stroke::new(1.0, theme::brass()),
+                egui::StrokeKind::Inside,
+            );
+        }
+        paint_colored_line(ui, rect, line);
+        if response.clicked() {
+            let (ctrl, shift) = ui.input(|input| {
+                (
+                    input.modifiers.command || input.modifiers.ctrl,
+                    input.modifiers.shift,
+                )
+            });
+            selection.click(index, ctrl, shift, lines.len());
+        }
+    }
+
+    ui.ctx()
+        .data_mut(|data| data.insert_temp(sel_id, selection));
+}
+
+fn paint_colored_line(ui: &egui::Ui, rect: egui::Rect, line: &str) {
+    let font = theme::mono_small();
+    let mut x = rect.left() + 4.0;
+    let y = rect.center().y;
+    let (stamp, rest) = split_timestamp(line);
+    let rest = rest.trim_start();
+    if !stamp.is_empty() {
+        let galley =
+            ui.painter()
+                .layout_no_wrap(stamp.to_owned(), font.clone(), theme::cream_muted());
+        ui.painter().galley(
+            egui::pos2(x, y - galley.size().y * 0.5),
+            galley.clone(),
+            theme::cream_muted(),
+        );
+        x += galley.size().x + 8.0;
+    }
+    if let Some(end) = rest.find(']')
+        && rest.starts_with('[')
+    {
+        let tag = &rest[..=end];
+        let galley = ui
+            .painter()
+            .layout_no_wrap(tag.to_owned(), font.clone(), tag_color(tag));
+        ui.painter().galley(
+            egui::pos2(x, y - galley.size().y * 0.5),
+            galley.clone(),
+            tag_color(tag),
+        );
+        x += galley.size().x;
+        let message = &rest[end + 1..];
+        ui.painter().text(
+            egui::pos2(x, y),
+            egui::Align2::LEFT_CENTER,
+            message,
+            font,
+            theme::cream(),
+        );
+    } else {
+        ui.painter().text(
+            egui::pos2(x, y),
+            egui::Align2::LEFT_CENTER,
+            rest,
+            font,
+            theme::cream(),
+        );
+    }
+}
+
+fn decorate_lines(lines: &[String], default_kind: &'static str) -> Vec<String> {
     lines
         .iter()
         .map(|line| {
@@ -107,8 +200,7 @@ fn decorate(lines: &[String], default_kind: &'static str) -> String {
                 format!("{stamp}  [{kind}] {message}")
             }
         })
-        .collect::<Vec<_>>()
-        .join("\n")
+        .collect()
 }
 
 fn split_timestamp(line: &str) -> (&str, &str) {
@@ -184,94 +276,29 @@ fn strip_ansi(input: &str) -> String {
     out
 }
 
-fn layout_job(text: &str) -> LayoutJob {
-    let mut job = LayoutJob::default();
-    let font = theme::mono_small();
-
-    for (index, line) in text.split('\n').enumerate() {
-        if index > 0 {
-            job.append(
-                "\n",
-                0.0,
-                TextFormat {
-                    font_id: font.clone(),
-                    color: theme::body(),
-                    ..Default::default()
-                },
-            );
-        }
-
-        let (stamp, rest) = split_timestamp(line);
-        let rest = rest.trim_start();
-        if !stamp.is_empty() {
-            job.append(
-                stamp,
-                0.0,
-                TextFormat {
-                    font_id: font.clone(),
-                    color: theme::muted(),
-                    ..Default::default()
-                },
-            );
-            job.append(
-                "  ",
-                0.0,
-                TextFormat {
-                    font_id: font.clone(),
-                    color: theme::muted(),
-                    ..Default::default()
-                },
-            );
-        }
-
-        if let Some(end) = rest.find(']')
-            && rest.starts_with('[')
-        {
-            let tag = &rest[..=end];
-            job.append(
-                tag,
-                0.0,
-                TextFormat {
-                    font_id: font.clone(),
-                    color: tag_color(tag),
-                    ..Default::default()
-                },
-            );
-            job.append(
-                &rest[end + 1..],
-                0.0,
-                TextFormat {
-                    font_id: font.clone(),
-                    color: theme::body(),
-                    ..Default::default()
-                },
-            );
-        } else {
-            job.append(
-                rest,
-                0.0,
-                TextFormat {
-                    font_id: font.clone(),
-                    color: theme::body(),
-                    ..Default::default()
-                },
-            );
-        }
-    }
-
-    job
-}
-
 fn tag_color(tag: &str) -> egui::Color32 {
     match tag {
-        "[ERROR]" => theme::destructive(),
+        "[ERROR]" => Color32Ext::error(),
         "[WARN]" => theme::warning(),
-        "[BUILD]" => theme::accent(),
-        "[SERVER]" => theme::success(),
-        "[CLIENT]" => theme::info(),
+        "[BUILD]" => theme::brass(),
+        "[SERVER]" => Color32Ext::server(),
+        "[CLIENT]" => Color32Ext::client(),
         "[LOAD]" => theme::warning(),
-        "[GATE]" => theme::accent(),
-        _ => theme::muted(),
+        "[GATE]" => theme::brass(),
+        _ => theme::cream_muted(),
+    }
+}
+
+struct Color32Ext;
+impl Color32Ext {
+    fn error() -> egui::Color32 {
+        egui::Color32::from_rgb(232, 112, 104)
+    }
+    fn server() -> egui::Color32 {
+        egui::Color32::from_rgb(126, 196, 132)
+    }
+    fn client() -> egui::Color32 {
+        egui::Color32::from_rgb(126, 184, 204)
     }
 }
 

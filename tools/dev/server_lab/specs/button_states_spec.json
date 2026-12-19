@@ -1,0 +1,156 @@
+{
+  "button_types": [
+    "primary",
+    "secondary",
+    "danger",
+    "dark"
+  ],
+  "states_directory": "assets/states/",
+  "png_naming": "hub_button_{type}_{state}.png",
+  "states": {
+    "normal": {
+      "description": "Default resting state using base hub_button_{type}.png.",
+      "egui_tint_rgba": [
+        255,
+        255,
+        255,
+        255
+      ],
+      "press_y_offset_px": 0,
+      "cursor": "PointingHand",
+      "text_colors_rgb": {
+        "primary": [
+          255,
+          246,
+          224
+        ],
+        "secondary": [
+          44,
+          28,
+          16
+        ],
+        "danger": [
+          255,
+          238,
+          230
+        ],
+        "dark": [
+          238,
+          222,
+          192
+        ]
+      }
+    },
+    "hover": {
+      "description": "Warm top-light lift (+8% base, +10% top gradient) with subtle brass warmth.",
+      "egui_tint_rgba": [
+        255,
+        248,
+        234,
+        255
+      ],
+      "pixel_formula": "lift = 1.08 + 0.10 * (1 - y/H); R=clip(R*lift + 8*(1-y/H)), G=clip(G*(lift-0.01) + 5*(1-y/H)), B=clip(B*(lift-0.03) + 2*(1-y/H))",
+      "press_y_offset_px": 0,
+      "cursor": "PointingHand",
+      "text_colors_rgb": {
+        "primary": [
+          255,
+          250,
+          236
+        ],
+        "secondary": [
+          36,
+          22,
+          12
+        ],
+        "danger": [
+          255,
+          244,
+          238
+        ],
+        "dark": [
+          248,
+          236,
+          210
+        ]
+      }
+    },
+    "pressed": {
+      "description": "Subtle inward recessed shadow (-15% avg, darker top bevel) + 1 px downward text/icon shift (2 px in 384x96 source PNG).",
+      "egui_tint_rgba": [
+        214,
+        206,
+        198,
+        255
+      ],
+      "pixel_formula": "dark = 0.80 + 0.08 * (y/H); RGB = clip(RGB * dark); shift_y = +2px at 384x96 (+1px at UI scale)",
+      "press_y_offset_px": 1,
+      "cursor": "PointingHand",
+      "text_colors_rgb": {
+        "primary": [
+          238,
+          226,
+          202
+        ],
+        "secondary": [
+          52,
+          34,
+          20
+        ],
+        "danger": [
+          238,
+          218,
+          210
+        ],
+        "dark": [
+          218,
+          202,
+          174
+        ]
+      }
+    },
+    "disabled": {
+      "description": "Deterministic desaturation (68%) toward warm walnut-gray #5C5349, contrast 72%, brightness 82%, opacity 65%. Readable on both dark wood and parchment.",
+      "deterministic_pixel_formula": {
+        "step_1_luminance": "L = 0.299*R + 0.587*G + 0.114*B",
+        "step_2_warm_gray": "WG = (min(255, L*1.04), L*0.98, L*0.90)",
+        "step_3_desaturate_68pct": "C1 = 0.32*RGB + 0.68*WG",
+        "step_4_dim_and_compress": "C2 = 0.72*(C1 * 0.82) + 0.28*(92, 83, 73)",
+        "step_5_opacity_65pct": "A_out = round(A * 0.65)"
+      },
+      "egui_fast_tint_fallback": {
+        "tint_rgba_unmultiplied": [
+          156,
+          146,
+          134,
+          166
+        ],
+        "note": "For exact pixel parity with PNGs, use assets/states/hub_button_{type}_disabled.png or apply the 5-step formula above once at texture load."
+      },
+      "press_y_offset_px": 0,
+      "cursor": "NotAllowed",
+      "text_colors_rgb": {
+        "primary": [
+          192,
+          180,
+          162
+        ],
+        "secondary": [
+          68,
+          58,
+          48
+        ],
+        "danger": [
+          200,
+          184,
+          176
+        ],
+        "dark": [
+          178,
+          166,
+          150
+        ]
+      }
+    }
+  }
+}

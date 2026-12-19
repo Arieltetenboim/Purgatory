@@ -21,7 +21,7 @@ pub fn show(ui: &mut egui::Ui, snap: &HubSnapshot) -> (bool, Option<HubCommand>)
         kv_row(ui, "Directory", &snap.log_dir);
         table_row(ui, 8.0, &[0.28, 0.72], |row| {
             row.cell(|ui| {
-                if fill_button(ui, true, egui::Button::new("OPEN LOGS")).clicked() {
+                if fill_button(ui, true, crate::ui::layout::btn_dark("OPEN LOGS")).clicked() {
                     open = true;
                 }
             });

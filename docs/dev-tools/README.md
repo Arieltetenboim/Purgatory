@@ -36,7 +36,7 @@ Implemented in this pass:
 | Connection probe | `purgatory-load --probe` (Quinn Hello/Welcome using the current protocol contract; `dev.probe` login was introduced in v10). |
 | Single-instance | Mutex `Local\PurgatoryDevLauncher`. A second `DEV.BAT` focuses the existing window. |
 | Recovery | On open, adopt workspace `target\` server/client/load processes and **verify** before Ready. Duplicate servers for this workspace are stopped. |
-| Logging | Colored activity box (green server, cyan client) plus `logs/dev-tools/`. Server/client/probe stdout is shown live. The ACTIVITY expand control opens a separate resizable log window. Routine log/status/portal lines are silent. Windows dialog sounds still play only for blocking `MessageBox` calls (refusals, failures, already-running). |
+| Logging | Colored activity box (green server, cyan client) plus `logs/dev-tools/`. Server/client/probe stdout is shown live. Log rows are selectable with Click, Ctrl+Click, and Shift+Click; Ctrl+C and **Copy Selected** copy the current selection, which is kept across incoming log updates. The ACTIVITY expand control opens a separate resizable log window. Routine log/status/portal lines are silent. Windows dialog sounds still play only for blocking `MessageBox` calls (refusals, failures, already-running). |
 | Identity | Workspace Cargo version, root `PHASE`, git short hash (`*` if dirty). |
 | Environment | Log level combo applies to **new** processes: `RUST_BACKTRACE=1`, optional `RUST_LOG`, `PURGATORY_NET_LOG`, `PURGATORY_NET_VERBOSE`. |
 | Autostart | Starts the server on first show unless a server is already present or `PURGATORY_LAUNCHER_NO_AUTOSTART` is set. |
@@ -92,13 +92,13 @@ Silent splash bootstrap (`tools/dev/hub_splash.ps1`). Builds if needed, launches
 DEV_HUB.BAT
 ```
 
-Diagnostic console fallback: builds if needed, launches `purgatory-dev-hub.exe`, then exits. Live pages: Dashboard, Runtime → Server / Clients, Validation, Performance, Logs, Settings, Content (Animation Lab, Character Lab, NPC Lab and Mob Lab launches plus the maintained character authoring exports). World remains a placeholder. Closing the Hub / Kill All does **not** stop Animation Lab. The Hub window is **fixed size** (1280×800, non-resizable) until a full responsive layout pass exists.
+Diagnostic console fallback: builds if needed, launches `purgatory-dev-hub.exe`, then exits. Live pages: Dashboard, Runtime → Server / Clients, Validation, Performance, Logs, Settings, Content (Animation Lab, Character Lab, NPC Lab and Mob Lab launches plus the maintained character authoring exports). World remains a placeholder. Closing the Hub / Kill All does **not** stop Animation Lab. The Hub window is resizable, with a 1280×720 minimum, so 1280×720 and 1920×1080 layouts can be used.
 
 ### Hub UI presentation (current)
 
 - **Dashboard** — shared design-system modules (StatusCard / Project / Attention / Quick Actions + real ActivityLog strip). Semantic wide/medium/narrow composition; primary/ghost/destructive buttons; no invented host System Status gauges.
 - **Validation & Performance** — live run header + structured `live_status.json` fields, compact `capacity_live.json` strip (tick p99, utilization, dominant owner, saturation class, CPU raw vs normalized-per-logical; owner table behind Show full details), bounded `load.log` tail, `metrics.csv` chart (connected bots / tick mean), completed **Result summary** with **Show full details** expander over `run_summary.json`. Pass/fail remains harness CLI authority. Cancelled is distinct from Failed / OrchestrationFailed.
-- **Visual system** — shared cards, status pills, metric tiles, page headers in `apps/dev_hub` (`theme` + `ui/layout`). Brand logo from `Graphic/frontend/LOGO.png` (sidebar; same canonical frontend asset as the client connection screen). Fixed window 1280×800.
+- **Visual system** — shared parchment cards, wood chrome, 9-slice frames on cards plus the navbar and content pane, textured buttons, status pills, metric tiles, and page headers in `apps/dev_hub` (`theme` + `ui/layout` + `assets`). Artwork lives in `tools/dev/server_lab/assets/`. The brand wordmark is the splash asset `tools/dev/splash/assets/purgatory_brand_logo.png`, composited onto `hub_logo_plaque.png`. Activity uses the canonical Activity Sigil. Phase, version, branch, commit, and build profile sit in the footer as colored chips. Missing artwork falls back to solid walnut/parchment panels and logs a warning. The window is a normal desktop window (not always-on-top) and is resizable from 1280×720.
 - Runtime snapshot owns presentation data (`ValidationLiveStatus`, `RunSummaryBrief`, `MetricsSeries`, `load_log_lines`). GUI does not spawn harnesses or decide PASS/FAIL.
 
 Do not use `cargo run -p purgatory-dev-hub` as the operational launch path on Windows.
