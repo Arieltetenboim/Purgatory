@@ -40,6 +40,10 @@ struct Args {
     /// Lobby that resumes the password session before each channel hello.
     #[arg(long)]
     lobby_url: Option<String>,
+    /// Send one basic strike after each login. The cooldown scenario needs
+    /// this. Other scenarios leave it off so a shared spawn stays at 12.5.
+    #[arg(long, default_value_t = false)]
+    probe_strike: bool,
 }
 
 fn parse_duration(text: &str) -> Result<Duration, String> {
@@ -110,6 +114,7 @@ fn main() {
             .or_else(|| std::env::var("PURGATORY_SOAK_LOBBY_URL").ok()),
         auth_url: std::env::var("PURGATORY_SOAK_AUTH_URL").ok(),
         password: std::env::var("PURGATORY_SOAK_PASSWORD").ok(),
+        probe_strike: args.probe_strike,
     };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

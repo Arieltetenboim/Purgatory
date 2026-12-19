@@ -85,6 +85,13 @@ impl PersistenceService {
         }
     }
 
+    /// Marks fixture occupancy as held by live gameplay. PostgreSQL ignores this.
+    pub fn fixture_block_gameplay(&mut self, login: &DevLogin) {
+        if let Backend::Fixture(store) = &mut self.backend {
+            store.block_gameplay_occupancy(login);
+        }
+    }
+
     pub fn open_postgresql(settings: &PostgresSettings) -> Result<Self, PersistError> {
         Ok(Self {
             backend: Backend::Postgres(Box::new(PostgresStore::open(settings)?)),

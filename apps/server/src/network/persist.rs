@@ -12,9 +12,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use purgatory_common::DevLogin;
+#[cfg(test)]
+use purgatory_persistence::CreateCharacterRejection;
 use purgatory_persistence::{
-    CreateCharacterRejection, DurableCommand, DurableCommandResult, PersistError,
-    PersistenceService, PersistentCharacterSnapshot,
+    DurableCommand, DurableCommandResult, PersistError, PersistenceService,
+    PersistentCharacterSnapshot,
 };
 
 #[cfg(test)]
@@ -40,12 +42,14 @@ enum PersistCmd {
             Result<purgatory_persistence::PersistentCharacter, PersistError>,
         >,
     },
+    #[cfg(test)]
     Roster {
         login: DevLogin,
         reply: tokio::sync::oneshot::Sender<
             Result<Vec<purgatory_protocol::CharacterSummary>, PersistError>,
         >,
     },
+    #[cfg(test)]
     CreateCharacter {
         login: DevLogin,
         name: String,
@@ -64,7 +68,8 @@ enum PersistCmd {
             Result<purgatory_persistence::accounts::TokenAdmission, PersistError>,
         >,
     },
-    /// Legacy development Hello takes the account occupancy row.
+    /// Test fixtures still acquire occupancy for a legacy development Hello.
+    #[cfg(test)]
     AcquireAccountOccupancy {
         login: DevLogin,
         attempt_id: String,
@@ -887,9 +892,11 @@ fn run_worker(
             PersistCmd::Resolve { login, reply } => {
                 let _ = reply.send(service.resolve_existing(&login));
             }
+            #[cfg(test)]
             PersistCmd::Roster { login, reply } => {
                 let _ = reply.send(roster(&mut service, &login));
             }
+            #[cfg(test)]
             PersistCmd::CreateCharacter { login, name, reply } => {
                 use purgatory_protocol::{
                     CharacterCreateRejection as Rejection, CreateCharacterResult as Result,
@@ -925,6 +932,7 @@ fn run_worker(
             } => {
                 let _ = reply.send(service.admit_session_token(&request, now));
             }
+            #[cfg(test)]
             PersistCmd::AcquireAccountOccupancy {
                 login,
                 attempt_id,
@@ -1312,6 +1320,7 @@ impl PersistenceHandle {
         rx.await.map_err(|_| worker_closed())?
     }
 
+    #[cfg(test)]
     pub async fn acquire_account_occupancy(
         &self,
         login: DevLogin,
@@ -1383,6 +1392,7 @@ impl PersistenceHandle {
         rx.await.map_err(|_| worker_closed())?
     }
 
+    #[cfg(test)]
     pub async fn roster(
         &self,
         login: DevLogin,
@@ -1395,6 +1405,7 @@ impl PersistenceHandle {
         rx.await.map_err(|_| worker_closed())?
     }
 
+    #[cfg(test)]
     pub async fn create_character(
         &self,
         login: DevLogin,
@@ -2964,6 +2975,7 @@ fn worker_closed() -> PersistError {
     PersistError::corrupt(PathBuf::from("<worker>"), "persistence worker closed")
 }
 
+#[cfg(test)]
 fn roster(
     service: &mut PersistenceService,
     login: &DevLogin,

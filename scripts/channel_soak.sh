@@ -27,6 +27,10 @@
 # the subject of the scenario and are not product failures. Other failures
 # still fail it. The default gate is unchanged: one completed transfer and
 # zero refusals, including cooldown.
+# --scenario cooldown seeds ability 40001 and passes --probe-strike so each
+# login asks for the basic strike. Other scenarios leave that probe off:
+# soak characters share a spawn, and a strike there changes the health
+# snapshot that must stay 12.5.
 #
 # Each transfer appends one `PURGATORY transfer evidence` line to the channel
 # log when the lease row is read (armed, then the outcome). h1_evidence.txt
@@ -65,6 +69,14 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
+
+win_path() {
+  if command -v cygpath >/dev/null 2>&1; then
+    cygpath -w "$1"
+  else
+    printf '%s' "$1"
+  fi
+}
 
 DURATION=180s
 BOTS=18
@@ -333,13 +345,6 @@ CHANNEL_STOP=()
 DIRECTOR_PID=""
 DIRECTOR_STOP=""
 GRACEFUL_STOP_OK=1
-win_path() {
-  if command -v cygpath >/dev/null 2>&1; then
-    cygpath -w "$1"
-  else
-    printf '%s' "$1"
-  fi
-}
 logged_pid() { # file prefix
   local line
   line="$(grep -E "^$2=[0-9]+$" "$1" 2>/dev/null | tail -n 1 || true)"
@@ -465,6 +470,9 @@ for n in $(seq 1 "$CHANNELS"); do
 done
 SOAK=("$BIN/purgatory-channel-soak" --channels "$CHANNEL_LIST" --bots "$BOTS"
       --login-prefix "$PREFIX" --hold-min "$HOLD_MIN" --hold-max "$HOLD_MAX")
+if [[ "$SCENARIO" == cooldown ]]; then
+  SOAK+=(--probe-strike)
+fi
 
 echo ">> run directory $RUN_DIR"
 wait_no_leases 75 || die "character leases are still live in this database; is another world running on it?"
@@ -510,16 +518,22 @@ if (( AUTH )); then
     sleep 0.2
   done
   (( auth_up )) || die "auth did not come up; see $RUN_DIR/auth.log"
-  register_password() {
+  login_password() {
     local name=$1 dest=$2 body code
     body=$(printf '{"username":"%s","password":"soak-pass-10"}' "$name")
-    code=$(curl -sS -o "$RUN_DIR/auth-body.json" -w '%{http_code}' -X POST "$AUTH_URL/v1/register" -H 'content-type: application/json' --data "$body" || true)
-    [[ "$code" == 200 || "$code" == 201 || "$code" == 409 ]] || die "register $name status ${code:-none}"
     code=$(curl -sS -o "$RUN_DIR/auth-body.json" -w '%{http_code}' -X POST "$AUTH_URL/v1/login" -H 'content-type: application/json' --data "$body" || true)
     [[ "$code" == 200 ]] || die "login $name status ${code:-none}"
     python3 -c 'import json,sys; body=json.load(open(sys.argv[1],encoding="utf-8")); open(sys.argv[2],"w",encoding="utf-8").write(body["session_token"])' \
       "$RUN_DIR/auth-body.json" "$dest"
     rm -f "$RUN_DIR/auth-body.json"
+  }
+  register_password() {
+    local name=$1 dest=$2 body code
+    body=$(printf '{"username":"%s","password":"soak-pass-10"}' "$name")
+    code=$(curl -sS -o "$RUN_DIR/auth-body.json" -w '%{http_code}' -X POST "$AUTH_URL/v1/register" -H 'content-type: application/json' --data "$body" || true)
+    [[ "$code" == 200 || "$code" == 201 || "$code" == 409 ]] || die "register $name status ${code:-none}"
+    rm -f "$RUN_DIR/auth-body.json"
+    login_password "$name" "$dest"
   }
   for n in $(seq 0 $((BOTS - 1))); do
     register_password "$(printf '%s.%04d' "$PREFIX" "$n")" "$RUN_DIR/session-$n.token"
@@ -574,6 +588,12 @@ if (( $(sql -c "$SOAK_CHARS_SQL" | tail -n 1) < BOTS )); then
   "${SOAK[@]}" --duration 12s --no-items --out "$RUN_DIR/warmup.json" >"$RUN_DIR/warmup.stdout" 2>&1 || true
   wait_no_leases 30 || die "warm-up characters did not log out"
   wait_no_occupancy 60 || die "warm-up account occupancy did not clear"
+fi
+# Warm-up logout revokes a password session. The measured run needs a live token.
+if (( AUTH )); then
+  for n in $(seq 0 $((BOTS - 1))); do
+    login_password "$(printf '%s.%04d' "$PREFIX" "$n")" "$RUN_DIR/session-$n.token"
+  done
 fi
 sql -c "$SEED_SQL"
 sql -c "$COUNTS_SQL" >"$RUN_DIR/counts_before.txt"

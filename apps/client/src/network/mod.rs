@@ -15,7 +15,6 @@
 //! One session task at a time on the `purgatory-net` thread. Extra Connect
 //! commands during a session are consumed and ignored (no parallel QUIC).
 
-mod auth_client;
 mod cert;
 mod config;
 mod diagnostics;

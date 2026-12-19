@@ -71,19 +71,6 @@ impl ConnectionState {
 /// be stranded behind Connect pressure.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum NetworkCommand {
-    EnterCharacter {
-        attempt_id: ConnectionAttemptId,
-        character_id: purgatory_common::CharacterId,
-        channel: u32,
-    },
-    /// Channel-session character creation. The playable client creates through
-    /// the Lobby. This command stays so a connected session can still create
-    /// until the legacy channel Hello is removed.
-    #[cfg_attr(not(test), allow(dead_code))]
-    CreateCharacter {
-        attempt_id: ConnectionAttemptId,
-        name: String,
-    },
     Connect {
         attempt_id: ConnectionAttemptId,
         login: LoginRequest,
@@ -95,26 +82,18 @@ pub enum NetworkCommand {
 /// How a Connect proves who the player is (ADR-0079).
 #[derive(Clone, Eq, PartialEq)]
 pub enum LoginRequest {
-    /// Development login (servers built with `dev-login` only).
-    ///
-    /// `preferred_channel` selects a destination from the Director's public
-    /// loopback channel list when set. `None` connects to the configured
-    /// default endpoint (single server, or the directory session) and
-    /// discovers membership after `FrontendSessionReady`. Account login is
-    /// unchanged and still uses the account service.
+    /// Development identity collected by the login form. The Lobby opens the
+    /// browsing session. A channel Connect with this request is refused.
     Dev {
         name: String,
         preferred_channel: Option<u32>,
     },
-    /// Sign in to the account service, optionally registering first, then
-    /// enter the selected (or sole) listed channel with the session token.
+    /// Account credentials collected by the login form. The Lobby opens the
+    /// browsing session. A channel Connect with this request is refused.
     Account {
         username: String,
         password: String,
         register: bool,
-        /// Authoritative channel id from the account directory. `None` keeps
-        /// the historical first-listed placement only when the directory has
-        /// exactly one channel.
         preferred_channel: Option<u32>,
     },
     /// Lobby admission ticket for one character on one destination channel.

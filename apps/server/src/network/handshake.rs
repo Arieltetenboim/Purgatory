@@ -401,28 +401,12 @@ pub(crate) async fn handle_incoming(incoming: quinn::Incoming, ctx: super::Incom
         };
         (replication, interact_rx, occupancy)
     };
-    let roster = if readiness_probe {
-        Vec::new()
-    } else {
-        match &persist {
-            Some(worker) => match worker.roster(login.clone()).await {
-                Ok(roster) => roster,
-                Err(err) => {
-                    eprintln!("PURGATORY roster failed: {err}");
-                    stats.leave_handshake();
-                    connection.close(
-                        DisconnectReasonCode::ServerShutdown.as_u8().into(),
-                        b"storage unavailable",
-                    );
-                    return;
-                }
-            },
-            None => Vec::new(),
-        }
-    };
+    // Character selection lives on the Lobby. The channel still answers
+    // FrontendSessionReady so admission and transfer can enter, with an empty
+    // roster: this connection is not a character-select session.
     let ready = FrontendSessionReady {
         connection_id,
-        roster,
+        roster: Vec::new(),
     };
     let response = ServerControl::FrontendSessionReady(ready);
     #[cfg(test)]
@@ -1362,15 +1346,19 @@ async fn serve_connection(live: LiveSession) {
                                             character_id: ticket_character,
                                             generation,
                                             jti,
-                                        }) if ticket_character == character_id => {
+                                        }) => {
                                             arrival = None;
-                                            Ok(Some(PresentedTicket::Transfer {
-                                                generation,
-                                                channel: i64::from(channel.id),
-                                                jti,
-                                            }))
+                                            if ticket_character != character_id {
+                                                Err(R::NotOwned)
+                                            } else {
+                                                Ok(Some(PresentedTicket::Transfer {
+                                                    generation,
+                                                    channel: i64::from(channel.id),
+                                                    jti,
+                                                }))
+                                            }
                                         }
-                                        _ => Ok(None),
+                                        None => Err(R::NotOwned),
                                     };
                                     let ticket = match ticket {
                                         Ok(ticket) => ticket,
@@ -1534,31 +1522,25 @@ async fn serve_connection(live: LiveSession) {
                             }
                         }
                     }
-                    Ok(ClientControl::CreateCharacter { name }) => {
+                    Ok(ClientControl::CreateCharacter { .. }) => {
                         if !matches!(rate.note(Instant::now(), abuse_cfg), RateDecision::Allow) {
                             connection.close(DisconnectReasonCode::Malformed.as_u8().into(), b"rate");
                             break;
                         }
-                        if readiness_probe {
-                            let result = purgatory_protocol::CreateCharacterResult::Rejected(
-                                purgatory_protocol::CharacterCreateRejection::Unregistered,
-                            );
-                            if write_server_control(
-                                &mut send,
-                                &ServerControl::CreateCharacterResult(result),
-                            )
-                            .await
-                            .is_err()
-                            {
-                                break;
-                            }
-                            continue;
+                        // Creation is a Lobby action. The channel answers the
+                        // frozen message and does not write a character.
+                        let result = purgatory_protocol::CreateCharacterResult::Rejected(
+                            purgatory_protocol::CharacterCreateRejection::Unregistered,
+                        );
+                        if write_server_control(
+                            &mut send,
+                            &ServerControl::CreateCharacterResult(result),
+                        )
+                        .await
+                        .is_err()
+                        {
+                            break;
                         }
-                        let result = match &persist {
-                            Some(worker) => worker.create_character(login.clone(), name).await,
-                            None => purgatory_protocol::CreateCharacterResult::Rejected(purgatory_protocol::CharacterCreateRejection::StorageFailure),
-                        };
-                        if write_server_control(&mut send, &ServerControl::CreateCharacterResult(result)).await.is_err() { break; }
                     }
                     // No gameplay authority exists in a pre-game session.
                     Ok(_) if !active => {

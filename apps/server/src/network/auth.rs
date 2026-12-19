@@ -1,21 +1,19 @@
-//! Who a `Hello` is (ADR-0079).
+//! Who a `Hello` is (ADR-0079, ADR-0089).
 //!
-//! A session token is verified with the account service's public keys
-//! (`PURGATORY_AUTH_PUBLIC_KEYS`), then admitted once through persistence:
-//! the account and session must be live and the token id unused. A
-//! development login is accepted only when the server allows it (the
-//! `dev-login` feature) and the name is a development user that is not an
-//! account. The Hub readiness probe uses the reserved name `dev.probe` with a
-//! `purgatory-probe` build and is not that login: it completes when development
-//! login is disabled and never takes a slot. The game below this point keeps
-//! using the login name.
+//! A channel admits an admission ticket, a transfer ticket, or the Hub
+//! readiness probe. A player development login and a session token stay
+//! decodable and are refused: they take no occupancy, consume no token id,
+//! and open no slot. The Hub readiness probe uses the reserved name
+//! `dev.probe` with a `purgatory-probe` build. It completes when development
+//! login is disabled and never takes a slot.
 //!
 //! A channel ticket (protocol v37, ADR-0083) is verified with the World
 //! Director's public keys (`PURGATORY_DIRECTOR_PUBLIC_KEYS`) and must name
-//! this channel. An account ticket is admitted once through the same
-//! account-store check as a session token (its `jti` is recorded); a
-//! development ticket needs a server that allows development logins. The
-//! lease itself is taken over at `EnterCharacter` (`admit_transfer`).
+//! this channel. An account ticket is admitted once through the account
+//! store (its `jti` is recorded); a development ticket needs a server that
+//! allows development logins. The lease itself is taken over at
+//! `EnterCharacter` (`admit_transfer`). An admission ticket is verified the
+//! same way and commits the lease when that character is entered.
 
 use std::sync::Arc;
 
@@ -168,6 +166,9 @@ fn account_occupied() -> Refusal {
     ))
 }
 
+/// Test fixtures still enter with a development Hello. Shipping and ordinary
+/// test Hellos do not take this path.
+#[cfg(test)]
 async fn acquire_legacy_occupancy(
     worker: &PersistenceHandle,
     login: &DevLogin,
@@ -201,59 +202,20 @@ async fn acquire_legacy_occupancy(
     }
 }
 
+fn admission_ticket_required() -> Refusal {
+    unauthenticated("admission ticket required")
+}
+
 /// Decide who `hello` is. `hello` already passed `validate_hello`.
 pub(crate) async fn resolve(
     hello: &Hello,
     abuse: &NetworkAbuseConfig,
-    keys: Option<&VerifyingKeys>,
+    _keys: Option<&VerifyingKeys>,
     tickets: Option<TicketCheck<'_>>,
     persist: Option<&PersistenceHandle>,
 ) -> Result<Identity, Refusal> {
     match &hello.credential {
-        HelloCredential::SessionToken(token) => {
-            let Some(keys) = keys else {
-                return Err(unauthenticated("token login is not configured"));
-            };
-            let now = unix_now();
-            let claims = keys
-                .verify_session(token, now)
-                .map_err(|err| unauthenticated(err.as_str()))?;
-            let login = DevLogin::parse(&claims.login).map_err(|_| unauthenticated("claims"))?;
-            let (Some(session_id), Some(token_id)) =
-                (parse_hex16(&claims.sid), parse_hex16(&claims.jti))
-            else {
-                return Err(unauthenticated("claims"));
-            };
-            let Some(worker) = persist else {
-                return Err(Refusal::StorageUnavailable(
-                    "token login needs the account store".into(),
-                ));
-            };
-            let request = SessionTokenAdmission {
-                account_id: claims.sub,
-                login: login.clone(),
-                session_id,
-                token_id,
-                keep_until: claims.exp.saturating_add(CLOCK_SKEW_SECS),
-            };
-            match worker.admit_session_token(request, now).await {
-                Ok(TokenAdmission::Admitted) => {
-                    let generation =
-                        adopt_account(worker, &login, Some(claims.sid.clone())).await?;
-                    Ok(Identity {
-                        login,
-                        readiness_probe: false,
-                        method: "session_token",
-                        account_id: claims.sub,
-                        session_id: claims.sid,
-                        arrival: None,
-                        release_generation: Some(generation),
-                    })
-                }
-                Ok(refused) => Err(unauthenticated(refused.as_str())),
-                Err(err) => Err(Refusal::StorageUnavailable(err.to_string())),
-            }
-        }
+        HelloCredential::SessionToken(_) => Err(admission_ticket_required()),
         HelloCredential::TransferTicket(ticket) => {
             let Some(check) = tickets else {
                 return Err(unauthenticated("channel tickets are not configured"));
@@ -356,12 +318,20 @@ pub(crate) async fn resolve(
                 }
             }
             // The occupancy row stays with the Lobby until enter commits.
+            // Transfer identity matches the ticket: a development login has
+            // no account session, while `claims.sid` remains the occupancy
+            // credential adopted at enter.
+            let session_id = if claims.is_development() {
+                String::new()
+            } else {
+                claims.sid.clone()
+            };
             Ok(Identity {
                 login,
                 readiness_probe: false,
                 method: "admission_ticket",
                 account_id: claims.sub,
-                session_id: claims.sid.clone(),
+                session_id,
                 arrival: Some(Arrival::Admission {
                     character_id: purgatory_common::CharacterId::from_raw(claims.chr),
                     channel_generation: claims.cgen,
@@ -389,47 +359,62 @@ pub(crate) async fn resolve(
                     });
                 }
             }
-            if !abuse.allow_dev_login {
-                return Err(unauthenticated("development login is disabled"));
+            #[cfg(test)]
+            if hello.client_build.starts_with("legacy-test:") {
+                return resolve_legacy_test_login(text, abuse, persist).await;
             }
-            let login = DevLogin::parse(text).map_err(|_| {
-                Refusal::Reject(DisconnectReason::new(
-                    DisconnectReasonCode::Malformed,
-                    "dev_login",
-                ))
-            })?;
-            if login.as_str() == READINESS_PROBE_LOGIN {
+            Err(admission_ticket_required())
+        }
+    }
+}
+
+/// Gameplay fixtures still prove Hello with a development name. That path is
+/// compiled only into test binaries and is not a player login.
+#[cfg(test)]
+async fn resolve_legacy_test_login(
+    text: &str,
+    abuse: &NetworkAbuseConfig,
+    persist: Option<&PersistenceHandle>,
+) -> Result<Identity, Refusal> {
+    if !abuse.allow_dev_login {
+        return Err(unauthenticated("development login is disabled"));
+    }
+    let login = DevLogin::parse(text).map_err(|_| {
+        Refusal::Reject(DisconnectReason::new(
+            DisconnectReasonCode::Malformed,
+            "dev_login",
+        ))
+    })?;
+    if login.as_str() == READINESS_PROBE_LOGIN {
+        return Err(Refusal::Reject(DisconnectReason::new(
+            DisconnectReasonCode::UnknownUser,
+            "dev_login",
+        )));
+    }
+    let release_generation = if let Some(worker) = persist {
+        match worker.dev_login_allowed(login.clone()).await {
+            Ok(true) => {}
+            Ok(false) => {
                 return Err(Refusal::Reject(DisconnectReason::new(
                     DisconnectReasonCode::UnknownUser,
                     "dev_login",
                 )));
             }
-            let release_generation = if let Some(worker) = persist {
-                match worker.dev_login_allowed(login.clone()).await {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        return Err(Refusal::Reject(DisconnectReason::new(
-                            DisconnectReasonCode::UnknownUser,
-                            "dev_login",
-                        )));
-                    }
-                    Err(err) => return Err(Refusal::StorageUnavailable(err.to_string())),
-                }
-                Some(acquire_legacy_occupancy(worker, &login).await?)
-            } else {
-                None
-            };
-            Ok(Identity {
-                login,
-                readiness_probe: false,
-                method: "dev_login",
-                account_id: 0,
-                session_id: String::new(),
-                arrival: None,
-                release_generation,
-            })
+            Err(err) => return Err(Refusal::StorageUnavailable(err.to_string())),
         }
-    }
+        Some(acquire_legacy_occupancy(worker, &login).await?)
+    } else {
+        None
+    };
+    Ok(Identity {
+        login,
+        readiness_probe: false,
+        method: "dev_login",
+        account_id: 0,
+        session_id: String::new(),
+        arrival: None,
+        release_generation,
+    })
 }
 
 #[cfg(test)]
@@ -442,6 +427,40 @@ mod tests {
         assert_eq!(parse_hex16("ab"), None);
         assert_eq!(parse_hex16(&"zz".repeat(16)), None);
         assert_eq!(parse_hex16(&"é".repeat(16)), None);
+    }
+
+    fn refusal_detail(result: Result<Identity, Refusal>) -> String {
+        match result {
+            Err(Refusal::Reject(reason)) => {
+                assert_eq!(reason.code, DisconnectReasonCode::Unauthenticated);
+                reason.detail
+            }
+            Err(Refusal::StorageUnavailable(err)) => panic!("storage: {err}"),
+            Ok(_) => panic!("legacy player Hello must be refused"),
+        }
+    }
+
+    #[tokio::test]
+    async fn player_development_login_and_session_token_are_refused() {
+        let abuse = NetworkAbuseConfig::DEV;
+        let dev = Hello {
+            protocol_version: purgatory_protocol::PROTOCOL_VERSION,
+            client_build: "purgatory-client/1".into(),
+            credential: HelloCredential::DevLogin("dev.local".into()),
+        };
+        assert_eq!(
+            refusal_detail(resolve(&dev, &abuse, None, None, None).await),
+            "admission ticket required"
+        );
+        let token = Hello {
+            protocol_version: purgatory_protocol::PROTOCOL_VERSION,
+            client_build: "purgatory-client/1".into(),
+            credential: HelloCredential::SessionToken(b"pgt1.not-a-ticket".to_vec()),
+        };
+        assert_eq!(
+            refusal_detail(resolve(&token, &abuse, None, None, None).await),
+            "admission ticket required"
+        );
     }
 
     #[tokio::test]

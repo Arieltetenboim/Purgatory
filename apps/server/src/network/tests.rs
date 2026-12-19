@@ -447,6 +447,16 @@ async fn write_hello(send: &mut SendStream, version: u32, build: &str) {
     write_hello_login(send, version, build, &next_test_login()).await;
 }
 
+/// Character names are globally unique and at most 12 alphanumeric characters.
+fn legacy_character_name(login: &str) -> String {
+    let mut hash: u32 = 2_166_136_261;
+    for byte in login.as_bytes() {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(16_777_619);
+    }
+    format!("H{hash:08x}")
+}
+
 /// Legacy gameplay tests enter on Hello. The allowlist still applies, so the
 /// fixture user and one character must exist before that Hello.
 async fn provision_legacy_player(server: &TestServer, login: &str) {
@@ -456,7 +466,9 @@ async fn provision_legacy_player(server: &TestServer, login: &str) {
         .provision_dev_user(parsed.clone())
         .await
         .expect("provision");
-    let created = persist.create_character(parsed, "Hero".into()).await;
+    let created = persist
+        .create_character(parsed, legacy_character_name(login))
+        .await;
     assert!(
         matches!(
             created,
@@ -711,7 +723,10 @@ async fn enter_legacy_player(
         .provision_dev_user(parsed.clone())
         .await
         .expect("provision");
-    let character_id = match persist.create_character(parsed, "Hero".into()).await {
+    let character_id = match persist
+        .create_character(parsed, legacy_character_name(login))
+        .await
+    {
         purgatory_protocol::CreateCharacterResult::Created { roster } => {
             roster.first().expect("created character").character_id
         }
@@ -809,7 +824,7 @@ async fn readiness_probe_is_not_a_playable_account() {
     let client = connect(server.addr).await;
     let (mut send, mut recv) = client.conn.open_bi().await.expect("bi");
     write_plain_hello(&mut send, "purgatory-client-0.1.0", "dev.probe").await;
-    expect_disconnect(&mut recv, DisconnectReasonCode::UnknownUser).await;
+    expect_disconnect(&mut recv, DisconnectReasonCode::Unauthenticated).await;
     assert!(!persist.dev_login_allowed(probe.clone()).await.unwrap());
 
     let client = connect(server.addr).await;
@@ -996,12 +1011,12 @@ async fn control_frame_dripped_between_datagrams_stays_framed() {
                 .expect("pong");
             assert!(purgatory_protocol::decode_server_datagram(&pong).is_ok());
         }
-        // This test server has no persistence, so the reply is a typed
-        // storage rejection. Receiving it proves the frame decoded intact.
+        // Character creation is a Lobby action. The channel still answers the
+        // frozen message, which proves the dripped frame decoded intact.
         match timeout(Duration::from_secs(2), read_server_control(&mut recv)).await {
             Ok(Ok(ServerControl::CreateCharacterResult(
                 purgatory_protocol::CreateCharacterResult::Rejected(
-                    purgatory_protocol::CharacterCreateRejection::StorageFailure,
+                    purgatory_protocol::CharacterCreateRejection::Unregistered,
                 ),
             ))) => {}
             other => panic!("dripped frame {name} misframed: {other:?}"),
@@ -4495,91 +4510,6 @@ fn replication_uni_is_opened_once_and_write_failure_ends_the_session() {
     );
 }
 
-/// The production handshake, with an actual persistence worker and gameplay owner present.
-/// The legacy test fixture is deliberately not requested by this Hello.
-async fn frontend_peer(
-    server: &TestServer,
-    login: &str,
-) -> (
-    TestClient,
-    SendStream,
-    RecvStream,
-    purgatory_protocol::FrontendSessionReady,
-) {
-    if let Some(persist) = &server.persist {
-        let parsed = DevLogin::parse(login).expect("frontend login");
-        if !persist
-            .dev_login_allowed(parsed.clone())
-            .await
-            .expect("lookup")
-        {
-            persist.provision_dev_user(parsed).await.expect("provision");
-        }
-    }
-    let client = connect(server.addr).await;
-    let (mut send, mut recv) = client.conn.open_bi().await.unwrap();
-    write_control(
-        &mut send,
-        ClientControl::Hello(Hello {
-            protocol_version: PROTOCOL_VERSION,
-            client_build: "r5b-session-test".into(),
-            credential: HelloCredential::DevLogin(login.into()),
-        }),
-    )
-    .await;
-    match timeout(Duration::from_secs(5), read_server_control(&mut recv))
-        .await
-        .unwrap()
-        .unwrap()
-    {
-        ServerControl::FrontendSessionReady(ready) => (client, send, recv, ready),
-        ServerControl::Disconnect(reason) => {
-            panic!("expected pre-game readiness, got Disconnect({reason:?})")
-        }
-        other => panic!("expected pre-game readiness, got {other:?}"),
-    }
-}
-
-async fn frontend_peer_when_released(
-    server: &TestServer,
-    login: &str,
-) -> (
-    TestClient,
-    SendStream,
-    RecvStream,
-    purgatory_protocol::FrontendSessionReady,
-) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    loop {
-        let client = connect(server.addr).await;
-        let (mut send, mut recv) = client.conn.open_bi().await.unwrap();
-        write_control(
-            &mut send,
-            ClientControl::Hello(Hello {
-                protocol_version: PROTOCOL_VERSION,
-                client_build: "r5b-session-test".into(),
-                credential: HelloCredential::DevLogin(login.into()),
-            }),
-        )
-        .await;
-        match timeout(Duration::from_secs(5), read_server_control(&mut recv))
-            .await
-            .unwrap()
-            .unwrap()
-        {
-            ServerControl::FrontendSessionReady(ready) => return (client, send, recv, ready),
-            ServerControl::Disconnect(reason)
-                if reason.code == DisconnectReasonCode::AlreadyConnected
-                    && reason.detail == "account"
-                    && tokio::time::Instant::now() < deadline =>
-            {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            other => panic!("reconnect did not recover the account, got {other:?}"),
-        }
-    }
-}
-
 async fn create_frontend(
     send: &mut SendStream,
     recv: &mut RecvStream,
@@ -4597,175 +4527,69 @@ async fn create_frontend(
 }
 
 #[tokio::test]
-async fn frontend_session_roster_create_rejections_reconnect_without_gameplay_or_occupancy() {
-    use purgatory_protocol::{
-        CharacterCreateRejection as Rejection, CreateCharacterResult as Result,
-    };
+async fn a_player_development_hello_is_refused_and_takes_no_slot_or_occupancy() {
     let (server, sim) = spawn_gameplay().await;
-    let (a, mut sa, mut ra, ready) = frontend_peer(&server, "r5b.alice").await;
-    assert!(ready.roster.is_empty(), "Hello must not auto-create");
-    let duplicate = connect(server.addr).await;
-    let (mut duplicate_send, mut duplicate_recv) = duplicate.conn.open_bi().await.unwrap();
+    let persist = server.persist.clone().unwrap();
+    persist
+        .provision_dev_user(DevLogin::parse("r5b.alice").unwrap())
+        .await
+        .unwrap();
+    let (_c, _s, _r, reply) =
+        hello_with(&server, HelloCredential::DevLogin("r5b.alice".into())).await;
+    expect_unauthenticated(&reply, "admission ticket required");
+    assert_eq!(lock_sim(&sim).owner.player_count(), 0);
+    let granted = persist
+        .acquire_account_occupancy(
+            DevLogin::parse("r5b.alice").unwrap(),
+            "attempt-after-refuse".into(),
+            "attempt-after-refuse".into(),
+            "lobby:test".into(),
+            true,
+        )
+        .await
+        .expect("occupancy");
+    assert!(
+        matches!(granted, purgatory_persistence::AcquireOccupancy::Granted(_)),
+        "refused development Hello must not take occupancy: {granted:?}"
+    );
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn channel_create_character_is_refused() {
+    let (server, _sim) = spawn_gameplay().await;
+    let client = connect(server.addr).await;
+    let (mut send, mut recv) = client.conn.open_bi().await.unwrap();
     write_control(
-        &mut duplicate_send,
+        &mut send,
         ClientControl::Hello(Hello {
             protocol_version: PROTOCOL_VERSION,
-            client_build: "r5b-session-test".into(),
-            credential: HelloCredential::DevLogin("r5b.alice".into()),
+            client_build: "purgatory-probe/1".into(),
+            credential: HelloCredential::DevLogin("dev.probe".into()),
         }),
     )
     .await;
-    match timeout(
-        Duration::from_secs(5),
-        read_server_control(&mut duplicate_recv),
-    )
-    .await
-    .unwrap()
-    .unwrap()
-    {
-        ServerControl::Disconnect(reason) => {
-            assert_eq!(reason.code, DisconnectReasonCode::AlreadyConnected);
-            assert_eq!(reason.detail, "account");
+    match read_server_control(&mut recv).await.unwrap() {
+        ServerControl::FrontendSessionReady(ready) => {
+            assert!(ready.roster.is_empty(), "{:?}", ready.roster);
         }
-        other => panic!("a second development login must not enter, got {other:?}"),
+        other => panic!("probe ready: {other:?}"),
     }
-    let Result::Created { roster: first } = create_frontend(&mut sa, &mut ra, "FirstHero").await
-    else {
-        panic!("create");
-    };
-    assert_eq!(first.len(), 1);
-    assert_ne!(first[0].character_id.raw(), 0);
-    assert_eq!(first[0].display_name, "FirstHero");
     assert_eq!(
-        create_frontend(&mut sa, &mut ra, "firsthero").await,
-        Result::Rejected(Rejection::NameTaken)
+        create_frontend(&mut send, &mut recv, "Hero").await,
+        purgatory_protocol::CreateCharacterResult::Rejected(
+            purgatory_protocol::CharacterCreateRejection::Unregistered
+        )
     );
-    assert_eq!(
-        create_frontend(&mut sa, &mut ra, "bad_name").await,
-        Result::Rejected(Rejection::InvalidName)
-    );
-    assert_eq!(
-        create_frontend(&mut sa, &mut ra, "TooLongHero1234").await,
-        Result::Rejected(Rejection::InvalidName)
-    );
-    let (_b, mut sb, mut rb, bob) = frontend_peer(&server, "r5b.bob").await;
-    assert!(bob.roster.is_empty());
-    assert_eq!(
-        create_frontend(&mut sb, &mut rb, "FIRSTHERO").await,
-        Result::Rejected(Rejection::NameTaken)
-    );
-    let Result::Created { roster: bob_roster } = create_frontend(&mut sb, &mut rb, "BobHero").await
-    else {
-        panic!("bob");
-    };
-    assert_eq!(bob_roster.len(), 1);
-    assert_ne!(bob_roster[0].character_id, first[0].character_id);
-    assert!(matches!(
-        create_frontend(&mut sa, &mut ra, "SecondHero").await,
-        Result::Created { .. }
-    ));
-    let Result::Created { roster: full } = create_frontend(&mut sa, &mut ra, "ThirdHero").await
-    else {
-        panic!("third");
-    };
-    assert_eq!(full.len(), 3);
-    assert_eq!(full[0], first[0]);
-    for _ in 0..2 {
-        assert_eq!(
-            create_frontend(&mut sa, &mut ra, "FourthHero").await,
-            Result::Rejected(Rejection::RosterFull)
-        );
-    }
-    {
-        let mut game = lock_sim(&sim);
-        game.pump();
-        assert_eq!(
-            game.owner.player_count(),
-            0,
-            "pre-game must not enter or spawn"
-        );
-    }
-    assert!(
-        timeout(Duration::from_millis(100), a.conn.accept_uni())
-            .await
-            .is_err(),
-        "no replication stream"
-    );
-    a.conn.close(0u32.into(), b"reconnect");
-    let (_again, _send, _recv, again) = frontend_peer_when_released(&server, "r5b.alice").await;
-    assert_eq!(again.roster, full);
+    client.conn.close(0u32.into(), b"done");
     server.shutdown();
 }
 
 #[tokio::test]
 async fn frontend_enter_exact_owned_character_same_connection_replication_and_detach() {
-    use purgatory_protocol::{CharacterEnterRejection as R, CreateCharacterResult};
     let (server, sim) = spawn_gameplay().await;
-    let (alice, mut send, mut recv, ready) = frontend_peer(&server, "r5c.alice").await;
-    create_frontend(&mut send, &mut recv, "FirstR5c").await;
-    let CreateCharacterResult::Created { roster } =
-        create_frontend(&mut send, &mut recv, "SecondR5c").await
-    else {
-        panic!("roster")
-    };
-    let selected = roster[1].character_id;
-    let duplicate = connect(server.addr).await;
-    let (mut duplicate_send, mut duplicate_recv) = duplicate.conn.open_bi().await.unwrap();
-    write_control(
-        &mut duplicate_send,
-        ClientControl::Hello(Hello {
-            protocol_version: PROTOCOL_VERSION,
-            client_build: "r5b-session-test".into(),
-            credential: HelloCredential::DevLogin("r5c.alice".into()),
-        }),
-    )
-    .await;
-    match timeout(
-        Duration::from_secs(5),
-        read_server_control(&mut duplicate_recv),
-    )
-    .await
-    .unwrap()
-    .unwrap()
-    {
-        ServerControl::Disconnect(reason) => {
-            assert_eq!(reason.code, DisconnectReasonCode::AlreadyConnected);
-            assert_eq!(reason.detail, "account");
-        }
-        other => panic!("a second development login must not enter, got {other:?}"),
-    }
-    let (_bob, mut bs, mut br, _) = frontend_peer(&server, "r5c.bob").await;
-    write_control(
-        &mut bs,
-        ClientControl::EnterCharacter {
-            character_id: selected,
-            channel: 0,
-        },
-    )
-    .await;
-    assert_eq!(
-        read_server_control(&mut br).await.unwrap(),
-        ServerControl::EnterCharacterRejected(R::NotOwned)
-    );
-    assert_eq!(lock_sim(&sim).owner.player_count(), 0);
-    write_control(
-        &mut send,
-        ClientControl::EnterCharacter {
-            character_id: selected,
-            channel: 0,
-        },
-    )
-    .await;
-    let ServerControl::Welcome(welcome) =
-        timeout(Duration::from_secs(3), read_server_control(&mut recv))
-            .await
-            .unwrap()
-            .unwrap()
-    else {
-        panic!("welcome")
-    };
-    assert_eq!(welcome.connection_id, ready.connection_id);
-    assert!(wait_attached(&sim, ready.connection_id).await);
+    let (alice, mut send, _recv, id) = handshake_ok(&server).await;
+    assert!(wait_attached(&sim, id).await);
     assert_eq!(lock_sim(&sim).owner.player_count(), 1);
     lock_sim(&sim).tick_n(8);
     let mut uni = accept_snapshot_stream(&alice).await;
@@ -4778,12 +4602,12 @@ async fn frontend_enter_exact_owned_character_same_connection_replication_and_de
     write_input(&mut send, 1, MoveAxis::Right, false, false).await;
     assert!(
         wait_until(
-            || { lock_sim(&sim).owner.last_received(ready.connection_id) == Some(1) },
+            || { lock_sim(&sim).owner.last_received(id) == Some(1) },
             Duration::from_secs(2)
         )
         .await
     );
-    let entity = lock_sim(&sim).owner.entity_of(ready.connection_id).unwrap();
+    let entity = lock_sim(&sim).owner.entity_of(id).unwrap();
     let before = lock_sim(&sim)
         .owner
         .world()
@@ -4801,27 +4625,11 @@ async fn frontend_enter_exact_owned_character_same_connection_replication_and_de
     alice.conn.close(0u32.into(), b"done");
     assert!(
         wait_until(
-            || lock_sim(&sim)
-                .owner
-                .entity_of(ready.connection_id)
-                .is_none(),
+            || lock_sim(&sim).owner.entity_of(id).is_none(),
             Duration::from_secs(2)
         )
         .await
     );
-    let (_again, mut gs, mut gr, _) = frontend_peer_when_released(&server, "r5c.alice").await;
-    write_control(
-        &mut gs,
-        ClientControl::EnterCharacter {
-            character_id: selected,
-            channel: 0,
-        },
-    )
-    .await;
-    assert!(matches!(
-        read_server_control(&mut gr).await.unwrap(),
-        ServerControl::Welcome(_)
-    ));
     server.shutdown();
 }
 
@@ -4841,77 +4649,15 @@ async fn collect_control(recv: &mut RecvStream, window: Duration) -> Vec<ServerC
     messages
 }
 
-async fn enter_character(
-    send: &mut SendStream,
-    recv: &mut RecvStream,
-    character_id: purgatory_common::CharacterId,
-) -> ServerControl {
-    write_control(
-        send,
-        ClientControl::EnterCharacter {
-            character_id,
-            channel: 0,
-        },
-    )
-    .await;
-    timeout(Duration::from_secs(3), read_server_control(recv))
-        .await
-        .unwrap()
-        .unwrap()
-}
-
 #[tokio::test]
 async fn c3_two_clients_keep_owner_private_state_and_reject_foreign_admission() {
-    use purgatory_protocol::{CharacterEnterRejection as R, CreateCharacterResult};
     let (server, sim) = spawn_gameplay().await;
-    let (alice, mut alice_send, mut alice_recv, alice_ready) =
-        frontend_peer(&server, "c3.transport.alice").await;
-    let (_bob, mut bob_send, mut bob_recv, bob_ready) =
-        frontend_peer(&server, "c3.transport.bob").await;
-    let CreateCharacterResult::Created { .. } =
-        create_frontend(&mut alice_send, &mut alice_recv, "AliceC3").await
-    else {
-        panic!("alice create");
-    };
-    let CreateCharacterResult::Created {
-        roster: alice_roster,
-    } = create_frontend(&mut alice_send, &mut alice_recv, "AliceC3b").await
-    else {
-        panic!("alice second");
-    };
-    let CreateCharacterResult::Created { roster: bob_roster } =
-        create_frontend(&mut bob_send, &mut bob_recv, "BobC3").await
-    else {
-        panic!("bob create");
-    };
-    let alice_first = alice_roster[0].character_id;
-    let alice_second = alice_roster[1].character_id;
-    let bob_character = bob_roster[0].character_id;
-
-    write_control(
-        &mut bob_send,
-        ClientControl::EnterCharacter {
-            character_id: alice_first,
-            channel: 0,
-        },
-    )
-    .await;
-    assert_eq!(
-        read_server_control(&mut bob_recv).await.unwrap(),
-        ServerControl::EnterCharacterRejected(R::NotOwned)
-    );
-    assert_eq!(lock_sim(&sim).owner.player_count(), 0);
-
-    assert!(matches!(
-        enter_character(&mut alice_send, &mut alice_recv, alice_first).await,
-        ServerControl::Welcome(_)
-    ));
-    assert!(wait_attached(&sim, alice_ready.connection_id).await);
-    assert!(matches!(
-        enter_character(&mut bob_send, &mut bob_recv, bob_character).await,
-        ServerControl::Welcome(_)
-    ));
-    assert!(wait_attached(&sim, bob_ready.connection_id).await);
+    let (_alice, mut alice_send, mut alice_recv, alice_id, _) =
+        enter_legacy_player(&server, &sim, "c3.transport.alice").await;
+    let (_bob, _bob_send, mut bob_recv, bob_id, _) =
+        enter_legacy_player(&server, &sim, "c3.transport.bob").await;
+    assert!(wait_attached(&sim, alice_id).await);
+    assert!(wait_attached(&sim, bob_id).await);
     assert_eq!(lock_sim(&sim).owner.player_count(), 2);
 
     let alice_entry = collect_control(&mut alice_recv, Duration::from_millis(400)).await;
@@ -4963,38 +4709,6 @@ async fn c3_two_clients_keep_owner_private_state_and_reject_foreign_admission() 
         "other client must not receive Alice's private item outcome: {bob_during_alice_drop:?}"
     );
 
-    alice.conn.close(0u32.into(), b"switch");
-    assert!(
-        wait_until(
-            || lock_sim(&sim)
-                .owner
-                .entity_of(alice_ready.connection_id)
-                .is_none(),
-            Duration::from_secs(2)
-        )
-        .await
-    );
-    let (_alice_again, mut again_send, mut again_recv, again_ready) =
-        frontend_peer_when_released(&server, "c3.transport.alice").await;
-    assert!(matches!(
-        enter_character(&mut again_send, &mut again_recv, alice_second).await,
-        ServerControl::Welcome(_)
-    ));
-    assert!(wait_attached(&sim, again_ready.connection_id).await);
-    let switched = collect_control(&mut again_recv, Duration::from_millis(400)).await;
-    assert!(
-        switched
-            .iter()
-            .any(|message| matches!(message, ServerControl::Inventory(_)))
-    );
-    assert!(
-        switched.iter().all(|message| !matches!(
-            message,
-            ServerControl::Item(ServerItem::DropRejected { seq: 1, .. })
-        )),
-        "character switch must not replay the previous session outcome: {switched:?}"
-    );
-    assert_eq!(lock_sim(&sim).owner.player_count(), 2);
     server.shutdown();
 }
 
@@ -5121,9 +4835,9 @@ fn expect_unauthenticated(reply: &ServerControl, detail: &str) {
 }
 
 #[tokio::test]
-async fn a_session_token_enters_pre_game_once_and_a_replay_is_refused() {
+async fn a_session_token_hello_is_refused_and_does_not_take_occupancy() {
     let fixture = TokenFixture::new();
-    let (server, _sim) =
+    let (server, sim) =
         spawn_token_server(NetworkAbuseConfig::DEV, Some(fixture.keys.clone())).await;
     let persist = server.persist.clone().unwrap();
     let (account_id, session) = fixture.account(&persist, "acct.one").await;
@@ -5134,16 +4848,47 @@ async fn a_session_token_enters_pre_game_once_and_a_replay_is_refused() {
         purgatory_auth_token::unix_now(),
     );
 
-    let (first, _s, _r, reply) =
+    let login = DevLogin::parse("acct.one").unwrap();
+    // Opening the account session already holds occupancy. A refused Hello
+    // must leave that same generation and holder in place.
+    let before = persist
+        .acquire_account_occupancy(
+            login.clone(),
+            session.clone(),
+            session.clone(),
+            "lobby:test".into(),
+            false,
+        )
+        .await
+        .expect("occupancy");
+    let purgatory_persistence::AcquireOccupancy::Granted(before) = before else {
+        panic!("account session must already hold occupancy: {before:?}");
+    };
+
+    let (_c, _s, _r, reply) =
         hello_with(&server, HelloCredential::SessionToken(token.clone())).await;
-    assert!(
-        matches!(reply, ServerControl::FrontendSessionReady(ref ready) if ready.roster.is_empty()),
-        "{reply:?}"
-    );
-    let (_c, _s2, _r2, replay) = hello_with(&server, HelloCredential::SessionToken(token)).await;
-    expect_unauthenticated(&replay, "replayed");
+    expect_unauthenticated(&reply, "admission ticket required");
+    let (_c2, _s2, _r2, again) = hello_with(&server, HelloCredential::SessionToken(token)).await;
+    expect_unauthenticated(&again, "admission ticket required");
     assert!(server.stats.unauthenticated.load(Ordering::Relaxed) >= 1);
-    first.conn.close(0u32.into(), b"done");
+    assert_eq!(lock_sim(&sim).owner.player_count(), 0);
+    let after = persist
+        .acquire_account_occupancy(login, session.clone(), session, "lobby:test".into(), false)
+        .await
+        .expect("occupancy");
+    match after {
+        purgatory_persistence::AcquireOccupancy::Granted(after) => {
+            assert_eq!(
+                after.generation, before.generation,
+                "refused session token must not move occupancy generation"
+            );
+            assert_eq!(
+                after.holder, before.holder,
+                "refused session token must not take occupancy: {after:?}"
+            );
+        }
+        other => panic!("refused session token must not take occupancy: {other:?}"),
+    }
     server.shutdown();
 }
 
@@ -5178,18 +4923,9 @@ async fn tampered_expired_foreign_and_unknown_account_tokens_are_refused() {
         (other_world, &["wrong_audience"]),
         (b"pgt1.not.a.token".to_vec(), &["malformed", "unknown_key"]),
     ];
-    for (token, allowed) in cases {
+    for (token, _allowed) in cases {
         let (_c, _s, _r, reply) = hello_with(&server, HelloCredential::SessionToken(token)).await;
-        match &reply {
-            ServerControl::Disconnect(reason) => {
-                assert_eq!(reason.code, DisconnectReasonCode::Unauthenticated);
-                assert!(
-                    allowed.contains(&reason.detail.as_str()),
-                    "{reason:?} not in {allowed:?}"
-                );
-            }
-            other => panic!("token accepted: {other:?}"),
-        }
+        expect_unauthenticated(&reply, "admission ticket required");
     }
     // A non-ASCII token fails validation before any key lookup.
     let client = connect(server.addr).await;
@@ -5227,12 +4963,8 @@ async fn a_second_login_does_not_supersede_the_live_session_token() {
         refused,
         purgatory_persistence::accounts::OpenSessionOutcome::AlreadyLoggedIn
     );
-    let (client, _s, _r, reply) = hello_with(&server, HelloCredential::SessionToken(old)).await;
-    assert!(
-        matches!(reply, ServerControl::FrontendSessionReady(_)),
-        "{reply:?}"
-    );
-    client.conn.close(0u32.into(), b"done");
+    let (_c, _s, _r, reply) = hello_with(&server, HelloCredential::SessionToken(old)).await;
+    expect_unauthenticated(&reply, "admission ticket required");
     server.shutdown();
 }
 
@@ -5249,7 +4981,7 @@ async fn tokens_are_refused_when_no_public_key_is_configured() {
         purgatory_auth_token::unix_now(),
     );
     let (_c, _s, _r, reply) = hello_with(&server, HelloCredential::SessionToken(token)).await;
-    expect_unauthenticated(&reply, "token login is not configured");
+    expect_unauthenticated(&reply, "admission ticket required");
     server.shutdown();
 }
 
@@ -5268,8 +5000,8 @@ async fn development_login_is_refused_when_disabled_but_the_probe_still_connects
         .unwrap();
     let (_c, _s, _r, reply) =
         hello_with(&server, HelloCredential::DevLogin("dev.user".into())).await;
-    expect_unauthenticated(&reply, "development login is disabled");
-    // A player build cannot use the reserved probe name, even while development login is off.
+    expect_unauthenticated(&reply, "admission ticket required");
+    // A player build cannot use the reserved probe name.
     let client = connect(server.addr).await;
     let (mut send, mut recv) = client.conn.open_bi().await.unwrap();
     write_control(
@@ -5282,7 +5014,7 @@ async fn development_login_is_refused_when_disabled_but_the_probe_still_connects
     )
     .await;
     let reply = read_server_control(&mut recv).await.unwrap();
-    expect_unauthenticated(&reply, "development login is disabled");
+    expect_unauthenticated(&reply, "admission ticket required");
     // The Hub probe still completes, and it cannot enter, create, or take a slot.
     let client = connect(server.addr).await;
     let (mut send, mut recv) = client.conn.open_bi().await.unwrap();
@@ -5332,7 +5064,7 @@ async fn development_login_is_refused_when_disabled_but_the_probe_still_connects
     }
     let probe = DevLogin::parse("dev.probe").unwrap();
     assert!(!persist.dev_login_allowed(probe).await.unwrap());
-    // Tokens still work on the same server.
+    // A session token is not a channel Hello on the same server.
     let (account_id, session) = fixture.account(&persist, "acct.five").await;
     let token = fixture.token(
         account_id,
@@ -5340,12 +5072,8 @@ async fn development_login_is_refused_when_disabled_but_the_probe_still_connects
         &session,
         purgatory_auth_token::unix_now(),
     );
-    let (ok, _s, _r, reply) = hello_with(&server, HelloCredential::SessionToken(token)).await;
-    assert!(
-        matches!(reply, ServerControl::FrontendSessionReady(_)),
-        "{reply:?}"
-    );
-    ok.conn.close(0u32.into(), b"done");
+    let (_ok, _s, _r, reply) = hello_with(&server, HelloCredential::SessionToken(token)).await;
+    expect_unauthenticated(&reply, "admission ticket required");
     server.shutdown();
 }
 
@@ -5358,10 +5086,7 @@ async fn an_account_name_cannot_enter_by_development_login() {
     fixture.account(&persist, "acct.six").await;
     let (_c, _s, _r, reply) =
         hello_with(&server, HelloCredential::DevLogin("acct.six".into())).await;
-    assert!(
-        matches!(&reply, ServerControl::Disconnect(r) if r.code == DisconnectReasonCode::UnknownUser),
-        "{reply:?}"
-    );
+    expect_unauthenticated(&reply, "admission ticket required");
     server.shutdown();
 }
 
@@ -5377,7 +5102,22 @@ async fn an_idle_pre_game_session_is_closed_at_the_deadline() {
         abuse,
     )
     .await;
-    let (_client, _send, mut recv, _ready) = frontend_peer(&server, "idle.player").await;
+    let client = connect(server.addr).await;
+    let (mut send, mut recv) = client.conn.open_bi().await.unwrap();
+    write_control(
+        &mut send,
+        ClientControl::Hello(Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_build: "purgatory-probe/1".into(),
+            credential: HelloCredential::DevLogin("dev.probe".into()),
+        }),
+    )
+    .await;
+    let ready = read_server_control(&mut recv).await.unwrap();
+    assert!(
+        matches!(ready, ServerControl::FrontendSessionReady(_)),
+        "{ready:?}"
+    );
     let reply = timeout(Duration::from_secs(3), read_server_control(&mut recv))
         .await
         .expect("closed before the test timeout")
@@ -5405,24 +5145,7 @@ async fn an_entered_character_is_not_closed_by_the_pre_game_deadline() {
         abuse,
     )
     .await;
-    let (client, mut send, mut recv, _ready) = frontend_peer(&server, "busy.player").await;
-    let created = create_frontend(&mut send, &mut recv, "Busy").await;
-    let purgatory_protocol::CreateCharacterResult::Created { roster } = created else {
-        panic!("create: {created:?}");
-    };
-    write_control(
-        &mut send,
-        ClientControl::EnterCharacter {
-            channel: 0,
-            character_id: roster[0].character_id,
-        },
-    )
-    .await;
-    let welcome = timeout(Duration::from_secs(5), read_server_control(&mut recv))
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(matches!(welcome, ServerControl::Welcome(_)), "{welcome:?}");
+    let (client, _send, _recv, _id) = handshake_ok(&server).await;
     tokio::time::sleep(Duration::from_millis(800)).await;
     assert!(
         client.conn.close_reason().is_none(),

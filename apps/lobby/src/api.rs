@@ -860,21 +860,17 @@ async fn close_session(
             "storage_unavailable",
         ));
     };
+    // After Welcome the channel already holds occupancy. Retiring the browsing
+    // session must not wait for that gameplay row to release. A browsing
+    // logout still releases, because that occupancy is not in gameplay.
     match characters
         .release(login, generation)
         .await
         .map_err(frontend_error)?
     {
-        purgatory_persistence::ReleaseOccupancy::Released => {}
-        purgatory_persistence::ReleaseOccupancy::Stale => {
-            return Err(ApiError::new(StatusCode::CONFLICT, "stale_session"));
-        }
-        purgatory_persistence::ReleaseOccupancy::GameplayUnresolved => {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "account_already_logged_in",
-            ));
-        }
+        purgatory_persistence::ReleaseOccupancy::Released
+        | purgatory_persistence::ReleaseOccupancy::Stale
+        | purgatory_persistence::ReleaseOccupancy::GameplayUnresolved => {}
     }
     let mut table = state.sessions.lock().unwrap_or_else(|err| err.into_inner());
     table.close(&id, generation).map_err(session_error)?;
@@ -1772,5 +1768,62 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{roster}");
         assert_eq!(roster["characters"][0]["character_id"], character_id);
+    }
+
+    #[tokio::test]
+    async fn retiring_a_lobby_session_after_welcome_leaves_gameplay_occupancy() {
+        use purgatory_common::DevLogin;
+        use purgatory_persistence::{AcquireOccupancy, PersistenceService};
+
+        let mut service = PersistenceService::unit_fixture();
+        let login = DevLogin::parse("dev.ada").unwrap();
+        service.provision_dev_user(&login).unwrap();
+        let granted = service
+            .acquire_account_occupancy(
+                &login,
+                "attempt-0001",
+                "credential01",
+                &crate::characters::local_holder(),
+                true,
+            )
+            .unwrap();
+        let AcquireOccupancy::Granted(grant) = granted else {
+            panic!("fixture occupancy: {granted:?}");
+        };
+        service.fixture_block_gameplay(&login);
+        let mut state = LobbyState::new(4, DirectorySource::Unavailable);
+        state.install_characters(service);
+        {
+            let mut table = state.sessions.lock().unwrap_or_else(|err| err.into_inner());
+            table
+                .install_granted(
+                    "session-ada".into(),
+                    grant.generation,
+                    login.as_str().to_string(),
+                    crate::sessions::SessionKind::Dev,
+                    0,
+                    None,
+                )
+                .unwrap();
+        }
+        let app = router(state.clone());
+        let (status, _) = send(
+            &app,
+            "DELETE",
+            &format!("/v1/sessions/session-ada?generation={}", grant.generation),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(state.session_count(), 0);
+        let (status, again) = send(
+            &app,
+            "POST",
+            "/v1/sessions",
+            Some(json!({"kind":"dev","login":"dev.ada"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{again}");
+        assert_eq!(again["error"], "account_already_logged_in");
     }
 }

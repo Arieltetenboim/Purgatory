@@ -277,7 +277,6 @@ impl MemoryStore {
         self.accounts.occupancy.generation(login.as_str(), now_ms)
     }
 
-    #[cfg(test)]
     pub(crate) fn block_gameplay_occupancy(&mut self, login: &DevLogin) {
         self.accounts.occupancy.block_gameplay(login.as_str());
     }

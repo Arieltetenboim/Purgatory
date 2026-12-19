@@ -55,6 +55,10 @@ pub struct SoakConfig {
     pub auth_url: Option<String>,
     /// Password for `auth_url`. Not logged.
     pub password: Option<String>,
+    /// Send one basic strike after each login. Only the cooldown scenario
+    /// needs this. Other scenarios share a spawn, and a strike there damages
+    /// another soak character.
+    pub probe_strike: bool,
 }
 
 /// Parse `1=127.0.0.1:5001,2=127.0.0.1:5011`.
@@ -518,7 +522,9 @@ async fn bot_loop(
             }
         };
         known_character = Some(live.character_id);
-        probe_basic_strike(&mut live, stats).await;
+        if config.probe_strike {
+            probe_basic_strike(&mut live, stats).await;
+        }
         record(stats, |s| {
             s.logins += 1;
             if let Some((asked, source_us)) = pending.take() {

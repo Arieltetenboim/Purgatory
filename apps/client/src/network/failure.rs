@@ -27,8 +27,6 @@ pub enum NetworkFailureKind {
     LoginRejected,
     /// A second authenticated session was refused. Not a wire code.
     AccountAlreadyLoggedIn,
-    /// The account service could not be reached or answered unexpectedly.
-    AuthUnavailable,
     /// No trusted certificate is configured for this server (ADR-0080).
     TlsNotConfigured,
     ClientRequestedDisconnect,
@@ -111,7 +109,6 @@ impl NetworkFailureKind {
             Self::ConnectFailed
             | Self::LoginRejected
             | Self::AccountAlreadyLoggedIn
-            | Self::AuthUnavailable
             | Self::TlsNotConfigured
             | Self::TransportLost
             | Self::IdleTimeout
@@ -134,7 +131,6 @@ impl NetworkFailureKind {
             | Self::HandshakeTimeout
             | Self::PreGameTimeout
             | Self::TransferFailed
-            | Self::AuthUnavailable
             | Self::InternalNetworkError => true,
             Self::VersionMismatch
             | Self::MalformedMessage
@@ -178,7 +174,6 @@ impl NetworkFailureKind {
             Self::TransferFailed => "Channel change failed; log in again",
             Self::LoginRejected => "Login refused",
             Self::AccountAlreadyLoggedIn => "This account is already logged in.",
-            Self::AuthUnavailable => "Account service unavailable",
             Self::TlsNotConfigured => "Server certificate not trusted",
             Self::ClientRequestedDisconnect | Self::LocalShutdown => "Disconnected",
         }
@@ -203,7 +198,6 @@ impl NetworkFailureKind {
             Self::TransferFailed => "TransferFailed",
             Self::LoginRejected => "LoginRejected",
             Self::AccountAlreadyLoggedIn => "AccountAlreadyLoggedIn",
-            Self::AuthUnavailable => "AuthUnavailable",
             Self::TlsNotConfigured => "TlsNotConfigured",
             Self::ClientRequestedDisconnect => "ClientRequestedDisconnect",
             Self::LocalShutdown => "LocalShutdown",

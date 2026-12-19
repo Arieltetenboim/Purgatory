@@ -4476,19 +4476,6 @@ impl ClientApp {
         if let Some(character_id) = self.frontend_runtime.advance_handoff(frame_dt) {
             if self.lobby.is_some() {
                 self.begin_lobby_entry(character_id);
-            } else if let Some(channel) = self.frontend_runtime.selected_channel() {
-                let sent = self.network.as_ref().is_some_and(|net| {
-                    net.try_send(NetworkCommand::EnterCharacter {
-                        attempt_id: self.lifecycle.view().active_attempt,
-                        character_id,
-                        channel,
-                    })
-                });
-                if !sent {
-                    self.frontend_runtime.enter_rejected(
-                        purgatory_protocol::CharacterEnterRejection::GameplayEnterFailure,
-                    );
-                }
             } else {
                 self.frontend_runtime
                     .enter_rejected(purgatory_protocol::CharacterEnterRejection::InvalidSelection);
