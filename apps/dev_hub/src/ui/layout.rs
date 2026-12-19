@@ -491,7 +491,7 @@ impl egui::Widget for HubButton {
             text_pos,
             egui::Align2::CENTER_CENTER,
             &self.label,
-            theme::section_font(),
+            theme::button_font(),
             assets::button_text_color(self.kind, visual),
         );
         if !enabled {
