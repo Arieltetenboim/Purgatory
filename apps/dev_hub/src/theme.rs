@@ -1,6 +1,12 @@
 //! Shared visual tokens for the Developer Hub (eframe).
 
-use eframe::egui::{self, Color32, CornerRadius, FontId, Stroke, Visuals};
+use std::sync::Arc;
+
+use eframe::egui::{
+    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Stroke, Visuals,
+};
+
+use crate::assets;
 
 // --- layout tokens (design system) ---
 pub const PAGE_MARGIN: f32 = 14.0;
@@ -27,7 +33,24 @@ pub const PANEL_DISPLAY_MARGIN: f32 = PANEL_SRC_MARGIN * PANEL_DISPLAY_SCALE;
 pub const BUTTON_SRC_H: f32 = 96.0;
 pub const BUTTON_SRC_CAP: f32 = 43.0;
 
+/// Named [`FontFamily`] for Display titles / section headers.
+pub const FAMILY_DISPLAY: &str = "PurgatoryDisplay-Regular";
+/// Named [`FontFamily`] for UI Bold emphasis.
+pub const FAMILY_UI_BOLD: &str = "PurgatoryUI-Bold";
+/// Named [`FontFamily`] for UI Italic emphasis.
+pub const FAMILY_UI_ITALIC: &str = "PurgatoryUI-Italic";
+/// Named [`FontFamily`] for UI Bold Italic emphasis.
+pub const FAMILY_UI_BOLD_ITALIC: &str = "PurgatoryUI-BoldItalic";
+
+const FONT_KEY_DISPLAY: &str = "PurgatoryDisplay-Regular";
+const FONT_KEY_UI_REGULAR: &str = "PurgatoryUI-Regular";
+const FONT_KEY_UI_BOLD: &str = "PurgatoryUI-Bold";
+const FONT_KEY_UI_ITALIC: &str = "PurgatoryUI-Italic";
+const FONT_KEY_UI_BOLD_ITALIC: &str = "PurgatoryUI-BoldItalic";
+
 pub fn apply(ctx: &egui::Context) {
+    apply_fonts(ctx);
+
     let mut visuals = Visuals::dark();
     visuals.window_fill = bg();
     visuals.panel_fill = panel();
@@ -57,6 +80,103 @@ pub fn apply(ctx: &egui::Context) {
     visuals.widgets.active.corner_radius = CornerRadius::same(4);
     visuals.hyperlink_color = brass();
     ctx.set_visuals(visuals);
+}
+
+/// Install the Hub font pack: UI Regular on [`FontFamily::Proportional`], Display +
+/// Bold/Italic/BoldItalic as named families, each followed by egui default fallbacks.
+/// [`FontFamily::Monospace`] stays on Hack (and its defaults) for logs/console.
+fn apply_fonts(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+
+    fonts.font_data.insert(
+        FONT_KEY_DISPLAY.to_owned(),
+        Arc::new(FontData::from_static(assets::FONT_DISPLAY_REGULAR)),
+    );
+    fonts.font_data.insert(
+        FONT_KEY_UI_REGULAR.to_owned(),
+        Arc::new(FontData::from_static(assets::FONT_UI_REGULAR)),
+    );
+    fonts.font_data.insert(
+        FONT_KEY_UI_BOLD.to_owned(),
+        Arc::new(FontData::from_static(assets::FONT_UI_BOLD)),
+    );
+    fonts.font_data.insert(
+        FONT_KEY_UI_ITALIC.to_owned(),
+        Arc::new(FontData::from_static(assets::FONT_UI_ITALIC)),
+    );
+    fonts.font_data.insert(
+        FONT_KEY_UI_BOLD_ITALIC.to_owned(),
+        Arc::new(FontData::from_static(assets::FONT_UI_BOLD_ITALIC)),
+    );
+
+    let proportional_defaults = fonts
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+
+    fonts.families.insert(
+        FontFamily::Proportional,
+        primary_then_fallbacks(FONT_KEY_UI_REGULAR, &proportional_defaults),
+    );
+
+    // Keep Monospace on egui defaults (Hack first). Do not promote PurgatoryUI here.
+
+    let proportional_chain = fonts
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+
+    fonts.families.insert(
+        display_family(),
+        primary_then_fallbacks(FONT_KEY_DISPLAY, &proportional_chain),
+    );
+    fonts.families.insert(
+        ui_bold_family(),
+        primary_then_fallbacks(FONT_KEY_UI_BOLD, &proportional_chain),
+    );
+    fonts.families.insert(
+        ui_italic_family(),
+        primary_then_fallbacks(FONT_KEY_UI_ITALIC, &proportional_chain),
+    );
+    fonts.families.insert(
+        ui_bold_italic_family(),
+        primary_then_fallbacks(FONT_KEY_UI_BOLD_ITALIC, &proportional_chain),
+    );
+
+    ctx.set_fonts(fonts);
+}
+
+fn primary_then_fallbacks(primary: &str, fallbacks: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(fallbacks.len() + 1);
+    out.push(primary.to_owned());
+    for name in fallbacks {
+        if name.as_str() != primary {
+            out.push(name.clone());
+        }
+    }
+    out
+}
+
+#[must_use]
+pub fn display_family() -> FontFamily {
+    FontFamily::Name(FAMILY_DISPLAY.into())
+}
+
+#[must_use]
+pub fn ui_bold_family() -> FontFamily {
+    FontFamily::Name(FAMILY_UI_BOLD.into())
+}
+
+#[must_use]
+pub fn ui_italic_family() -> FontFamily {
+    FontFamily::Name(FAMILY_UI_ITALIC.into())
+}
+
+#[must_use]
+pub fn ui_bold_italic_family() -> FontFamily {
+    FontFamily::Name(FAMILY_UI_BOLD_ITALIC.into())
 }
 
 /// Outer walnut backdrop.
@@ -145,7 +265,7 @@ pub fn selection_fill() -> Color32 {
 }
 
 pub fn title_font() -> FontId {
-    FontId::proportional(22.0)
+    FontId::new(22.0, display_family())
 }
 
 pub fn subtitle_font() -> FontId {
@@ -153,6 +273,11 @@ pub fn subtitle_font() -> FontId {
 }
 
 pub fn section_font() -> FontId {
+    FontId::new(13.0, display_family())
+}
+
+/// Compact UI Regular for Hub chrome buttons (keeps Display off button faces).
+pub fn button_font() -> FontId {
     FontId::proportional(13.0)
 }
 
@@ -166,6 +291,27 @@ pub fn metric_font() -> FontId {
 
 pub fn mono_small() -> FontId {
     FontId::monospace(12.0)
+}
+
+/// UI Bold at an explicit size (for emphasis labels that need the real Bold face).
+#[must_use]
+#[allow(dead_code)] // Hub emphasis API for RichText::font(...) call sites.
+pub fn ui_bold_font(size: f32) -> FontId {
+    FontId::new(size, ui_bold_family())
+}
+
+/// UI Italic at an explicit size.
+#[must_use]
+#[allow(dead_code)] // Hub emphasis API for RichText::font(...) call sites.
+pub fn ui_italic_font(size: f32) -> FontId {
+    FontId::new(size, ui_italic_family())
+}
+
+/// UI Bold Italic at an explicit size.
+#[must_use]
+#[allow(dead_code)] // Hub emphasis API for RichText::font(...) call sites.
+pub fn ui_bold_italic_font(size: f32) -> FontId {
+    FontId::new(size, ui_bold_italic_family())
 }
 
 pub fn state_color(state: purgatory_dev_runtime::ServerState) -> Color32 {
@@ -254,4 +400,43 @@ pub fn log_scope(ui: &mut egui::Ui) {
     ui.visuals_mut().override_text_color = Some(cream());
     ui.visuals_mut().extreme_bg_color = log_bg();
     ui.visuals_mut().widgets.noninteractive.fg_stroke.color = cream();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn primary_then_fallbacks_puts_primary_first_without_dup() {
+        let chain = primary_then_fallbacks(
+            "PurgatoryUI-Regular",
+            &[
+                "Ubuntu-Light".to_owned(),
+                "PurgatoryUI-Regular".to_owned(),
+                "NotoEmoji-Regular".to_owned(),
+            ],
+        );
+        assert_eq!(
+            chain,
+            vec![
+                "PurgatoryUI-Regular".to_owned(),
+                "Ubuntu-Light".to_owned(),
+                "NotoEmoji-Regular".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn font_id_helpers_map_to_expected_families() {
+        assert_eq!(title_font().family, display_family());
+        assert_eq!(section_font().family, display_family());
+        assert_eq!(button_font().family, FontFamily::Proportional);
+        assert_eq!(subtitle_font().family, FontFamily::Proportional);
+        assert_eq!(state_font().family, FontFamily::Proportional);
+        assert_eq!(metric_font().family, FontFamily::Proportional);
+        assert_eq!(mono_small().family, FontFamily::Monospace);
+        assert_eq!(ui_bold_font(14.0).family, ui_bold_family());
+        assert_eq!(ui_italic_font(14.0).family, ui_italic_family());
+        assert_eq!(ui_bold_italic_font(14.0).family, ui_bold_italic_family());
+    }
 }

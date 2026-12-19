@@ -10,6 +10,22 @@ use crate::theme;
 
 const ART_ID: &str = "purgatory-hub-art";
 
+/// PURGATORY Display (titles / section headers). Hub-only Stage 2 pack v2.
+pub const FONT_DISPLAY_REGULAR: &[u8] =
+    include_bytes!("../assets/fonts/PurgatoryDisplay-Regular.ttf");
+
+/// PURGATORY UI Regular — primary proportional body face (tabular numerals).
+pub const FONT_UI_REGULAR: &[u8] = include_bytes!("../assets/fonts/PurgatoryUI-Regular.ttf");
+
+/// PURGATORY UI Bold.
+pub const FONT_UI_BOLD: &[u8] = include_bytes!("../assets/fonts/PurgatoryUI-Bold.ttf");
+
+/// PURGATORY UI Italic.
+pub const FONT_UI_ITALIC: &[u8] = include_bytes!("../assets/fonts/PurgatoryUI-Italic.ttf");
+
+/// PURGATORY UI Bold Italic.
+pub const FONT_UI_BOLD_ITALIC: &[u8] = include_bytes!("../assets/fonts/PurgatoryUI-BoldItalic.ttf");
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ButtonKind {
     Primary,
@@ -574,6 +590,28 @@ mod tests {
             path.display()
         );
         assert!(path.is_file(), "expected logo file at {}", path.display());
+    }
+
+    #[test]
+    fn hub_font_pack_v2_bytes_are_present() {
+        for (name, bytes) in [
+            ("PurgatoryDisplay-Regular", FONT_DISPLAY_REGULAR),
+            ("PurgatoryUI-Regular", FONT_UI_REGULAR),
+            ("PurgatoryUI-Bold", FONT_UI_BOLD),
+            ("PurgatoryUI-Italic", FONT_UI_ITALIC),
+            ("PurgatoryUI-BoldItalic", FONT_UI_BOLD_ITALIC),
+        ] {
+            assert!(
+                bytes.len() > 1_000,
+                "{name}: expected embedded TTF bytes, got {}",
+                bytes.len()
+            );
+            assert_eq!(
+                &bytes[0..4],
+                b"\x00\x01\x00\x00",
+                "{name}: not a TrueType sfnt"
+            );
+        }
     }
 
     #[test]
