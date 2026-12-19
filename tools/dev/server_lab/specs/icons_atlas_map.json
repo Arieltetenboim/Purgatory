@@ -1,0 +1,405 @@
+{
+  "atlas_file": "assets/hub_icons_atlas.png",
+  "atlas_size": {
+    "w": 512,
+    "h": 512
+  },
+  "grid": {
+    "rows": 8,
+    "cols": 8,
+    "cell_w": 64,
+    "cell_h": 64
+  },
+  "populated_count": 24,
+  "reserved_cells": "24..63 (rows 3..7)",
+  "recommended_ui_sizes": [
+    16,
+    24
+  ],
+  "icons": [
+    {
+      "index": 0,
+      "row": 0,
+      "col": 0,
+      "x": 0,
+      "y": 0,
+      "w": 64,
+      "h": 64,
+      "name": "dashboard",
+      "category": "navigation",
+      "semantic_color_note": "Unified warm antique brass with crisp dark espresso outline",
+      "recommended_ui_sizes": [
+        16,
+        24
+      ]
+    },
+    {
+      "index": 1,
+      "row": 0,
+      "col": 1,
+      "x": 64,
+      "y": 0,
+      "w": 64,
+      "h": 64,
+      "name": "world",
+      "category": "navigation",
+      "semantic_color_note": "Unified warm antique brass with crisp dark espresso outline",
+      "recommended_ui_sizes": [
+        16,
+        24
+      ]
+    },
+    {
+      "index": 2,
+      "row": 0,
+      "col": 2,
+      "x": 128,
+      "y": 0,
+      "w": 64,
+      "h": 64,
+      "name": "clients",
+      "category": "navigation",
+      "semantic_color_note": "Unified warm antique brass with crisp dark espresso outline",
+      "recommended_ui_sizes": [
+        16,
+        24
+      ]
+    },
+    {
+      "index": 3,
+      "row": 0,
+      "col": 3,
+      "x": 192,
+      "y": 0,
+      "w": 64,
+      "h": 64,
+      "name": "server",
+      "category": "navigation",
+      "semantic_color_note": "Unified warm antique brass with crisp dark espresso outline",
+      "recommended_ui_sizes": [
+        16,
+        24
+      ]
+    },
+    {
+      "index": 4,
+      "row": 0,
+      "col": 4,
+      "x": 256,
+      "y": 0,
+      "w": 64,
+      "h": 64,
+      "name": "maps",
+      "category": "navigation",
+      "semantic_color_note": "Unified warm antique brass with crisp dark espresso outline",
+      "recommended_ui_sizes": [
+        16,
+        24
+      ]
+    },
+    {
+      "index": 5,
+      "row": 0,
+      "col": 5,
+      "x": 320,
+      "y": 0,
+      "w": 64,
+      "h": 64,
+      "name": "assets",
+      "category": "navigation",
+      "semantic_color_note": "Unified warm antique brass with crisp dark espresso outline",
+      "recommended_ui_sizes": [
+        16,
+        24
+      ]
+    },
+    {
+      "index": 6,
+      "row": 0,
+      "col": 6,
+      "x": 384,
+      "y": 0,
+      "w": 64,
+      "h": 64,
+      "name": "logs",
+      "category": "navigation",
+      "semantic_color_note": "Unified warm antique brass with crisp dark espresso outline",
+      "recommended_ui_sizes": [
+        16,
+        24
+      ]
+    },
+    {
+      "index": 7,
+      "row": 0,
+      "col": 7,
+      "x": 448,
+      "y": 0,
+      "w": 64,
+      "h": 64,
+      "name": "settings",
+      "category": "navigation",
+      "semantic_color_note": "Unified warm antique brass with crisp dark espresso outline",
+      "recommended_ui_sizes": [
+        16,
+        24
+      ]
+    },
+    {
+      "index": 8,
+      "row": 1,
+      "col": 0,
+      "x": 0,
+      "y": 64,
+      "w": 64,
+      "h": 64,
+      "name": "play",
+      "category": "action",
+      "semantic_color_note": "Unified warm antique brass with crisp dark espresso outline",
+      "recommended_ui_sizes": [
+        16,
+        24
+      ]
+    },
+    {
+      "index": 9,
+      "row": 1,
+      "col": 1,
+      "x": 64,
+      "y": 64,
+      "w": 64,
+      "h": 64,
+      "name": "stop",
+      "category": "semantic",
+      "semantic_color_note": "Muted crimson-rust semantic accent (#B83830 ramp) with dark espresso outline",
+      "recommended_ui_sizes": [
+        16,
+        24
+      ]
+    },
+    {
+      "index": 10,
+      "row": 1,
+      "col": 2,
+      "x": 128,
+      "y": 64,
+      "w": 64,
+      "h": 64,
+      "name": "restart",
+      "category": "action",
+      "semantic_color_note": "Unified warm antique brass with crisp dark espresso outline",
+      "recommended_ui_sizes": [
+        16,
+        24
+      ]
+    },
+    {
+      "index": 11,
+      "row": 1,
+      "col": 3,
+      "x": 192,
+      "y": 64,
+      "w": 64,
+      "h": 64,
+      "name": "add_plus",
+      "category": "action",
+      "semantic_color_note": "Unified warm antique brass with crisp dark espresso outline",
+      "recommended_ui_sizes": [
+        16,
+        24
+      ]
+    },
+    {
+      "index": 12,
+      "row": 1,
+      "col": 4,
+      "x": 256,
+      "y": 64,
+      "w": 64,
+      "h": 64,
+      "name": "folder_open",
+      "category": "action",
+      "semantic_color_note": "Unified warm antique brass with crisp dark espresso outline",
+      "recommended_ui_sizes": [
+        16,
+        24
+      ]
+    },
+    {
+      "index": 13,
+      "row": 1,
+      "col": 5,
+      "x": 320,
+      "y": 64,
+      "w": 64,
+      "h": 64,
+      "name": "warning",
+      "category": "semantic",
+      "semantic_color_note": "Warm amber-ochre semantic accent (#D48828 ramp) with dark espresso outline",
+      "recommended_ui_sizes": [
+        16,
+        24
+      ]
+    },
+    {
+      "index": 14,
+      "row": 1,
+      "col": 6,
+      "x": 384,
+      "y": 64,
+      "w": 64,
+      "h": 64,
+      "name": "check",
+      "category": "semantic",
+      "semantic_color_note": "Muted emerald semantic accent (#4E9A54 ramp) with dark espresso outline",
+      "recommended_ui_sizes": [
+        16,
+        24
+      ]
+    },
+    {
+      "index": 15,
+      "row": 1,
+      "col": 7,
+      "x": 448,
+      "y": 64,
+      "w": 64,
+      "h": 64,
+      "name": "error_cross",
+      "category": "semantic",
+      "semantic_color_note": "Muted crimson-rust semantic accent (#B83830 ramp) with dark espresso outline",
+      "recommended_ui_sizes": [
+        16,
+        24
+      ]
+    },
+    {
+      "index": 16,
+      "row": 2,
+      "col": 0,
+      "x": 0,
+      "y": 128,
+      "w": 64,
+      "h": 64,
+      "name": "search",
+      "category": "tool",
+      "semantic_color_note": "Unified warm antique brass with crisp dark espresso outline",
+      "recommended_ui_sizes": [
+        16,
+        24
+      ]
+    },
+    {
+      "index": 17,
+      "row": 2,
+      "col": 1,
+      "x": 64,
+      "y": 128,
+      "w": 64,
+      "h": 64,
+      "name": "refresh",
+      "category": "tool",
+      "semantic_color_note": "Unified warm antique brass with crisp dark espresso outline",
+      "recommended_ui_sizes": [
+        16,
+        24
+      ]
+    },
+    {
+      "index": 18,
+      "row": 2,
+      "col": 2,
+      "x": 128,
+      "y": 128,
+      "w": 64,
+      "h": 64,
+      "name": "filter",
+      "category": "tool",
+      "semantic_color_note": "Unified warm antique brass with crisp dark espresso outline",
+      "recommended_ui_sizes": [
+        16,
+        24
+      ]
+    },
+    {
+      "index": 19,
+      "row": 2,
+      "col": 3,
+      "x": 192,
+      "y": 128,
+      "w": 64,
+      "h": 64,
+      "name": "export",
+      "category": "tool",
+      "semantic_color_note": "Unified warm antique brass with crisp dark espresso outline",
+      "recommended_ui_sizes": [
+        16,
+        24
+      ]
+    },
+    {
+      "index": 20,
+      "row": 2,
+      "col": 4,
+      "x": 256,
+      "y": 128,
+      "w": 64,
+      "h": 64,
+      "name": "wrench",
+      "category": "tool",
+      "semantic_color_note": "Unified warm antique brass with crisp dark espresso outline",
+      "recommended_ui_sizes": [
+        16,
+        24
+      ]
+    },
+    {
+      "index": 21,
+      "row": 2,
+      "col": 5,
+      "x": 320,
+      "y": 128,
+      "w": 64,
+      "h": 64,
+      "name": "quality",
+      "category": "tool",
+      "semantic_color_note": "Unified warm antique brass with crisp dark espresso outline",
+      "recommended_ui_sizes": [
+        16,
+        24
+      ]
+    },
+    {
+      "index": 22,
+      "row": 2,
+      "col": 6,
+      "x": 384,
+      "y": 128,
+      "w": 64,
+      "h": 64,
+      "name": "quick_bolt",
+      "category": "tool",
+      "semantic_color_note": "Unified warm antique brass with crisp dark espresso outline",
+      "recommended_ui_sizes": [
+        16,
+        24
+      ]
+    },
+    {
+      "index": 23,
+      "row": 2,
+      "col": 7,
+      "x": 448,
+      "y": 128,
+      "w": 64,
+      "h": 64,
+      "name": "terminal",
+      "category": "tool",
+      "semantic_color_note": "Unified warm antique brass with crisp dark espresso outline",
+      "recommended_ui_sizes": [
+        16,
+        24
+      ]
+    }
+  ]
+}
