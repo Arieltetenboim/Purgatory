@@ -9,16 +9,17 @@ The root [`PHASE`](../PHASE) file is the exact gameplay-phase marker. Parallel t
 - **ERA II — Combat & First Playable Loop**
 - **Phase 12 — Character Continuity: formally closed for engineering development**
 - **Phase 13 — Multiplayer & Client Foundations** is active. See [scope and acceptance](PHASE_13_ENTRY.md) and [#145](https://github.com/Arieltetenboim/Purgatory/issues/145).
-- **Root `PHASE` is `13`**. #159 integrated 13A–13G and F1–F4. Acceptance remains open.
-- **Version:** `13.1.9` (root [`VERSION`](../VERSION)). `13.0.0` remains the Phase 13 DEV baseline, not Phase 13 completion. PROD `master` remains `12.0.0` until a later owner cut. See [`PHASE_13_PLAYER_EXPERIENCE.md`](PHASE_13_PLAYER_EXPERIENCE.md) and [`VERSIONING.md`](VERSIONING.md).
+- **Root `PHASE` is `13`**. #159 integrated 13A–13G and F1–F4. [#172](https://github.com/Arieltetenboim/Purgatory/pull/172) landed the Phase 13 continuation line on `DEV` (2026-12-18). Acceptance remains open.
+- **Version:** `13.1.9` on `DEV` (root [`VERSION`](../VERSION)). `13.0.0` remains the Phase 13 DEV baseline, not Phase 13 completion. PROD `master` remains `12.0.0` until a later owner cut. See [`PHASE_13_PLAYER_EXPERIENCE.md`](PHASE_13_PLAYER_EXPERIENCE.md) and [`VERSIONING.md`](VERSIONING.md).
+- **Hub / Lobby on `DEV`:** multi-channel world supervision with owned Auth, Lobby admission tickets for Lobby-launched Enter World, and the admission Welcome black-screen fix ([#173](https://github.com/Arieltetenboim/Purgatory/pull/173)). Further Hub readiness / Lobby-only admission cutover and Server Lab Hub chrome remain on unmerged branches (see Phase 13 progress note below).
 - **FORGE M:** M4 implementation merged; #75 remains open for manual two-Monster visual/runtime acceptance evidence before final M4/M5 closeout
 - **Character Lab:** current Hub-launched Template V1 / visual-pack authoring path is integrated
 - **Character presentation:** smooth arm + full-body V1 owner-art path on `DEV`; Animation Lab editor **`0.4.3`** (independent of root `VERSION`)
-- **Production client UI:** Inventory foundation + player-facing Settings + production Glyphon text foundation are merged
+- **Production client UI:** Inventory foundation + player-facing Settings + production Glyphon text foundation are merged; approved red bandana inventory icon is on `DEV`
 - **Item Lab / loot:** Item Lab V1, Mob Lab drop authoring, and runtime monster loot are integrated; PR #127 isolates two CI fixtures that had coupled runtime tests to editable sword/drop content. The dated Item Lab closeout audit owns the remaining acceptance evidence.
 - **Main gameplay:** Phase 12 engineering closed ([`PHASE_12_FINAL_CLOSEOUT.md`](PHASE_12_FINAL_CLOSEOUT.md)); native dual-GUI isolation and production ops remain deferred
 - **Dash / learned abilities:** authoritative Dash + NPC `GrantAbility` restored; presentation polish continues on `DEV`
-- **Protocol: v38** (authoritative: [`PROTOCOL.md`](PROTOCOL.md#version); independent of root `VERSION`)
+- **Protocol: v40** (authoritative: [`PROTOCOL.md`](PROTOCOL.md#version); independent of root `VERSION`)
 
 ---
 
@@ -188,20 +189,39 @@ Opened 2026-12-13. The owner revised the scope on 2026-12-17. Preserve the exist
 
 | Slice | Scope | Status |
 |---|---|---|
-| 13A | Production input and window routing | branch implementation reported; native acceptance open |
-| 13B | Destination readiness and transitions | branch implementation reported; acceptance open |
-| 13C | Production channel admission and change | branch implementation reported; acceptance open |
-| 13D | Authoritative basic attack selection | branch implementation reported; acceptance open |
-| 13E–13G | HUD, Attributes and Skills; HUD Art Kit V1 (13E.2) | branch implementation reported; native visual acceptance open |
-| Corrective pass | F1–F4, UI ownership and presentation fixes | automated branch pass recorded; integration acceptance open |
-| Existing gameplay stabilization | Reproduce and resolve or explicitly defer #146–#149 and other in-scope acceptance defects | #146–#149/#154 fixed on `phase13/continue-from-dev`; native confirm still open |
-| 13.2 World entry | Complete Waves 1–5 and verify the [world entry lifecycle](PHASE_13_2_WORLD_ENTRY.md) across processes. | L0–L3 implemented on the working branch, acceptance pending. Wave 3 Director recovery and corrections implemented through `d7ec4879`. Native checks remain open. L4 remains design only. |
+| 13A | Production input and window routing | integrated on `DEV`; native acceptance open |
+| 13B | Destination readiness and transitions | integrated on `DEV`; acceptance open |
+| 13C | Production channel admission and change | integrated on `DEV`; acceptance open |
+| 13D | Authoritative basic attack selection | integrated on `DEV`; acceptance open |
+| 13E–13G | HUD, Attributes and Skills; HUD Art Kit V1 (13E.2) | integrated on `DEV`; native visual acceptance open |
+| Corrective pass | F1–F4, UI ownership and presentation fixes | integrated on `DEV`; acceptance open |
+| Existing gameplay stabilization | Reproduce and resolve or explicitly defer #146–#149 and other in-scope acceptance defects | #146–#149/#154 fixed and merged to `DEV` via [#172](https://github.com/Arieltetenboim/Purgatory/pull/172); native confirm still open |
+| 13.2 World entry | Complete Waves 1–5 and verify the [world entry lifecycle](PHASE_13_2_WORLD_ENTRY.md) across processes. | On `DEV`: L0–L4 plus Lobby-launched Enter World (L5 path with `PURGATORY_LOBBY_URL`), Wave 3 Director recovery through `d7ec4879`, Hub Auth/supervision (`13.1.7`+), and admission Welcome Connected fix ([#173](https://github.com/Arieltetenboim/Purgatory/pull/173), `13.1.9`). Ordinary clients without that variable still use the channel-hosted frontend. L6 legacy retirement and L7 acceptance are **not** started on `DEV`. Further Hub readiness / Lobby-only admission work is on unmerged `fix/l6a-readiness-probe` (see progress note). |
 | 13.3 Presence | Verify visibility, motion and appearance across maps and channels. | planned |
 | 13.4 Windows | Share interaction rules across existing windows. | planned |
 | 13.5 Chat | Local and channel delivery with focused text input. | planned |
 | 13.6 Integration | Native multi-client acceptance, failures, load and sustained operation. | open |
 
-[#159](https://github.com/Arieltetenboim/Purgatory/pull/159) integrated the [original foundation](PHASE_13_PLAYER_EXPERIENCE.md) into DEV at `0b9d08f`. Owner visual acceptance remains open. The earlier scalability harness numbering is superseded.
+[#159](https://github.com/Arieltetenboim/Purgatory/pull/159) integrated the [original foundation](PHASE_13_PLAYER_EXPERIENCE.md) into DEV at `0b9d08f`. [#172](https://github.com/Arieltetenboim/Purgatory/pull/172) (2026-12-18) merged the Phase 13 continuation line, including Hub multi-channel supervision, Lobby admission Enter World, platform maps map4–map8, and the approved red bandana inventory icon. Owner visual acceptance remains open. The earlier scalability harness numbering is superseded.
+
+### Progress note — 2026-12-18 / 2026-12-19
+
+Verified from git history on `origin/DEV` and active remote branches. Do not treat unmerged branch tips as `DEV`.
+
+**Already on `DEV` (tip `176656bc`, 2026-12-18; no further `DEV` commits yet on 2026-12-19):**
+
+- Phase 13 continuation integration ([#172](https://github.com/Arieltetenboim/Purgatory/pull/172)): Hub Start World owns Auth; multi-channel supervision with bounded restarts and named failures; human-facing `13.1.7` for that supervision landing.
+- Lobby Enter World → admission ticket → channel Welcome path; Lobby admission key for the Director; login form remains usable after failed account sign-in.
+- Admission Welcome publishes `Connected` so Enter World leaves the black screen ([#173](https://github.com/Arieltetenboim/Purgatory/pull/173)); `VERSION` on `DEV` is `13.1.9`.
+- Forced stop for a multi-channel world (including Lobby) that ignores shutdown.
+- Approved red bandana inventory icon (via the Phase 13 continuation line / [#165](https://github.com/Arieltetenboim/Purgatory/pull/165)).
+
+**Completed so far on active branches — pending merge (not on `DEV`):**
+
+- `origin/fix/l6a-readiness-probe` (2026-12-18 evening through 2026-12-19): unified Hub world lifecycle for one-to-nine channels; readiness probe when development login is disabled; per-channel handshake and DEV admin plane before Ready; Server Commands stay on the selected channel with a binding epoch so recreated worlds cannot apply older replies; every playable client and load bot routes through Lobby admission; Lobby session closes on entry failure with clear account-rejection messages and a 30 s account-service HTTP wait; channels refuse player development and session-token Hellos (admission ticket, transfer ticket, and readiness probe only). Branch `VERSION` remains `13.1.9`.
+- `origin/ui/dev-hub-splash-theme` (2026-12-19): rests on the readiness-probe line through `561e1be9` and does **not** yet include tip `7a1ecb2b` (channel Hello refusal). Developer Hub restyled with Server Lab chrome and selectable logs; PURGATORY Font Family v2 integrated onto Hub chrome (`VERSION` `13.1.10` on this branch only).
+- `origin/assets/server-lab-ui-pack` (2026-12-19): Server Lab modular UI asset pack (V3) staged; not merged to `DEV`.
+- `origin/assets/devhub-splash-pack`: verified Developer Hub splash asset pack staged earlier; still not on `DEV`.
 
 ## 14 — Character & Gameplay Foundations — planned
 
